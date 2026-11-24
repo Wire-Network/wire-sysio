@@ -19,18 +19,20 @@ namespace sysio {
  * Holds an `outpost_client_ptr` (the chain-specific SPI, owned by
  * `outpost_client_plugin`) and a reference to a `depot_ops` (the WIRE-side
  * contract, owned by `batch_operator_plugin`). The batch operator plugin
- * constructs one per outpost chain the operator relays and schedules three cron
- * jobs against it, each at that chain's poll interval:
+ * constructs one per outpost chain the operator relays and schedules four cron
+ * jobs against it, the first three at that chain's poll interval:
  *
  *   - `outpost_opp_outbound_<id>` calls `run_outbound()` every cycle.
  *   - `outpost_opp_inbound_<id>`  calls `run_inbound()`  every cycle.
  *   - `outpost_opp_backlog_<id>`  calls `run_backlog()`  every cycle.
+ *   - `outpost_opp_follow_<id>`   calls `run_follow()`   every follow poll.
  *
  * The jobs can fire on different cron worker threads; the internal
  * `_state_mx` serializes the outbound and inbound jobs. The backlog job keeps
  * its state under its own `_backlog_mx`, so its outpost read and depot push
- * never hold up a delivery. `one_at_a_time` on each cron job prevents a single
- * job from re-entering itself.
+ * never hold up a delivery. `run_follow` touches no job state, so a long
+ * delivery never holds it back. `one_at_a_time` on each cron job prevents a
+ * single job from re-entering itself.
  *
  * Each outpost chain runs its own consensus epoch, so every epoch and election
  * query the job makes of `depot_ops` names the job's own chain
@@ -92,6 +94,9 @@ public:
    /// Reported once per epoch. While nothing is reported for N, the outpost is
    /// read at most a quarter of the chain minimum apart rather than every cycle.
    void run_backlog();
+   /// Keep the client up with what the outpost emits (`outpost_client::follow_outpost`), elected or not.
+   /// A failure is logged and the next follow poll tries again.
+   void run_follow();
 
    /// For logging / job labels.
    const outpost_client& client() const { return *_client; }
