@@ -21,12 +21,11 @@ namespace sysio {
 /// `OPPCommon.MAX_ENVELOPE_BYTES`, and the depot's `sysio.msgch` packing cap —
 /// the e2e-supported WIRE / Ethereum / Solana envelope boundary.
 ///
-/// MIRROR DUTY — never let one side differ. Reduced 65'536 -> 32'768: a cold
-/// near-64-KiB `emitOutboundEnvelope` on Ethereum costs ~45 M gas, roughly 2.7x
-/// EIP-7825's 16'777'216 per-transaction cap, so an envelope that large is
-/// undeliverable by construction. Every derived guard in the clients (hex
-/// bounds, JSON-RPC response ceilings, Solana chunk counts) follows from this
-/// single declaration.
+/// MIRROR DUTY — never let one side differ. Bound on Solana by the BPF heap the
+/// receiving chain's finalize path uses, and on Ethereum by EIP-7825's
+/// 16'777'216-gas per-transaction cap on the inbound delivery that carries an
+/// envelope. Every derived guard in the clients (hex bounds, JSON-RPC response
+/// ceilings, Solana chunk counts) follows from this single declaration.
 inline constexpr size_t OPP_MAX_ENVELOPE_BYTES = 32'768;
 
 /**
@@ -36,13 +35,14 @@ inline constexpr size_t OPP_MAX_ENVELOPE_BYTES = 32'768;
  * emitted the envelope of the depot's current epoch.
  */
 struct outbound_backlog {
-   /// The latest WIRE epoch the outpost emitted an outbound envelope for; 0 before its first emit.
+   /// The latest WIRE epoch the outpost emitted an outbound envelope for (Ethereum: finalized at its consensus tip,
+   /// published or not); 0 before its first emit.
    uint32_t outbound_epoch    = 0;
    /// Messages (Ethereum) or attestations (Solana) queued for the next emit.
    uint32_t pending_count     = 0;
    /// When the backlog began, in milliseconds since the Unix epoch; 0 while nothing is queued, or when the outpost does
-   /// not date it, which the depot counts as the report's time. Ethereum reports its oldest queued message; Solana
-   /// reports 0.
+   /// not date it, which the depot counts as the report's time. Neither outpost dates it: Ethereum records only the
+   /// block a message was emitted in, and Solana reports 0.
    uint64_t oldest_pending_ms = 0;
 };
 
@@ -141,19 +141,22 @@ public:
     * @brief OPP INBOUND — pull the envelope the remote chain has produced for
     *        this epoch and return its raw protobuf bytes.
     *
-    * Filters by `epoch_index` internally. Ethereum and Solana each expose a
-    * single latest-outbound storage slot, so a poll may still observe the
-    * preceding epoch until the delivery that emits this one overwrites it.
-    * `sysio.msgch::deliver` takes that stale envelope only as a late delivery of
-    * the preceding epoch's accepted envelope from the group that served it,
-    * within the chain's late window, and refuses it otherwise.
+    * Filters by `epoch_index` internally. Solana exposes a single latest-outbound
+    * storage slot, so a poll may still observe the preceding epoch until the
+    * delivery that emits this one overwrites it; `sysio.msgch::deliver` takes
+    * that stale envelope only as a late delivery of the preceding epoch's
+    * accepted envelope from the group that served it, within the chain's late
+    * window, and refuses it otherwise. A client may have work to do before the
+    * envelope can be read — the Ethereum outpost publishes an envelope only when
+    * a relay hands it the epoch's messages, which its client does from here —
+    * and returns empty until it can.
     *
     * @param epoch_index  Only envelopes whose `epoch_index` field matches this
     *                     value are returned; all others are silently dropped.
     * @param deadline     Upper bound on the total time spent talking to the
     *                     remote chain for this call.
     * @return Raw `opp::Envelope` bytes ready for `sysio.msgch::deliver`, or an
-    *         empty vector if the latest slot did not match.
+    *         empty vector while this epoch's envelope is not yet readable.
     * @throws fc::exception on RPC failure or deadline expiry.
     */
    virtual std::vector<char> read_inbound_envelope(uint32_t         epoch_index,
