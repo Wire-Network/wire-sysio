@@ -64,6 +64,8 @@ Options:
 */
 
 #include <pwd.h>
+#include <algorithm>
+#include <cctype>
 #include <string>
 #include <vector>
 #include <regex>
@@ -1712,6 +1714,24 @@ fc::crypto::private_key parse_external_private_key(const std::string& text) {
    const std::string_view wire_private_prefix = fc::crypto::constants::private_key_base_prefix;
    return parse_private_key(text, text.starts_with(wire_private_prefix) ? fc::crypto::private_key::key_type::unknown
                                                                         : fc::crypto::private_key::key_type::em);
+}
+
+/// Hex characters in a raw Ethereum secret: the 32-byte secp256k1 secret an Ethereum wallet exports.
+constexpr std::size_t ethereum_secret_hex_length = 2 * sizeof(fc::em::private_key_secret);
+
+/// Whether `text` is a raw Ethereum secret as a wallet exports it: 64 hex characters, with or without 0x. No WIF key
+/// matches, since WIF is base58 and at most 52 characters long.
+bool is_raw_ethereum_secret(const std::string& text) {
+   const std::string hex = fc::trim_hex_prefix(text);
+   return hex.size() == ethereum_secret_hex_length &&
+          std::ranges::all_of(hex, [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+/// A `wallet import` key: a raw Ethereum secret is an EM key; any other text is the type its PVT_ prefix names, or a
+/// legacy WIF K1 key.
+fc::crypto::private_key parse_wallet_private_key(const std::string& text) {
+   return parse_private_key(text, is_raw_ethereum_secret(text) ? fc::crypto::private_key::key_type::em
+                                                               : fc::crypto::private_key::key_type::unknown);
 }
 
 /// A 32-byte sha256 digest given as 64 hex characters, with an optional 0x prefix.
@@ -3382,7 +3402,11 @@ int main( int argc, char** argv ) {
    {
       auto import_wallet_cmd = wallet_cmd->add_subcommand("import", localized("Import private key into wallet"));
       import_wallet_cmd->add_option("-n,--name", wallet_name, localized("The name of the wallet to import key into"));
-      import_wallet_cmd->add_option("--private-key", wallet_key_str, localized("Private key to import (WIF, PVT_K1_/PVT_R1_/PVT_EM_ prefixed, or 0x hex for EM)"))->expected(0, 1);
+      import_wallet_cmd
+         ->add_option("--private-key", wallet_key_str,
+                      localized("Private key to import (WIF, PVT_K1_/PVT_R1_/PVT_EM_/PVT_ED_ prefixed, or a raw "
+                                "Ethereum secret: 64 hex, 0x optional)"))
+         ->expected(0, 1);
       import_wallet_cmd->callback([&wallet_name, &wallet_key_str] {
          if( wallet_key_str.size() == 0 ) {
             std::cout << localized("private key: ");
@@ -3391,12 +3415,7 @@ int main( int argc, char** argv ) {
             fc::set_console_echo(true);
          }
 
-         private_key_type wallet_key;
-         try {
-            wallet_key = private_key_type::from_string( wallet_key_str );
-         } catch (...) {
-            SYS_THROW(private_key_type_exception, "Invalid private key")
-         }
+         const private_key_type wallet_key = parse_wallet_private_key(wallet_key_str);
          public_key_type pubkey = wallet_key.get_public_key();
 
          fc::variants vs = {fc::variant(wallet_name), fc::variant(wallet_key)};

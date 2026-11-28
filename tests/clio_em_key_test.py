@@ -13,6 +13,8 @@ Exercises, with no running node:
     Wire's EIP-191 envelope, low-s normalization, or recovery-id handling fails
     here, hermetically, with no pip/apt/browser dependency.
   * Flag mutual-exclusion and input-validation error paths.
+  * ``clio wallet import`` of every key form (raw Ethereum secret with or without
+    0x, WIF, PVT_K1_/PVT_EM_/PVT_ED_) into a private kiod on a unix socket.
 
 Known-answer vector provenance (regenerate only by a deliberate, reviewed act):
 
@@ -31,11 +33,13 @@ be edited to match a code change -- a mismatch means clio/libfc diverged from
 the Ethereum ecosystem, which is a bug in libfc, not in this vector.
 """
 
+import json
 import os
 import re
 import stat
 import subprocess
 import tempfile
+import time
 
 from TestHarness import Utils
 
@@ -64,6 +68,14 @@ KAT_WRONG_DIGEST = KAT_DIGEST[:-1] + ("5" if KAT_DIGEST[-1] != "5" else "6")
 KAT_ETH_ADDRESS = "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f"   # EIP-155 example sender
 KAT_PVT_K1      = "PVT_K1_Xx4wsMynSZ39WiwEn8wzRL9trcKK33ZzwaZKJmymYx5UTjKvv"
 KAT_PUB_K1      = "PUB_K1_5TrYnZP1RkDSUMzBY4GanCy6AP68kCMdkAb5EACkAwkdc8tm4t"
+
+# --- the private kiod test_wallet_import_key_forms imports into ---
+# kiod listens only on a unix socket in its own temporary directory, so the test takes no TCP port.
+KIOD_DIRECTORY_PREFIX = "kiod-"
+KIOD_SOCKET_NAME = "kiod.sock"
+KIOD_UNLOCK_TIMEOUT_SEC = 999999
+KIOD_READY_TIMEOUT_SEC = 30
+KIOD_POLL_INTERVAL_SEC = 0.2
 
 testSuccessful = False
 PERMISSIVE_UMASK = stat.S_IWGRP | stat.S_IWOTH
@@ -261,6 +273,89 @@ def test_eth_to_k1():
     clio("convert", "eth_to_k1_public", "05" + uncompressed[2:], expect_fail=True)  # 65-byte, wrong prefix
 
 
+def start_kiod(data_dir):
+    """Start a private kiod on a unix socket in ``data_dir`` (no TCP listener) and wait until it answers.
+
+    Returns ``(process, wallet_url)``. The caller terminates the process.
+    """
+    socket_file = os.path.join(data_dir, KIOD_SOCKET_NAME)
+    process = subprocess.Popen(
+        [Utils.SysWalletPath, "--data-dir", data_dir, "--config-dir", data_dir, "--wallet-dir", data_dir,
+         "--unix-socket-path", socket_file, "--unlock-timeout", str(KIOD_UNLOCK_TIMEOUT_SEC)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wallet_url = "unix://" + socket_file
+    deadline = time.monotonic() + KIOD_READY_TIMEOUT_SEC
+    while clio("--no-auto-kiod", "--wallet-url", wallet_url, "wallet", "list", raw=True).returncode != 0:
+        assert process.poll() is None, "kiod exited with %s before answering" % process.returncode
+        assert time.monotonic() < deadline, "kiod did not answer on %s within %ss" % (wallet_url,
+                                                                                    KIOD_READY_TIMEOUT_SEC)
+        time.sleep(KIOD_POLL_INTERVAL_SEC)
+    return process, wallet_url
+
+
+def wallet_import(wallet_url, wallet_name, private_key, from_prompt):
+    """Import ``private_key`` into a new wallet ``wallet_name``; return the ``CompletedProcess`` of the import.
+
+    ``from_prompt`` feeds the key on stdin, the way the hidden prompt reads it; otherwise it goes in --private-key.
+    """
+    wallet = ["--no-auto-kiod", "--wallet-url", wallet_url, "wallet"]
+    created = clio(*wallet, "create", "-n", wallet_name, "--to-console", raw=True)
+    assert created.returncode == 0, "wallet create failed: %s" % created.stderr
+    import_args = [*wallet, "import", "-n", wallet_name] + ([] if from_prompt else ["--private-key", private_key])
+    return subprocess.run([Utils.SysClientPath, *import_args], capture_output=True, text=True,
+                          input=private_key + "\n" if from_prompt else None)
+
+
+def wallet_public_keys(wallet_url):
+    """The public keys of every unlocked wallet in the kiod at ``wallet_url``."""
+    res = clio("--no-auto-kiod", "--wallet-url", wallet_url, "wallet", "keys", raw=True)
+    assert res.returncode == 0, "wallet keys failed: %s" % res.stderr
+    return json.loads(res.stdout)
+
+
+def test_wallet_import_key_forms():
+    """``wallet import`` takes every form a key is handed over in, and each form yields its reference public key.
+
+    A raw Ethereum secret is read as an EM key, with or without 0x and from the prompt or --private-key (a wallet
+    export has no 0x). WIF and PVT_K1_/PVT_EM_/PVT_ED_ keys import as before. A malformed key is refused without
+    printing it.
+    """
+    bare_eth_secret = KAT_ETH_SECRET[len("0x"):]
+    k1_forms = clio("convert", "k1_private_key", "--private-key", KAT_PVT_K1, "--to-console", raw=True)
+    wif = next(key for key in re.findall(r"Private key: (\S+)", k1_forms.stdout) if not key.startswith("PVT_"))
+    sol = clio("create", "key", "--sol", "--to-console")
+    cases = [
+        ("0x secret at the prompt", KAT_ETH_SECRET, True, KAT_PUB_EM),
+        ("0x secret as --private-key", KAT_ETH_SECRET, False, KAT_PUB_EM),
+        ("bare hex secret at the prompt", bare_eth_secret, True, KAT_PUB_EM),
+        ("0X secret", "0X" + bare_eth_secret, False, KAT_PUB_EM),
+        ("PVT_EM_", KAT_PVT_EM, False, KAT_PUB_EM),
+        ("PVT_K1_", KAT_PVT_K1, False, KAT_PUB_K1),
+        ("WIF", wif, True, KAT_PUB_K1),
+        ("PVT_ED_", sol["Private key"], False, sol["Public key"]),
+    ]
+    refused = [
+        ("63 hex digits", KAT_ETH_SECRET[:-1]),
+        ("64 characters, one not hex", KAT_ETH_SECRET[:-1] + "g"),
+    ]
+    with tempfile.TemporaryDirectory(prefix=KIOD_DIRECTORY_PREFIX) as data_dir:
+        process, wallet_url = start_kiod(data_dir)
+        try:
+            for index, (label, private_key, from_prompt, public_key) in enumerate(cases):
+                res = wallet_import(wallet_url, "key%d" % index, private_key, from_prompt)
+                assert res.returncode == 0, "%s: import failed: %s" % (label, res.stderr)
+                assert public_key in wallet_public_keys(wallet_url), "%s: %s not in the wallet" % (label, public_key)
+                clio("--no-auto-kiod", "--wallet-url", wallet_url, "wallet", "lock_all")
+            for index, (label, private_key) in enumerate(refused):
+                res = wallet_import(wallet_url, "bad%d" % index, private_key, False)
+                assert res.returncode != 0, "%s: import should have failed" % label
+                assert "Invalid private key" in res.stderr, "%s: %s" % (label, res.stderr)
+                assert private_key not in res.stdout + res.stderr, "%s: the rejected key was printed" % label
+        finally:
+            process.terminate()
+            process.wait(timeout=KIOD_READY_TIMEOUT_SEC)
+
+
 try:
     test_create_key_em_roundtrip()
     test_create_key_sol()
@@ -269,6 +364,7 @@ try:
     test_recover_is_digest_bound()
     test_error_handling()
     test_eth_to_k1()
+    test_wallet_import_key_forms()
     testSuccessful = True
 except Exception as e:
     Print(e)
