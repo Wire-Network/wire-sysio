@@ -124,8 +124,9 @@ clio set account permission myproducer1 snapshot SYS7... active -p myproducer1@a
 ```
 
 Rotation alone does not revoke a compromised key: the `snapshot` permission can create permissions under itself and
-move the `votesnaphash` link onto one of them. Revoking it also restores the link and deletes those permissions, as
-described under "The snapshot permission" in [snapshot attestation](../../docs/snapshot-attestation.md).
+move the `votesnaphash` link onto one of them, or onto `owner`. Revoking it replaces the key and repairs the link in
+one transaction, then deletes those permissions, as described under "The snapshot permission" in
+[snapshot attestation](../../docs/snapshot-attestation.md).
 
 The permission and its link are billed to the producer's own RAM, which the grant from its first `regproducer`
 covers.

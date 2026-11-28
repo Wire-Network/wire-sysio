@@ -321,6 +321,31 @@ public:
          ("snapshot_hash", snapshot_hash));
    }
 
+   /// Push the documented revocation as `producer@signer`, signed with `key`: one transaction that replaces the snapshot
+   /// key with `new_key` and moves the `votesnaphash` link back onto snapshot.
+   action_result revoke_snapshot_key(name producer, const public_key_type& new_key, permission_name signer,
+                                     const private_key_type& key) {
+      const vector<permission_level> auth{{producer, signer}};
+      signed_transaction trx;
+      trx.actions.emplace_back(auth, updateauth{
+                                        .account    = producer,
+                                        .permission = snapshot_permission,
+                                        .parent     = config::active_name,
+                                        .auth       = authority(new_key),
+                                     });
+      trx.actions.emplace_back(auth, linkauth(producer, config::system_account_name, "votesnaphash"_n,
+                                              snapshot_permission));
+      set_transaction_headers(trx);
+      trx.sign(key, control->get_chain_id());
+      try {
+         push_transaction(trx);
+      } catch (const fc::exception& ex) {
+         return error(ex.top_message());
+      }
+      produce_block();
+      return success();
+   }
+
    /// Set snapshot attestation configuration, using the small test cadence by default.
    action_result setsnpcfg(uint32_t min_providers, uint32_t block_spacing = test_block_spacing) {
       return push_action(config::system_account_name, "setsnpcfg"_n, mvo()
@@ -675,8 +700,8 @@ BOOST_FIXTURE_TEST_CASE(votesnaphash_follows_a_rotated_snapshot_key, snapshot_vo
 } FC_LOG_AND_RETHROW() }
 
 /// A snapshot key can delegate: native authorization lets it add a permission under itself and move the vote link onto
-/// it, so rotating the snapshot key alone leaves the delegate voting. Moving the link back to `snapshot` and deleting
-/// the delegate, both with `active`, revokes it.
+/// it, so rotating the snapshot key alone leaves the delegate voting. Replacing the key and moving the link back onto
+/// `snapshot` in one transaction cuts the delegate off, and it is then deleted.
 BOOST_FIXTURE_TEST_CASE(snapshot_revocation_covers_delegated_access, snapshot_voting_tester) { try {
    const permission_name delegate_permission{"snapdelegate"};
    BOOST_REQUIRE_EQUAL(success(), setsnpcfg(2));
@@ -710,17 +735,50 @@ BOOST_FIXTURE_TEST_CASE(snapshot_revocation_covers_delegated_access, snapshot_vo
    BOOST_REQUIRE_EQUAL(success(), votesnaphash_signed_as("producer1"_n, delegate_permission, delegate_key, block_id,
                                                          snapshot_hash));
 
-   // Full revocation, with active: the vote link back on snapshot, then the delegate deleted.
-   link_authority("producer1"_n, config::system_account_name, snapshot_permission, "votesnaphash"_n);
+   // Full revocation with active, in one transaction: the key replaced and the vote link back on snapshot.
+   const auto replacement_key = get_private_key("producer1"_n, "replacement");
+   BOOST_REQUIRE_EQUAL(success(), revoke_snapshot_key("producer1"_n, replacement_key.get_public_key(),
+                                                      config::active_name, active_keys.front()));
+   const auto cut_off = votesnaphash_signed_as("producer1"_n, delegate_permission, delegate_key, block_id,
+                                               snapshot_hash);
+   BOOST_REQUIRE_MESSAGE(cut_off.find("irrelevant authority") != std::string::npos, cut_off);
+
+   // The delegate can no longer vote, and is deleted afterwards.
    delete_authority("producer1"_n, delegate_permission, active_auth, active_keys);
    produce_block();
-
-   const auto revoked = votesnaphash_signed_as("producer1"_n, delegate_permission, delegate_key, block_id,
+   const auto deleted = votesnaphash_signed_as("producer1"_n, delegate_permission, delegate_key, block_id,
                                                snapshot_hash);
-   BOOST_REQUIRE_MESSAGE(revoked.find("non-existent permission") != std::string::npos, revoked);
-   BOOST_REQUIRE_EQUAL(success(), votesnaphash_signed_as("producer1"_n, snapshot_permission, rotated_key, block_id,
+   BOOST_REQUIRE_MESSAGE(deleted.find("non-existent permission") != std::string::npos, deleted);
+   BOOST_REQUIRE_EQUAL(success(), votesnaphash_signed_as("producer1"_n, snapshot_permission, replacement_key, block_id,
                                                          snapshot_hash));
    BOOST_REQUIRE_EQUAL(1u, snapshot_vote_count());
+} FC_LOG_AND_RETHROW() }
+
+/// The snapshot key can move the vote link onto `owner`, and then only `owner` can move it back: the revocation is
+/// signed with authority that satisfies the link's current requirement.
+BOOST_FIXTURE_TEST_CASE(snapshot_revocation_needs_the_current_link_authority, snapshot_voting_tester) { try {
+   BOOST_REQUIRE_EQUAL(success(), setsnpcfg(1));
+   const auto snapshot_key = get_private_key("producer1"_n, snapshot_permission.to_string());
+   link_snapshot_permission("producer1"_n, snapshot_key.get_public_key());
+
+   // With the snapshot key alone: the vote link moved onto owner.
+   BOOST_REQUIRE_EQUAL(success(), push_signed_as("producer1"_n, snapshot_permission, snapshot_key, "linkauth"_n, mvo()
+      ("account", "producer1")
+      ("code", config::system_account_name)
+      ("type", "votesnaphash")
+      ("requirement", config::owner_name)));
+
+   const auto replacement_key = get_private_key("producer1"_n, "replacement");
+   const auto with_active     = revoke_snapshot_key("producer1"_n, replacement_key.get_public_key(),
+                                                    config::active_name, get_private_key("producer1"_n, "active"));
+   BOOST_REQUIRE_MESSAGE(with_active.find("irrelevant authority") != std::string::npos, with_active);
+   BOOST_REQUIRE_EQUAL(success(), revoke_snapshot_key("producer1"_n, replacement_key.get_public_key(),
+                                                      config::owner_name, get_private_key("producer1"_n, "owner")));
+
+   const auto block_num = vote_block_num();
+   BOOST_REQUIRE_EQUAL(success(), votesnaphash_signed_as("producer1"_n, snapshot_permission, replacement_key,
+                                                         make_block_id(block_num), make_snap_hash(145)));
+   BOOST_REQUIRE(!getsnaphash(block_num).is_null());
 } FC_LOG_AND_RETHROW() }
 
 /// One producer cannot vote in another's name.
