@@ -12,7 +12,8 @@ checks:
   - `system newuser`: carl, a tier-1 node owner, creates carl.<generated>; the name is printed; a nonce is single use.
   - `get accounts`: lookups by public key, by account and by account@permission, and the hint on a node without
     account queries.
-  - `get actions` / `get token_transfers`: a transfer found in the trace API, with and without notifications.
+  - `get actions` / `get token_transfers`: a transfer found in the trace API, with and without notifications, and
+    the most recent window when no start block is given.
   - `get schedule` as JSON and text, `get block --header-state` and `get activated_protocol_features`.
 """
 
@@ -30,6 +31,8 @@ NODE_OWNER = "carl"
 SPONSORED_PREFIX = NODE_OWNER + "."
 DELEGATED_PERMISSION = "clioperm"
 TRANSFER_MEMO = "clio trace query"
+# The API node's trace-max-block-range: below clio's default trace window of 1000 blocks.
+TRACE_MAX_BLOCK_RANGE = 30
 NEW_ACCOUNT_LINE = re.compile(r"^new account: (\S+)$", re.MULTILINE)
 
 
@@ -218,6 +221,20 @@ def check_trace_queries(node, cluster):
     assert [t["trx_id"] for t in transfers].count(trx_id) == 1, transfers
     assert not [t for t in scanned("token_transfers", "--contract", "sysio.roa")["transfers"] if t["trx_id"] == trx_id]
 
+    # Without --block-num-start the window is the most recent one. The API node's trace-max-block-range is below
+    # clio's default window, so these also take clio's move of the window up to the size the node scanned.
+    ending_at_transfer = clio_json(node, ["get", "actions", "--account", "sysio.token", "--action", "transfer",
+                                          "--block-num-end", str(block_num)])
+    assert (ending_at_transfer["block_num_start"], ending_at_transfer["block_num_end"]) == \
+        (max(0, block_num - TRACE_MAX_BLOCK_RANGE + 1), block_num), ending_at_transfer
+    assert [a["trx_id"] for a in ending_at_transfer["actions"]].count(trx_id) == 1, ending_at_transfer
+
+    latest = clio_json(node, ["get", "token_transfers"])
+    assert latest["block_num_end"] >= block_num, latest
+    assert 0 < latest["block_num_end"] - latest["block_num_start"] + 1 <= TRACE_MAX_BLOCK_RANGE, latest
+    if latest["block_num_start"] <= block_num:
+        assert [t["trx_id"] for t in latest["transfers"]].count(trx_id) == 1, latest
+
 
 def check_get_schedule(node, producers):
     Print("=== get schedule ===")
@@ -277,7 +294,8 @@ testSuccessful = False
 try:
     TestHelper.printSystemInfo("BEGIN")
     assert cluster.launch(pnodes=1, totalNodes=2, prodCount=2, activateIF=True,
-                          specificExtraNodeopArgs={1: "--enable-account-queries true"}), "Failed to launch cluster"
+                          specificExtraNodeopArgs={1: "--enable-account-queries true --trace-max-block-range %d"
+                                                      % TRACE_MAX_BLOCK_RANGE}), "Failed to launch cluster"
 
     node = cluster.getNode(1)
     producers = [cluster.defproduceraAccount, cluster.defproducerbAccount]

@@ -3014,22 +3014,38 @@ int main( int argc, char** argv ) {
       std::cout << fc::json::to_pretty_string(call(get_block_trace_func, arg)) << std::endl;
    });
 
-   // Block window of a trace API scan. The defaults are the API's: the node clamps the end to its
-   // trace-max-block-range and to its last recorded block, and reports the range it scanned.
+   // Block window of a trace API scan. The node caps a window at its trace-max-block-range and at its last recorded
+   // block, and reports the range it scanned. Without --block-num-start the window is the most recent one: it ends
+   // at --block-num-end or the head, whichever is lower, and is the default trace-max-block-range wide. When the
+   // node scans fewer blocks (a smaller trace-max-block-range, or its per-response action limit) the window is moved
+   // up once to the size it scanned, so it still ends there.
+   constexpr uint32_t trace_default_max_block_range = 1000; // trace_api_plugin's default trace-max-block-range
    uint32_t trace_block_num_start = 0;
    uint32_t trace_block_num_end   = std::numeric_limits<uint32_t>::max();
    auto add_trace_block_range_options = [&](CLI::App* cmd) {
       cmd->add_option("--block-num-start", trace_block_num_start,
-                      localized("First block to scan, inclusive, defaults to 0"));
+                      localized("First block to scan, inclusive; without it the scan covers the most recent blocks "
+                                "up to --block-num-end or the head"));
       cmd->add_option("--block-num-end", trace_block_num_end,
-                      localized("Last block to scan, inclusive, defaults to the newest; the node caps the window at "
-                                "its trace-max-block-range and reports block_num_end, so the next page starts one "
-                                "after it"));
+                      localized("Last block to scan, inclusive, defaults to the head; the node caps each scan at its "
+                                "trace-max-block-range and reports the range it scanned"));
    };
-   auto trace_block_range_request = [&]() {
-      return fc::mutable_variant_object()
-         ("block_num_start", trace_block_num_start)
-         ("block_num_end", trace_block_num_end);
+   auto send_trace_scan = [&](CLI::App* cmd, const string& path, fc::mutable_variant_object request) {
+      if (cmd->count("--block-num-start") > 0) {
+         request("block_num_start", trace_block_num_start)("block_num_end", trace_block_num_end);
+         return call(path, request);
+      }
+      const uint32_t end = std::min(trace_block_num_end, get_info().head_block_num);
+      auto window_start = [end](uint32_t window) { return end - std::min(end, window - 1); };
+      request("block_num_start", window_start(trace_default_max_block_range))("block_num_end", end);
+      fc::variant result = call(path, request);
+      const uint32_t scanned_start = result["block_num_start"].as<uint32_t>();
+      const uint32_t scanned_end   = result["block_num_end"].as<uint32_t>();
+      if (scanned_start <= scanned_end && scanned_end < end) {
+         request("block_num_start", window_start(scanned_end - scanned_start + 1));
+         result = call(path, request);
+      }
+      return result;
    };
 
    // get actions
@@ -3047,12 +3063,13 @@ int main( int argc, char** argv ) {
                              localized("Also match notifications when only one of --receiver and --account is given"));
    add_trace_block_range_options(get_actions_cmd);
    get_actions_cmd->callback([&] {
-      fc::mutable_variant_object arg = trace_block_range_request();
+      fc::mutable_variant_object arg;
       arg("include_notifications", trace_include_notifications);
       if (!trace_receiver.empty()) arg("receiver", name(trace_receiver));
       if (!trace_account.empty())  arg("account", name(trace_account));
       if (!trace_action.empty())   arg("action", name(trace_action));
-      std::cout << fc::json::to_pretty_string(call(get_actions_trace_func, arg)) << std::endl;
+      std::cout << fc::json::to_pretty_string(send_trace_scan(get_actions_cmd, get_actions_trace_func, arg))
+                << std::endl;
    });
 
    // get token_transfers
@@ -3063,9 +3080,11 @@ int main( int argc, char** argv ) {
                                        localized("The token contract, defaults to sysio.token"));
    add_trace_block_range_options(get_token_transfers_cmd);
    get_token_transfers_cmd->callback([&] {
-      fc::mutable_variant_object arg = trace_block_range_request();
+      fc::mutable_variant_object arg;
       if (!trace_token_contract.empty()) arg("token_contract", name(trace_token_contract));
-      std::cout << fc::json::to_pretty_string(call(get_token_transfers_trace_func, arg)) << std::endl;
+      std::cout << fc::json::to_pretty_string(
+                      send_trace_scan(get_token_transfers_cmd, get_token_transfers_trace_func, arg))
+                << std::endl;
    });
 
    get_schedule_subcommand getSchedule{get_cmd};
