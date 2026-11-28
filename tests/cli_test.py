@@ -560,6 +560,40 @@ def clio_convert_name_test():
     assert completed.returncode != 0, "expected non-zero exit for invalid input"
     assert b'ERROR: Input is neither a valid sysio::name nor a uint64_t' in completed.stderr
 
+def clio_retired_system_commands_test():
+    """Test that `system claimrewards` and `system newaccount` are no longer subcommands"""
+    for retired in (['claimrewards', 'producer'], ['newaccount', 'creator', 'name', 'key']):
+        completed = subprocess.run(['./programs/clio/clio', '--no-auto-kiod', 'system', *retired],
+                                   check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert completed.returncode != 0, f"system {retired[0]} should not parse"
+        assert b'A subcommand is required' in completed.stdout + completed.stderr, completed
+
+
+def clio_query_argument_errors_test():
+    """Test that `get accounts` and `get block` reject bad arguments before contacting nodeop"""
+    completed = subprocess.run(['./programs/clio/clio', '--no-auto-kiod', '-u', unboundNodeopUrl,
+                                'get', 'accounts', 'sysio', 'NotAKey'],
+                               check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert completed.returncode != 0, "an authorizer that is no account, permission or key must fail"
+    assert b"'NotAKey' is not an account, account@permission or public key" in completed.stderr, completed.stderr
+    assert b'Failed http request' not in completed.stderr, completed.stderr
+
+    for authorizer, message in (('', b"'' is not an account, account@permission or public key"),
+                                ('@active', b"'@active' names no account")):
+        completed = subprocess.run(['./programs/clio/clio', '--no-auto-kiod', '-u', unboundNodeopUrl,
+                                    'get', 'accounts', authorizer],
+                                   check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert completed.returncode != 0, f"authorizer {authorizer!r} must fail"
+        assert message in completed.stderr, completed.stderr
+        assert b'Failed http request' not in completed.stderr, completed.stderr
+
+    completed = subprocess.run(['./programs/clio/clio', '--no-auto-kiod', '-u', unboundNodeopUrl,
+                                'get', 'block', '1', '--header', '--header-state'],
+                               check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert completed.returncode != 0, "--header-state excludes the other get block flags"
+    assert b'Only one of the following flags can be set' in completed.stderr, completed.stderr
+    assert b'Failed http request' not in completed.stderr, completed.stderr
+
 nodeop_help_test()
 
 clio_help_test(['--help'])
@@ -575,6 +609,8 @@ clio_zlib_packed_trx_test()
 
 clio_convert_name_test()
 clio_get_block_info_range_test()
+clio_retired_system_commands_test()
+clio_query_argument_errors_test()
 
 clio_abi_file_test()
 clio_protobuf_abi_test()
