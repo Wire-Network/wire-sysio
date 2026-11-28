@@ -1486,25 +1486,36 @@ struct list_producers_subcommand {
 };
 
 /// `system newuser`: a tier-1 node owner creates an account it sponsors through `sysio.roa::newuser`. The contract
-/// names the account `<creator>.<generated>` and returns the name, which is printed once the transaction executes.
+/// names the account `<creator>.<generated>` from the number of the block that executes it and returns the name.
+/// clio prints the name as final only when the trace comes from a block, as it does with --retry-num-blocks; the
+/// name in a speculative trace is printed as provisional, since the block that includes the transaction decides it.
 struct new_user_subcommand {
    string creator_str;
    string public_key_str;
    string nonce_str;
 
-   /// The name `sysio.roa::newuser` returned in an executed `result`, if the trace carries it decoded.
-   static std::optional<std::string> created_account(const fc::variant& result) {
+   /// The name `sysio.roa::newuser` returned in a trace, and whether that trace came from a block.
+   struct new_account {
+      std::string name;
+      bool        from_block = false;
+   };
+
+   /// The new account in an executed `result`, if its trace carries the decoded return value.
+   static std::optional<new_account> find_new_account(const fc::variant& result) {
       if (!result.is_object() || !result.get_object().contains("processed"))
          return {};
-      const fc::variant& processed = result["processed"];
-      if (!processed.get_object().contains("action_traces"))
+      const fc::variant&        processed        = result["processed"];
+      const fc::variant_object& processed_object = processed.get_object();
+      if (!processed_object.contains("action_traces"))
          return {};
+      const bool from_block =
+         processed_object.contains("producer_block_id") && !processed["producer_block_id"].is_null();
       for (const fc::variant& trace : processed["action_traces"].get_array()) {
          const fc::variant_object& trace_object = trace.get_object();
          const fc::variant_object& act          = trace["act"].get_object();
          if (name(trace["receiver"].as_string()) == config::roa_account_name &&
              name(act["name"].as_string()) == sysio_roa::action_newuser && trace_object.contains("return_value_data")) {
-            return trace["return_value_data"].as_string();
+            return new_account{trace["return_value_data"].as_string(), from_block};
          }
       }
       return {};
@@ -1541,8 +1552,16 @@ struct new_user_subcommand {
                          signing_keys_opt.get_keys());
          if (tx_print_json || return_code != 0)
             return;
-         if (const std::optional<std::string> account = created_account(result))
-            std::cout << localized("new account: ${account}", ("account", *account)) << std::endl;
+         const std::optional<new_account> account = find_new_account(result);
+         if (!account)
+            return;
+         if (account->from_block) {
+            std::cout << localized("new account: ${account}", ("account", account->name)) << std::endl;
+         } else {
+            std::cout << localized("provisional account name: ${account} (the block that includes the transaction "
+                                   "decides the name; --retry-num-blocks 1 waits for it)", ("account", account->name))
+                      << std::endl;
+         }
       });
    }
 };
@@ -3193,45 +3212,62 @@ int main( int argc, char** argv ) {
       std::cout << fc::json::to_pretty_string(call(get_block_trace_func, arg)) << std::endl;
    });
 
-   // Block window of a trace API scan. The node caps a window at its trace-max-block-range and at its last recorded
-   // block, and reports the range it scanned. Without --block-num-start the window is the most recent one: it ends
-   // at --block-num-end or the head, whichever is lower, and is the default trace-max-block-range wide. When the
-   // node scans fewer blocks (a smaller trace-max-block-range, or its per-response action limit) the window is moved
-   // up once to the size it scanned, so it still ends there.
-   constexpr uint32_t trace_default_max_block_range = 1000; // trace_api_plugin's default trace-max-block-range
-   uint32_t trace_block_num_start = 0;
-   uint32_t trace_block_num_end   = std::numeric_limits<uint32_t>::max();
-   auto add_trace_block_range_options = [&](CLI::App* cmd) {
-      cmd->add_option("--block-num-start", trace_block_num_start,
-                      localized("First block to scan, inclusive; without it the scan covers the most recent blocks "
-                                "up to --block-num-end or the head"));
-      cmd->add_option("--block-num-end", trace_block_num_end,
-                      localized("Last block to scan, inclusive, defaults to the head; the node caps each scan at its "
-                                "trace-max-block-range and reports the range it scanned"));
+   // Block window of a trace API scan. The node caps a scan at its trace-max-block-range, at its last recorded block
+   // and at its per-response action limit, reports the range it scanned, and is resumed at block_num_end + 1. Without
+   // --block-num-start clio scans the most recent window: the default trace-max-block-range of blocks ending at
+   // --block-num-end or the head, whichever is lower, paged by that resume rule until it is covered or nothing more
+   // is recorded, so it reaches the latest recorded block whatever cuts a page short.
+   static constexpr uint32_t trace_default_max_block_range = 1000; // trace_api_plugin's default trace-max-block-range
+   /// The --block-num-start / --block-num-end of one trace command.
+   struct trace_block_range {
+      uint32_t start = 0;
+      uint32_t end   = std::numeric_limits<uint32_t>::max();
    };
-   auto send_trace_scan = [&](CLI::App* cmd, const string& path, fc::mutable_variant_object request) {
+   auto add_trace_block_range_options = [](CLI::App* cmd, trace_block_range& range) {
+      cmd->add_option("--block-num-start", range.start,
+                      localized("First block to scan, inclusive; without it the scan covers the most recent "
+                                "${n} blocks up to --block-num-end or the head", ("n", trace_default_max_block_range)));
+      cmd->add_option("--block-num-end", range.end,
+                      localized("Last block to scan, inclusive, defaults to the head; with --block-num-start the "
+                                "node caps the scan at its trace-max-block-range and reports the range it scanned"));
+   };
+   // `items_field` names the response's result array: `actions` or `transfers`.
+   auto send_trace_scan = [](CLI::App* cmd, const trace_block_range& range, const string& path,
+                             const string& items_field, fc::mutable_variant_object request) -> fc::variant {
       if (cmd->count("--block-num-start") > 0) {
-         request("block_num_start", trace_block_num_start)("block_num_end", trace_block_num_end);
+         request("block_num_start", range.start)("block_num_end", range.end);
          return call(path, request);
       }
-      const uint32_t end = std::min(trace_block_num_end, get_info().head_block_num);
-      auto window_start = [end](uint32_t window) { return end - std::min(end, window - 1); };
-      request("block_num_start", window_start(trace_default_max_block_range))("block_num_end", end);
-      fc::variant result = call(path, request);
-      const uint32_t scanned_start = result["block_num_start"].as<uint32_t>();
-      const uint32_t scanned_end   = result["block_num_end"].as<uint32_t>();
-      if (scanned_start <= scanned_end && scanned_end < end) {
-         request("block_num_start", window_start(scanned_end - scanned_start + 1));
-         result = call(path, request);
+      const uint32_t end   = std::min(range.end, get_info().head_block_num);
+      const uint32_t start = end - std::min(end, trace_default_max_block_range - 1);
+      uint32_t       scanned_end = start == 0 ? 0 : start - 1;
+      fc::variants   items;
+      for (uint32_t next = start;;) {
+         request("block_num_start", next)("block_num_end", end);
+         const fc::variant page       = call(path, request);
+         const uint32_t    page_start = page["block_num_start"].as<uint32_t>();
+         const uint32_t    page_end   = page["block_num_end"].as<uint32_t>();
+         if (page_end < page_start) // nothing recorded from `next` on
+            break;
+         const fc::variants& page_items = page.get_object()[items_field].get_array();
+         items.insert(items.end(), page_items.begin(), page_items.end());
+         scanned_end = page_end;
+         if (page_end >= end)
+            break;
+         next = page_end + 1;
       }
-      return result;
+      return fc::mutable_variant_object()
+         ("block_num_start", start)
+         ("block_num_end", scanned_end)
+         (items_field, std::move(items));
    };
 
    // get actions
-   string trace_receiver;
-   string trace_account;
-   string trace_action;
-   bool   trace_include_notifications = false;
+   string            trace_receiver;
+   string            trace_account;
+   string            trace_action;
+   bool              trace_include_notifications = false;
+   trace_block_range actions_range;
    CLI::App* get_actions_cmd = get_cmd->add_subcommand("actions",
       localized("Retrieve actions from trace logs in a block range, filtered by receiver, contract account and "
                 "action name"));
@@ -3240,29 +3276,31 @@ int main( int argc, char** argv ) {
    get_actions_cmd->add_option("--action", trace_action, localized("Only actions with this name"));
    get_actions_cmd->add_flag("--include-notifications", trace_include_notifications,
                              localized("Also match notifications when only one of --receiver and --account is given"));
-   add_trace_block_range_options(get_actions_cmd);
+   add_trace_block_range_options(get_actions_cmd, actions_range);
    get_actions_cmd->callback([&] {
       fc::mutable_variant_object arg;
       arg("include_notifications", trace_include_notifications);
       if (!trace_receiver.empty()) arg("receiver", name(trace_receiver));
       if (!trace_account.empty())  arg("account", name(trace_account));
       if (!trace_action.empty())   arg("action", name(trace_action));
-      std::cout << fc::json::to_pretty_string(send_trace_scan(get_actions_cmd, get_actions_trace_func, arg))
+      std::cout << fc::json::to_pretty_string(
+                      send_trace_scan(get_actions_cmd, actions_range, get_actions_trace_func, "actions", arg))
                 << std::endl;
    });
 
    // get token_transfers
-   string trace_token_contract;
+   string            trace_token_contract;
+   trace_block_range token_transfers_range;
    CLI::App* get_token_transfers_cmd = get_cmd->add_subcommand("token_transfers",
       localized("Retrieve token transfers from trace logs in a block range, one per transfer"));
    get_token_transfers_cmd->add_option("--contract,-c", trace_token_contract,
                                        localized("The token contract, defaults to sysio.token"));
-   add_trace_block_range_options(get_token_transfers_cmd);
+   add_trace_block_range_options(get_token_transfers_cmd, token_transfers_range);
    get_token_transfers_cmd->callback([&] {
       fc::mutable_variant_object arg;
       if (!trace_token_contract.empty()) arg("token_contract", name(trace_token_contract));
-      std::cout << fc::json::to_pretty_string(
-                      send_trace_scan(get_token_transfers_cmd, get_token_transfers_trace_func, arg))
+      std::cout << fc::json::to_pretty_string(send_trace_scan(get_token_transfers_cmd, token_transfers_range,
+                                                              get_token_transfers_trace_func, "transfers", arg))
                 << std::endl;
    });
 

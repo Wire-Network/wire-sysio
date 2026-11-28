@@ -9,11 +9,13 @@ checks:
   - `system listproducers`: registered producers in rank order, as text, as JSON, one page at a time with the
     printed continuation split as a shell would, and a parked producer shown inactive.
   - `system claimpay` / `system claimnodedis`: the action each builds, and that the contract runs it.
-  - `system newuser`: carl, a tier-1 node owner, creates carl.<generated>; the name is printed; a nonce is single use.
+  - `system newuser`: carl, a tier-1 node owner, creates carl.<generated>; the name is printed, as provisional for a
+    speculative trace; a nonce is single use.
   - `get accounts`: lookups by public key, by account and by account@permission, and the hint on a node without
     account queries.
-  - `get actions` / `get token_transfers`: a transfer found in the trace API, with and without notifications, and
-    the most recent window when no start block is given.
+  - `get actions` / `get token_transfers`: a transfer found in the trace API, with and without notifications, the
+    most recent window paged to the latest block when no start block is given, and each command's own bounds when
+    both run in one invocation.
   - `get schedule` as JSON and text, `get block --header-state` and `get activated_protocol_features`.
 """
 
@@ -33,7 +35,10 @@ DELEGATED_PERMISSION = "clioperm"
 TRANSFER_MEMO = "clio trace query"
 # The API node's trace-max-block-range: below clio's default trace window of 1000 blocks.
 TRACE_MAX_BLOCK_RANGE = 30
+# The window clio scans when no --block-num-start is given.
+CLIO_TRACE_WINDOW = 1000
 NEW_ACCOUNT_LINE = re.compile(r"^new account: (\S+)$", re.MULTILINE)
+PROVISIONAL_ACCOUNT_LINE = re.compile(r"^provisional account name: (\S+) ", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +71,20 @@ def clio_fails_with(node, args, message):
     assert res.returncode != 0, "clio %s should have failed\nstdout: %s" % (args, res.stdout)
     assert message in res.stdout + res.stderr, "clio %s did not report %r\nstdout: %s\nstderr: %s" % (
         args, message, res.stdout, res.stderr)
+
+
+def json_documents(text):
+    """The JSON documents printed one after another in `text`."""
+    decoder = json.JSONDecoder()
+    documents = []
+    position = 0
+    text = text.strip()
+    while position < len(text):
+        document, position = decoder.raw_decode(text, position)
+        documents.append(document)
+        while position < len(text) and text[position].isspace():
+            position += 1
+    return documents
 
 
 def unsent_action(node, args):
@@ -154,6 +173,10 @@ def check_newuser(node, key_account):
     account = clio_json(node, ["get", "account", created, "--json"])
     assert {perm["perm_name"] for perm in account["permissions"]} == {"owner", "active"}, account
 
+    # A plain send returns a speculative trace: the name is provisional until a block includes the transaction.
+    provisional = clio_ok(node, ["system", "newuser", NODE_OWNER, public_key])
+    assert PROVISIONAL_ACCOUNT_LINE.search(provisional) and not NEW_ACCOUNT_LINE.search(provisional), provisional
+
     printed = NEW_ACCOUNT_LINE.search(
         clio_ok(node, ["system", "newuser", NODE_OWNER, public_key, "--nonce", "cliononce2", *in_block]))
     assert printed is not None and printed.group(1).startswith(SPONSORED_PREFIX), printed
@@ -221,19 +244,28 @@ def check_trace_queries(node, cluster):
     assert [t["trx_id"] for t in transfers].count(trx_id) == 1, transfers
     assert not [t for t in scanned("token_transfers", "--contract", "sysio.roa")["transfers"] if t["trx_id"] == trx_id]
 
-    # Without --block-num-start the window is the most recent one. The API node's trace-max-block-range is below
-    # clio's default window, so these also take clio's move of the window up to the size the node scanned.
+    # Without --block-num-start clio scans the most recent CLIO_TRACE_WINDOW blocks. The API node's
+    # trace-max-block-range is far smaller, so each of these scans takes many pages.
     ending_at_transfer = clio_json(node, ["get", "actions", "--account", "sysio.token", "--action", "transfer",
                                           "--block-num-end", str(block_num)])
     assert (ending_at_transfer["block_num_start"], ending_at_transfer["block_num_end"]) == \
-        (max(0, block_num - TRACE_MAX_BLOCK_RANGE + 1), block_num), ending_at_transfer
+        (max(0, block_num - CLIO_TRACE_WINDOW + 1), block_num), ending_at_transfer
+    assert block_num + 1 - ending_at_transfer["block_num_start"] > TRACE_MAX_BLOCK_RANGE, ending_at_transfer
     assert [a["trx_id"] for a in ending_at_transfer["actions"]].count(trx_id) == 1, ending_at_transfer
 
+    recorded_head = node.getHeadBlockNum()
     latest = clio_json(node, ["get", "token_transfers"])
-    assert latest["block_num_end"] >= block_num, latest
-    assert 0 < latest["block_num_end"] - latest["block_num_start"] + 1 <= TRACE_MAX_BLOCK_RANGE, latest
-    if latest["block_num_start"] <= block_num:
-        assert [t["trx_id"] for t in latest["transfers"]].count(trx_id) == 1, latest
+    assert latest["block_num_end"] >= recorded_head, (recorded_head, latest)
+    assert latest["block_num_start"] <= block_num, latest
+    assert latest["block_num_end"] - latest["block_num_start"] + 1 <= CLIO_TRACE_WINDOW, latest
+    assert [t["trx_id"] for t in latest["transfers"]].count(trx_id) == 1, latest
+
+    # Both trace commands in one invocation keep their own block bounds.
+    both = json_documents(clio_ok(node, [
+        "get", "actions", "--block-num-start", str(block_num), "--block-num-end", str(block_num),
+        "token_transfers", "--block-num-start", str(block_num - 1), "--block-num-end", str(block_num - 1)]))
+    assert [(d["block_num_start"], d["block_num_end"]) for d in both] == \
+        [(block_num, block_num), (block_num - 1, block_num - 1)], both
 
 
 def check_get_schedule(node, producers):
