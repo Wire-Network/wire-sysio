@@ -20,7 +20,8 @@ Exercises, with no running node:
   * The commands sign with the key they are given, so they never start the wallet daemon (kiod), also without
     ``--no-auto-kiod``.
   * ``clio sign <transaction>`` without a subcommand still signs the transaction, also as ``sign -k <transaction>`` with
-    the key at the prompt, and refuses to run without one, without printing the key it was given.
+    the key at the prompt, and refuses to run without one, without printing the key it was given. A ``-k`` key that
+    does not parse is never printed either, with or without a transaction, by default or with ``-v``.
 
 Vectors (regenerate only deliberately, from the reference implementations):
     message "Wire sign_message test\\nline two: café"
@@ -64,6 +65,7 @@ K1_PRIVATE = "PVT_K1_Xx4wsMynSZ39WiwEn8wzRL9trcKK33ZzwaZKJmymYx5UTjKvv"
 # The reference keys with their last characters replaced by ones their encoding cannot hold ('0' is not base58).
 BAD_ED_SECRET = ED_SECRET[:-1] + "0"
 BAD_EM_SECRET = EM_SECRET[:-2] + "zz"
+BAD_K1_PRIVATE = K1_PRIVATE[:-1] + "0"
 INVALID_KEY = "Invalid private key"
 # Long enough that a match can only be the secret, short enough to catch a truncated echo.
 SECRET_CHUNK = 12
@@ -196,10 +198,33 @@ def test_sign_transaction_still_works():
     assert res.returncode == 0, "clio sign -k <trx> failed: stderr: %s\nstdout: %s" % (res.stderr, res.stdout)
     assert json.loads(res.stdout)["signatures"] == signed["signatures"], res.stdout
 
+    # The same with the transaction in a file.
+    with tempfile.TemporaryDirectory() as directory:
+        transaction_file = pathlib.Path(directory) / "transaction.json"
+        transaction_file.write_text(json.dumps(UNSIGNED_TRANSACTION))
+        res = run_clio("sign", "-c", CHAIN_ID, "-k", str(transaction_file), stdin=K1_PRIVATE + "\n")
+    assert res.returncode == 0, "clio sign -k <file> failed: stderr: %s\nstdout: %s" % (res.stderr, res.stdout)
+    assert json.loads(res.stdout)["signatures"] == signed["signatures"], res.stdout
+
     res = run_clio("sign", "-k", K1_PRIVATE, "-c", CHAIN_ID)
     assert res.returncode != 0, res.stdout
     assert "transaction is required" in res.stderr, res.stderr
     assert K1_PRIVATE[len("PVT_K1_"):] not in res.stdout + res.stderr, "clio sign printed the key"
+
+
+def test_sign_never_shows_a_bad_key():
+    """A -k key that does not parse is never printed, by default or with -v: with no transaction it is not taken
+    for one ("transaction is required"), and with a transaction it fails as "Invalid private key"."""
+    secret = BAD_K1_PRIVATE[len("PVT_K1_"):]
+    transaction = json.dumps(UNSIGNED_TRANSACTION)
+    for args, reason in ((["-k", BAD_K1_PRIVATE], "transaction is required"),
+                         ([transaction, "-k", BAD_K1_PRIVATE], INVALID_KEY)):
+        for verbosity in ([], [VERBOSE]):
+            res = run_clio(*verbosity, "sign", "-c", CHAIN_ID, *args)
+            output = res.stdout + res.stderr
+            assert res.returncode != 0 and reason in output, output
+            leaked = [chunk for chunk in secret_chunks(secret) if chunk in output]
+            assert not leaked, "clio sign %s %s printed part of the key: %s" % (verbosity, reason, leaked[0])
 
 
 try:
@@ -210,6 +235,7 @@ try:
     test_errors_never_show_the_key()
     test_no_wallet_daemon()
     test_sign_transaction_still_works()
+    test_sign_never_shows_a_bad_key()
     testSuccessful = True
 except Exception as e:
     Print(e)

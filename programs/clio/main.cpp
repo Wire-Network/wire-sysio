@@ -1693,14 +1693,17 @@ fc::crypto::private_key parse_private_key(const std::string& text, fc::crypto::p
    }
 }
 
-/// Whether `text` parses as a private key of any type. It never throws, so nothing reports the text.
-bool is_private_key(const std::string& text) {
-   try {
-      fc::crypto::private_key::from_string(text);
-      return true;
-   } catch (...) {
-      return false;
-   }
+/// Characters JSON allows before a value.
+constexpr std::string_view json_whitespace = " \t\r\n";
+/// First character of a JSON object; every transaction, packed or not, is one.
+constexpr char json_object_open = '{';
+
+/// Whether a `clio sign` argument can be a transaction: JSON object text, or the name of an existing file. Nothing
+/// else is handed to the transaction parser, whose errors quote their input, so a mistyped key is never printed.
+bool looks_like_transaction(const std::string& text) {
+   const auto first = text.find_first_not_of(json_whitespace);
+   std::error_code ec;
+   return (first != std::string::npos && text[first] == json_object_open) || std::filesystem::is_regular_file(text, ec);
 }
 
 /// An external wallet key whose type its text names (PVT_EM_... or PVT_ED_...), or else the raw hex secret of an
@@ -3563,9 +3566,9 @@ int main( int argc, char** argv ) {
       if (!sign_cmd->get_subcommands().empty())
          return;
       // An optional `transaction` lets `-k` take the next argument even when it is the transaction (`sign -k <trx>`,
-      // key typed at the prompt). CLI11 leaves that argument to a required positional, so restore that reading, unless
-      // the value is a key: then the transaction is missing, and the key must not be parsed (and printed) as one.
-      if (trx_json_to_sign.empty() && !str_private_key.empty() && !is_private_key(str_private_key))
+      // key typed at the prompt), which CLI11 left to the positional while it was required. Take it back only when it
+      // can be a transaction: anything else may be a mistyped key, which the transaction parser would print.
+      if (trx_json_to_sign.empty() && looks_like_transaction(str_private_key))
          std::swap(trx_json_to_sign, str_private_key);
       SYSC_ASSERT( !trx_json_to_sign.empty(), "ERROR: transaction is required" );
       SYSC_ASSERT( str_private_key.empty() || str_public_key.empty(), "ERROR: Either -k/--private-key or --public-key or none of them can be set" );
@@ -3617,11 +3620,7 @@ int main( int argc, char** argv ) {
             std::getline( std::cin, str_private_key, '\n' );
             fc::set_console_echo(true);
          }
-         private_key_type priv_key;
-         try {
-            priv_key = private_key_type::from_string(str_private_key);
-         } SYS_RETHROW_EXCEPTIONS(private_key_type_exception, "Invalid private key")
-         trx.sign(priv_key, *chain_id);
+         trx.sign(parse_private_key(str_private_key, fc::crypto::private_key::key_type::unknown), *chain_id);
       }
 
       if(push_trx) {
