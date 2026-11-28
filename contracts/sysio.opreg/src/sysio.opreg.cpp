@@ -92,6 +92,10 @@ constexpr std::string_view still_seated_on_chain_msg =
    "operator still holds a seat in this chain's schedule: it may rejoin once its seats have closed";
 constexpr std::string_view not_serving_msg              = "operator does not serve this chain";
 
+/// Message of the `check` `setconfig` raises for a window too short for the percent rail at a chain's schedule.
+constexpr std::string_view window_short_of_pct_samples_msg =
+   "terminate_window_ms must span at least terminate_min_pct_samples duty rotations";
+
 /// Action identifiers owned by sysio.system and invoked by an eviction or a new registration.
 namespace system_actions {
 constexpr name FORFEIT_DUTY = "forfeitduty"_n;
@@ -323,6 +327,22 @@ void opreg::setconfig(uint64_t terminate_prune_delay_ms,
          terminate_min_pct_samples <= MAX_TERMINATE_MIN_PCT_SAMPLES,
          "terminate_min_pct_samples must be in [1, 100]");
    check(terminate_window_ms > 0, "terminate_window_ms must be positive");
+
+   // Delivery records accrue only on duty epochs -- one per `batch_op_groups`-epoch
+   // rotation for a resident operator -- so the rolling window must hold the
+   // percent rail's sample minimum at every outpost chain's fastest pace (see
+   // duties_in_window). Bootstrap installs opreg config before sysio.epoch is
+   // configured, so a chain without an epochcfg row is not checked here;
+   // sysio.epoch::setconfig performs the mirror validation, so no ordering of
+   // the two setters can accept a vacuous pair.
+   {
+      sysio::epoch::epochcfg_t epoch_cfgs(EPOCH_ACCOUNT);
+      for (auto it = epoch_cfgs.begin(); it != epoch_cfgs.end(); ++it) {
+         check(duties_in_window(terminate_window_ms, it->epoch_duration_sec, it->batch_op_groups) >=
+                  terminate_min_pct_samples,
+               window_short_of_pct_samples_msg);
+      }
+   }
 
    require_canonical_codes(req_prod_collat,    "req_prod_collat");
    require_canonical_codes(req_batchop_collat, "req_batchop_collat");

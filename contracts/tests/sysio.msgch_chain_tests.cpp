@@ -37,6 +37,7 @@
 #include <magic_enum/magic_enum.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -470,6 +471,19 @@ public:
    static constexpr auto BATCHOP_J      = "batchop.j"_n;
    static constexpr auto BATCHOP_K      = "batchop.k"_n;
 
+   /// The batch operators `bootstrap` can seat in each chain's first group, in seating order.
+   static constexpr std::array COHORT_BATCHOPS{BATCHOP, BATCHOP_B, BATCHOP_C, BATCHOP_D, BATCHOP_E, BATCHOP_F,
+                                               BATCHOP_G};
+
+   /// Bootstrapped batch operators `bootstrap` seats in each chain's second group, one per member of the first.
+   /// Each sorts right after its counterpart, so `schbatchgps`'s interleave seats the cohort in group 0, on
+   /// duty at epochs 1, 3, 5, ..., and these in group 1, on duty at epochs 2, 4, 6, ...
+   static constexpr std::array SECOND_GROUP_BATCHOPS{"batchop.a1"_n, "batchop.b1"_n, "batchop.c1"_n, "batchop.d1"_n,
+                                                     "batchop.e1"_n, "batchop.f1"_n, "batchop.g1"_n};
+
+   /// Groups in `bootstrap`'s schedule window: `sysio.epoch`'s floor.
+   static constexpr uint32_t BOOTSTRAP_GROUPS = 2;
+
    static constexpr uint32_t EPOCH_DURATION_SEC = 60;
    static constexpr uint32_t ONE_TO_ONE_TIE_GROUP_SIZE = 2;
    static constexpr uint32_t THREE_TO_THREE_TIE_GROUP_SIZE = 6;
@@ -504,12 +518,16 @@ public:
    /// Percent-rail sample that applies the rail from the first duty epoch.
    static constexpr uint32_t PERCENT_RAIL_FROM_FIRST_DUTY = 1;
 
-   /// One duty rotation of the rotation schedule: a window this narrow keeps only a member's latest record.
+   /// One duty rotation of the rotation schedule at its minimum pace.
    static constexpr uint64_t ROTATION_DUTY_MS = uint64_t{ROTATION_GROUPS} * EPOCH_DURATION_SEC * MS_PER_SEC;
 
    /// A window of (misses + 1) duty rotations: a run evicting on the rotation fixture's threshold has its
    /// delivered anchor on the window's edge at the evicting miss.
    static constexpr uint64_t ROTATION_WINDOW_MS = (uint64_t{ROTATION_MAX_CONSECUTIVE_MISSES} + 1) * ROTATION_DUTY_MS;
+
+   /// Percent-rail sample minimum the rotation fixture installs: the consecutive run, which
+   /// ROTATION_WINDOW_MS holds at the rotation schedule's minimum pace.
+   static constexpr uint32_t ROTATION_MIN_PERCENT_SAMPLES = ROTATION_MAX_CONSECUTIVE_MISSES + 1;
 
    /// Outposts the rotation fixture registers.
    enum class rotation_outposts { none, eth, eth_and_sol };
@@ -535,6 +553,8 @@ public:
          BATCHOP, BATCHOP_B, BATCHOP_C, BATCHOP_D, BATCHOP_E, BATCHOP_F, BATCHOP_G,
          DCLAIM_ACCOUNT, "sysio.gov"_n, "sysio.ops"_n
       }, false, true, !empty_roa);
+      create_accounts(std::vector<account_name>(SECOND_GROUP_BATCHOPS.begin(), SECOND_GROUP_BATCHOPS.end()),
+                      false, true, !empty_roa);
       produce_blocks(2);
 
       deploy(CHALG_ACCOUNT,  contracts::chalg_wasm(),  contracts::chalg_abi(),  chalg_abi);
@@ -636,8 +656,9 @@ public:
    }
 
    /// Configure one test cohort of up to seven batch operators (the outpost group-size ceiling), the
-   /// ETH/SOL outpost rows, each chain's one-group schedule, and each chain's genesis advance. The
-   /// configurable cohort supports split regressions. SOL's epoch lasts `sol_duration_sec`.
+   /// ETH/SOL outpost rows, each chain's two-group schedule (the cohort in group 0, on duty at epoch 1, and
+   /// as many `SECOND_GROUP_BATCHOPS` in group 1), and each chain's genesis advance. The configurable
+   /// cohort supports split regressions. SOL's epoch lasts `sol_duration_sec`.
    void bootstrap(uint32_t n_batch_ops = 1, bool batchop_is_bootstrapped = true,
                   uint32_t sol_duration_sec = EPOCH_DURATION_SEC) {
       // Both outposts run the same schedule, so their epochs advance in step unless a test drives
@@ -648,7 +669,8 @@ public:
          // majority of the seats the group on duty holds, counting only its eligible members'
          // deliveries (msgch's `duty_group_of`). The epoch contract enforces
          // minimum_active == operators_per_epoch * batch_op_groups.
-         set_epoch_config(chain, chain == SOL_CHAIN_CODE ? sol_duration_sec : EPOCH_DURATION_SEC, n_batch_ops, 1);
+         set_epoch_config(chain, chain == SOL_CHAIN_CODE ? sol_duration_sec : EPOCH_DURATION_SEC, n_batch_ops,
+                          BOOTSTRAP_GROUPS);
       }
       BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "seteconomy"_n, mvo()
          ("epoch_duration_sec", EPOCH_DURATION_SEC)("start_time", fc::time_point_sec(control->head().block_time()))));
@@ -674,11 +696,9 @@ public:
                                                         make_chain_min_bond(WIRE_CHAIN_CODE, WIRE_CHAIN_CODE, BATCH_OPERATOR_MINIMUM_COLLATERAL) })
             ("req_uw_collat",                    fc::variants{})));
 
-      const std::vector<name> available_batch_ops{
-         BATCHOP, BATCHOP_B, BATCHOP_C, BATCHOP_D, BATCHOP_E, BATCHOP_F, BATCHOP_G};
-      BOOST_REQUIRE(n_batch_ops > 0 && n_batch_ops <= available_batch_ops.size());
-      std::vector<name> batch_ops(available_batch_ops.begin(),
-                                  available_batch_ops.begin() + n_batch_ops);
+      BOOST_REQUIRE(n_batch_ops > 0 && n_batch_ops <= COHORT_BATCHOPS.size());
+      std::vector<name> batch_ops(COHORT_BATCHOPS.begin(), COHORT_BATCHOPS.begin() + n_batch_ops);
+      batch_ops.insert(batch_ops.end(), SECOND_GROUP_BATCHOPS.begin(), SECOND_GROUP_BATCHOPS.begin() + n_batch_ops);
       for (const auto& op : batch_ops) {
          BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT,
             "regoperator"_n, mvo()
@@ -766,8 +786,10 @@ public:
 
    // -- msgch actions --
 
+   /// Deliver `data` to `chain_code` as its on-duty member: BATCHOP at the cohort's epochs, its second-group
+   /// counterpart at the others.
    action_result deliver(uint64_t chain_code, const std::vector<char>& data) {
-      return deliver_as(BATCHOP, chain_code, data);
+      return deliver_as(duty_member(chain_code), chain_code, data);
    }
 
    action_result deliver_as(name op, uint64_t chain_code, const std::vector<char>& data) {
@@ -1126,13 +1148,12 @@ public:
               delivery_message_id(envelope)};
    }
 
-   /// Every operator in `ops` delivers the same chained envelope to both outposts, so each outpost
-   /// reaches consensus for the current epoch; `tip` moves to the delivered envelope.
-   void deliver_unanimous_epoch(const std::vector<name>& ops, std::string_view payload,
-                                inbound_stream_tip& tip) {
+   /// Every member of each outpost's group on duty delivers the same chained envelope to it, so each outpost
+   /// reaches unanimous consensus for the current epoch; `tip` moves to the delivered envelope.
+   void deliver_unanimous_epoch(std::string_view payload, inbound_stream_tip& tip) {
       const auto envelope = encode_chained_delivery(payload, tip);
       for (const uint64_t outpost : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
-         for (const auto& op : ops) {
+         for (const name op : duty_group(outpost)) {
             BOOST_REQUIRE_EQUAL(success(), deliver_as(op, outpost, envelope));
          }
       }
@@ -1147,9 +1168,16 @@ public:
       inbound_stream_tip& tip      = tips[chain_code];
       const auto          envelope = encode_delivery(current_epoch(chain_code), std::string(payload),
                                                      tip.envelope_digest, tip.message_id);
-      for (const auto& op : ops) BOOST_REQUIRE_EQUAL(success(), deliver_as(op, chain_code, envelope));
+      for (const name op : ops) BOOST_REQUIRE_EQUAL(success(), deliver_as(op, chain_code, envelope));
       produce_blocks();
       tip = next_stream_tip(envelope);
+   }
+
+   /// Every member of `chain_code`'s group on duty delivers the same envelope to it for that chain's current
+   /// epoch, chained from `tips[chain_code]`, which moves to the delivered envelope.
+   void deliver_chain_unanimous(uint64_t chain_code, std::string_view payload,
+                                std::map<uint64_t, inbound_stream_tip>& tips) {
+      deliver_chain_unanimous(duty_group(chain_code), chain_code, payload, tips);
    }
 
    /// Make the chain due and advance through the production `chkcons -> advance` route.
@@ -1481,6 +1509,18 @@ public:
          "epoch_state", data, fixture_abi_yield_function());
    }
 
+   /// The members of `chain_code`'s current group: the operators on duty for its current epoch.
+   std::vector<name> duty_group(uint64_t chain_code = ETH_OUTPOST_ID) {
+      const auto state = read_epoch_state(chain_code);
+      BOOST_REQUIRE(!state.is_null());
+      const auto&    groups = state["batch_op_groups"].get_array();
+      const uint64_t cur    = state["current_batch_op_group"].as_uint64();
+      BOOST_REQUIRE_LT(cur, groups.size());
+      std::vector<name> members;
+      for (const auto& member : groups[cur].get_array()) members.emplace_back(member.as_string());
+      return members;
+   }
+
    /// The single batch operator on duty for `chain_code`'s CURRENT epoch (rotation setup runs one op
    /// per group); name{} when the schedule is empty.
    name duty_member(uint64_t chain_code = ETH_OUTPOST_ID) {
@@ -1790,7 +1830,7 @@ public:
          ("terminate_prune_delay_ms",         600000)
          ("terminate_max_consecutive_misses", ROTATION_MAX_CONSECUTIVE_MISSES)
          ("terminate_max_pct_misses_24h",     ROTATION_MAX_PERCENT_MISSES)
-         ("terminate_min_pct_samples",        DEFAULT_MIN_PERCENT_SAMPLES)
+         ("terminate_min_pct_samples",        ROTATION_MIN_PERCENT_SAMPLES)
          ("terminate_window_ms",              terminate_window_ms)
          ("req_prod_collat",                  fc::variants{})
          ("req_batchop_collat",               fc::variants{
@@ -1847,9 +1887,12 @@ public:
    /// its first duty epoch BATCHOP delivers to each of them (the anchor that keeps the percent rail below
    /// its ceiling) and never again. Each duty epoch's books close at the advance after it. Each chain counts
    /// its own rows, so every chain evicts it at the same duty: the first whose misses exceed the threshold,
-   /// with the anchor still inside the window when `anchor_in_window` and long erased otherwise. Its global
+   /// with the anchor still inside the window, or, when `idle_before_each_advance` holds every epoch open
+   /// longer than the window, long erased. Its global
    /// status, and so its bond, is untouched.
-   void walk_rotation_to_consecutive_eviction(const std::vector<uint64_t>& outposts, bool anchor_in_window = true) {
+   void walk_rotation_to_consecutive_eviction(const std::vector<uint64_t>& outposts,
+                                              fc::microseconds idle_before_each_advance = fc::microseconds{}) {
+      const bool anchor_in_window = idle_before_each_advance == fc::microseconds{};
       // The anchor, then enough missed duties to exceed the threshold.
       const uint32_t evicting_duty = 1 + ROTATION_MAX_CONSECUTIVE_MISSES + 1;
       std::map<uint64_t, inbound_stream_tip> tips;
@@ -1876,6 +1919,8 @@ public:
             // transactions expire across it.
             produce_blocks();
          }
+         // An idle chain holds its epoch open past its minimum until traffic makes it due.
+         if (!anchor_in_window) produce_block(idle_before_each_advance);
          advance_to_next_epoch();
 
          // One record per chain for the duty epoch whose books this advance closed.
@@ -2891,9 +2936,9 @@ BOOST_FIXTURE_TEST_CASE(late_confirmation_after_consensus_recorded, sysio_msgch_
 /// miss window can evict it. The fixture builds its historical anchor and
 /// misses through real `chkcons -> advance` transitions, then lowers the
 /// consecutive-miss threshold before the divergent epoch. The acceptance of the
-/// epoch's winner slashes BATCHOP, before the next advance's `termcheck` evaluates
-/// the rails on the last missed epoch, and the advance after it, which closes the
-/// divergent epoch's books, still records its delivery.
+/// epoch's winner slashes BATCHOP before any advance closes the divergent epoch's
+/// books, so their `termcheck` skips it, and the advance that closes them, the one
+/// out of the second group's epoch after it, still records its delivery.
 BOOST_FIXTURE_TEST_CASE(noncanonical_delivery_slashes_before_termination, sysio_msgch_chain_tester) { try {
    constexpr uint32_t kBatchOperatorCount                  = 3;
    constexpr uint32_t kExpectedInitialEpoch                = 1;
@@ -2905,6 +2950,7 @@ BOOST_FIXTURE_TEST_CASE(noncanonical_delivery_slashes_before_termination, sysio_
    constexpr uint32_t kHistoricalMissEpochs                = kTerminatingMaxConsecutiveMisses + 1;
    constexpr const char* kHistoricalAnchorPayload          = "history-anchor";
    constexpr const char* kHistoricalMissPayload            = "history-miss";
+   constexpr const char* kSecondGroupPayload               = "history-second-group";
    constexpr const char* kCanonicalPayload                 = "canonical";
    constexpr const char* kNonCanonicalPayload              = "non-canonical";
    constexpr const char* kFollowingPayload                 = "following";
@@ -2932,9 +2978,10 @@ BOOST_FIXTURE_TEST_CASE(noncanonical_delivery_slashes_before_termination, sysio_
    }
 
    // Create reachable history under permissive rails. The first epoch's canonical anchor prevents
-   // the 99% percent rail from evicting BATCHOP while each following epoch records one real miss
-   // through advance()'s inline recorddel/termcheck calls. Both outposts receive identical envelopes,
-   // so their inbound streams share one tip.
+   // the 99% percent rail from evicting BATCHOP while each of its following duty epochs records one real
+   // miss through advance()'s inline recorddel/termcheck calls; the second group's epoch between them
+   // records nothing for BATCHOP. Both outposts receive identical envelopes, so their inbound streams
+   // share one tip.
    set_termination_thresholds(kPermissiveMaxConsecutiveMisses, kPermissiveMaxPercentMisses);
    inbound_stream_tip tip;
    const uint32_t anchor_epoch = current_epoch();
@@ -2949,6 +2996,8 @@ BOOST_FIXTURE_TEST_CASE(noncanonical_delivery_slashes_before_termination, sysio_
    advance_via_consensus();
    BOOST_REQUIRE_EQUAL(anchor_epoch + kEpochAdvanceCount, current_epoch());
    tip = next_stream_tip(historical_anchor);
+   deliver_unanimous_epoch(kSecondGroupPayload, tip);
+   close_epoch();
 
    for (uint32_t miss = 0; miss < kHistoricalMissEpochs; ++miss) {
       const uint32_t missed_epoch = current_epoch();
@@ -2963,6 +3012,8 @@ BOOST_FIXTURE_TEST_CASE(noncanonical_delivery_slashes_before_termination, sysio_
       BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE,
                           get_operator(BATCHOP)[opreg_fields::STATUS].as<opp::types::OperatorStatus>());
       tip = next_stream_tip(historical_miss);
+      deliver_unanimous_epoch(kSecondGroupPayload + std::to_string(miss), tip);
+      close_epoch();
    }
 
    // The accumulated real misses now breach a rail. A non-canonical delivery is still recorded
@@ -3020,19 +3071,19 @@ BOOST_FIXTURE_TEST_CASE(noncanonical_delivery_slashes_before_termination, sysio_
    BOOST_REQUIRE_EQUAL(kExpectedSlashActionsPerOutpost,
                        slash_action_count(BATCHOP, SOL_OUTPOST_ID));
    BOOST_REQUIRE_EQUAL(epoch + kEpochAdvanceCount, current_epoch());
-   // That advance closed the last missed epoch's books: the slashed BATCHOP was not evaluated.
+   // That advance closed the second group's epoch's books: BATCHOP's memberships stand.
    for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID})
       BOOST_REQUIRE_EQUAL(std::string(served_status::serving), membership_status(BATCHOP, chain));
    // The slide reseated the group without BATCHOP, so the roster no longer lists it.
    for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID})
       BOOST_REQUIRE(!require_roster_is_window(chain).count(BATCHOP.to_string()));
 
-   // The divergent epoch's books close at the next advance, which records its delivery.
+   // The divergent epoch's books close at the next advance, out of the second group's epoch, which records its
+   // delivery.
    const uint32_t following_epoch = current_epoch();
    const auto     following       = encode_chained_delivery(kFollowingPayload, next_stream_tip(canonical));
-   for (const name member : {BATCHOP_B, BATCHOP_C}) {
-      for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID})
-         BOOST_REQUIRE_EQUAL(success(), deliver_as(member, chain, following));
+   for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
+      for (const name member : duty_group(chain)) BOOST_REQUIRE_EQUAL(success(), deliver_as(member, chain, following));
    }
    elapse_epoch_boundary();
    advance_via_consensus();
@@ -3198,11 +3249,12 @@ BOOST_FIXTURE_TEST_CASE(evict_at_duty_rotation_via_advance_with_two_outposts, sy
    walk_rotation_to_consecutive_eviction(outposts);
 } FC_LOG_AND_RETHROW() }
 
-/// A window of one rotation keeps only a member's latest record, yet the consecutive rail counts every missed
-/// duty epoch since the last delivery: the same rotation evicts BATCHOP at the same duty, its delivered anchor
-/// long erased.
+/// A chain whose epochs stay open longer than the window keeps only a member's latest record, short of the
+/// percent rail's sample, yet the consecutive rail counts every missed duty epoch since the last delivery: the
+/// same rotation evicts BATCHOP at the same duty, its delivered anchor long erased.
 BOOST_FIXTURE_TEST_CASE(evict_a_run_whose_rows_aged_out_via_advance, sysio_msgch_chain_tester) { try {
-   walk_rotation_to_consecutive_eviction(bootstrap_rotation(ROTATION_DUTY_MS), /*anchor_in_window=*/false);
+   walk_rotation_to_consecutive_eviction(bootstrap_rotation(ROTATION_WINDOW_MS),
+                                         /*idle_before_each_advance=*/fc::milliseconds(ROTATION_WINDOW_MS));
 } FC_LOG_AND_RETHROW() }
 
 /// Delivering to one of two active outposts is a delivery on the chain reached and a miss on the other,
@@ -3389,7 +3441,7 @@ BOOST_FIXTURE_TEST_CASE(divergent_delivery_after_the_decision_is_refused_and_mis
 /// previous one is refused.
 BOOST_FIXTURE_TEST_CASE(late_identical_delivery_is_recorded_at_the_following_advance, sysio_msgch_chain_tester) { try {
    constexpr uint32_t kGroupSize = 3;
-   bootstrap(kGroupSize);   // one group of three: epoch 1's group serves epoch 2 too
+   bootstrap(kGroupSize);   // two groups of three: the second serves epoch 2, epoch 1's group epoch 3
 
    const uint32_t          epoch           = current_epoch();
    const std::vector<char> winner          = encode_delivery(epoch, "late-winner");
@@ -3433,7 +3485,7 @@ BOOST_FIXTURE_TEST_CASE(late_identical_delivery_is_recorded_at_the_following_adv
    // Epoch 2 decides. Its deliveries prune only older epochs, and its acceptance shifts epoch 1's winner.
    const std::vector<char> second          = encode_chained_delivery("late-second", next_stream_tip(winner));
    const fc::sha256        second_checksum = fc::sha256::hash(second.data(), second.size());
-   for (const name member : {BATCHOP, BATCHOP_B, BATCHOP_C}) {
+   for (const name member : duty_group()) {
       BOOST_REQUIRE_EQUAL(success(), deliver_as(member, ETH_OUTPOST_ID, second));
    }
    produce_blocks();
@@ -3607,7 +3659,7 @@ BOOST_FIXTURE_TEST_CASE(a_late_delivery_counts_only_within_its_window, sysio_msg
    BOOST_REQUIRE(find_inbound_delivery(ETH_OUTPOST_ID, epoch, BATCHOP_E).is_null());
 
    const std::vector<char> current = encode_chained_delivery("windowed-next", next_stream_tip(winner));
-   deliver_all({BATCHOP, BATCHOP_B, BATCHOP_C}, current);
+   deliver_all(duty_group(), current);
    advance_decided_epoch();
    for (const name member : {BATCHOP, BATCHOP_B, BATCHOP_C, BATCHOP_D}) require_booked(member, epoch, true);
    require_booked(BATCHOP_E, epoch, false);
@@ -3725,9 +3777,9 @@ BOOST_FIXTURE_TEST_CASE(late_delivery_repeats_a_winner_resolved_by_dispute, sysi
 
    BOOST_REQUIRE_EQUAL(error(LATE_DELIVERY_DIFFERING_ERROR), deliver_as(late, ETH_OUTPOST_ID, lost.front()));
    BOOST_REQUIRE_EQUAL(success(), deliver_as(late, ETH_OUTPOST_ID, voted));
-   // The next group is drawn from the members left ACTIVE.
+   // The second group decides epoch 2.
    const std::vector<char> current = encode_chained_delivery("dispute-next", next_stream_tip(voted));
-   deliver_all({BATCHOP, late}, current);
+   deliver_all(duty_group(), current);
    advance_decided_epoch();
    for (const name member : {BATCHOP, BATCHOP_B, BATCHOP_C, BATCHOP_D, late}) require_booked(member, epoch, true);
    BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(late));
@@ -4611,8 +4663,9 @@ BOOST_FIXTURE_TEST_CASE(chkcons_waits_for_incomplete_two_way_split,
 } FC_LOG_AND_RETHROW() }
 
 /// `evalcons` evaluates only the chain's current epoch, whose group is the one on duty. Two of four deliver an
-/// earlier epoch, then the two silent members are slashed, so the advance seats the two who delivered: their
-/// deliveries would hold a majority of the current group, and are never accepted.
+/// earlier epoch, then the two silent members are slashed, so the slide draws the two who delivered as the tail and
+/// the next advance puts them on duty: their deliveries would hold a majority of the current group, and are never
+/// accepted.
 BOOST_FIXTURE_TEST_CASE(evalcons_ignores_an_epoch_that_is_not_current, sysio_msgch_chain_tester) { try {
    constexpr uint32_t kGroupSize = 4;
    bootstrap(kGroupSize);
@@ -4625,6 +4678,7 @@ BOOST_FIXTURE_TEST_CASE(evalcons_ignores_an_epoch_that_is_not_current, sysio_msg
    slash_operator(BATCHOP_C);
    slash_operator(BATCHOP_D);
    BOOST_REQUIRE_EQUAL(earlier_epoch + 1, advance_one_epoch());
+   BOOST_REQUIRE_EQUAL(earlier_epoch + BOOTSTRAP_GROUPS, advance_one_epoch());
    const auto window = read_epoch_state()[epoch_fields::BATCH_OP_GROUPS].as<std::vector<std::vector<name>>>();
    BOOST_REQUIRE(sorted(window.front()) == sorted({BATCHOP, BATCHOP_B}));
 
@@ -4679,7 +4733,6 @@ BOOST_FIXTURE_TEST_CASE(chkcons_retries_terminal_tie_after_tier_one_registration
 BOOST_FIXTURE_TEST_CASE(decided_epoch_opens_no_dispute_after_its_group_changes, sysio_msgch_chain_tester) { try {
    constexpr uint32_t         kOriginalGroupSize = 3;
    constexpr uint32_t         kRebuiltGroupSize  = 1;
-   constexpr uint32_t         kGroups            = 1;
    constexpr std::string_view kWinnerPayload     = "decided-winner";
    constexpr std::string_view kDivergentPayload  = "decided-divergent";
    namespace served = sysio_system::test_support::served_chains;
@@ -4707,14 +4760,19 @@ BOOST_FIXTURE_TEST_CASE(decided_epoch_opens_no_dispute_after_its_group_changes, 
    BOOST_REQUIRE_EQUAL(attestation_count(ETH_OUTPOST_ID, epoch), 1u);
    BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_SLASHED, operator_status(BATCHOP_C));
 
-   // The group is rebuilt mid-epoch: A and B leave the chain, D joins it, and the schedule seats {D}; the
-   // slashed C is no longer schedulable.
-   BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "regoperator"_n,
-      mvo()("account", BATCHOP_D.to_string())("type", opp::types::OPERATOR_TYPE_BATCH)("is_bootstrapped", true)));
-   serve_chains({BATCHOP_D}, {ETH_CHAIN_CODE});
-   BOOST_REQUIRE_EQUAL(success(), served::leave(*this, BATCHOP, ETH_CHAIN_CODE));
-   BOOST_REQUIRE_EQUAL(success(), served::leave(*this, BATCHOP_B, ETH_CHAIN_CODE));
-   set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, kRebuiltGroupSize, kGroups);
+   // The group is rebuilt mid-epoch: A, B and every second-group member leave the chain, D and its counterpart
+   // join it, and the schedule seats {D} on duty; the slashed C is no longer schedulable.
+   const std::vector<name> joining{BATCHOP_D, SECOND_GROUP_BATCHOPS[3]};
+   for (const name op : joining) {
+      BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "regoperator"_n,
+         mvo()("account", op.to_string())("type", opp::types::OPERATOR_TYPE_BATCH)("is_bootstrapped", true)));
+   }
+   serve_chains(joining, {ETH_CHAIN_CODE});
+   for (const name op : {BATCHOP, BATCHOP_B, SECOND_GROUP_BATCHOPS[0], SECOND_GROUP_BATCHOPS[1],
+                         SECOND_GROUP_BATCHOPS[2]}) {
+      BOOST_REQUIRE_EQUAL(success(), served::leave(*this, op, ETH_CHAIN_CODE));
+   }
+   set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, kRebuiltGroupSize, BOOTSTRAP_GROUPS);
    BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, epoch_actions::SCHEDULE,
                                        mvo()(epoch_fields::CHAIN_CODE, ETH_CHAIN_CODE)));
    produce_blocks();
@@ -4755,7 +4813,6 @@ BOOST_FIXTURE_TEST_CASE(divergent_deliverer_seated_out_mid_epoch_is_slashed_at_a
                         sysio_msgch_chain_tester) { try {
    constexpr uint32_t kOriginalGroupSize = 3;
    constexpr uint32_t kRebuiltGroupSize  = 2;
-   constexpr uint32_t kGroups            = 1;
    bootstrap(kOriginalGroupSize);
 
    const uint32_t          epoch     = current_epoch();
@@ -4765,8 +4822,8 @@ BOOST_FIXTURE_TEST_CASE(divergent_deliverer_seated_out_mid_epoch_is_slashed_at_a
    BOOST_REQUIRE_EQUAL(success(), deliver_as(BATCHOP_C, ETH_OUTPOST_ID, divergent));
    produce_blocks();
 
-   // The rebuild keeps the first two of the three ACTIVE serving operators: C leaves the group and stays ACTIVE.
-   set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, kRebuiltGroupSize, kGroups);
+   // The rebuild keeps the first two of the cohort and of the second group: C leaves the window and stays ACTIVE.
+   set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, kRebuiltGroupSize, BOOTSTRAP_GROUPS);
    BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, epoch_actions::SCHEDULE,
                                        mvo()(epoch_fields::CHAIN_CODE, ETH_CHAIN_CODE)));
    produce_blocks();
@@ -4888,26 +4945,6 @@ BOOST_FIXTURE_TEST_CASE(advance_ships_lookahead_batch_operator_group, sysio_msgc
    }
 } FC_LOG_AND_RETHROW() }
 
-/// Single group: nothing rotates, so the shipped index must stay 0 on every advance — never a
-/// wrapped/overrun 1 that runs off the one-group window — and must keep naming the one real
-/// member, who is perpetually on duty.
-BOOST_FIXTURE_TEST_CASE(advance_ships_group_index_zero_for_single_group, sysio_msgch_chain_tester) { try {
-   constexpr uint32_t kRounds = 3;
-   bootstrap();
-
-   for (uint32_t round = 0; round < kRounds; ++round) {
-      const auto shipped = shipped_batch_operator_groups(ETH_OUTPOST_ID);
-      BOOST_REQUIRE_EQUAL(shipped.groups_size(), 1);
-      BOOST_REQUIRE_EQUAL(shipped.active_group_index(), 0u);
-      BOOST_REQUIRE_EQUAL(shipped.groups(0).operators_size(), 1);
-      BOOST_REQUIRE_EQUAL(shipped.groups(0).operators(0).address(), BATCHOP.to_string());
-
-      // The lone group stays on duty across the advance — the shipped index keeps naming it.
-      advance_to_next_epoch();
-      BOOST_REQUIRE_EQUAL(duty_member().to_string(), BATCHOP.to_string());
-   }
-} FC_LOG_AND_RETHROW() }
-
 /// The depot must NEVER publish an active index that names an EMPTY group: that index selects
 /// the group an outpost admits against and sizes its quorum from, so an empty one admits nobody,
 /// can never reach consensus, and wedges the outpost permanently — the handler that could replace
@@ -4963,8 +5000,8 @@ BOOST_FIXTURE_TEST_CASE(advance_withholds_batch_operator_groups_when_next_group_
 
 /// An operator each chain evicts at the same advance drops out of both outposts' rosters
 /// and out of normal tail selection, while its global status stays ACTIVE. The epoch it missed is
-/// judged at the advance after its own, which with one group also slides out the seat the first
-/// advance re-drew for it.
+/// judged at the advance after its own, which puts on duty the seat the first advance drew for it;
+/// the next advance slides that seat out.
 BOOST_FIXTURE_TEST_CASE(advance_roster_excludes_same_epoch_eviction,
                         sysio_msgch_chain_tester) { try {
    bootstrap(/*n_batch_ops=*/3, /*batchop_is_bootstrapped=*/false);
@@ -4981,6 +5018,11 @@ BOOST_FIXTURE_TEST_CASE(advance_roster_excludes_same_epoch_eviction,
       BOOST_REQUIRE_EQUAL(std::string(served_status::serving), membership_status(BATCHOP, chain));
    }
    advance_to_next_epoch();
+   for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
+      BOOST_REQUIRE_EQUAL(std::string(served_status::evicted), membership_status(BATCHOP, chain));
+      BOOST_REQUIRE_EQUAL(BATCHOP, duty_member(chain));
+   }
+   advance_to_next_epoch();
    BOOST_REQUIRE(get_operator(BATCHOP)["status"].as<opp::types::OperatorStatus>() ==
                  opp::types::OPERATOR_STATUS_ACTIVE);
    for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
@@ -4989,10 +5031,12 @@ BOOST_FIXTURE_TEST_CASE(advance_roster_excludes_same_epoch_eviction,
       BOOST_REQUIRE(!roster.count(BATCHOP.to_string()));
       BOOST_REQUIRE_EQUAL(roster.at(BATCHOP_B.to_string()), opp::types::OPERATOR_STATUS_ACTIVE);
       const auto groups = shipped_batch_operator_groups(chain);
-      BOOST_REQUIRE_EQUAL(groups.groups_size(), 1);
-      BOOST_REQUIRE_EQUAL(groups.groups(0).operators_size(), 3);
+      BOOST_REQUIRE_EQUAL(groups.groups_size(), static_cast<int>(BOOTSTRAP_GROUPS));
+      // The slide appended the cohort's next group without BATCHOP, seating the standby in its place.
+      const auto& tail = groups.groups(BOOTSTRAP_GROUPS - 1);
+      BOOST_REQUIRE_EQUAL(tail.operators_size(), 3);
       bool found_standby = false;
-      for (const auto& member : groups.groups(0).operators()) {
+      for (const auto& member : tail.operators()) {
          BOOST_REQUIRE_NE(member.address(), BATCHOP.to_string());
          BOOST_REQUIRE_EQUAL(get_operator(name{member.address()})["status"].as<opp::types::OperatorStatus>(),
                              opp::types::OPERATOR_STATUS_ACTIVE);
@@ -5274,10 +5318,10 @@ BOOST_FIXTURE_TEST_CASE(eviction_forfeits_the_chain_duty_while_the_other_chain_p
 
 /// An eviction that lands while the member still holds its seat (here an out-of-band `termcheck` as
 /// sysio.epoch, mid-epoch): `deliver` refuses it on that chain, the chain's consensus leaves it out, and
-/// the advances that close its open epochs' books record their misses without evaluating it again. The
-/// eviction forfeits its unsettled duty on that chain and those advances credit it none there. It rejoins
-/// once its last seat's books have closed, and the rejoin restarts the rails, the misses that evicted it no
-/// longer counting, and its duty on the chain, credited afresh from its first seat after the rejoin.
+/// the advance that closes its seat's books records its miss without evaluating it again. The eviction
+/// forfeits its unsettled duty on that chain and that advance credits it none there. It rejoins once its
+/// last seat's books have closed, and the rejoin restarts the rails, the misses that evicted it no longer
+/// counting, and its duty on the chain, credited afresh from its first seat after the rejoin.
 BOOST_FIXTURE_TEST_CASE(evicted_member_delivers_nothing_until_it_rejoins_with_fresh_rails,
                         sysio_msgch_chain_tester) { try {
    constexpr uint32_t kPermissiveMaxConsecutiveMisses = 5;
@@ -5285,7 +5329,8 @@ BOOST_FIXTURE_TEST_CASE(evicted_member_delivers_nothing_until_it_rejoins_with_fr
    // One delivery and one miss is a 50% sample: above this ceiling.
    constexpr uint32_t kHalfSampleMaxPercentMisses     = 49;
    constexpr const char* kHalfSampleReason            = "rolling-window: >49% miss rate";
-   bootstrap(/*n_batch_ops=*/3, /*batchop_is_bootstrapped=*/false);   // one group of three on each chain
+   // Two groups of three on each chain: BATCHOP's group is on duty at the odd epochs.
+   bootstrap(/*n_batch_ops=*/3, /*batchop_is_bootstrapped=*/false);
    set_termination_thresholds(kPermissiveMaxConsecutiveMisses, kPermissiveMaxPercentMisses,
                               PERCENT_RAIL_FROM_FIRST_DUTY);
 
@@ -5302,22 +5347,19 @@ BOOST_FIXTURE_TEST_CASE(evicted_member_delivers_nothing_until_it_rejoins_with_fr
    const std::vector<name> everyone{BATCHOP, BATCHOP_B, BATCHOP_C};
    const std::vector<name> others{BATCHOP_B, BATCHOP_C};
 
-   // Epoch 1 delivered everywhere; epoch 2 missed everywhere; epoch 3 delivered everywhere but by BATCHOP on ETH.
-   // By epoch 4 the advances have closed the books of epochs 1 and 2, crediting every seat of both on each chain.
+   // Epoch 1 delivered everywhere; BATCHOP's next duty, epoch 3, missed everywhere. By epoch 5 the advances have
+   // closed the books of both, crediting every seat of both on each chain.
    deliver_epoch(everyone, everyone, "anchor");
-   advance_one_epoch();
-   advance_one_epoch();
-   deliver_epoch(others, everyone, "missed-on-eth");
-   advance_one_epoch();
+   for (uint32_t close = 0; close < 2 * BOOTSTRAP_GROUPS; ++close) advance_one_epoch();
    BOOST_REQUIRE_EQUAL(std::string(served_status::serving), membership_status(BATCHOP, ETH_OUTPOST_ID));
    for (const uint64_t outpost : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
       BOOST_REQUIRE_EQUAL(uint64_t{2 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, outpost));
    }
    const uint64_t open_before_eviction = duty_state()[system_fields::OPEN_SEAT_SECONDS].as<uint64_t>();
 
-   // Epoch 4, BATCHOP seated: evict it from ETH alone on its sample of epochs 1 and 2.
+   // Epoch 5, BATCHOP on duty: evict it from ETH alone on its sample of epochs 1 and 3.
    const uint32_t evicted_epoch = current_epoch();
-   const uint32_t missed_epoch  = evicted_epoch - 1;
+   BOOST_REQUIRE_EQUAL(BATCHOP, duty_member(ETH_OUTPOST_ID));
    set_termination_thresholds(kPermissiveMaxConsecutiveMisses, kHalfSampleMaxPercentMisses,
                               PERCENT_RAIL_FROM_FIRST_DUTY);
    BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, EPOCH_ACCOUNT, opreg_actions::TERMINATION_CHECK,
@@ -5343,12 +5385,9 @@ BOOST_FIXTURE_TEST_CASE(evicted_member_delivers_nothing_until_it_rejoins_with_fr
       BOOST_REQUIRE_EQUAL(evicted_epoch, get_outpcons(outpost)[msgch_fields::EPOCH_INDEX].as<uint32_t>());
    }
 
-   // The advance that closes epoch 3's books records the miss and leaves the eviction as it was; its slide
-   // drops BATCHOP from ETH's window.
+   // The advance out of the evicted epoch closes the second group's epoch 4 and leaves the eviction as it
+   // was; its slide drops BATCHOP from ETH's window.
    advance_one_epoch();
-   const auto missed = dellog_rows(BATCHOP, missed_epoch, ETH_OUTPOST_ID);
-   BOOST_REQUIRE_EQUAL(1u, missed.size());
-   BOOST_REQUIRE(!missed.front()[opreg_fields::DELIVERED].as<bool>());
    const auto still_evicted = membership(BATCHOP, ETH_OUTPOST_ID);
    for (const char* field : {opreg_fields::STATUS, opreg_fields::STATUS_REASON}) {
       BOOST_REQUIRE_EQUAL(evicted[field].as_string(), still_evicted[field].as_string());
@@ -5356,15 +5395,14 @@ BOOST_FIXTURE_TEST_CASE(evicted_member_delivers_nothing_until_it_rejoins_with_fr
    BOOST_REQUIRE_EQUAL(evicted["updated_at_ms"].as_uint64(), still_evicted["updated_at_ms"].as_uint64());
    BOOST_REQUIRE_EQUAL(std::string(served_status::serving), membership_status(BATCHOP, SOL_OUTPOST_ID));
    BOOST_REQUIRE(!seated_on(BATCHOP, ETH_OUTPOST_ID));
-   // The seat it held earned nothing on ETH; SOL credited its seat as before. The two other members earned
-   // their ETH seats and all three their SOL seats.
+   // The second group's three members earned their epoch-4 seats on both chains.
    BOOST_REQUIRE_EQUAL(0u, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
-   BOOST_REQUIRE_EQUAL(uint64_t{3 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, SOL_OUTPOST_ID));
-   BOOST_REQUIRE_EQUAL(open_before_eviction + uint64_t{(2 + 3) * EPOCH_DURATION_SEC},
+   BOOST_REQUIRE_EQUAL(uint64_t{2 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, SOL_OUTPOST_ID));
+   BOOST_REQUIRE_EQUAL(open_before_eviction + uint64_t{(3 + 3) * EPOCH_DURATION_SEC},
                        duty_state()[system_fields::OPEN_SEAT_SECONDS].as<uint64_t>());
 
    // The evicted epoch's books are still open, so the rejoin waits for the advance that closes them, which
-   // records that miss too and credits it nothing on ETH.
+   // records that miss and credits it nothing on ETH.
    BOOST_REQUIRE_EQUAL(error(STILL_SEATED_JOIN_ERROR),
                        sysio_system::test_support::served_chains::join(*this, BATCHOP, ETH_CHAIN_CODE, BATCHOP));
    produce_blocks();
@@ -5373,20 +5411,23 @@ BOOST_FIXTURE_TEST_CASE(evicted_member_delivers_nothing_until_it_rejoins_with_fr
    BOOST_REQUIRE_EQUAL(1u, missed_evicted.size());
    BOOST_REQUIRE(!missed_evicted.front()[opreg_fields::DELIVERED].as<bool>());
    BOOST_REQUIRE_EQUAL(0u, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
-   BOOST_REQUIRE_EQUAL(uint64_t{4 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, SOL_OUTPOST_ID));
+   BOOST_REQUIRE_EQUAL(uint64_t{3 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, SOL_OUTPOST_ID));
 
-   // Rejoined, BATCHOP is seated again from the next slide.
+   // Rejoined, BATCHOP is seated again from the next slide, in the tail: ETH's group on duty is B and C alone.
    BOOST_REQUIRE_EQUAL(success(),
                        sysio_system::test_support::served_chains::join(*this, BATCHOP, ETH_CHAIN_CODE, BATCHOP));
-   deliver_epoch(others, everyone, "rejoined");
+   deliver_epoch(duty_group(ETH_OUTPOST_ID), duty_group(SOL_OUTPOST_ID), "rejoined");
    advance_one_epoch();
    BOOST_REQUIRE(seated_on(BATCHOP, ETH_OUTPOST_ID));
    BOOST_REQUIRE_EQUAL(0u, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));   // no epoch since seated it
+   deliver_epoch(duty_group(ETH_OUTPOST_ID), duty_group(SOL_OUTPOST_ID), "before-first-duty-after-rejoin");
+   advance_one_epoch();
 
    // Its first duty since the rejoin is delivered. Counted with the misses that evicted it the sample
    // would be 50% again; counted from the rejoin it is clean. Its books close at the advance after the next.
    const uint32_t rejoined_duty = current_epoch();
-   deliver_epoch(everyone, everyone, "first-duty-after-rejoin");
+   BOOST_REQUIRE_EQUAL(BATCHOP, duty_member(ETH_OUTPOST_ID));
+   deliver_epoch(duty_group(ETH_OUTPOST_ID), duty_group(SOL_OUTPOST_ID), "first-duty-after-rejoin");
    advance_one_epoch();
    advance_one_epoch();
    const auto delivered = dellog_rows(BATCHOP, rejoined_duty, ETH_OUTPOST_ID);
@@ -5489,7 +5530,8 @@ BOOST_FIXTURE_TEST_CASE(registering_again_forfeits_the_earlier_registrations_dut
 /// challenger are all left out.
 BOOST_FIXTURE_TEST_CASE(advance_roster_lists_only_the_window, sysio_msgch_chain_tester) { try {
    bootstrap(/*n_batch_ops=*/3);
-   // The one group of three seats batchop.a-c; batchop.d sorts after them, so it stays unseated.
+   // The two groups of three seat batchop.a-c and their second-group counterparts; batchop.d sorts after
+   // them, so it stays unseated.
    BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "regoperator"_n,
       mvo()("account", BATCHOP_D.to_string())("type", opp::types::OPERATOR_TYPE_BATCH)("is_bootstrapped", true)));
    serve_chains({BATCHOP_D}, epoch_chains);
@@ -5513,7 +5555,7 @@ BOOST_FIXTURE_TEST_CASE(advance_roster_lists_only_the_window, sysio_msgch_chain_
    advance_to_next_epoch();
    for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
       const auto roster = require_roster_is_window(chain);
-      BOOST_REQUIRE_EQUAL(roster.size(), 3u);
+      BOOST_REQUIRE_EQUAL(roster.size(), BOOTSTRAP_GROUPS * 3u);
       BOOST_REQUIRE(!roster.count(BATCHOP_D.to_string()));
       BOOST_REQUIRE(!roster.count(BATCHOP_E.to_string()));
       for (const auto& registrant : registrants) BOOST_REQUIRE(!roster.count(registrant.to_string()));
@@ -5522,9 +5564,9 @@ BOOST_FIXTURE_TEST_CASE(advance_roster_lists_only_the_window, sysio_msgch_chain_
 
 /// The schedule draws only ACTIVE serving batch operators: members that joined a chain without bonding
 /// collateral (UNKNOWN) are never seated, however many join. Non-bootstrapped operators sort first, so
-/// the slide or a fresh `schbatchgps` would seat them if it drew them; the window stays as it was.
+/// the slide or a fresh `schbatchgps` would seat them if it drew them; the window seats only the bootstrapped.
 BOOST_FIXTURE_TEST_CASE(unbonded_members_never_reach_the_schedule, sysio_msgch_chain_tester) { try {
-   bootstrap(/*n_batch_ops=*/2);   // one group of two bootstrapped operators on each chain
+   bootstrap(/*n_batch_ops=*/2);   // two groups of two bootstrapped operators on each chain
    std::vector<name> registrants;
    for (uint32_t i = 0; i < UNBONDED_REGISTRANTS; ++i) {
       registrants.emplace_back(std::string(UNBONDED_REGISTRANT_PREFIX) + static_cast<char>('a' + i));
@@ -5554,15 +5596,19 @@ BOOST_FIXTURE_TEST_CASE(unbonded_members_never_reach_the_schedule, sysio_msgch_c
       }
       return window;
    };
-   const std::vector<std::vector<name>> seated{{BATCHOP, BATCHOP_B}};
+   const std::vector<name> cohort{BATCHOP, BATCHOP_B};
+   const std::vector<name> second_group{SECOND_GROUP_BATCHOPS[0], SECOND_GROUP_BATCHOPS[1]};
+   // The slide reseats the cohort behind the second group; a fresh schedule puts it back in front.
+   const std::vector<std::vector<name>> slid{second_group, cohort};
+   const std::vector<std::vector<name>> rebuilt{cohort, second_group};
    advance_one_epoch();
-   for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) BOOST_REQUIRE(window_of(chain) == seated);
+   for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) BOOST_REQUIRE(window_of(chain) == slid);
    for (const std::string_view chain : epoch_chains) {
       BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, epoch_actions::SCHEDULE,
                                           mvo()(epoch_fields::CHAIN_CODE, chain)));
    }
    produce_blocks();
-   for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) BOOST_REQUIRE(window_of(chain) == seated);
+   for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) BOOST_REQUIRE(window_of(chain) == rebuilt);
 } FC_LOG_AND_RETHROW() }
 
 /// A slashed member keeps its roster entry, with SLASHED status, while the window still seats it, so
@@ -5600,21 +5646,25 @@ BOOST_FIXTURE_TEST_CASE(advance_roster_keeps_a_seated_slashed_member_until_it_le
 /// chain's window has emptied `advance` queues no OPERATORS attestation (and no BATCH_OPERATOR_GROUPS,
 /// whose next group is empty): the outposts keep the roster they last received.
 BOOST_FIXTURE_TEST_CASE(advance_queues_no_roster_for_an_empty_window, sysio_msgch_chain_tester) { try {
-   bootstrap(/*n_batch_ops=*/1);   // one one-member group on each chain
-   std::map<uint64_t, std::string> genesis_hashes;
-   for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
-      genesis_hashes[chain] = get_roster_sent(chain)["roster_hash"].as_string();
-   }
-   // The only member leaves both chains: the slide finds nobody serving to seat in the new tail.
+   bootstrap(/*n_batch_ops=*/1);   // two one-member groups on each chain
+   // Both members leave both chains: the slides find nobody serving to seat in a new tail, so the window
+   // empties once its second group has slid off too.
    for (const std::string_view chain : epoch_chains) {
-      BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::served_chains::leave(*this, BATCHOP, chain));
+      for (const name member : {BATCHOP, SECOND_GROUP_BATCHOPS[0]}) {
+         BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::served_chains::leave(*this, member, chain));
+      }
+   }
+   advance_one_epoch();
+   std::map<uint64_t, std::string> last_hashes;
+   for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
+      last_hashes[chain] = get_roster_sent(chain)["roster_hash"].as_string();
    }
    const uint32_t epoch = advance_one_epoch();
    for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
       const auto groups = read_epoch_state(chain)[epoch_fields::BATCH_OP_GROUPS].get_array();
-      BOOST_REQUIRE_EQUAL(1u, groups.size());
-      BOOST_REQUIRE(groups.front().get_array().empty());
-      BOOST_REQUIRE_EQUAL(genesis_hashes[chain], get_roster_sent(chain)["roster_hash"].as_string());
+      BOOST_REQUIRE_EQUAL(BOOTSTRAP_GROUPS, groups.size());
+      for (const auto& group : groups) BOOST_REQUIRE(group.get_array().empty());
+      BOOST_REQUIRE_EQUAL(last_hashes[chain], get_roster_sent(chain)["roster_hash"].as_string());
       // Nothing else was queued either, so the outpost gets no envelope this epoch.
       BOOST_REQUIRE(outbound_envelope_for_epoch(chain, epoch).is_null());
    }
@@ -5624,7 +5674,8 @@ BOOST_FIXTURE_TEST_CASE(advance_queues_no_roster_for_an_empty_window, sysio_msgc
 /// roster differs from the one last queued: an advance that reseats the same members ships
 /// BATCH_OPERATOR_GROUPS alone, and a slash that reseats the window ships the new roster.
 BOOST_FIXTURE_TEST_CASE(advance_queues_the_roster_only_when_it_changes, sysio_msgch_chain_tester) { try {
-   constexpr uint32_t kUnchangedAdvances = 2;
+   // A whole rotation, so the slashed member's group is the next to slide off.
+   constexpr uint32_t kUnchangedAdvances = BOOTSTRAP_GROUPS;
    bootstrap(/*n_batch_ops=*/3);
    // A spare the slide seats once a member is slashed; it sorts after the seated three.
    BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "regoperator"_n,
@@ -5638,7 +5689,7 @@ BOOST_FIXTURE_TEST_CASE(advance_queues_the_roster_only_when_it_changes, sysio_ms
       advance_to_next_epoch();
       for (const auto chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
          BOOST_REQUIRE(!tip_carries_roster(chain));
-         BOOST_REQUIRE_EQUAL(shipped_batch_operator_groups(chain).groups_size(), 1);
+         BOOST_REQUIRE_EQUAL(shipped_batch_operator_groups(chain).groups_size(), static_cast<int>(BOOTSTRAP_GROUPS));
          BOOST_REQUIRE(!require_roster_is_window(chain).count(BATCHOP_D.to_string()));
       }
    }
@@ -5686,8 +5737,10 @@ BOOST_FIXTURE_TEST_CASE(outpost_activated_later_starts_its_own_epoch_one, sysio_
       return push(MSGCH_ACCOUNT, msgch_abi, signer, msgch_actions::BOOT_CHAIN,
                   mvo()(msgch_fields::CHAIN_CODE, SOL_OUTPOST_ID));
    };
-   // SOL's longer schedule is set later against the stored opreg window, which constrains no schedule.
-   bootstrap_rotation(ROTATION_WINDOW_MS, /*batchop_is_bootstrapped=*/true);
+   // SOL's longer schedule is set later against the stored opreg window, which must hold the percent rail's sample
+   // at SOL's minimum too.
+   const uint64_t kSolRotationWindowMs = ROTATION_WINDOW_MS * kSolDurationSec / EPOCH_DURATION_SEC;
+   bootstrap_rotation(kSolRotationWindowMs, /*batchop_is_bootstrapped=*/true);
    register_chain(opp::types::ChainKind::CHAIN_KIND_SVM, SOL_CHAIN_CODE, SOL_EXTERNAL_CHAIN_ID);
    produce_blocks();
    advance_to_next_epoch();
@@ -5772,7 +5825,6 @@ BOOST_FIXTURE_TEST_CASE(envelopes_pruned_beyond_retention_window, sysio_msgch_ch
    constexpr uint32_t kOutpostCount       = 2;
    constexpr uint32_t kRowsPerEpoch       = kBatchOperatorCount * kOutpostCount;
    constexpr uint32_t kEpochsDriven       = INBOUND_ENVELOPE_RETENTION_EPOCHS + 2;
-   const std::vector<name> ops{BATCHOP, BATCHOP_B, BATCHOP_C};
 
    bootstrap(kBatchOperatorCount);
    const uint32_t first_epoch = current_epoch();
@@ -5780,7 +5832,7 @@ BOOST_FIXTURE_TEST_CASE(envelopes_pruned_beyond_retention_window, sysio_msgch_ch
    uint64_t newest_id = 0;
    for (uint32_t driven = 1; driven <= kEpochsDriven; ++driven) {
       const uint32_t epoch = current_epoch();
-      deliver_unanimous_epoch(ops, "retention-" + std::to_string(epoch), tip);
+      deliver_unanimous_epoch("retention-" + std::to_string(epoch), tip);
 
       const auto rows = envelope_rows();
       const uint32_t retained_epochs = std::min(driven, INBOUND_ENVELOPE_RETENTION_EPOCHS);
@@ -5820,7 +5872,7 @@ BOOST_FIXTURE_TEST_CASE(envelope_prune_bounded_per_delivery, sysio_msgch_chain_t
    const uint32_t expiring_epoch = current_epoch();
    inbound_stream_tip tip;
    for (uint32_t i = 0; i < INBOUND_ENVELOPE_RETENTION_EPOCHS; ++i) {
-      deliver_unanimous_epoch(ops, "budget-" + std::to_string(current_epoch()), tip);
+      deliver_unanimous_epoch("budget-" + std::to_string(current_epoch()), tip);
       close_epoch();
    }
    const uint32_t epoch = current_epoch();
@@ -5862,7 +5914,6 @@ BOOST_FIXTURE_TEST_CASE(envelope_prune_bounded_per_delivery, sysio_msgch_chain_t
 /// SOL's rows from the first epoch stay until SOL delivers again, which prunes them.
 BOOST_FIXTURE_TEST_CASE(envelope_prune_is_per_outpost, sysio_msgch_chain_tester) { try {
    constexpr uint32_t kBatchOperatorCount = 3;
-   const std::vector<name> ops{BATCHOP, BATCHOP_B, BATCHOP_C};
 
    bootstrap(kBatchOperatorCount);
    const uint32_t first_epoch = current_epoch();
@@ -5870,7 +5921,7 @@ BOOST_FIXTURE_TEST_CASE(envelope_prune_is_per_outpost, sysio_msgch_chain_tester)
    const auto deliver_all = [&](uint64_t outpost, std::string_view payload) {
       auto&      tip      = tips[outpost];
       const auto envelope = encode_chained_delivery(payload, tip);
-      for (const auto& op : ops) BOOST_REQUIRE_EQUAL(success(), deliver_as(op, outpost, envelope));
+      for (const name op : duty_group(outpost)) BOOST_REQUIRE_EQUAL(success(), deliver_as(op, outpost, envelope));
       produce_blocks();
       tip = next_stream_tip(envelope);
    };
@@ -5906,7 +5957,7 @@ BOOST_FIXTURE_TEST_CASE(dispute_resolves_while_envelopes_are_pruned, sysio_msgch
    const uint32_t first_epoch = current_epoch();
    inbound_stream_tip tip;
    for (uint32_t i = 0; i < INBOUND_ENVELOPE_RETENTION_EPOCHS; ++i) {
-      deliver_unanimous_epoch(ops, "pre-dispute-" + std::to_string(current_epoch()), tip);
+      deliver_unanimous_epoch("pre-dispute-" + std::to_string(current_epoch()), tip);
       close_epoch();
    }
    const uint32_t epoch = current_epoch();
@@ -5949,7 +6000,6 @@ BOOST_FIXTURE_TEST_CASE(chains_advance_independently_at_their_own_pace, sysio_ms
    constexpr uint32_t kBatchOperatorCount = 3;
    constexpr uint32_t kSolDurationSec     = 2 * EPOCH_DURATION_SEC;
    constexpr uint32_t kStalledEthEpochs   = 3;
-   const std::vector<name> ops{BATCHOP, BATCHOP_B, BATCHOP_C};
    // Seconds from `chain_code`'s epoch start to when traffic since that start makes it due.
    const auto epoch_length_sec = [&](uint64_t chain_code) {
       sysio_system::test_support::epoch_state::mark_traffic(*this, epoch_abi, fc::slug_name{chain_code}.to_string());
@@ -5977,8 +6027,8 @@ BOOST_FIXTURE_TEST_CASE(chains_advance_independently_at_their_own_pace, sysio_ms
 
    // Both reach consensus; only ETH is due, so only ETH advances.
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous(ops, ETH_OUTPOST_ID, "eth-1", tips);
-   deliver_chain_unanimous(ops, SOL_OUTPOST_ID, "sol-1", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "eth-1", tips);
+   deliver_chain_unanimous(SOL_OUTPOST_ID, "sol-1", tips);
    elapse_epoch_boundary();
    advance_via_consensus();
    BOOST_REQUIRE_EQUAL(2u, current_epoch(ETH_OUTPOST_ID));
@@ -5986,7 +6036,7 @@ BOOST_FIXTURE_TEST_CASE(chains_advance_independently_at_their_own_pace, sysio_ms
    require_stamped(ETH_OUTPOST_ID, EPOCH_DURATION_SEC);
 
    // SOL's longer epoch closes once SOL is due.
-   deliver_chain_unanimous(ops, ETH_OUTPOST_ID, "eth-2", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "eth-2", tips);
    elapse_epoch_boundary();
    advance_via_consensus();
    BOOST_REQUIRE_EQUAL(3u, current_epoch(ETH_OUTPOST_ID));
@@ -5995,7 +6045,7 @@ BOOST_FIXTURE_TEST_CASE(chains_advance_independently_at_their_own_pace, sysio_ms
 
    // SOL stalls: nobody delivers to it. ETH keeps closing its epochs.
    for (uint32_t i = 0; i < kStalledEthEpochs; ++i) {
-      deliver_chain_unanimous(ops, ETH_OUTPOST_ID, "eth-" + std::to_string(current_epoch()), tips);
+      deliver_chain_unanimous(ETH_OUTPOST_ID, "eth-" + std::to_string(current_epoch()), tips);
       elapse_epoch_boundary();
       advance_via_consensus();
    }
@@ -6008,7 +6058,7 @@ BOOST_FIXTURE_TEST_CASE(chains_advance_independently_at_their_own_pace, sysio_ms
    BOOST_REQUIRE_EQUAL(
       error("assertion failure with message: envelope epoch_index mismatch: envelope=" +
             std::to_string(current_epoch(ETH_OUTPOST_ID)) + " current=2"),
-      deliver_as(BATCHOP, SOL_OUTPOST_ID,
+      deliver_as(duty_member(SOL_OUTPOST_ID), SOL_OUTPOST_ID,
                  encode_delivery(current_epoch(ETH_OUTPOST_ID), "wrong-epoch", sol_tip.envelope_digest,
                                  sol_tip.message_id)));
 } FC_LOG_AND_RETHROW() }
@@ -6019,7 +6069,7 @@ BOOST_FIXTURE_TEST_CASE(chains_advance_independently_at_their_own_pace, sysio_ms
 /// next `chkcons`, so a chain that does not advance credits its previous epoch all the same.
 BOOST_FIXTURE_TEST_CASE(epoch_close_credits_the_chain_minimum_as_seat_seconds, sysio_msgch_chain_tester) { try {
    constexpr uint32_t kSolDurationSec = 2 * EPOCH_DURATION_SEC;
-   const std::vector<name> ops{BATCHOP};
+   const name         eth_second_duty = SECOND_GROUP_BATCHOPS[0];   // BATCHOP's second-group counterpart
    bootstrap(1, /*batchop_is_bootstrapped=*/true, kSolDurationSec);
    for (const uint64_t chain : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
       BOOST_REQUIRE_EQUAL(0u, batch_duty_seat_seconds(BATCHOP, chain));   // a genesis advance records no duty
@@ -6027,8 +6077,8 @@ BOOST_FIXTURE_TEST_CASE(epoch_close_credits_the_chain_minimum_as_seat_seconds, s
 
    // Only ETH is due; its first advance credits nothing.
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous(ops, ETH_OUTPOST_ID, "eth-1", tips);
-   deliver_chain_unanimous(ops, SOL_OUTPOST_ID, "sol-1", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "eth-1", tips);
+   deliver_chain_unanimous(SOL_OUTPOST_ID, "sol-1", tips);
    elapse_epoch_boundary();
    advance_via_consensus();
    BOOST_REQUIRE_EQUAL(2u, current_epoch(ETH_OUTPOST_ID));
@@ -6038,7 +6088,7 @@ BOOST_FIXTURE_TEST_CASE(epoch_close_credits_the_chain_minimum_as_seat_seconds, s
    }
 
    // ETH's second advance credits its 60 s epoch 1; SOL's first advance credits nothing.
-   deliver_chain_unanimous(ops, ETH_OUTPOST_ID, "eth-2", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "eth-2", tips);
    elapse_epoch_boundary();
    advance_via_consensus();
    BOOST_REQUIRE_EQUAL(3u, current_epoch(ETH_OUTPOST_ID));
@@ -6046,23 +6096,26 @@ BOOST_FIXTURE_TEST_CASE(epoch_close_credits_the_chain_minimum_as_seat_seconds, s
    BOOST_REQUIRE_EQUAL(uint64_t{EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
    BOOST_REQUIRE_EQUAL(0u, batch_duty_seat_seconds(BATCHOP, SOL_OUTPOST_ID));
 
-   // ETH alone advances again. SOL, a 60 s late window into its epoch 2, closes its 120 s epoch 1's books.
-   deliver_chain_unanimous(ops, ETH_OUTPOST_ID, "eth-3", tips);
-   deliver_chain_unanimous(ops, SOL_OUTPOST_ID, "sol-2", tips);
+   // ETH alone advances again, closing the books of its epoch 2, on duty for BATCHOP's counterpart. SOL, a 60 s
+   // late window into its epoch 2, closes its 120 s epoch 1's books.
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "eth-3", tips);
+   deliver_chain_unanimous(SOL_OUTPOST_ID, "sol-2", tips);
    elapse_epoch_boundary();
    advance_via_consensus();
    BOOST_REQUIRE_EQUAL(4u, current_epoch(ETH_OUTPOST_ID));
    BOOST_REQUIRE_EQUAL(2u, current_epoch(SOL_OUTPOST_ID));
-   BOOST_REQUIRE_EQUAL(uint64_t{2 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
+   BOOST_REQUIRE_EQUAL(uint64_t{EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
+   BOOST_REQUIRE_EQUAL(uint64_t{EPOCH_DURATION_SEC}, batch_duty_seat_seconds(eth_second_duty, ETH_OUTPOST_ID));
    BOOST_REQUIRE_EQUAL(uint64_t{kSolDurationSec}, batch_duty_seat_seconds(BATCHOP, SOL_OUTPOST_ID));
 
    // ETH's fourth advance closes the books of its epoch 3; SOL's second finds those of its epoch 1 closed.
-   deliver_chain_unanimous(ops, ETH_OUTPOST_ID, "eth-4", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "eth-4", tips);
    elapse_epoch_boundary();
    advance_via_consensus();
    BOOST_REQUIRE_EQUAL(5u, current_epoch(ETH_OUTPOST_ID));
    BOOST_REQUIRE_EQUAL(3u, current_epoch(SOL_OUTPOST_ID));
-   BOOST_REQUIRE_EQUAL(uint64_t{3 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
+   BOOST_REQUIRE_EQUAL(uint64_t{2 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
+   BOOST_REQUIRE_EQUAL(uint64_t{EPOCH_DURATION_SEC}, batch_duty_seat_seconds(eth_second_duty, ETH_OUTPOST_ID));
    BOOST_REQUIRE_EQUAL(uint64_t{kSolDurationSec}, batch_duty_seat_seconds(BATCHOP, SOL_OUTPOST_ID));
    BOOST_REQUIRE_EQUAL(uint64_t{3 * EPOCH_DURATION_SEC + kSolDurationSec},
                        duty_state()[system_fields::OPEN_SEAT_SECONDS].as<uint64_t>());
@@ -6072,7 +6125,6 @@ BOOST_FIXTURE_TEST_CASE(epoch_close_credits_the_chain_minimum_as_seat_seconds, s
 /// reaching consensus and advancing. A second chain's dispute opens at that chain's own epoch while the
 /// first is still open, and each resolution releases only its own chain, in either order.
 BOOST_FIXTURE_TEST_CASE(dispute_on_one_chain_does_not_hold_the_other, sysio_msgch_chain_tester) { try {
-   const std::vector<name> ops{BATCHOP, BATCHOP_B};
    bootstrap(ONE_TO_ONE_TIE_GROUP_SIZE);
    const uint32_t epoch = current_epoch();
 
@@ -6084,7 +6136,7 @@ BOOST_FIXTURE_TEST_CASE(dispute_on_one_chain_does_not_hold_the_other, sysio_msgc
    BOOST_REQUIRE_EQUAL(success(), deliver_as(BATCHOP, ETH_OUTPOST_ID, left));
    BOOST_REQUIRE_EQUAL(success(), deliver_as(BATCHOP_B, ETH_OUTPOST_ID, right));
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous(ops, SOL_OUTPOST_ID, "sol-" + std::to_string(epoch), tips);
+   deliver_chain_unanimous(SOL_OUTPOST_ID, "sol-" + std::to_string(epoch), tips);
    elapse_epoch_boundary();
    advance_via_consensus();
 
@@ -6096,7 +6148,7 @@ BOOST_FIXTURE_TEST_CASE(dispute_on_one_chain_does_not_hold_the_other, sysio_msgc
    BOOST_REQUIRE_EQUAL(epoch + 1, current_epoch(SOL_OUTPOST_ID));
 
    // SOL closes another epoch while ETH's chkcons stays held by its open dispute.
-   deliver_chain_unanimous(ops, SOL_OUTPOST_ID, "sol-" + std::to_string(epoch + 1), tips);
+   deliver_chain_unanimous(SOL_OUTPOST_ID, "sol-" + std::to_string(epoch + 1), tips);
    elapse_epoch_boundary();
    advance_via_consensus();
    BOOST_REQUIRE_EQUAL(epoch, current_epoch(ETH_OUTPOST_ID));
@@ -6160,7 +6212,7 @@ BOOST_FIXTURE_TEST_CASE(an_idle_decided_chain_never_advances, sysio_msgch_chain_
    bootstrap();
    const uint32_t epoch = current_epoch();
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "idle-decided", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "idle-decided", tips);
    BOOST_REQUIRE(epoch_decided(ETH_OUTPOST_ID, epoch));
 
    produce_blocks(kIdleMinimums * EPOCH_DURATION_SEC * 2);
@@ -6181,7 +6233,7 @@ BOOST_FIXTURE_TEST_CASE(queueout_records_traffic_when_the_general_queue_fills, s
    bootstrap();
    const uint32_t epoch = current_epoch();
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "queued-traffic", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "queued-traffic", tips);
    produce_blocks(10);
    const auto queue_trace = [&](opp::types::AttestationType type, char fill) {
       return queueout_trace(ETH_OUTPOST_ID, type, fill);
@@ -6225,7 +6277,7 @@ BOOST_FIXTURE_TEST_CASE(a_backlog_left_by_buildenv_records_traffic, sysio_msgch_
    constexpr uint32_t kLateRows  = 4;
    bootstrap();
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "backlog-1", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "backlog-1", tips);
    const auto queue_general = [&](uint32_t first, uint32_t count) {
       for (uint32_t i = first; i < first + count; ++i) {
          std::vector<char> data(sizeof(i));
@@ -6249,7 +6301,7 @@ BOOST_FIXTURE_TEST_CASE(a_backlog_left_by_buildenv_records_traffic, sysio_msgch_
    BOOST_REQUIRE(state[epoch_fields::DUE_AT].as<fc::time_point>() == start + minimum_duration());
 
    // The next advance ships the rest and leaves the chain idle.
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "backlog-2", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "backlog-2", tips);
    open_block_at(start + minimum_duration());
    BOOST_REQUIRE_EQUAL(success(), check_consensus(ETH_OUTPOST_ID, BATCHOP));
    produce_blocks();
@@ -6264,7 +6316,7 @@ BOOST_FIXTURE_TEST_CASE(a_backlog_left_by_buildenv_records_traffic, sysio_msgch_
 BOOST_FIXTURE_TEST_CASE(an_inactive_chains_queued_rows_stay_its_traffic, sysio_msgch_chain_tester) { try {
    bootstrap();
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "inactive-1", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "inactive-1", tips);
    BOOST_REQUIRE_EQUAL(1u, queueout_notifications(
                               queueout_trace(ETH_OUTPOST_ID, opp::types::ATTESTATION_TYPE_OPERATOR_ACTION, 'q')));
    produce_blocks();
@@ -6279,7 +6331,7 @@ BOOST_FIXTURE_TEST_CASE(an_inactive_chains_queued_rows_stay_its_traffic, sysio_m
    BOOST_REQUIRE(state[epoch_fields::DUE_AT].as<fc::time_point>() == start + minimum_duration());
 
    set_chain_active(ETH_OUTPOST_ID, true);
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "inactive-2", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "inactive-2", tips);
    open_block_at(start + minimum_duration());
    BOOST_REQUIRE_EQUAL(success(), check_consensus(ETH_OUTPOST_ID, BATCHOP));
    produce_blocks();
@@ -6308,9 +6360,10 @@ BOOST_FIXTURE_TEST_CASE(a_foreign_queueout_notification_records_no_traffic, sysi
 
 /// sysio.msgch's `queueout` notification records nothing before the chain's genesis advance.
 BOOST_FIXTURE_TEST_CASE(a_queueout_before_genesis_records_no_traffic, sysio_msgch_chain_tester) { try {
-   set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, 1, 1);
+   set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, 1, BOOTSTRAP_GROUPS);
    register_chain(opp::types::ChainKind::CHAIN_KIND_EVM, ETH_CHAIN_CODE, ETH_EXTERNAL_CHAIN_ID);
-   sysio_system::test_support::epoch_state::seat_window(*this, epoch_abi, ETH_CHAIN_CODE, {{BATCHOP}});
+   sysio_system::test_support::epoch_state::seat_window(*this, epoch_abi, ETH_CHAIN_CODE,
+                                                        {{BATCHOP}, {SECOND_GROUP_BATCHOPS[0]}});
    produce_blocks();
 
    const transaction_trace_ptr trace =
@@ -6328,7 +6381,7 @@ BOOST_FIXTURE_TEST_CASE(a_queueout_on_a_paused_chain_records_traffic_that_waits,
    bootstrap();
    const uint32_t epoch = current_epoch();
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "paused-traffic", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "paused-traffic", tips);
    BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, CHALG_ACCOUNT, epoch_actions::PAUSE,
                                        mvo()(epoch_fields::CHAIN_CODE, ETH_CHAIN_CODE)));
    produce_blocks();
@@ -6361,7 +6414,7 @@ BOOST_FIXTURE_TEST_CASE(resendroster_makes_an_idle_chain_due, sysio_msgch_chain_
    bootstrap();
    const uint32_t epoch = current_epoch();
    std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "resend-roster", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "resend-roster", tips);
    open_block_at(epoch_start() + minimum_duration() + fc::seconds(kIdleSec));
 
    const fc::time_point resent_at = control->pending_block_time();
@@ -6388,20 +6441,24 @@ BOOST_FIXTURE_TEST_CASE(duty_credits_the_chain_minimum_however_long_the_epoch_ra
 
    // Epoch 1 runs idle for several minimums before traffic makes it due.
    const fc::time_point first_start = read_epoch_state()[epoch_fields::CURRENT_EPOCH_START].as<fc::time_point>();
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "long-1", tips);
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "long-1", tips);
    produce_blocks(kIdleMinimums * EPOCH_DURATION_SEC * 2);
    advance_decided_epoch();
    const fc::time_point second_start = read_epoch_state()[epoch_fields::CURRENT_EPOCH_START].as<fc::time_point>();
    BOOST_REQUIRE_GT((second_start - first_start).to_seconds(), int64_t{kIdleMinimums * EPOCH_DURATION_SEC});
    BOOST_REQUIRE_EQUAL(0u, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
 
-   // Epoch 2's advance closes epoch 1's books with one minimum, then epoch 3's closes epoch 2's with another.
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "long-2", tips);
+   // Epoch 2's advance closes epoch 1's books with one minimum for BATCHOP, then epoch 3's closes epoch 2's with one
+   // minimum for its second-group counterpart, on duty for that minimum-length epoch.
+   const name second_duty = SECOND_GROUP_BATCHOPS[0];
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "long-2", tips);
    advance_decided_epoch();
    BOOST_REQUIRE_EQUAL(uint64_t{EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
-   deliver_chain_unanimous({BATCHOP}, ETH_OUTPOST_ID, "long-3", tips);
+   BOOST_REQUIRE_EQUAL(0u, batch_duty_seat_seconds(second_duty, ETH_OUTPOST_ID));
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "long-3", tips);
    advance_decided_epoch();
-   BOOST_REQUIRE_EQUAL(uint64_t{2 * EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
+   BOOST_REQUIRE_EQUAL(uint64_t{EPOCH_DURATION_SEC}, batch_duty_seat_seconds(BATCHOP, ETH_OUTPOST_ID));
+   BOOST_REQUIRE_EQUAL(uint64_t{EPOCH_DURATION_SEC}, batch_duty_seat_seconds(second_duty, ETH_OUTPOST_ID));
 } FC_LOG_AND_RETHROW() }
 
 /// `chkcons` evaluates one chain and refuses a chain that is not an active outpost.
@@ -6565,8 +6622,8 @@ BOOST_FIXTURE_TEST_CASE(a_backlog_report_from_the_future_or_without_a_time_count
    BOOST_REQUIRE(due_at() == due_for(second_at));
 } FC_LOG_AND_RETHROW() }
 
-/// A report of an earlier epoch never counts: after the advance, one member's report is a minority though another
-/// member reported in the previous epoch, and the walk erases that earlier report.
+/// A report of an earlier epoch never counts: once the group is on duty again, one member's report is a minority though
+/// another member reported in the group's previous epoch, and the walk erases that earlier report.
 BOOST_FIXTURE_TEST_CASE(a_backlog_report_of_an_earlier_epoch_never_counts, sysio_msgch_chain_tester) { try {
    bootstrap(/*n_batch_ops=*/3);
    const std::vector<name> group{BATCHOP, BATCHOP_B, BATCHOP_C};
@@ -6578,6 +6635,10 @@ BOOST_FIXTURE_TEST_CASE(a_backlog_report_of_an_earlier_epoch_never_counts, sysio
    advance_decided_epoch();
    require_queue_report(BATCHOP, epoch, REPORTED_PENDING_COUNT, first_start);
    BOOST_REQUIRE(traffic_since() == fc::time_point());
+   // The second group's epoch, then the group is on duty again.
+   deliver_chain_unanimous(ETH_OUTPOST_ID, "earlier-report-second-group", tips);
+   advance_decided_epoch();
+   require_queue_report(BATCHOP, epoch, REPORTED_PENDING_COUNT, first_start);
 
    deliver_chain_unanimous(group, ETH_OUTPOST_ID, "earlier-report-2", tips);
    const fc::time_point start = epoch_start();
@@ -6761,6 +6822,8 @@ BOOST_FIXTURE_TEST_CASE(a_dispute_resolution_makes_the_chain_due, sysio_msgch_ch
 /// reporter's signature, and nothing is stored; a report of the current epoch is accepted.
 BOOST_FIXTURE_TEST_CASE(a_backlog_report_needs_the_current_epoch_and_a_backlog, sysio_msgch_chain_tester) { try {
    bootstrap(/*n_batch_ops=*/3);
+   // A whole rotation, so BATCHOP's group is on duty again.
+   for (uint32_t advance = 1; advance < BOOTSTRAP_GROUPS; ++advance) advance_one_epoch();
    const uint32_t epoch = advance_one_epoch();
    BOOST_REQUIRE_GT(epoch, 1u);
    std::map<uint64_t, inbound_stream_tip> tips;
@@ -6787,9 +6850,10 @@ BOOST_FIXTURE_TEST_CASE(a_backlog_report_needs_the_current_epoch_and_a_backlog, 
 
 /// A report is refused for a chain that is not an active outpost, and for an outpost before its genesis advance.
 BOOST_FIXTURE_TEST_CASE(a_backlog_report_needs_an_active_outpost_past_its_genesis, sysio_msgch_chain_tester) { try {
-   set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, 1, 1);
+   set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, 1, BOOTSTRAP_GROUPS);
    register_chain(opp::types::ChainKind::CHAIN_KIND_EVM, ETH_CHAIN_CODE, ETH_EXTERNAL_CHAIN_ID);
-   sysio_system::test_support::epoch_state::seat_window(*this, epoch_abi, ETH_CHAIN_CODE, {{BATCHOP}});
+   sysio_system::test_support::epoch_state::seat_window(*this, epoch_abi, ETH_CHAIN_CODE,
+                                                        {{BATCHOP}, {SECOND_GROUP_BATCHOPS[0]}});
    produce_blocks();
    const uint64_t since_ms = to_ms(control->head().block_time());
 
@@ -6810,12 +6874,21 @@ BOOST_FIXTURE_TEST_CASE(a_backlog_report_comes_only_from_the_group_on_duty_or_th
                         sysio_msgch_chain_tester) { try {
    constexpr name kStranger = "stranger"_n;
    // Registered inside the bootstrap window, SOL is active at once; it starts after ETH, with ETH's last group as its
-   // only one.
+   // group on duty. Each of its second group's members sorts right after its counterpart, so `schbatchgps`'s
+   // interleave seats ETH's last group first.
    register_chain(opp::types::ChainKind::CHAIN_KIND_SVM, SOL_CHAIN_CODE, SOL_EXTERNAL_CHAIN_ID);
    const std::vector<std::vector<name>> window    = bootstrap_disjoint_groups();
    const std::vector<name>&             sol_group = window[2];
+   std::vector<name>                    sol_second_group;
+   for (const name member : sol_group) sol_second_group.emplace_back(member.to_string() + "5");
+   create_accounts(sol_second_group);
+   for (const name op : sol_second_group) {
+      BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "regoperator"_n, mvo()
+         ("account", op.to_string())("type", opp::types::OperatorType::OPERATOR_TYPE_BATCH)("is_bootstrapped", true)));
+   }
    serve_chains(sol_group, {SOL_CHAIN_CODE});
-   set_epoch_config(SOL_CHAIN_CODE, EPOCH_DURATION_SEC, DISJOINT_GROUP_SIZE, 1);
+   serve_chains(sol_second_group, {SOL_CHAIN_CODE});
+   set_epoch_config(SOL_CHAIN_CODE, EPOCH_DURATION_SEC, DISJOINT_GROUP_SIZE, BOOTSTRAP_GROUPS);
    BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, epoch_actions::SCHEDULE,
                                        mvo()(epoch_fields::CHAIN_CODE, SOL_CHAIN_CODE)));
    BOOST_REQUIRE_EQUAL(success(), push(MSGCH_ACCOUNT, msgch_abi, MSGCH_ACCOUNT, msgch_actions::BOOT_CHAIN,

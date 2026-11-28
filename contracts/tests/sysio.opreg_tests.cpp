@@ -259,6 +259,22 @@ constexpr uint64_t kDutyRotationMs = uint64_t{kRotationGroups} * kRotationEpochD
 /// rotation schedule: (5 + 1) duty rotations.
 constexpr uint64_t kEvictingRunSpanMs = (uint64_t{kDefaultMaxConsecutiveMisses} + 1) * kDutyRotationMs;
 
+/// Smallest `terminate_window_ms` the percent-rail sample bound accepts at
+/// kRotationEpochDurationSec with the production sample minimum: 20 duty
+/// rotations of 3 epochs x 360 s each, in ms.
+constexpr uint64_t kMinPctWindowMsAtDefaults = uint64_t{kDefaultMinPctSamples} * kDutyRotationMs;
+
+/// Longest epoch at which the production 24 h window holds the production sample minimum with
+/// kRotationGroups groups: a duty every 72 minutes, 20 of them in the window.
+constexpr uint32_t kPctBoundEpochDurationSec = 1440;
+
+/// An hourly epoch: with kRotationGroups groups a resident operator is on duty every three hours,
+/// so the 24 h window holds 8 duties.
+constexpr uint32_t kHourlyEpochDurationSec = 3600;
+
+/// Duties the 24 h window holds at kHourlyEpochDurationSec with kRotationGroups groups.
+constexpr uint32_t kHourlyDutiesPerWindow = 8;
+
 /// Mirrors opreg's MAX_DELLOG_PRUNE_PER_WRITE (the contract header is not
 /// includable from native test code).
 constexpr uint32_t kDellogPrunePerWrite = 4;
@@ -1230,28 +1246,62 @@ BOOST_FIXTURE_TEST_CASE(setconfig_rejects_uncanonical_collateral_code, sysio_opr
    );
 } FC_LOG_AND_RETHROW() }
 
-/// `setconfig` takes any positive window, whatever every chain's schedule: one narrower than a chain's
-/// evicting run, down to a millisecond.
+/// `setconfig` takes a window narrower than every chain's evicting run once it holds the percent rail's sample
+/// of every chain's shortest duty rotations: the consecutive rail counts missed duty epochs whatever their age.
 BOOST_FIXTURE_TEST_CASE(setconfig_accepts_a_window_narrower_than_every_chains_run, sysio_opreg_tester) { try {
    constexpr std::string_view kSlowChain = "SOL";
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec));
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(2 * kRotationEpochDurationSec, kRotationGroups, kSlowChain));
    produce_blocks();
-   for (const uint64_t window_ms : {kEvictingRunSpanMs - 1, kDutyRotationMs, uint64_t{1}}) {
+   // One rotation of the slower chain holds a single duty, the smallest sample the rail accepts.
+   for (const uint64_t window_ms : {kEvictingRunSpanMs - 1, 2 * kDutyRotationMs}) {
       BOOST_REQUIRE_EQUAL(success(),
          setconfig(kDefaultPruneDelayMs,
-                   kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kDefaultMinPctSamples, window_ms));
+                   kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kPercentRailFromFirstDuty, window_ms));
       produce_blocks();
       BOOST_REQUIRE_EQUAL(window_ms, get_opconfig()["terminate_window_ms"].as_uint64());
    }
 } FC_LOG_AND_RETHROW() }
 
-/// `sysio.epoch::setconfig` takes any schedule whatever opreg's stored window: a longer duration, or more
-/// groups before the rotation is materialized.
-BOOST_FIXTURE_TEST_CASE(epoch_setconfig_ignores_the_stored_opreg_window, sysio_opreg_tester) { try {
+/// Each outpost chain runs its own schedule, so the window must hold the percent rail's sample of every
+/// configured chain: a chain with a longer epoch raises the bound for all.
+BOOST_FIXTURE_TEST_CASE(setconfig_window_spans_every_chains_schedule, sysio_opreg_tester) { try {
+   constexpr std::string_view kSlowChain = "SOL";
+   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec));
+   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(2 * kRotationEpochDurationSec, kRotationGroups, kSlowChain));
+   produce_blocks();
+
+   // The window that holds the faster chain's sample is too narrow for the slower one.
+   BOOST_REQUIRE_EQUAL(
+      error("assertion failure with message: terminate_window_ms must span at least "
+            "terminate_min_pct_samples duty rotations"),
+      setconfig(kDefaultPruneDelayMs,
+                kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kDefaultMinPctSamples,
+                kMinPctWindowMsAtDefaults));
    BOOST_REQUIRE_EQUAL(success(),
       setconfig(kDefaultPruneDelayMs,
-                kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kDefaultMinPctSamples, kDutyRotationMs));
+                kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kDefaultMinPctSamples,
+                2 * kMinPctWindowMsAtDefaults));
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(setconfig_window_unchecked_before_epoch_config, sysio_opreg_tester) { try {
+   // Bootstrap installs opreg config before sysio.epoch is configured; the
+   // sample bound must not reject it. sysio.epoch::setconfig's mirror check
+   // closes the gap when the epoch duration arrives.
+   BOOST_REQUIRE_EQUAL(success(),
+      setconfig(kDefaultPruneDelayMs,
+                kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kDefaultMinPctSamples,
+                /*terminate_window_ms=*/1));
+} FC_LOG_AND_RETHROW() }
+
+/// `sysio.epoch::setconfig` takes a schedule whose evicting run outspans opreg's stored window while the
+/// window holds the percent rail's sample: a longer duration, or more groups before the rotation is
+/// materialized.
+BOOST_FIXTURE_TEST_CASE(epoch_setconfig_accepts_a_run_longer_than_the_stored_window, sysio_opreg_tester) { try {
+   BOOST_REQUIRE_EQUAL(success(),
+      setconfig(kDefaultPruneDelayMs,
+                kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kPercentRailFromFirstDuty,
+                kEvictingRunSpanMs - 1));
    produce_blocks();
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec));
    produce_blocks();
@@ -1260,24 +1310,81 @@ BOOST_FIXTURE_TEST_CASE(epoch_setconfig_ignores_the_stored_opreg_window, sysio_o
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec, kRotationGroups + 1));
 } FC_LOG_AND_RETHROW() }
 
+/// The percent rail applies once a member's tally holds `terminate_min_pct_samples` duties, so the window
+/// must hold that many duty rotations of every chain's schedule.
+BOOST_FIXTURE_TEST_CASE(setconfig_rejects_window_short_of_pct_samples, sysio_opreg_tester) { try {
+   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec));
+   produce_blocks();
+
+   // One millisecond short of 20 duty rotations.
+   BOOST_REQUIRE_EQUAL(
+      error("assertion failure with message: terminate_window_ms must span at least "
+            "terminate_min_pct_samples duty rotations"),
+      setconfig(kDefaultPruneDelayMs,
+                kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kDefaultMinPctSamples,
+                kMinPctWindowMsAtDefaults - 1));
+
+   // The exact boundary is the smallest accepted window.
+   BOOST_REQUIRE_EQUAL(success(),
+      setconfig(kDefaultPruneDelayMs,
+                kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h, kDefaultMinPctSamples,
+                kMinPctWindowMsAtDefaults));
+} FC_LOG_AND_RETHROW() }
+
+/// An hourly three-group schedule puts a resident operator on duty every three hours: the 24 h window holds
+/// 8 duties, so it accepts a sample minimum of 8 and refuses 9 and the production 20.
+BOOST_FIXTURE_TEST_CASE(setconfig_bounds_pct_samples_by_the_duties_in_the_window, sysio_opreg_tester) { try {
+   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kHourlyEpochDurationSec));
+   produce_blocks();
+
+   const action_result short_of_samples = error("assertion failure with message: terminate_window_ms must span "
+                                                "at least terminate_min_pct_samples duty rotations");
+   BOOST_REQUIRE_EQUAL(short_of_samples, setconfig());
+   BOOST_REQUIRE_EQUAL(short_of_samples,
+      setconfig(kDefaultPruneDelayMs, kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h,
+                kHourlyDutiesPerWindow + 1, kTerminateWindowMs));
+   BOOST_REQUIRE_EQUAL(success(),
+      setconfig(kDefaultPruneDelayMs, kDefaultMaxConsecutiveMisses, kDefaultMaxPctMisses24h,
+                kHourlyDutiesPerWindow, kTerminateWindowMs));
+} FC_LOG_AND_RETHROW() }
+
+/// sysio.epoch::setconfig mirrors the sample bound against the stored opreg config: a duration or group count
+/// that leaves the window holding fewer duties than the sample minimum is refused.
+BOOST_FIXTURE_TEST_CASE(epoch_setconfig_rejects_schedule_short_of_stored_pct_samples, sysio_opreg_tester) { try {
+   BOOST_REQUIRE_EQUAL(success(), setconfig());   // 24 h window, 20 samples
+   produce_blocks();
+
+   const action_result short_of_samples = error("assertion failure with message: epoch schedule would leave "
+                                                "sysio.opreg's terminate_window_ms narrower than the percent-rail "
+                                                "sample minimum");
+   // A duty every 72 minutes fills the window with exactly 20; one second longer holds 19.
+   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kPctBoundEpochDurationSec));
+   BOOST_REQUIRE_EQUAL(short_of_samples, set_epoch_config(kPctBoundEpochDurationSec + 1));
+   // A fourth group stretches the duty rotation the same way.
+   BOOST_REQUIRE_EQUAL(short_of_samples, set_epoch_config(kPctBoundEpochDurationSec, kRotationGroups + 1));
+   // The hourly schedule holds 8.
+   BOOST_REQUIRE_EQUAL(short_of_samples, set_epoch_config(kHourlyEpochDurationSec));
+} FC_LOG_AND_RETHROW() }
+
 BOOST_FIXTURE_TEST_CASE(termcheck_evicts_a_run_whose_rows_aged_out, sysio_opreg_tester) { try {
-   // A window of one duty rotation keeps only the latest record, yet the consecutive rail counts every
-   // missed duty epoch since the last delivery: a run recorded one rotation apart evicts at the duty that
-   // makes it too long, the delivered anchor and the earlier misses long erased.
+   // A chain's epochs run past their minimum while it waits for traffic, so its duty epochs can fall further
+   // apart than the window: each record ages the one before it out, and the window never holds the percent
+   // rail's sample. The consecutive rail counts every missed duty epoch since the last delivery, so the run
+   // evicts at the duty that makes it too long, the delivered anchor and the earlier misses long erased.
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec));
    produce_blocks();
    activate_batch_operator("batchop.a"_n,
                            kDefaultMaxConsecutiveMisses,
                            kMaxAcceptedPctMisses24h,
                            kDefaultMinPctSamples,
-                           kDutyRotationMs);
+                           kTerminateWindowMs);
    BOOST_REQUIRE_EQUAL(success(), recorddel("batchop.a"_n, 1, /*delivered=*/true));
    produce_blocks();
 
-   // Five missed duty epochs, one full rotation apart: still serving. Each push is finalized before the
-   // next rotation jump so the pending transaction cannot expire across it.
+   // Five missed duty epochs, each recorded past the window after the one before: still serving. Each push
+   // is finalized before the next jump so the pending transaction cannot expire across it.
    for (uint32_t duty = 1; duty <= kDefaultMaxConsecutiveMisses; ++duty) {
-      produce_block(fc::milliseconds(kDutyRotationMs));
+      produce_block(kPastTheWindow);
       BOOST_REQUIRE_EQUAL(success(),
          recorddel("batchop.a"_n, 1 + duty * kRotationGroups, /*delivered=*/false));
       BOOST_REQUIRE_EQUAL(success(), termcheck("batchop.a"_n));
@@ -1288,8 +1395,8 @@ BOOST_FIXTURE_TEST_CASE(termcheck_evicts_a_run_whose_rows_aged_out, sysio_opreg_
    BOOST_REQUIRE_EQUAL(uint64_t{kDefaultMaxConsecutiveMisses}, tally("batchop.a"_n)["miss_run"].as_uint64());
    BOOST_REQUIRE_LT(tally("batchop.a"_n)["duties"].as_uint64(), uint64_t{kDefaultMaxConsecutiveMisses});
 
-   // The sixth missed rotation makes the run too long.
-   produce_block(fc::milliseconds(kDutyRotationMs));
+   // The sixth missed duty makes the run too long.
+   produce_block(kPastTheWindow);
    BOOST_REQUIRE_EQUAL(success(),
       recorddel("batchop.a"_n, 1 + (kDefaultMaxConsecutiveMisses + 1) * kRotationGroups,
                 /*delivered=*/false));

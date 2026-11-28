@@ -49,6 +49,10 @@ public:
    static constexpr auto AUTHEX_ACCOUNT = "sysio.authex"_n;
    static constexpr auto DCLAIM_ACCOUNT = "sysio.dclaim"_n;
    static constexpr auto BATCHOP        = "batchop.a"_n;
+   /// The bootstrapped batch operator seated in each chain's second group.
+   static constexpr auto BATCHOP_B      = "batchop.b"_n;
+   /// Groups in each chain's schedule window, one operator each: `sysio.epoch`'s floor.
+   static constexpr uint32_t SCHEDULE_GROUPS = 2;
    static constexpr auto UWRIT_OP       = "uwrit.alice"_n;
    static constexpr auto UWRIT_OP_B     = "uwrit.bob"_n;
    /// `sysio.opreg::WITHDRAW_WAIT_ECONOMIC_EPOCHS`: economic epochs between a request and its release.
@@ -95,7 +99,7 @@ public:
       // throws `account_name_exists_exception`.
       create_accounts({
          TOKEN_ACCOUNT, EPOCH_ACCOUNT, OPREG_ACCOUNT, MSGCH_ACCOUNT,
-         CHALG_ACCOUNT, CHAINS_ACCOUNT, BATCHOP, UWRIT_OP,
+         CHALG_ACCOUNT, CHAINS_ACCOUNT, BATCHOP, BATCHOP_B, UWRIT_OP,
          UWRIT_OP_B, UWRIT_OP_C, BATCHOP_ETH, BATCHOP_SOL, BATCHOP_BOTH, BATCHOP_PEER,
          DCLAIM_ACCOUNT, "sysio.gov"_n, "sysio.ops"_n
       });
@@ -232,9 +236,10 @@ public:
    static constexpr outpost SOL_OUTPOST{SOL_CHAIN, ChainKind::CHAIN_KIND_SVM};
    static constexpr outpost ETH_OUTPOST{ETH_CHAIN, ChainKind::CHAIN_KIND_EVM};
 
-   /// One-shot bootstrap: each chain's epoch config + opreg config + a bootstrapped
-   /// batch op + a pending underwriter + sysio.chains rows. The economic grid starts now and its first epoch is
-   /// opened; given `economic_start`, the grid starts there and no economic epoch is opened.
+   /// One-shot bootstrap: each chain's epoch config (two one-operator groups) + opreg config + two
+   /// bootstrapped batch ops + a pending underwriter + sysio.chains rows. The economic grid starts now and
+   /// its first epoch is opened; given `economic_start`, the grid starts there and no economic epoch is
+   /// opened.
    void bootstrap_for_flushwtdw(std::optional<fc::time_point_sec> economic_start = std::nullopt) {
       for (const std::string_view chain : CHAINS) {
          BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT,
@@ -244,8 +249,8 @@ public:
                ("traffic_wait_sec",                    0)
                ("late_window_sec",                     0)
                ("operators_per_epoch",                 1)
-               ("batch_operator_minimum_active",       1)
-               ("batch_op_groups",                     1)
+               ("batch_operator_minimum_active",       SCHEDULE_GROUPS)
+               ("batch_op_groups",                     SCHEDULE_GROUPS)
                ("epoch_retention_envelope_log_count",  200)));
       }
       BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "seteconomy"_n, mvo()
@@ -270,11 +275,13 @@ public:
             ("req_batchop_collat",               fc::variants{})
             ("req_uw_collat",                    fc::variants{})));
 
-      BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT,
-         "regoperator"_n, mvo()
-            ("account",          BATCHOP.to_string())
-            ("type",             OperatorType::OPERATOR_TYPE_BATCH)
-            ("is_bootstrapped",  true)));
+      for (const name op : {BATCHOP, BATCHOP_B}) {
+         BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT,
+            "regoperator"_n, mvo()
+               ("account",          op.to_string())
+               ("type",             OperatorType::OPERATOR_TYPE_BATCH)
+               ("is_bootstrapped",  true)));
+      }
 
       BOOST_REQUIRE_EQUAL(success(), regunderwriter(UWRIT_OP));
 
@@ -297,7 +304,7 @@ public:
             ("description",       std::string{})
             ("outpost", sysio_system::test_support::no_outpost_mvo())));
 
-      sysio_system::test_support::served_chains::serve(*this, {BATCHOP}, {SOL_OUTPOST, ETH_OUTPOST});
+      sysio_system::test_support::served_chains::serve(*this, {BATCHOP, BATCHOP_B}, {SOL_OUTPOST, ETH_OUTPOST});
 
       // Each chain's schedule window, then its genesis advance (sysio.epoch's authority stands in for msgch's).
       for (const std::string_view chain : CHAINS) {
@@ -441,6 +448,20 @@ public:
       return false;
    }
 
+   /// The members of `chain`'s group on duty for its current epoch.
+   std::vector<name> current_group(std::string_view chain) {
+      const auto data = get_row_by_id(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "epochstate"_n, fc::slug_name{chain}.value);
+      BOOST_REQUIRE(!data.empty());
+      // Held in a local: a range-for over a member of the temporary would read freed memory.
+      const fc::variant   state  = epoch_abi.binary_to_variant("epoch_state", data, fixture_abi_yield_function());
+      const fc::variants& groups = state["batch_op_groups"].get_array();
+      const uint32_t      cur    = state["current_batch_op_group"].as<uint32_t>();
+      BOOST_REQUIRE_LT(cur, groups.size());
+      std::vector<name> members;
+      for (const auto& member : groups[cur].get_array()) members.emplace_back(member.as_string());
+      return members;
+   }
+
    /// `chain`'s current consensus epoch index (0 before its genesis advance).
    uint32_t current_epoch(std::string_view chain = CHAINS.front()) {
       auto data = get_row_by_id(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "epochstate"_n, fc::slug_name{chain}.value);
@@ -552,11 +573,10 @@ public:
                                           env.messages(0).header().message_id()};
    }
 
-   /// Decide `chain`'s current epoch: BATCHOP, the whole of its one-member group, delivers the next envelope,
-   /// a strict majority at once.
+   /// Decide `chain`'s current epoch: every member of its group on duty delivers the next envelope.
    void decide_epoch(std::string_view chain) {
       const std::vector<char> envelope = next_delivery(chain);
-      BOOST_REQUIRE_EQUAL(success(), deliver(chain, envelope));
+      for (const name member : current_group(chain)) BOOST_REQUIRE_EQUAL(success(), deliver(chain, envelope, member));
       produce_blocks();
       BOOST_REQUIRE(epoch_decided(chain));
       accept(chain, envelope);
@@ -601,8 +621,8 @@ public:
    static constexpr uint32_t THREE_MEMBER_GROUP = 3;
 
    /// Seat ETH's next group with three members: BATCHOP_ETH, bonded and ACTIVE under a one-unit WIRE minimum
-   /// and serving ETH alone, beside the bootstrapped BATCHOP and BATCHOP_PEER. ETH then closes one epoch so
-   /// the slide seats that group on duty.
+   /// and serving ETH alone, beside the bootstrapped BATCHOP and BATCHOP_PEER. ETH then closes two epochs: the
+   /// first slide draws that group as the window's tail, beside BATCHOP_B on duty, and the second puts it on duty.
    void seat_three_member_eth_group() {
       BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "setconfig"_n, mvo()
          ("terminate_prune_delay_ms",         600000)
@@ -627,12 +647,16 @@ public:
          ("traffic_wait_sec",                    0)
          ("late_window_sec",                     0)
          ("operators_per_epoch",                 THREE_MEMBER_GROUP)
-         ("batch_operator_minimum_active",       THREE_MEMBER_GROUP)
-         ("batch_op_groups",                     1)
+         ("batch_operator_minimum_active",       THREE_MEMBER_GROUP * SCHEDULE_GROUPS)
+         ("batch_op_groups",                     SCHEDULE_GROUPS)
          ("epoch_retention_envelope_log_count",  200)));
       produce_blocks();
-      close_epochs(ETH_CHAIN, 1);
-      for (const name member : {BATCHOP_ETH, BATCHOP, BATCHOP_PEER}) BOOST_REQUIRE(seated(member, ETH_CHAIN));
+      close_epochs(ETH_CHAIN, SCHEDULE_GROUPS);
+      const std::vector<name> on_duty = current_group(ETH_CHAIN);
+      BOOST_REQUIRE_EQUAL(THREE_MEMBER_GROUP, on_duty.size());
+      for (const name member : {BATCHOP_ETH, BATCHOP, BATCHOP_PEER}) {
+         BOOST_REQUIRE(std::find(on_duty.begin(), on_duty.end(), member) != on_duty.end());
+      }
    }
 
    /// `account`'s newest `recent_actions` entry.
@@ -1027,7 +1051,7 @@ BOOST_FIXTURE_TEST_CASE(a_left_member_waits_on_the_chain_only_while_seated, sysi
       ("req_uw_collat",                    fc::variants{})));
    register_serving_batch_operator(BATCHOP_BOTH, {SOL_OUTPOST, ETH_OUTPOST}, OPERATOR_BOND);
    BOOST_REQUIRE(get_operator(BATCHOP_BOTH)["status"].as<OperatorStatus>() == OperatorStatus::OPERATOR_STATUS_ACTIVE);
-   // The slide seats a non-bootstrapped operator first: SOL's next group is BATCHOP_BOTH alone.
+   // The slide seats a non-bootstrapped operator first: SOL's new tail group is BATCHOP_BOTH alone.
    close_epochs(SOL_CHAIN, 1);
    BOOST_REQUIRE(seated(BATCHOP_BOTH, SOL_CHAIN));
    BOOST_REQUIRE_EQUAL(success(),
@@ -1042,9 +1066,9 @@ BOOST_FIXTURE_TEST_CASE(a_left_member_waits_on_the_chain_only_while_seated, sysi
    BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, BATCHOP_BOTH, "cancelwtdw"_n,
                                        mvo()("account", BATCHOP_BOTH)("request_id", 1)));
 
-   // SOL's window slides past its seat and a LEFT member gets no new one: a request now waits on ETH alone,
-   // and is released while SOL stands still.
-   close_epochs(SOL_CHAIN, 1);
+   // SOL's window slides past its seat, the tail one epoch and its duty the next, and a LEFT member gets
+   // no new one: a request now waits on ETH alone, and is released while SOL stands still.
+   close_epochs(SOL_CHAIN, SCHEDULE_GROUPS);
    BOOST_REQUIRE(!seated(BATCHOP_BOTH, SOL_CHAIN));
    BOOST_REQUIRE_EQUAL(success(), withdraw(BATCHOP_BOTH, "WIRE", "WIRE", OPERATOR_WITHDRAWAL));
    BOOST_REQUIRE(waits_from_now({ETH_CHAIN}) == consensus_waits(2));
@@ -1094,8 +1118,8 @@ BOOST_FIXTURE_TEST_CASE(a_chain_started_after_the_request_is_not_waited_on, sysi
       ("traffic_wait_sec",                    0)
       ("late_window_sec",                     0)
       ("operators_per_epoch",                 1)
-      ("batch_operator_minimum_active",       1)
-      ("batch_op_groups",                     1)
+      ("batch_operator_minimum_active",       SCHEDULE_GROUPS)
+      ("batch_op_groups",                     SCHEDULE_GROUPS)
       ("epoch_retention_envelope_log_count",  200)));
 
    BOOST_REQUIRE_EQUAL(success(), fund_and_bond(UWRIT_OP, "WIRE", "WIRE", OPERATOR_BOND));
@@ -1105,8 +1129,10 @@ BOOST_FIXTURE_TEST_CASE(a_chain_started_after_the_request_is_not_waited_on, sysi
    BOOST_REQUIRE(waits_from_now({SOL_CHAIN, ETH_CHAIN}) == consensus_waits(BEFORE_START));
    BOOST_REQUIRE(waits_from_now({ETH_CHAIN}) == consensus_waits(SERVING_BEFORE));
 
-   // Start the late chain: the bootstrapped batch operator (already linked for EVM) serves it.
-   BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::served_chains::join(*this, BATCHOP, LATE_CHAIN));
+   // Start the late chain: the bootstrapped batch operators (already linked for EVM) serve it.
+   for (const name op : {BATCHOP, BATCHOP_B}) {
+      BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::served_chains::join(*this, op, LATE_CHAIN));
+   }
    BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "schbatchgps"_n,
                                        mvo()("chain_code", LATE_CHAIN)));
    BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "advance"_n,
