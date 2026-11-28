@@ -5,8 +5,10 @@
 # CLI-related checks as well as test cases for CLI bugfixes.
 
 import datetime
+import http.server
 import json
 import subprocess
+import threading
 import re
 import os
 import time
@@ -594,6 +596,109 @@ def clio_query_argument_errors_test():
     assert b'Only one of the following flags can be set' in completed.stderr, completed.stderr
     assert b'Failed http request' not in completed.stderr, completed.stderr
 
+class FakeTraceNode:
+    """A stand-in nodeop on an OS-chosen port serving `get_info` and the trace API's `get_actions` over a chain whose
+    blocks each hold `actions_per_block` actions. Scans are capped as the trace API caps them: at `max_block_range`
+    blocks, at `last_recorded`, and at the block where the actions reach `max_actions_per_response`."""
+
+    def __init__(self, head, last_recorded, max_block_range, actions_per_block=1, max_actions_per_response=10000):
+        self.head = head
+        self.last_recorded = last_recorded
+        self.max_block_range = max_block_range
+        self.actions_per_block = actions_per_block
+        self.max_actions_per_response = max_actions_per_response
+        self.requests = []
+        node = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                request = json.loads(body) if body else None
+                if self.path == '/v1/chain/get_info':
+                    response = {'head_block_num': node.head}
+                elif self.path == '/v1/trace_api/get_actions':
+                    node.requests.append(request)
+                    response = node.get_actions(request)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                payload = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def get_actions(self, request):
+        start = request.get('block_num_start', 0)
+        end = min(request.get('block_num_end', 2**32 - 1), start + self.max_block_range - 1)
+        if self.last_recorded < start:
+            return {'block_num_start': start, 'block_num_end': max(start - 1, 0), 'actions': []}
+        end = min(end, self.last_recorded)
+        actions = []
+        for block in range(start, end + 1):
+            actions += [{'block_num': block, 'index': i} for i in range(self.actions_per_block)]
+            if len(actions) >= self.max_actions_per_response:
+                end = block
+                break
+        return {'block_num_start': start, 'block_num_end': end, 'actions': actions}
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def clio_trace_scan_window_test():
+    """Test the block window of `get actions`: without --block-num-start, the most recent 1000 blocks up to the latest
+    recorded block, however the node caps a scan; with it, the bounds as given"""
+    def scan(fake, *args):
+        completed = subprocess.run(['./programs/clio/clio', '--no-auto-kiod', '-u', fake.url, 'get', 'actions', *args],
+                                   check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert completed.returncode == 0, completed.stderr
+        return json.loads(completed.stdout)
+
+    # (case, node settings, clio arguments, expected window, most trace requests)
+    cases = [
+        # 4 blocks of 3 actions reach the limit of 10, so each page holds 4 blocks.
+        ('caught up, paged by a small range and the action limit',
+         dict(head=2200, last_recorded=2200, max_block_range=30, actions_per_block=3, max_actions_per_response=10),
+         [], (1201, 2200), 250),
+        ('store behind inside the window: up to its last recorded block',
+         dict(head=2200, last_recorded=1500, max_block_range=1000), [], (1201, 1500), 2),
+        # One empty page, a binary search of one-block scans below block 1201, then the window.
+        ('store a window or more behind: the window ends at its last recorded block',
+         dict(head=2200, last_recorded=1100, max_block_range=1000), [], (101, 1100), 13),
+        ('the window ends at --block-num-end',
+         dict(head=2200, last_recorded=2200, max_block_range=1000), ['--block-num-end', '1500'], (501, 1500), 1),
+        ('a chain shorter than the window: from block 0',
+         dict(head=500, last_recorded=500, max_block_range=1000), [], (0, 500), 1),
+        ('--block-num-start: the bounds as given',
+         dict(head=2200, last_recorded=2200, max_block_range=1000), ['--block-num-start', '7', '--block-num-end', '9'],
+         (7, 9), 1),
+    ]
+    for case, settings, args, (start, end), most_requests in cases:
+        fake = FakeTraceNode(**settings)
+        try:
+            result = scan(fake, *args)
+        finally:
+            fake.close()
+        assert (result['block_num_start'], result['block_num_end']) == (start, end), (case, result['block_num_start'],
+                                                                                        result['block_num_end'])
+        per_block = settings.get('actions_per_block', 1)
+        expected = [(block, i) for block in range(start, end + 1) for i in range(per_block)]
+        assert [(a['block_num'], a['index']) for a in result['actions']] == expected, case
+        if args[:1] == ['--block-num-start']:
+            assert [(r['block_num_start'], r['block_num_end']) for r in fake.requests] == [(7, 9)], (case, fake.requests)
+        assert len(fake.requests) <= most_requests, (case, len(fake.requests))
+
 nodeop_help_test()
 
 clio_help_test(['--help'])
@@ -611,6 +716,7 @@ clio_convert_name_test()
 clio_get_block_info_range_test()
 clio_retired_system_commands_test()
 clio_query_argument_errors_test()
+clio_trace_scan_window_test()
 
 clio_abi_file_test()
 clio_protobuf_abi_test()

@@ -3216,7 +3216,8 @@ int main( int argc, char** argv ) {
    // and at its per-response action limit, reports the range it scanned, and is resumed at block_num_end + 1. Without
    // --block-num-start clio scans the most recent window: the default trace-max-block-range of blocks ending at
    // --block-num-end or the head, whichever is lower, paged by that resume rule until it is covered or nothing more
-   // is recorded, so it reaches the latest recorded block whatever cuts a page short.
+   // is recorded, so it reaches the latest recorded block whatever cuts a page short. When the node has recorded
+   // nothing in that window, the window ends at the node's last recorded block instead.
    static constexpr uint32_t trace_default_max_block_range = 1000; // trace_api_plugin's default trace-max-block-range
    /// The --block-num-start / --block-num-end of one trace command.
    struct trace_block_range {
@@ -3238,28 +3239,52 @@ int main( int argc, char** argv ) {
          request("block_num_start", range.start)("block_num_end", range.end);
          return call(path, request);
       }
-      const uint32_t end   = std::min(range.end, get_info().head_block_num);
-      const uint32_t start = end - std::min(end, trace_default_max_block_range - 1);
-      uint32_t       scanned_end = start == 0 ? 0 : start - 1;
-      fc::variants   items;
-      for (uint32_t next = start;;) {
-         request("block_num_start", next)("block_num_end", end);
-         const fc::variant page       = call(path, request);
-         const uint32_t    page_start = page["block_num_start"].as<uint32_t>();
-         const uint32_t    page_end   = page["block_num_end"].as<uint32_t>();
-         if (page_end < page_start) // nothing recorded from `next` on
-            break;
-         const fc::variants& page_items = page.get_object()[items_field].get_array();
-         items.insert(items.end(), page_items.begin(), page_items.end());
-         scanned_end = page_end;
-         if (page_end >= end)
-            break;
-         next = page_end + 1;
+      // One request for the blocks [start, end].
+      auto scan = [&](uint32_t start, uint32_t end) {
+         request("block_num_start", start)("block_num_end", end);
+         return call(path, request);
+      };
+      // The window of trace_default_max_block_range blocks ending at `tip`, paged until it is covered or the node
+      // has nothing more recorded.
+      auto scan_window = [&](uint32_t tip) {
+         const uint32_t start       = tip - std::min(tip, trace_default_max_block_range - 1);
+         uint32_t       scanned_end = start == 0 ? 0 : start - 1;
+         fc::variants   items;
+         for (uint32_t next = start;;) {
+            const fc::variant page       = scan(next, tip);
+            const uint32_t    page_start = page["block_num_start"].as<uint32_t>();
+            const uint32_t    page_end   = page["block_num_end"].as<uint32_t>();
+            if (page_end < page_start) // nothing recorded from `next` on
+               break;
+            const fc::variants& page_items = page.get_object()[items_field].get_array();
+            items.insert(items.end(), page_items.begin(), page_items.end());
+            scanned_end = page_end;
+            if (page_end >= tip)
+               break;
+            next = page_end + 1;
+         }
+         return fc::mutable_variant_object()
+            ("block_num_start", start)
+            ("block_num_end", scanned_end)
+            (items_field, std::move(items));
+      };
+
+      const fc::mutable_variant_object window = scan_window(std::min(range.end, get_info().head_block_num));
+      const uint32_t start = window["block_num_start"].as<uint32_t>();
+      if (start == 0 || window["block_num_end"].as<uint32_t>() >= start)
+         return window;
+      // Nothing recorded from `start` on: the node's last recorded block is below it. A one-block scan reports the
+      // block scanned when the node has recorded it and nothing scanned when not, so search for the last one.
+      uint32_t recorded         = 0;
+      uint32_t highest_possible = start - 1;
+      while (recorded < highest_possible) {
+         const uint32_t probe = recorded + (highest_possible - recorded + 1) / 2;
+         if (scan(probe, probe)["block_num_end"].as<uint32_t>() >= probe)
+            recorded = probe;
+         else
+            highest_possible = probe - 1;
       }
-      return fc::mutable_variant_object()
-         ("block_num_start", start)
-         ("block_num_end", scanned_end)
-         (items_field, std::move(items));
+      return scan_window(recorded);
    };
 
    // get actions
