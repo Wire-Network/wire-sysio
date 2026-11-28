@@ -169,10 +169,11 @@ move the `votesnaphash` link anywhere, including onto a delegate it created or o
 keeps voting after the `snapshot` key changes, and a link on `owner` can only be moved with `owner`.
 
 Revoke the key in one transaction, so it cannot act between the steps: replace the `snapshot` key and
-move the vote link back onto `snapshot`. Sign it with authority that satisfies the link's current
-requirement, which `clio get account myproducer1` shows: `active`, or `owner` if the link now names
-`owner`. Leave out the `linkauth` if the link still names `snapshot`, since relinking to the same
-permission is rejected.
+remove the vote link, even when it already names `snapshot`, because the link can move after you look.
+Sign it with authority that satisfies the link's current requirement, which `clio get account
+myproducer1` shows: `active`, or `owner` if the link now names `owner`. If the link moved in the
+meantime, the transaction fails as a whole; look again and resend. Leave out the `unlinkauth` only when
+there is no link: votes then need `active`, and creating a link needs it too.
 
 ```bash
 clio push transaction '{"actions": [
@@ -180,13 +181,18 @@ clio push transaction '{"actions": [
    "authorization": [{"actor": "myproducer1", "permission": "active"}],
    "data": {"account": "myproducer1", "permission": "snapshot", "parent": "active",
             "auth": {"threshold": 1, "keys": [{"key": "<new_public_key>", "weight": 1}], "accounts": []}}},
-  {"account": "sysio", "name": "linkauth",
+  {"account": "sysio", "name": "unlinkauth",
    "authorization": [{"actor": "myproducer1", "permission": "active"}],
-   "data": {"account": "myproducer1", "code": "sysio", "type": "votesnaphash", "requirement": "snapshot"}}]}'
+   "data": {"account": "myproducer1", "code": "sysio", "type": "votesnaphash"}}]}'
 ```
 
-The delegates can no longer vote once the link names `snapshot` with its new key. Delete them afterwards,
-deepest first, with `clio set account permission myproducer1 <delegate> null -p myproducer1@active`.
+Neither the old key nor its delegates can vote or link the action again once that transaction applies.
+Then delete the delegates, deepest first, and restore the link:
+
+```bash
+clio set account permission myproducer1 <delegate> null -p myproducer1@active
+clio set action permission myproducer1 sysio votesnaphash snapshot -p myproducer1@active
+```
 
 The permission and its link are billed to the producer's own RAM (432 bytes for one fixed-size key).
 A collateral-backed producer receives `regproducer_ram` (4,576 bytes) from sysio's pool the first time
@@ -388,8 +394,8 @@ clio push action sysio votesnaphash \
   position 30 stops voting at once. Votes accepted earlier keep counting toward K.
 - A compromised snapshot key can vote for its producer, and nothing else. It can also delegate that
   vote to a permission it creates or move the vote link onto `owner`, so revoking it means replacing
-  the key and repairing the link in one transaction, then deleting those permissions (see "The
-  snapshot permission").
+  the key and removing the link in one transaction, then deleting those permissions and restoring the
+  link (see "The snapshot permission").
 - Determinism is what makes a quorum meaningful: if honest providers could compute different
   hashes for the same block, votes would never converge. The fixed snapshot format and
   canonical section ordering remove that ambiguity.
