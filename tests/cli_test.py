@@ -597,17 +597,13 @@ def clio_query_argument_errors_test():
     assert b'Failed http request' not in completed.stderr, completed.stderr
 
 class FakeTraceNode:
-    """A stand-in nodeop on an OS-chosen port serving `get_info` and the trace API's `get_actions` over a chain whose
-    blocks each hold `actions_per_block` actions. Scans are capped as the trace API caps them: at `max_block_range`
-    blocks, at `last_recorded`, and at the block where the actions reach `max_actions_per_response`."""
+    """A stand-in nodeop on the lease's plugin HTTP peer port serving `get_info` and the trace API's `get_actions` over
+    a chain whose blocks each hold `actions_per_block` actions. Scans are capped as the trace API caps them: at
+    `max_block_range` blocks, at `last_recorded`, and at the block where the actions reach `max_actions_per_response`.
+    `configure` sets the chain for each case."""
 
-    def __init__(self, head, last_recorded, max_block_range, actions_per_block=1, max_actions_per_response=10000):
-        self.head = head
-        self.last_recorded = last_recorded
-        self.max_block_range = max_block_range
-        self.actions_per_block = actions_per_block
-        self.max_actions_per_response = max_actions_per_response
-        self.requests = []
+    def __init__(self):
+        self.configure(head=0, last_recorded=0, max_block_range=1)
         node = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -633,9 +629,18 @@ class FakeTraceNode:
             def log_message(self, *args):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
+        port = Utils.getPort(Utils.PortPluginHttpPeer)
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler)
+        self.url = f'http://127.0.0.1:{port}'
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def configure(self, head, last_recorded, max_block_range, actions_per_block=1, max_actions_per_response=10000):
+        self.head = head
+        self.last_recorded = last_recorded
+        self.max_block_range = max_block_range
+        self.actions_per_block = actions_per_block
+        self.max_actions_per_response = max_actions_per_response
+        self.requests = []
 
     def get_actions(self, request):
         start = request.get('block_num_start', 0)
@@ -684,20 +689,22 @@ def clio_trace_scan_window_test():
          dict(head=2200, last_recorded=2200, max_block_range=1000), ['--block-num-start', '7', '--block-num-end', '9'],
          (7, 9), 1),
     ]
-    for case, settings, args, (start, end), most_requests in cases:
-        fake = FakeTraceNode(**settings)
-        try:
+    fake = FakeTraceNode()
+    try:
+        for case, settings, args, (start, end), most_requests in cases:
+            fake.configure(**settings)
             result = scan(fake, *args)
-        finally:
-            fake.close()
-        assert (result['block_num_start'], result['block_num_end']) == (start, end), (case, result['block_num_start'],
-                                                                                        result['block_num_end'])
-        per_block = settings.get('actions_per_block', 1)
-        expected = [(block, i) for block in range(start, end + 1) for i in range(per_block)]
-        assert [(a['block_num'], a['index']) for a in result['actions']] == expected, case
-        if args[:1] == ['--block-num-start']:
-            assert [(r['block_num_start'], r['block_num_end']) for r in fake.requests] == [(7, 9)], (case, fake.requests)
-        assert len(fake.requests) <= most_requests, (case, len(fake.requests))
+            assert (result['block_num_start'], result['block_num_end']) == (start, end), \
+                (case, result['block_num_start'], result['block_num_end'])
+            per_block = settings.get('actions_per_block', 1)
+            expected = [(block, i) for block in range(start, end + 1) for i in range(per_block)]
+            assert [(a['block_num'], a['index']) for a in result['actions']] == expected, case
+            if args[:1] == ['--block-num-start']:
+                assert [(r['block_num_start'], r['block_num_end']) for r in fake.requests] == [(7, 9)], \
+                    (case, fake.requests)
+            assert len(fake.requests) <= most_requests, (case, len(fake.requests))
+    finally:
+        fake.close()
 
 nodeop_help_test()
 
