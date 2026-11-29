@@ -145,11 +145,20 @@ are billed to the system contracts, and the optional permissions at the end use 
 pick you up within about a minute of your finalizer key landing.
 
 **Signing.** Every action is signed by your account's `active` permission. An account the Hub
-creates is controlled by the key of the Ethereum wallet that created it, so import that key into a
-kiod wallet as the wallet exports it, 64 hex characters with or without `0x`. Run
-`clio wallet import` without `--private-key` and paste the key at its hidden prompt, which keeps it
-out of your shell history. A clio that refuses a raw secret accepts the `PVT_EM_` key
-`clio convert em_private_key` prints for it.
+creates is controlled by the key of the Ethereum wallet that created it, which the wallet exports as
+64 hex characters, with or without `0x`. Convert it to a `PVT_EM_` key and import that into a kiod
+wallet. `clio convert em_private_key` reads the key at a hidden prompt, so it stays out of your
+shell history, and writes both forms of it to the file you name; the file holds the private key, so
+delete it once the key is imported:
+
+```bash
+clio convert em_private_key --file em.key               # paste the 64 hex characters at the prompt
+sed -n 's/^Private key: //p' em.key | clio wallet import
+rm em.key
+```
+
+A clio whose `wallet import` takes a raw Ethereum secret also accepts the 64 hex characters directly
+at its own prompt.
 
 **Before you start**, read what the chain requires and what the account holds. At launch,
 `req_prod_collat` requires 0.2 `LIQETH` and 5 `LIQSOL`, both of them:
@@ -182,8 +191,11 @@ The permissions in 6 and 7 come after `regproducer` because they are paid from i
 stops producing, before missed rounds demote you.
 
 `clio system createlink` builds the `createlink` action with its proof signed by the Ethereum or
-Solana key you give it at its prompt. With `-s -d -u -j` it prints the action instead of sending it;
-the proof's nonce is the head block time, and the chain accepts it for ten minutes:
+Solana key you give it at its prompt. Give the Ethereum key as its 64 hex characters or its
+`PVT_EM_` form. Give the Solana key as `PVT_ED_` followed by the base58 encoding of the 64-byte
+Solana secret key, the form a Solana wallet exports: without the prefix, clio reads the key as an
+Ethereum one and refuses it. With `-s -d -u -j` it prints the action instead of sending it; the
+proof's nonce is the head block time, and the chain accepts it for ten minutes:
 
 ```bash
 clio system createlink myproducer1 -s -d -u -j | jq '.actions[0]'
@@ -241,9 +253,14 @@ clio push transaction register.json
 ```
 
 **Or one action per transaction.** The same actions can be sent one at a time. Each needs the one
-before it to be in a block; waiting for it to become irreversible is the safest choice.
+before it to be in a block; waiting for it to become irreversible is the safest choice. Start with
+one `clio system createlink`, without `-s -d`, for each outpost the account is not linked to yet:
+`regoperator` refuses an account that lacks a link, with `missing authex link for outpost chain`.
+The permission keys are public keys, set in shell variables first: the provider node's snapshot key
+and the monitor's key.
 
 ```bash
+clio system createlink myproducer1     # once per missing link, with that wallet's key at the prompt
 clio push action sysio.opreg regoperator \
   '{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}' -p myproducer1@active
 clio push action sysio.opreg deposit \
@@ -255,28 +272,66 @@ clio push action sysio regproducer \
 clio push action sysio regfinkey \
   '{"finalizer_name":"myproducer1","finalizer_key":"PUB_BLS_...","proof_of_possession":"SIG_BLS_..."}' \
   -p myproducer1@active
-clio set account permission myproducer1 snapshot <provider_node_public_key> active -p myproducer1@active
+PROVIDER_NODE_PUBLIC_KEY=PUB_K1_...
+MONITOR_PUBLIC_KEY=PUB_K1_...
+clio set account permission myproducer1 snapshot "$PROVIDER_NODE_PUBLIC_KEY" active -p myproducer1@active
 clio set action permission myproducer1 sysio votesnaphash snapshot -p myproducer1@active
-clio set account permission myproducer1 unreg <monitor_public_key> active -p myproducer1@active
+clio set account permission myproducer1 unreg "$MONITOR_PUBLIC_KEY" active -p myproducer1@active
 clio set action permission myproducer1 sysio unregprod unreg -p myproducer1@active
 ```
 
 **Checking.** If you are unsure whether a transaction landed, read the chain before sending it
-again, because a second `deposit` bonds its amount twice:
+again, because a second `deposit` bonds its amount twice. Read your own rows: these tables key on
+the account name as a 64-bit number, which `clio convert name` prints.
 
 ```bash
-clio get table sysio.opreg operators -S sysio.opreg -l 1000   # your row: OPERATOR_STATUS_ACTIVE and its balances
-clio get table sysio producers -S sysio -l 1000               # your producer row and block-signing key
-clio get table sysio finkeys -S sysio -l 1000                 # your finalizer key
-clio get account myproducer1                                  # the permissions and their links
+ID=$(clio convert name myproducer1 | awk '{print $NF}')
+clio get table sysio.authex links -S sysio.authex --index byname -L "{\"byname\":\"$ID\"}" -l 5   # your outpost links
+clio get table sysio.opreg operators -S sysio.opreg -f "{\"account\":\"$ID\"}"   # OPERATOR_STATUS_ACTIVE and balances
+clio get table sysio producers -S sysio -f "{\"owner\":\"$ID\"}"                 # producer row, block-signing key
+clio get table sysio finkeys -S sysio --index byfinname -L "{\"byfinname\":\"$ID\"}" -l 5   # your finalizer key
+clio get account myproducer1                                                     # the permissions and their links
 ```
 
-These reads also show which steps are done, so a sequence that stopped part way resumes at the first
-one that is not. Once you rank, `clio get schedule` lists you in the active schedule, and your node
-starts producing in its slot.
+`-f` returns exactly your row, or none. The `links` and `finkeys` reads start at your account, so
+your rows come first; a row whose `username` or `finalizer_name` is another account means you have
+no more. These reads also show which steps are done, so a sequence that stopped part way resumes at
+the first one that is not. Once you rank, `clio get schedule` lists you in the active schedule, and
+your node starts producing in its slot.
 
 Replacing the snapshot key later must also revoke the old one; see
 [snapshot attestation](snapshot-attestation.md).
+
+Replacing the monitor's key works the same way. Rotation alone does not revoke a compromised key:
+native authorization lets `unreg` manage itself, so it can create permissions under itself and,
+since it satisfies the current link, move the `unregprod` link onto one of them or onto `owner`. A
+delegate keeps the power to park you after the `unreg` key changes. Revoke the key in one
+transaction: replace the `unreg` key and remove the `unregprod` link, even when the link still
+names `unreg`, because it can move after you look. Sign with authority that satisfies the link's
+current requirement, which `clio get account myproducer1` shows: `active`, or `owner` if the link
+now names `owner`. If the link moved in the meantime, the transaction fails as a whole; look again
+and resend.
+
+```bash
+clio push transaction '{"actions": [
+  {"account": "sysio", "name": "updateauth",
+   "authorization": [{"actor": "myproducer1", "permission": "active"}],
+   "data": {"account": "myproducer1", "permission": "unreg", "parent": "active",
+            "auth": {"threshold": 1, "keys": [{"key": "<new_monitor_public_key>", "weight": 1}], "accounts": []}}},
+  {"account": "sysio", "name": "unlinkauth",
+   "authorization": [{"actor": "myproducer1", "permission": "active"}],
+   "data": {"account": "myproducer1", "code": "sysio", "type": "unregprod"}}]}'
+```
+
+Once that transaction applies, `unregprod` needs `active`, so neither the old key nor its delegates
+can park you or link the action again. Then delete the delegates, deepest first, and restore the
+link:
+
+```bash
+DELEGATE=...   # a permission under unreg, as clio get account myproducer1 lists it
+clio set account permission myproducer1 "$DELEGATE" null -p myproducer1@active
+clio set action permission myproducer1 sysio unregprod unreg -p myproducer1@active
+```
 
 ## What happens next
 
