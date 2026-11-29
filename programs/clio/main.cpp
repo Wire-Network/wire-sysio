@@ -1831,12 +1831,16 @@ std::string private_key_text_or_prompt(std::string text) {
    return text;
 }
 
-/// `text` parsed as a private key of `type` (`unknown`: the type its PVT_ prefix names). Any failure becomes a bare
-/// "Invalid private key", as for `wallet import`: fc's decoders can quote their input (the base58 decoder quotes all
-/// of it), and clio prints the exception, so a mistyped secret would otherwise reach the terminal or a log.
+/// `text` parsed as a private key of `type` (`unknown`: the type its PVT_ prefix names), checked by deriving its public
+/// key: a secret that decodes can still be no key, such as a secp256k1 scalar of zero or one not below the curve order.
+/// Any failure becomes a bare "Invalid private key", as for `wallet import`: fc's decoders can quote their input (the
+/// base58 decoder quotes all of it), and clio prints the exception, so a mistyped secret would otherwise reach the
+/// terminal or a log.
 fc::crypto::private_key parse_private_key(const std::string& text, fc::crypto::private_key::key_type type) {
    try {
-      return fc::crypto::private_key::from_string(text, type);
+      auto key = fc::crypto::private_key::from_string(text, type);
+      static_cast<void>(key.get_public_key());
+      return key;
    } catch (...) {
       SYS_THROW(private_key_type_exception, "Invalid private key");
    }
@@ -3728,8 +3732,8 @@ int main( int argc, char** argv ) {
       import_wallet_cmd->add_option("-n,--name", wallet_name, localized("The name of the wallet to import key into"));
       import_wallet_cmd
          ->add_option("--private-key", wallet_key_str,
-                      localized("Private key to import (WIF, PVT_K1_/PVT_R1_/PVT_EM_/PVT_ED_ prefixed, or a raw "
-                                "Ethereum secret: 64 hex, 0x optional)"))
+                      localized("Private key to import (WIF, PVT_K1_/PVT_R1_/PVT_EM_/PVT_ED_/PVT_BLS_ prefixed, or a "
+                                "raw Ethereum secret: 64 hex, 0x optional)"))
          ->expected(0, 1);
       import_wallet_cmd->callback([&wallet_name, &wallet_key_str] {
          if( wallet_key_str.size() == 0 ) {
