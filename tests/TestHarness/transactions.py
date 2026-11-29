@@ -23,7 +23,7 @@ class Transactions(NodeopQueries):
     # Create & initialize account and return creation transactions. Return transaction json object
     def createInitializeAccount(self, account, creatorAccount, stakedDeposit=1000, waitForTransBlock=False, silentErrors=False, nodeOwner=None, stakeNet=100, stakeCPU=100, buyRAM=10000, exitOnError=False, sign=False, additionalArgs='', retry_num_blocks=None):
         signStr = NodeopQueries.sign_str(sign, [ creatorAccount.activePublicKey ])
-        cmdDesc="system newaccount"
+        cmdDesc="create account"
         retry_num_blocks = self.retry_num_blocks_default if retry_num_blocks is None else retry_num_blocks
         retryStr = f"--retry-num-blocks {retry_num_blocks}" if waitForTransBlock else ""
         cmd=(f'{cmdDesc} -j {signStr} {creatorAccount.name} {account.name} \'{account.ownerPublicKey}\' '
