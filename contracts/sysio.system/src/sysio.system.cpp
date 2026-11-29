@@ -232,16 +232,19 @@ namespace sysiosystem {
    }
 
    void check_ram_within_quota( const name& account ) {
-      int64_t ram_bytes  = 0;
-      int64_t net_weight = 0;
-      int64_t cpu_weight = 0;
-      get_resource_limits( account, ram_bytes, net_weight, cpu_weight );
+      const int64_t ram_bytes = ram_limit( account );
       if( ram_bytes < 0 )
          return;
       const int64_t ram_usage = get_ram_usage( account );
       if( ram_usage > ram_bytes )
          check( false, "account " + account.to_string() + " has insufficient ram; needs " +
                        std::to_string( ram_usage ) + " bytes has " + std::to_string( ram_bytes ) + " bytes" );
+   }
+
+   int64_t ram_limit( const name& account ) {
+      int64_t ram_bytes = 0, net_weight = 0, cpu_weight = 0;
+      get_resource_limits( account, ram_bytes, net_weight, cpu_weight );
+      return ram_bytes;
    }
 
    void transfer_ram( const name& from, const name& to, uint64_t bytes ) {

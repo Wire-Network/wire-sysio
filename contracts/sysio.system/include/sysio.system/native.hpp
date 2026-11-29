@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sysio.system/account_changes.hpp>
+#include <sysio.system/auth_sponsor.hpp>
 
 #include <sysio/action.hpp>
 #include <sysio/binary_extension.hpp>
@@ -30,6 +31,9 @@ namespace sysiosystem {
    /// Require `account` to be within its RAM quota now, not only once the transaction ends. An unlimited quota
    /// (negative) always passes.
    void check_ram_within_quota( const name& account );
+
+   /// The RAM limit of `account`; negative when unlimited.
+   int64_t ram_limit( const name& account );
 
    /**
     * A weighted permission.
@@ -149,6 +153,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
+          * 5. sysio sponsors the permission's RAM, up to a per-account count (auth_sponsor.hpp).
           *
           * @param account - the account for which the permission is updated
           * @param permission - the permission name which is updated
@@ -163,6 +168,8 @@ namespace sysiosystem {
                           authority              auth,
                           binary_extension<name> authorized_by ) {
             check_auth_change(get_self(), account, authorized_by);
+            sponsor_permission(get_self(), account, permission,
+                               auth_sponsor::permission_gift(auth.keys.size(), auth.accounts.size()));
          }
 
          /**
@@ -178,6 +185,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
+          * 5. RAM sysio sponsored for the permission returns to sysio.
           *
           * @param account - the account for which the permission authorization is deleted,
           * @param permission - the permission name been deleted.
@@ -188,6 +196,7 @@ namespace sysiosystem {
                           name                   permission,
                           binary_extension<name> authorized_by ) {
            check_auth_change(get_self(), account, authorized_by);
+           reclaim_permission(get_self(), account, permission);
          }
 
          /**
@@ -210,6 +219,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
+          * 5. sysio sponsors the link's RAM, up to a per-account count (auth_sponsor.hpp).
           *
           * @param account - the permission's owner to be linked and the payer of the RAM needed to store this link,
           * @param code - the owner of the action to be linked,
@@ -224,6 +234,7 @@ namespace sysiosystem {
                         name                   requirement,
                         binary_extension<name> authorized_by ) {
             check_auth_change(get_self(), account, authorized_by);
+            sponsor_link(get_self(), account, code, type);
          }
 
          /**
@@ -239,6 +250,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
+          * 5. RAM sysio sponsored for the link returns to sysio.
           *
           * @param account - the owner of the permission to be unlinked and the receiver of the freed RAM,
           * @param code - the owner of the action to be unlinked,
@@ -251,6 +263,7 @@ namespace sysiosystem {
                           name                   type,
                           binary_extension<name> authorized_by ) {
             check_auth_change(get_self(), account, authorized_by);
+            reclaim_link(get_self(), account, code, type);
          }
 
          /**

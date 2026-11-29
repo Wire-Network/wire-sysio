@@ -1420,7 +1420,8 @@ public:
    }
 };
 
-// Session-key onboarding: what can and cannot share a transaction.
+// Session-key onboarding paid for by a ROA grant: what can and cannot share a transaction. sysio's sponsorship of
+// permissions and links is switched off here, so the account pays for them as it would past the sponsorship caps.
 //
 // RAM is verified once at transaction finalize rather than per action, so a ROA grant and the
 // spending of that grant may ride in the same transaction -- nothing can land in between and
@@ -1439,6 +1440,8 @@ BOOST_FIXTURE_TEST_CASE( session_onboarding_grant_and_setup, sysio_roa_full_test
    const auto sessmgr = "sessmgr"_n;   // stands in for the dapp's reaper contract
    create_accounts( {sessmgr}, false, false, false, false );
    const auto user   = create_newuser( issuer );
+   base_tester::push_action( config::system_account_name, "setauthspon"_n, config::system_account_name,
+                             mvo()( "max_permissions", 0 )( "max_links", 0 )( "max_total_bytes", fc::variant() ) );
    produce_block();
 
    // create_newuser seeds the account with the creator's active key, so one signature satisfies

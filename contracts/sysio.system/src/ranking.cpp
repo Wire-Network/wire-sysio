@@ -29,9 +29,7 @@ namespace sysiosystem {
          const auto op = find_active_operator( producer, sysio::opp::types::OperatorType::OPERATOR_TYPE_PRODUCER );
          if( !op || op->is_bootstrapped ) return;
 
-         int64_t ram_bytes = 0, net_weight = 0, cpu_weight = 0;
-         get_resource_limits( producer, ram_bytes, net_weight, cpu_weight );
-         if( ram_bytes < 0 ) return;
+         if( ram_limit( producer ) < 0 ) return;
 
          transfer_ram( self, producer, regproducer_ram );
       }

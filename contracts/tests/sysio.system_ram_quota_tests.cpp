@@ -148,8 +148,11 @@ BOOST_FIXTURE_TEST_CASE(over_quota_mid_transaction, ram_quota_tester) try {
    BOOST_REQUIRE_EQUAL(success(), push_actions({setcode_action(wasm), setabi_action(abi_of_size(abi_size))}));
    set_ram_headroom(0);
 
-   // The links leave the account over its quota; clearing the code at the end frees more than they take, so the
-   // end of the transaction fits and only the setcode / setabi check can refuse it.
+   // The links leave the account over its quota, which they bill only while sysio does not sponsor them; clearing
+   // the code at the end frees more than they take, so the end of the transaction fits and only the setcode / setabi
+   // check can refuse it.
+   base_tester::push_action(config::system_account_name, "setauthspon"_n, config::system_account_name,
+                            mvo()("max_permissions", 0)("max_links", 0)("max_total_bytes", fc::variant()));
    constexpr size_t link_count = 4;
    auto after_links = [&](vector<action> changes) {
       vector<action> actions = links(link_count);
