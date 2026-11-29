@@ -64,9 +64,14 @@ Options:
 */
 
 #include <pwd.h>
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <regex>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <locale>
@@ -79,6 +84,7 @@ Options:
 #include <fc/crypto/ethereum/ethereum_utils.hpp>
 #include <fc/crypto/hex.hpp>
 #include <fc/crypto/keccak256.hpp>
+#include <fc/crypto/rand.hpp>
 #include <magic_enum/magic_enum.hpp>
 #include <sysio/opp/depot/authex_link.hpp>
 #include <sysio/opp/types/types.pb.h>
@@ -96,6 +102,7 @@ Options:
 #include <sysio/chain/config.hpp>
 #include <sysio/chain/trace.hpp>
 #include <sysio/chain_plugin/chain_plugin.hpp>
+#include <sysio/chain_plugin/account_query_db.hpp>
 #include <sysio/chain/contract_types.hpp>
 #include <sysio/version/version.hpp>
 
@@ -126,6 +133,21 @@ using namespace sysio::client::help;
 using namespace sysio::client::http;
 using namespace sysio::client::localize;
 using namespace sysio::client::config;
+
+namespace {
+/// sysio.system identifiers used by the `system` subcommands.
+namespace sysio_system {
+   constexpr name             action_claimpay     = "claimpay"_n;
+   constexpr name             action_claimnodedis = "claimnodedis"_n;
+   constexpr std::string_view table_producers     = "producers";
+   constexpr std::string_view index_prodrank      = "prodrank";
+} // namespace sysio_system
+
+/// sysio.roa identifiers used by the `system` subcommands.
+namespace sysio_roa {
+   constexpr name action_newuser = "newuser"_n;
+} // namespace sysio_roa
+} // namespace
 
 template <typename... Types>
 bool try_each_type(const std::tuple<Types...>&, auto&& func) {
@@ -388,6 +410,13 @@ sysio::chain_apis::get_info_db::get_info_results get_info() {
 
 string generate_nonce_string() {
    return std::to_string(fc::time_point::now().time_since_epoch().count());
+}
+
+/// A uniformly random name; every 64-bit value is one.
+name generate_random_name() {
+   std::array<char, sizeof(uint64_t)> random_bytes;
+   fc::rand_bytes(random_bytes.data(), static_cast<int>(random_bytes.size()));
+   return name{std::bit_cast<uint64_t>(random_bytes)};
 }
 
 //resolver for ABI serializer to decode actions in proposed transaction in multisig contract
@@ -790,7 +819,10 @@ void print_result( const fc::variant& result ) { try {
 } FC_CAPTURE_AND_RETHROW( "{}", fc::json::to_log_string(result) ) }
 
 using std::cout;
-void send_actions(std::vector<chain::action>&& actions, const std::vector<public_key_type>& signing_keys = std::vector<public_key_type>() ) {
+/// Pushes `actions` in one transaction and prints the result per the standard transaction options. Returns the
+/// node's response, or the unsent transaction under --dont-broadcast.
+fc::variant send_actions(std::vector<chain::action>&& actions,
+                         const std::vector<public_key_type>& signing_keys = std::vector<public_key_type>()) {
    std::ofstream out;
    if (tx_json_save_file.length()) {
       out.open(tx_json_save_file);
@@ -813,6 +845,7 @@ void send_actions(std::vector<chain::action>&& actions, const std::vector<public
    } else {
       print_result( result );
    }
+   return result;
 }
 
 chain::permission_level to_permission_level(const std::string& s) {
@@ -1304,19 +1337,17 @@ struct register_producer_subcommand {
    }
 };
 
+/// `create account`: the native `newaccount` action, which only a privileged creator may send.
 struct create_account_subcommand {
    string creator;
    string account_name;
    string owner_key_str;
    string active_key_str;
-   bool simple = false;
 
-   create_account_subcommand(CLI::App* actionRoot, bool s) : simple(s) {
-      auto createAccount = actionRoot->add_subcommand(
-                              (simple ? "account" : "newaccount"),
-                              (simple ? localized("Create a new account on the blockchain (assumes system contract does not restrict RAM usage)")
-                                      : localized("Create a new account on the blockchain with initial resources") )
-      );
+   create_account_subcommand(CLI::App* actionRoot) {
+      auto createAccount = actionRoot->add_subcommand("account",
+         localized("Create a new account with the native newaccount action; the creator must be a privileged account "
+                   "(a tier-1 node owner uses \"system newuser\" instead)"));
       createAccount->add_option("creator", creator, localized("The name of the account creating the new account"))->required();
       createAccount->add_option("name", account_name, localized("The name of the new account"))->required();
       createAccount->add_option("OwnerKey", owner_key_str, localized("The owner public key, permission level, or authority for the new account"))->required();
@@ -1359,7 +1390,7 @@ struct create_account_subcommand {
          auto create = create_newaccount(name(creator), name(account_name), owner, active);
 
          // New logic: Always just send the create action.
-         send_actions({ create });
+         send_actions({ create }, signing_keys_opt.get_keys());
       });
    }
 };
@@ -1383,44 +1414,154 @@ struct unregister_producer_subcommand {
    }
 };
 
+/// `system listproducers`: the sysio.system `producers` table in rank order, read through its `prodrank` index.
 struct list_producers_subcommand {
+   /// Column widths of the text listing; the url is last and unpadded.
+   static constexpr int producer_width = 13;
+   static constexpr int status_width   = 9;
+   static constexpr int location_width = 9;
+   static constexpr int key_width      = 57;
+
+   /// A `producers` row's state: `inactive` when parked or terminated, `demoted` when on standby for unserved rounds.
+   enum class producer_status { active, demoted, inactive };
+
    bool print_json = false;
    uint32_t limit = 50;
    uint32_t time_limit_ms = 0;
    std::string lower;
 
+   static producer_status status_of(const fc::variant& row) {
+      if (!row["is_active"].as_bool())
+         return producer_status::inactive;
+      if (row["is_demoted"].as_bool())
+         return producer_status::demoted;
+      return producer_status::active;
+   }
+
    list_producers_subcommand(CLI::App* actionRoot) {
-      auto list_producers = actionRoot->add_subcommand("listproducers", localized("List producers"));
+      CLI::App* list_producers =
+         actionRoot->add_subcommand("listproducers", localized("List registered producers in rank order"));
       list_producers->add_flag("--json,-j", print_json, localized("Output in JSON format"));
       list_producers->add_option("-l,--limit", limit, localized("The maximum number of rows to return"));
-      list_producers->add_option("-L,--lower", lower, localized("Lower bound value of key, defaults to first"));
+      list_producers->add_option("-L,--lower", lower,
+         localized("Lower bound key printed by the previous page, defaults to the first producer"));
       list_producers->add_option("--time-limit", time_limit_ms, localized("Limit time of execution in milliseconds"));
       list_producers->callback([this] {
          fc::mutable_variant_object mo;
-         mo("json", true)("lower_bound", lower)("limit", limit);
+         mo("json", true)
+           ("code", config::system_account_name)
+           ("table", sysio_system::table_producers)
+           ("index_name", sysio_system::index_prodrank)
+           ("limit", limit)
+           ("values_only", true);
+         if( !lower.empty() ) mo("lower_bound", lower);
          if( time_limit_ms != 0 ) mo("time_limit_ms", time_limit_ms);
-         auto rawResult = call(get_producers_func, mo);
+         const fc::variant raw_result = call(get_table_func, mo);
          if ( print_json ) {
-            std::cout << fc::json::to_pretty_string(rawResult) << std::endl;
+            std::cout << fc::json::to_pretty_string(raw_result) << std::endl;
             return;
          }
-         auto result = rawResult.as<sysio::chain_apis::read_only::get_producers_result>();
-         if ( result.rows.empty() && result.more.empty() ) {
+         const sysio::chain_apis::read_only::get_table_rows_result result =
+            raw_result.as<sysio::chain_apis::read_only::get_table_rows_result>();
+         if ( result.rows.empty() && !result.more ) {
             std::cout << "No producers found" << std::endl;
             return;
          }
-         auto weight = result.total_producer_vote_weight;
-         if ( !weight )
-            weight = 1;
-         printf("%-13s %-57s %-59s %s\n", "Producer", "Producer key", "Url", "Scaled votes");
-         for ( auto& row : result.rows )
-            printf("%-13.13s %-57.57s %-59.59s %1.4f\n",
-                   row["owner"].as_string().c_str(),
-                   row["producer_key"].as_string().c_str(),
-                   clean_output( row["url"].as_string() ).c_str(),
-                   row["total_votes"].as_double() / weight);
-         if ( !result.more.empty() )
-            std::cout << "-L " << clean_output( result.more ) << " for more" << std::endl;
+         std::cout << std::left << std::setw(producer_width) << "Producer" << ' '
+                   << std::setw(status_width) << "Status" << ' '
+                   << std::setw(location_width) << "Location" << ' '
+                   << std::setw(key_width) << "Producer key" << " Url\n";
+         for ( const fc::variant& row : result.rows ) {
+            std::cout << std::left << std::setw(producer_width) << row["owner"].as_string() << ' '
+                      << std::setw(status_width) << magic_enum::enum_name(status_of(row)) << ' '
+                      << std::setw(location_width) << row["location"].as_uint64() << ' '
+                      << std::setw(key_width) << row["producer_key"].as_string() << ' '
+                      << clean_output(row["url"].as_string()) << '\n';
+         }
+         // Single-quoted so it pastes into a shell: the key is a JSON object of number and name strings.
+         if ( result.more )
+            std::cout << "-L '" << clean_output( result.next_key ) << "' for more" << std::endl;
+      });
+   }
+};
+
+/// `system newuser`: a tier-1 node owner creates an account it sponsors through `sysio.roa::newuser`. The contract
+/// names the account `<creator>.<generated>` from the number of the block that executes it and returns the name.
+/// clio prints the name as final only when the trace comes from a block, as it does with --retry-num-blocks; the
+/// name in a speculative trace is printed as provisional, since the block that includes the transaction decides it.
+struct new_user_subcommand {
+   string creator_str;
+   string public_key_str;
+   string nonce_str;
+
+   /// The name `sysio.roa::newuser` returned in a trace, and whether that trace came from a block.
+   struct new_account {
+      std::string name;
+      bool        from_block = false;
+   };
+
+   /// The new account in an executed `result`, if its trace carries the decoded return value.
+   static std::optional<new_account> find_new_account(const fc::variant& result) {
+      if (!result.is_object() || !result.get_object().contains("processed"))
+         return {};
+      const fc::variant&        processed        = result["processed"];
+      const fc::variant_object& processed_object = processed.get_object();
+      if (!processed_object.contains("action_traces"))
+         return {};
+      const bool from_block =
+         processed_object.contains("producer_block_id") && !processed["producer_block_id"].is_null();
+      for (const fc::variant& trace : processed["action_traces"].get_array()) {
+         const fc::variant_object& trace_object = trace.get_object();
+         const fc::variant_object& act          = trace["act"].get_object();
+         if (name(trace["receiver"].as_string()) == config::roa_account_name &&
+             name(act["name"].as_string()) == sysio_roa::action_newuser && trace_object.contains("return_value_data")) {
+            return new_account{trace["return_value_data"].as_string(), from_block};
+         }
+      }
+      return {};
+   }
+
+   new_user_subcommand(CLI::App* actionRoot) {
+      CLI::App* new_user = actionRoot->add_subcommand("newuser",
+         localized("Create an account sponsored by a tier-1 node owner through sysio.roa, "
+                   "named <creator>.<generated>"));
+      new_user->add_option("creator", creator_str,
+                           localized("The tier-1 node owner sponsoring the account"))->required();
+      new_user->add_option("public_key", public_key_str,
+                           localized("The public key for the new account's owner and active permissions"))->required();
+      new_user->add_option("--nonce", nonce_str,
+                           localized("A name the creator has not sponsored with before, defaults to a random one"));
+      add_standard_transaction_options_plus_signing(new_user, "creator@active");
+
+      new_user->callback([this] {
+         public_key_type public_key;
+         try {
+            public_key = public_key_type::from_string(public_key_str);
+         } SYS_RETHROW_EXCEPTIONS(public_key_type_exception, "Invalid public key: {}", public_key_str)
+
+         const name creator(creator_str);
+         const name nonce = nonce_str.empty() ? generate_random_name() : name(nonce_str);
+         const fc::variant act_payload = fc::mutable_variant_object()
+            ("creator", creator)
+            ("nonce", nonce)
+            ("pubkey", public_key);
+         const vector<chain::permission_level> permissions =
+            get_account_permissions(tx_permission, {creator, config::active_name});
+         const fc::variant result =
+            send_actions({create_action(permissions, config::roa_account_name, sysio_roa::action_newuser, act_payload)},
+                         signing_keys_opt.get_keys());
+         if (tx_print_json || return_code != 0)
+            return;
+         const std::optional<new_account> account = find_new_account(result);
+         if (!account)
+            return;
+         if (account->from_block) {
+            std::cout << localized("new account: ${account}", ("account", account->name)) << std::endl;
+         } else {
+            std::cout << localized("provisional account name: ${account} (the block that includes the transaction "
+                                   "decides the name; --retry-num-blocks 1 waits for it)", ("account", account->name))
+                      << std::endl;
+         }
       });
    }
 };
@@ -1525,19 +1666,26 @@ struct get_transaction_id_subcommand {
    }
 };
 
-struct claimrewards_subcommand {
-   string owner;
+/// A `system` subcommand named after a sysio.system claim action whose only argument is the claiming account, which
+/// also authorizes it: `claimpay` and `claimnodedis`.
+struct system_claim_subcommand {
+   string account;
+   name   claim_action;
 
-   claimrewards_subcommand(CLI::App* actionRoot) {
-      auto claim_rewards = actionRoot->add_subcommand("claimrewards", localized("Claim producer rewards"));
-      claim_rewards->add_option("owner", owner, localized("The account to claim rewards for"))->required();
-      add_standard_transaction_options_plus_signing(claim_rewards, "owner@active");
+   system_claim_subcommand(CLI::App* actionRoot, name action_name, std::string_view description)
+      : claim_action(action_name) {
+      CLI::App* claim =
+         actionRoot->add_subcommand(claim_action.to_string(), localized(std::string(description).c_str()));
+      claim->add_option("account", account, localized("The claiming account"))->required();
+      add_standard_transaction_options_plus_signing(claim, "account@active");
 
-      claim_rewards->callback([this] {
-         fc::variant act_payload = fc::mutable_variant_object()
-                  ("owner", owner);
-         auto accountPermissions = get_account_permissions(tx_permission, {name(owner), sysio::chain::config::active_name});
-         send_actions({create_action(accountPermissions, sysio::chain::config::system_account_name, "claimrewards"_n, act_payload)}, signing_keys_opt.get_keys());
+      claim->callback([this] {
+         const fc::variant act_payload = fc::mutable_variant_object()
+                  ("account_name", account);
+         const vector<chain::permission_level> permissions =
+            get_account_permissions(tx_permission, {name(account), config::active_name});
+         send_actions({create_action(permissions, config::system_account_name, claim_action, act_payload)},
+                      signing_keys_opt.get_keys());
       });
    }
 };
@@ -2278,7 +2426,7 @@ int main( int argc, char** argv ) {
    create_key_cmd->add_flag( "--to-console", print_console, localized("Print private/public keys to console."));
 
    // create account
-   auto createAccount = create_account_subcommand( create_cmd, true /*simple*/ );
+   auto createAccount = create_account_subcommand( create_cmd );
 
    // convert subcommand
    auto convert_cmd = app.add_subcommand("convert", localized("Pack and unpack transactions")); // TODO also add converting action args based on abi from here ?
@@ -2780,10 +2928,13 @@ int main( int argc, char** argv ) {
    get_block_cmd->add_flag("--raw", params.get_braw, localized("Get raw block from the blockchain") );
    get_block_cmd->add_flag("--header", params.get_bheader, localized("Get block header from the blockchain") );
    get_block_cmd->add_flag("--header-with-extensions", params.get_bheader_extensions, localized("Get block header with block exntesions from the blockchain") );
+   get_block_cmd->add_flag("--header-state", params.get_bhs,
+      localized("Get the block number, id and header from the fork database, or the block log once irreversible"));
 
    get_block_cmd->callback([&params] {
       int num_flags = params.get_bhs + params.get_binfo + params.get_braw + params.get_bheader + params.get_bheader_extensions;
-      SYSC_ASSERT( num_flags <= 1, "ERROR: Only one of the following flags can be set: --info, --raw, --header, --header-with-extensions." );
+      SYSC_ASSERT( num_flags <= 1, "ERROR: Only one of the following flags can be set: --info, --raw, --header, "
+                                   "--header-with-extensions, --header-state." );
       if (params.get_binfo) {
          std::optional<int64_t> block_num;
          try {
@@ -2799,6 +2950,8 @@ int main( int argc, char** argv ) {
          const auto arg = fc::variant_object("block_num_or_id", params.blockArg);
          if (params.get_braw) {
             std::cout << fc::json::to_pretty_string(call(get_raw_block_func, arg)) << std::endl;
+         } else if (params.get_bhs) {
+            std::cout << fc::json::to_pretty_string(call(get_block_header_state_func, arg)) << std::endl;
          } else if (params.get_bheader || params.get_bheader_extensions) {
             std::cout << fc::json::to_pretty_string(
                call(get_block_header_func,
@@ -2819,6 +2972,37 @@ int main( int argc, char** argv ) {
    get_account_cmd->add_option("core-symbol", coresym, localized("The expected core symbol of the chain you are querying"));
    get_account_cmd->add_flag("--json,-j", print_json, localized("Output in JSON format") );
    get_account_cmd->callback([&]() { get_account(accountName, coresym, print_json); });
+
+   // get accounts
+   vector<string> authorizers;
+   CLI::App* get_accounts_cmd = get_cmd->add_subcommand("accounts",
+      localized("Retrieve the account permissions that accounts, account@permission levels and public keys satisfy in "
+                "part or whole; the node must set enable-account-queries = true"));
+   get_accounts_cmd->add_option("authorizers", authorizers,
+      localized("Each an account (any of its permissions), an account@permission or a public key"))->required();
+   get_accounts_cmd->callback([&] {
+      sysio::chain_apis::account_query_db::get_accounts_by_authorizers_params query;
+      for (const string& authorizer : authorizers) {
+         if (authorizer.find('@') != string::npos) {
+            const permission_level level = to_permission_level(authorizer);
+            SYSC_ASSERT(!level.actor.empty(), "ERROR: '${a}' names no account", ("a", authorizer));
+            query.accounts.push_back({level});
+         } else if (!authorizer.empty() && name::is_valid_literal(authorizer)) {
+            query.accounts.push_back({permission_level{name(authorizer), name{}}});
+         } else {
+            try {
+               query.keys.push_back(public_key_type::from_string(authorizer));
+            } SYS_RETHROW_EXCEPTIONS(public_key_type_exception,
+                                     "'{}' is not an account, account@permission or public key", authorizer)
+         }
+      }
+      try {
+         std::cout << fc::json::to_pretty_string(call(get_accounts_by_authorizers_func, query)) << std::endl;
+      } catch (const chain::missing_chain_api_plugin_exception&) {
+         SYSC_ASSERT(false, "ERROR: ${url} does not serve get_accounts_by_authorizers, which needs chain_api_plugin "
+                            "with enable-account-queries = true", ("url", ::default_url));
+      }
+   });
 
    // get code
    string codeFilename;
@@ -3028,7 +3212,124 @@ int main( int argc, char** argv ) {
       std::cout << fc::json::to_pretty_string(call(get_block_trace_func, arg)) << std::endl;
    });
 
-   get_schedule_subcommand{get_cmd};
+   // Block window of a trace API scan. The node caps a scan at its trace-max-block-range, at its last recorded block
+   // and at its per-response action limit, reports the range it scanned, and is resumed at block_num_end + 1. Without
+   // --block-num-start clio scans the most recent window: the default trace-max-block-range of blocks ending at
+   // --block-num-end or the head, whichever is lower, paged by that resume rule until it is covered or nothing more
+   // is recorded, so it reaches the latest recorded block whatever cuts a page short. When the node has recorded
+   // nothing in that window, the window ends at the node's last recorded block instead.
+   static constexpr uint32_t trace_default_max_block_range = 1000; // trace_api_plugin's default trace-max-block-range
+   /// The --block-num-start / --block-num-end of one trace command.
+   struct trace_block_range {
+      uint32_t start = 0;
+      uint32_t end   = std::numeric_limits<uint32_t>::max();
+   };
+   auto add_trace_block_range_options = [](CLI::App* cmd, trace_block_range& range) {
+      cmd->add_option("--block-num-start", range.start,
+                      localized("First block to scan, inclusive; without it the scan covers the most recent "
+                                "${n} blocks up to --block-num-end or the head", ("n", trace_default_max_block_range)));
+      cmd->add_option("--block-num-end", range.end,
+                      localized("Last block to scan, inclusive, defaults to the head; with --block-num-start the "
+                                "node caps the scan at its trace-max-block-range and reports the range it scanned"));
+   };
+   // `items_field` names the response's result array: `actions` or `transfers`.
+   auto send_trace_scan = [](CLI::App* cmd, const trace_block_range& range, const string& path,
+                             const string& items_field, fc::mutable_variant_object request) -> fc::variant {
+      if (cmd->count("--block-num-start") > 0) {
+         request("block_num_start", range.start)("block_num_end", range.end);
+         return call(path, request);
+      }
+      // One request for the blocks [start, end].
+      auto scan = [&](uint32_t start, uint32_t end) {
+         request("block_num_start", start)("block_num_end", end);
+         return call(path, request);
+      };
+      // The window of trace_default_max_block_range blocks ending at `tip`, paged until it is covered or the node
+      // has nothing more recorded.
+      auto scan_window = [&](uint32_t tip) {
+         const uint32_t start       = tip - std::min(tip, trace_default_max_block_range - 1);
+         uint32_t       scanned_end = start == 0 ? 0 : start - 1;
+         fc::variants   items;
+         for (uint32_t next = start;;) {
+            const fc::variant page       = scan(next, tip);
+            const uint32_t    page_start = page["block_num_start"].as<uint32_t>();
+            const uint32_t    page_end   = page["block_num_end"].as<uint32_t>();
+            if (page_end < page_start) // nothing recorded from `next` on
+               break;
+            const fc::variants& page_items = page.get_object()[items_field].get_array();
+            items.insert(items.end(), page_items.begin(), page_items.end());
+            scanned_end = page_end;
+            if (page_end >= tip)
+               break;
+            next = page_end + 1;
+         }
+         return fc::mutable_variant_object()
+            ("block_num_start", start)
+            ("block_num_end", scanned_end)
+            (items_field, std::move(items));
+      };
+
+      const fc::mutable_variant_object window = scan_window(std::min(range.end, get_info().head_block_num));
+      const uint32_t start = window["block_num_start"].as<uint32_t>();
+      if (start == 0 || window["block_num_end"].as<uint32_t>() >= start)
+         return window;
+      // Nothing recorded from `start` on: the node's last recorded block is below it. A one-block scan reports the
+      // block scanned when the node has recorded it and nothing scanned when not, so search for the last one.
+      uint32_t recorded         = 0;
+      uint32_t highest_possible = start - 1;
+      while (recorded < highest_possible) {
+         const uint32_t probe = recorded + (highest_possible - recorded + 1) / 2;
+         if (scan(probe, probe)["block_num_end"].as<uint32_t>() >= probe)
+            recorded = probe;
+         else
+            highest_possible = probe - 1;
+      }
+      return scan_window(recorded);
+   };
+
+   // get actions
+   string            trace_receiver;
+   string            trace_account;
+   string            trace_action;
+   bool              trace_include_notifications = false;
+   trace_block_range actions_range;
+   CLI::App* get_actions_cmd = get_cmd->add_subcommand("actions",
+      localized("Retrieve actions from trace logs in a block range, filtered by receiver, contract account and "
+                "action name"));
+   get_actions_cmd->add_option("--receiver", trace_receiver, localized("Only actions run by this receiver"));
+   get_actions_cmd->add_option("--account", trace_account, localized("Only actions of this contract account"));
+   get_actions_cmd->add_option("--action", trace_action, localized("Only actions with this name"));
+   get_actions_cmd->add_flag("--include-notifications", trace_include_notifications,
+                             localized("Also match notifications when only one of --receiver and --account is given"));
+   add_trace_block_range_options(get_actions_cmd, actions_range);
+   get_actions_cmd->callback([&] {
+      fc::mutable_variant_object arg;
+      arg("include_notifications", trace_include_notifications);
+      if (!trace_receiver.empty()) arg("receiver", name(trace_receiver));
+      if (!trace_account.empty())  arg("account", name(trace_account));
+      if (!trace_action.empty())   arg("action", name(trace_action));
+      std::cout << fc::json::to_pretty_string(
+                      send_trace_scan(get_actions_cmd, actions_range, get_actions_trace_func, "actions", arg))
+                << std::endl;
+   });
+
+   // get token_transfers
+   string            trace_token_contract;
+   trace_block_range token_transfers_range;
+   CLI::App* get_token_transfers_cmd = get_cmd->add_subcommand("token_transfers",
+      localized("Retrieve token transfers from trace logs in a block range, one per transfer"));
+   get_token_transfers_cmd->add_option("--contract,-c", trace_token_contract,
+                                       localized("The token contract, defaults to sysio.token"));
+   add_trace_block_range_options(get_token_transfers_cmd, token_transfers_range);
+   get_token_transfers_cmd->callback([&] {
+      fc::mutable_variant_object arg;
+      if (!trace_token_contract.empty()) arg("token_contract", name(trace_token_contract));
+      std::cout << fc::json::to_pretty_string(send_trace_scan(get_token_transfers_cmd, token_transfers_range,
+                                                              get_token_transfers_trace_func, "transfers", arg))
+                << std::endl;
+   });
+
+   get_schedule_subcommand getSchedule{get_cmd};
    auto getTransactionId = get_transaction_id_subcommand{get_cmd};
 
    // get supported_protocol_features
@@ -3036,6 +3337,30 @@ int main( int argc, char** argv ) {
       protocol_features_t supported_features;
       supported_features = get_supported_protocol_features();
       std::cout << supported_features.names << std::endl;
+   });
+
+   // get activated_protocol_features
+   uint32_t activated_features_lower = 0;
+   uint32_t activated_features_upper = std::numeric_limits<uint32_t>::max();
+   bool     activated_features_by_block_num = false;
+   bool     activated_features_reverse      = false;
+   CLI::App* get_activated_features_cmd = get_cmd->add_subcommand("activated_protocol_features",
+      localized("Get the protocol features activated on the chain, in activation order"));
+   get_activated_features_cmd->add_option("-L,--lower", activated_features_lower,
+      localized("Lowest activation ordinal to return, inclusive, or block number with --search-by-block-num"));
+   get_activated_features_cmd->add_option("-U,--upper", activated_features_upper,
+      localized("Highest activation ordinal to return, inclusive, or block number with --search-by-block-num"));
+   get_activated_features_cmd->add_flag("--search-by-block-num", activated_features_by_block_num,
+      localized("Bound by activation block number instead of activation ordinal"));
+   get_activated_features_cmd->add_flag("-r,--reverse", activated_features_reverse,
+                                        localized("Iterate in reverse order"));
+   get_activated_features_cmd->callback([&] {
+      const fc::variant arg = fc::mutable_variant_object()
+         ("lower_bound", activated_features_lower)
+         ("upper_bound", activated_features_upper)
+         ("search_by_block_num", activated_features_by_block_num)
+         ("reverse", activated_features_reverse);
+      std::cout << fc::json::to_pretty_string(call(get_activated_protocol_features_func, arg)) << std::endl;
    });
 
    // set subcommand
@@ -4216,13 +4541,16 @@ int main( int argc, char** argv ) {
    auto system = app.add_subcommand("system", localized("Send sysio.system contract action to the blockchain."));
    system->require_subcommand();
 
-   auto createAccountSystem = create_account_subcommand( system, false /*simple*/ );
+   new_user_subcommand newUser{system};
    auto registerProducer = register_producer_subcommand(system);
    auto unregisterProducer = unregister_producer_subcommand(system);
 
    auto listProducers = list_producers_subcommand(system);
 
-   auto claimRewards = claimrewards_subcommand(system);
+   system_claim_subcommand claimPay{system, sysio_system::action_claimpay,
+      "Claim the epoch pay credited to a producer, standby or batch operator"};
+   system_claim_subcommand claimNodeDistribution{system, sysio_system::action_claimnodedis,
+      "Claim the vested node owner distribution"};
 
    auto activate = activate_subcommand(system);
 
