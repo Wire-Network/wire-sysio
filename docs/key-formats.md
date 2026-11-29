@@ -69,8 +69,7 @@ those fields only cover the external-chain key types.
 ### Private keys
 
 A `PVT_<TYPE>_` body is the key's native secret encoding, and it differs by type the same
-way. libfc's `private_key::to_string` writes these forms, its `from_string` reads them, and
-`@wireio/sdk-core`'s `PrivateKey.toString()` / `PrivateKey.from()` use the same ones:
+way. libfc's `private_key::to_string` writes these forms and its `from_string` reads them:
 
 - **`K1`, `R1`** -- base58check of the 32-byte secret, salted by the type string as for
   public keys. `K1` also has the legacy WIF form (`5...`).
@@ -81,6 +80,11 @@ way. libfc's `private_key::to_string` writes these forms, its `from_string` read
   follow `PVT_ED_`.
 - **`BLS`** -- base64url of the 32-byte secret and the unsalted checksum, as for public
   keys (`PVT_BLS_...`).
+
+`@wireio/sdk-core`'s `PrivateKey.toString()` / `PrivateKey.from()` use the same forms from
+the first release that includes
+[wire-libraries-ts#172](https://github.com/Wire-Network/wire-libraries-ts/pull/172);
+earlier releases write `EM` and `ED` keys as salted base58check, which libfc rejects.
 
 ## Signing performance: K1 vs R1
 
