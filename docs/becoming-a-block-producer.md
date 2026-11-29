@@ -136,6 +136,148 @@ Start `nodeop` with your producer name and both keys available to it, the block-
 finalizer key. The node must be peered into the network and caught up before its first slot
 arrives, or it will simply miss the round.
 
+## Taking the steps from the command line
+
+The Hub can take these steps for an account it created. Any account can also take them itself with
+`clio`. None of them needs CPU, NET or RAM beyond what account creation gave the account: the rows
+are billed to the system contracts, and the optional permissions at the end use the RAM
+`regproducer` grants. Start your node first (step 6) and let it catch up, because the schedule can
+pick you up within about a minute of your finalizer key landing.
+
+**Signing.** Every action is signed by your account's `active` permission. An account the Hub
+creates is controlled by the key of the Ethereum wallet that created it, so import that key into a
+kiod wallet as the wallet exports it, 64 hex characters with or without `0x`. Run
+`clio wallet import` without `--private-key` and paste the key at its hidden prompt, which keeps it
+out of your shell history. A clio that refuses a raw secret accepts the `PVT_EM_` key
+`clio convert em_private_key` prints for it.
+
+**Before you start**, read what the chain requires and what the account holds. At launch,
+`req_prod_collat` requires 0.2 `LIQETH` and 5 `LIQSOL`, both of them:
+
+```bash
+clio get table sysio.opreg opconfig -S sysio.opreg   # req_prod_collat: LIQETH 200000000 and LIQSOL 5000000000 at launch
+clio get currency balance sysio.liq myproducer1 LIQETH
+clio get currency balance sysio.liq myproducer1 LIQSOL
+```
+
+Stake syndicated before launch waits for the Ethereum and Solana keys that syndicated it, and the
+`createlink` of step 1 delivers it to the account, so until then these balances can read zero.
+
+**The actions**, in this order, each signed by `myproducer1@active`. Amounts are in atomic units;
+shadow LIQ has 9 decimals, so `200000000` is 0.2. Bonding a token's whole balance is common, since
+your bond multiplies your score.
+
+| # | Action | Data |
+|---|---|---|
+| 1 | `sysio.authex::createlink` | once per active outpost the account is not linked to yet (see below) |
+| 2 | `sysio.opreg::regoperator` | `{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}` |
+| 3 | `sysio.opreg::deposit` | one per required token: `{"account":"myproducer1","token_code":"LIQETH","amount":"200000000"}` |
+| 4 | `sysio::regproducer` | `{"producer":"myproducer1","producer_key":"PUB_K1_...","url":"","location":0}` |
+| 5 | `sysio::regfinkey` | `{"finalizer_name":"myproducer1","finalizer_key":"PUB_BLS_...","proof_of_possession":"SIG_BLS_..."}` |
+| 6 | `sysio::updateauth` + `sysio::linkauth` | optional: a `snapshot` permission holding your provider node's key, linked to `votesnaphash` |
+| 7 | `sysio::updateauth` + `sysio::linkauth` | optional: a permission holding a key that can only call `unregprod`, here `unreg` |
+
+The permissions in 6 and 7 come after `regproducer` because they are paid from its RAM grant. The
+`unreg` permission lets a monitor holding only that key park you with `unregprod` when your node
+stops producing, before missed rounds demote you.
+
+`clio system createlink` builds the `createlink` action with its proof signed by the Ethereum or
+Solana key you give it at its prompt. With `-s -d -u -j` it prints the action instead of sending it;
+the proof's nonce is the head block time, and the chain accepts it for ten minutes:
+
+```bash
+clio system createlink myproducer1 -s -d -u -j | jq '.actions[0]'
+```
+
+**All in one transaction.** The actions can go in one transaction, which applies all of them or
+none: a refused deposit leaves no half-registered producer behind, and a link delivers stake that a
+deposit later in the same transaction bonds. Put the actions in a file, `register.json`:
+
+```json
+{
+  "actions": [
+    "...each createlink action printed above...",
+    {"account": "sysio.opreg", "name": "regoperator",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "type": "OPERATOR_TYPE_PRODUCER", "is_bootstrapped": false}},
+    {"account": "sysio.opreg", "name": "deposit",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "token_code": "LIQETH", "amount": "200000000"}},
+    {"account": "sysio.opreg", "name": "deposit",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "token_code": "LIQSOL", "amount": "5000000000"}},
+    {"account": "sysio", "name": "regproducer",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"producer": "myproducer1", "producer_key": "PUB_K1_...", "url": "", "location": 0}},
+    {"account": "sysio", "name": "regfinkey",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"finalizer_name": "myproducer1", "finalizer_key": "PUB_BLS_...", "proof_of_possession": "SIG_BLS_..."}},
+    {"account": "sysio", "name": "updateauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "permission": "snapshot", "parent": "active",
+              "auth": {"threshold": 1, "keys": [{"key": "PUB_K1_...", "weight": 1}], "accounts": [], "waits": []}}},
+    {"account": "sysio", "name": "linkauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "code": "sysio", "type": "votesnaphash", "requirement": "snapshot"}},
+    {"account": "sysio", "name": "updateauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "permission": "unreg", "parent": "active",
+              "auth": {"threshold": 1, "keys": [{"key": "PUB_K1_...", "weight": 1}], "accounts": [], "waits": []}}},
+    {"account": "sysio", "name": "linkauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "code": "sysio", "type": "unregprod", "requirement": "unreg"}}
+  ]
+}
+```
+
+Replace the first entry with the `createlink` actions, leave out the actions you do not need, and
+run it once with `--dry-run` before sending it. The dry run executes every action against the
+current state and commits nothing, so a refusal shows before anything is sent. It does not check
+signatures.
+
+```bash
+clio push transaction register.json --dry-run
+clio push transaction register.json
+```
+
+**Or one action per transaction.** The same actions can be sent one at a time. Each needs the one
+before it to be in a block; waiting for it to become irreversible is the safest choice.
+
+```bash
+clio push action sysio.opreg regoperator \
+  '{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}' -p myproducer1@active
+clio push action sysio.opreg deposit \
+  '{"account":"myproducer1","token_code":"LIQETH","amount":"200000000"}' -p myproducer1@active
+clio push action sysio.opreg deposit \
+  '{"account":"myproducer1","token_code":"LIQSOL","amount":"5000000000"}' -p myproducer1@active
+clio push action sysio regproducer \
+  '{"producer":"myproducer1","producer_key":"PUB_K1_...","url":"","location":0}' -p myproducer1@active
+clio push action sysio regfinkey \
+  '{"finalizer_name":"myproducer1","finalizer_key":"PUB_BLS_...","proof_of_possession":"SIG_BLS_..."}' \
+  -p myproducer1@active
+clio set account permission myproducer1 snapshot <provider_node_public_key> active -p myproducer1@active
+clio set action permission myproducer1 sysio votesnaphash snapshot -p myproducer1@active
+clio set account permission myproducer1 unreg <monitor_public_key> active -p myproducer1@active
+clio set action permission myproducer1 sysio unregprod unreg -p myproducer1@active
+```
+
+**Checking.** If you are unsure whether a transaction landed, read the chain before sending it
+again, because a second `deposit` bonds its amount twice:
+
+```bash
+clio get table sysio.opreg operators -S sysio.opreg -l 1000   # your row: OPERATOR_STATUS_ACTIVE and its balances
+clio get table sysio producers -S sysio -l 1000               # your producer row and block-signing key
+clio get table sysio finkeys -S sysio -l 1000                 # your finalizer key
+clio get account myproducer1                                  # the permissions and their links
+```
+
+These reads also show which steps are done, so a sequence that stopped part way resumes at the first
+one that is not. Once you rank, `clio get schedule` lists you in the active schedule, and your node
+starts producing in its slot.
+
+Replacing the snapshot key later must also revoke the old one; see
+[snapshot attestation](snapshot-attestation.md).
+
 ## What happens next
 
 Nothing. That is the point.
