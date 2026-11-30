@@ -204,8 +204,10 @@ Retrieve the trace for a single transaction by its ID.
 { "id": "abcd1234ef567890abcd1234ef567890abcd1234ef567890abcd1234ef567890" }
 ```
 
-The block number is resolved via the per-slice `trx_id` index (O(1)); no
-block scanning is performed.
+The API looks up the block number by checking transaction ID slices from newest
+to oldest. An index can rule out an indexed slice without scanning its records.
+The lookup has a 250 ms deadline covering slice discovery, index probes, and
+fallback scans.
 
 **Response (200):** A single transaction object in the same shape as one
 element of `transactions` in the `get_block` response (`id`, `block_num`,
@@ -217,8 +219,9 @@ element of `transactions` in the `get_block` response (`id`, `block_num`,
 | Code | Condition |
 |------|-----------|
 | 400 | `id` missing or malformed |
-| 404 | Transaction not found in index, or block trace not found |
+| 404 | Lookup completed without a matching transaction, or the matching block trace is unavailable |
 | 500 | Internal error reading the trace store |
+| 503 | Transaction lookup deadline exceeded before the search completed |
 
 ---
 
@@ -849,12 +852,9 @@ a transaction SHA-256 to the block number containing that transaction.
 - **Buckets** (16 bytes each): `prefix64 (u64)` + `block_num (u32)` +
   `reserved (u32)`. Empty slots have `block_num == 0`.
 
-On hash hit, the candidate block is scanned for a full trx_id match to
-defeat 64-bit prefix collisions (a miss on the full compare re-probes
-the hash table). The index is built once per slice when the slice's
-last block becomes irreversible. Queries against
-`/v1/trace_api/get_transaction_trace` use this index for O(1)
-`trx_id → block_num` resolution.
+On a hash hit, the lookup checks the candidate block for a full transaction ID
+match. If confirmation fails, it scans the slice's transaction ID log. The
+index is built once per slice when the slice's last block becomes irreversible.
 
 #### Receiver bloom sidecar
 

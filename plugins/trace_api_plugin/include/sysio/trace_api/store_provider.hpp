@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <exception>
 #include <ios>
 #include <memory>
 #include <mutex>
@@ -78,13 +79,45 @@ namespace sysio::trace_api {
     * extract an entry from the data log
     *
     * @param file : the file to extract entry from
+    * @param yield : optional check before each read while decoding the entry
     * @return the extracted data log
     */
    template<typename DataEntry, typename File>
-   static DataEntry extract_store( File& file ) {
+   static DataEntry extract_store( File& file, const yield_function* yield = nullptr ) {
       DataEntry entry;
-      auto ds = file.create_datastream();
-      fc::raw::unpack(ds, entry);
+      if (yield) {
+         // FC's unpackers wrap standard exceptions. Preserve cancellation from the caller's yield.
+         std::exception_ptr interruption;
+         struct {
+            File& file;
+            const yield_function& yield;
+            std::exception_ptr& interruption;
+
+            bool read(char* data, size_t size) {
+               try {
+                  yield();
+               } catch (...) {
+                  interruption = std::current_exception();
+                  throw;
+               }
+               file.read(data, size);
+               return true;
+            }
+
+            bool get(char& c) { return read(&c, 1); }
+            bool get(unsigned char& c) { return read(reinterpret_cast<char*>(&c), 1); }
+         } ds{file, *yield, interruption};
+         try {
+            fc::raw::unpack(ds, entry);
+         } catch (...) {
+            if (interruption)
+               std::rethrow_exception(interruption);
+            throw;
+         }
+      } else {
+         auto ds = file.create_datastream();
+         fc::raw::unpack(ds, entry);
+      }
       return entry;
    }
 
@@ -248,8 +281,9 @@ namespace sysio::trace_api {
        *
        * Call callback with each already opened at beginning trx id slice file
        * @param callback return false to stop iteration
+       * @param yield check before processing directory entries, sort comparisons, and slice opens
        */
-      void for_each_trx_id_slice(std::function<bool(fc::cfile&)> callback) const;
+      void for_each_trx_id_slice(std::function<bool(fc::cfile&)> callback, const yield_function& yield = {}) const;
 
       /**
        * Derive the slice number from a trx_id slice file path.
@@ -481,7 +515,8 @@ namespace sysio::trace_api {
        */
       get_block_t get_block(uint32_t block_height, const yield_function& yield= {});
 
-      get_block_n get_trx_block_number(const chain::transaction_id_type& trx_id, const yield_function& yield= {});
+      /// A completed miss returns an empty result. A yield_exception aborts the search and propagates.
+      get_block_n get_trx_block_number(const chain::transaction_id_type& trx_id, const yield_function& yield = {});
 
       /**
        * Return {first, last} block numbers recorded across all index slice files, or nullopt
@@ -553,11 +588,13 @@ namespace sysio::trace_api {
        * Read from the data log
        * @param block_height : the block_height of the data being read
        * @param offset : the offset in the datalog to read
+       * @param yield : optional check before compressed seeks and record reads
        * @return empty optional if the data log does not exist, data otherwise
        * @throws std::exception : when the data is not the correct type or if the log is corrupt in some way
        *
        */
-      std::optional<data_log_entry> read_data_log( uint32_t block_height, uint64_t offset ) {
+      std::optional<data_log_entry> read_data_log( uint32_t block_height, uint64_t offset,
+                                                  const yield_function* yield = nullptr ) {
          const uint32_t slice_number = _slice_directory.slice_number(block_height);
 
          fc::cfile trace;
@@ -565,8 +602,10 @@ namespace sysio::trace_api {
             // attempt to read a compressed trace if one exists
             std::optional<compressed_file> ctrace = _slice_directory.find_compressed_trace_slice(slice_number);
             if (ctrace) {
+               if (yield)
+                  (*yield)();
                ctrace->seek(offset);
-               return extract_store<data_log_entry>(*ctrace);
+               return extract_store<data_log_entry>(*ctrace, yield);
             }
 
             throw malformed_slice_file("Requested offset: " + std::to_string(offset) + " to retrieve block number: " +
@@ -578,7 +617,7 @@ namespace sysio::trace_api {
                                        std::to_string(block_height) + " but this trace file only goes to offset: " + std::to_string(end));
          }
          trace.seek(offset);
-         return extract_store<data_log_entry>(trace);
+         return extract_store<data_log_entry>(trace, yield);
       }
 
       /**
@@ -599,10 +638,11 @@ namespace sysio::trace_api {
       slice_directory _slice_directory;
 
    private:
-      // Check whether the canonical trace recorded for block_num contains trx_id, resolving the
-      // block through the block-offset sidecar.  Returns nullopt when the sidecar or trace data
-      // cannot resolve the block - callers fall back to scanning the slice's trx_id log.
-      std::optional<bool> confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id);
+      /// Use the block-offset sidecar to confirm the full transaction ID in the canonical trace.
+      /// Return nullopt when the sidecar or trace data cannot resolve the block.
+      /// A lookup timeout propagates to the caller.
+      std::optional<bool> confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id,
+                                              const yield_function& yield);
 
       // ABI sidecar: one global append-only log in the slice directory.  abi_log serialises its
       // own writes, allows concurrent lookups, and restores its reversible overlay from its own

@@ -6,6 +6,8 @@
 #include <fc/variant_object.hpp>
 #include <fc/log/logger_config.hpp>
 
+#include <algorithm>
+
 namespace {
       static constexpr uint32_t _current_version = 1;
       static constexpr const char* _trace_prefix = "trace_";
@@ -152,6 +154,12 @@ namespace sysio::trace_api {
       // The index covers only irreversible slices; reversible blocks fall through to
       // the linear scan below.
       std::set<uint32_t> trx_block_nums;
+      const auto contains_trx = [&](const auto& ids) {
+         return std::ranges::any_of(ids, [&](const auto& id) {
+            yield();
+            return id == trx_id;
+         });
+      };
 
       _slice_directory.for_each_trx_id_slice([&](fc::cfile& trx_id_file) -> bool {
          yield();
@@ -163,7 +171,7 @@ namespace sysio::trace_api {
             _slice_directory.slice_number_from_path(trx_id_file.get_file_path());
          if (slice_number) {
             if (auto reader = _slice_directory.find_trx_id_index_slice(*slice_number)) {
-               if (auto block_num = reader->lookup(trx_id)) {
+               if (auto block_num = reader->lookup(trx_id, yield)) {
                   // Confirm the hit with a full trx_id match.  A naked 64-bit
                   // prefix collision (extremely rare with natural sha256 ids,
                   // but findable in ~2^32 GPU work adversarially) would otherwise
@@ -171,7 +179,7 @@ namespace sysio::trace_api {
                   // scan would 404 the real trx.  On confirm failure, reset the
                   // file to offset 0 and fall through to the linear scan below.
                   bool confirmed = false;
-                  if (const std::optional<bool> fast = confirm_trx_in_block(*block_num, trx_id)) {
+                  if (const std::optional<bool> fast = confirm_trx_in_block(*block_num, trx_id, yield)) {
                      // O(1) path: one block-trace read via the block-offset sidecar instead of
                      // parsing the trx_id log up to the candidate block.  A `false` here can also
                      // mean the trx has ids-only coverage (recorded in block_trxs_entry but its
@@ -181,19 +189,16 @@ namespace sysio::trace_api {
                   } else {
                      // Block-offset sidecar or trace data couldn't resolve the candidate block:
                      // confirm by scanning this slice's trx_id log for the block's entry.
-                     metadata_log_entry entry;
-                     auto ds = trx_id_file.create_datastream();
                      const uint64_t end = file_size(trx_id_file.get_file_path());
                      while (trx_id_file.tellp() < end) {
-                        yield();
-                        fc::raw::unpack(ds, entry);
+                        const auto entry = extract_store<metadata_log_entry>(trx_id_file, &yield);
                         if (!std::holds_alternative<block_trxs_entry>(entry)) continue;
                         const auto& te = std::get<block_trxs_entry>(entry);
                         if (te.block_num != *block_num) continue;
-                        for (const auto& id : te.ids) {
-                           if (id == trx_id) { confirmed = true; break; }
+                        if (contains_trx(te.ids)) {
+                           confirmed = true;
+                           break;
                         }
-                        if (confirmed) break;
                      }
                   }
                   if (confirmed) {
@@ -213,25 +218,16 @@ namespace sysio::trace_api {
 
          // No index for this slice (reversible window or index not yet built):
          // fall back to linear scan.
-         metadata_log_entry entry;
-         auto ds = trx_id_file.create_datastream();
          const uint64_t end = file_size(trx_id_file.get_file_path());
          uint64_t offset = trx_id_file.tellp();
          while (offset < end) {
-            yield();
-            fc::raw::unpack(ds, entry);
+            const auto entry = extract_store<metadata_log_entry>(trx_id_file, &yield);
             if (std::holds_alternative<block_trxs_entry>(entry)) {
                const auto& trxs_entry = std::get<block_trxs_entry>(entry);
-               bool found_in_block = false;
-               for (auto i = 0U; i < trxs_entry.ids.size(); ++i) {
-                  if (trxs_entry.ids[i] == trx_id) {
-                     trx_block_nums.insert(trxs_entry.block_num);
-                     found_in_block = true;
-                     break;
-                  }
-               }
                // block can be seen again when a fork happens, if not in the new block remove it from blocks that have the trx
-               if (!found_in_block)
+               if (contains_trx(trxs_entry.ids))
+                  trx_block_nums.insert(trxs_entry.block_num);
+               else
                   trx_block_nums.erase(trxs_entry.block_num);
             } else if (std::holds_alternative<lib_entry_v0>(entry)) {
                auto lib = std::get<lib_entry_v0>(entry).lib;
@@ -246,7 +242,8 @@ namespace sysio::trace_api {
          // if empty() keep searching
          // if not empty() then we have found the trx and since traversing in reverse order this should be the latest
          return trx_block_nums.empty();
-      });
+      }, yield);
+      yield();
 
       if (!trx_block_nums.empty())
          return *(--trx_block_nums.end());
@@ -254,29 +251,32 @@ namespace sysio::trace_api {
       return {};
    }
 
-   std::optional<bool> store_provider::confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id) {
+   std::optional<bool> store_provider::confirm_trx_in_block(uint32_t block_num,
+                                                           const chain::transaction_id_type& trx_id,
+                                                           const yield_function& yield) {
       // Resolve the block's canonical trace via the block-offset sidecar (fork re-writes overwrite the
       // slot, so the offset always names the post-fork-resolution copy) and compare full transaction ids.
-      std::optional<bool> result;
+      yield();
+      std::optional<data_log_entry> entry;
       try {
          const std::optional<uint64_t> offset = _slice_directory.lookup_block_offset(block_num);
          if (!offset)
-            return result;
-         std::optional<data_log_entry> entry = read_data_log(block_num, *offset);
-         if (!entry)
-            return result;
-         result = std::visit([&trx_id](const auto& bt) {
-            for (const auto& trx : bt.transactions) {
-               if (trx.id == trx_id)
-                  return true;
-            }
-            return false;
-         }, *entry);
+            return std::nullopt;
+         entry = read_data_log(block_num, *offset, &yield);
+      } catch (const yield_exception&) {
+         throw;
       } catch (...) {
-         // Unreadable trace data: stay disengaged so the caller falls back to the trx_id-log scan.
-         result.reset();
+         // Unreadable trace data: fall back to the trx_id-log scan.
+         return std::nullopt;
       }
-      return result;
+      if (!entry)
+         return std::nullopt;
+      return std::visit([&](const auto& bt) {
+         return std::ranges::any_of(bt.transactions, [&](const auto& trx) {
+            yield();
+            return trx.id == trx_id;
+         });
+      }, *entry);
    }
 
    slice_directory::slice_directory(const std::filesystem::path& slice_dir, uint32_t width, std::optional<uint32_t> minimum_irreversible_history_blocks, std::optional<uint32_t> minimum_uncompressed_irreversible_history_blocks, size_t compression_seek_point_stride)
@@ -425,10 +425,13 @@ namespace sysio::trace_api {
       return true;
    }
 
-   void slice_directory::for_each_trx_id_slice(std::function<bool(fc::cfile&)> callback) const {
+   void slice_directory::for_each_trx_id_slice(std::function<bool(fc::cfile&)> callback,
+                                               const yield_function& yield) const {
       namespace fs = std::filesystem;
       std::vector<fs::directory_entry> trx_id_files;
+      yield();
       for (const auto& entry : fs::directory_iterator(_slice_dir)) {
+         yield();
          if (entry.is_regular_file()) {
             // Prefix + extension match (not substring) so stray files - editor backups, a .tmp left by a
             // crashed rename - are never picked up and fed to the scan's FC_ASSERT.
@@ -442,10 +445,12 @@ namespace sysio::trace_api {
       // std::filesystem::path is lexicographically compared
       std::sort(trx_id_files.begin(), trx_id_files.end(),
                 [&](const fs::directory_entry& a, const fs::directory_entry& b) {
+                   yield();
                    return a.path() > b.path();
                 });
       fc::cfile slice_file;
       for (const auto& entry : trx_id_files) {
+         yield();
          std::error_code ec;
          if (!entry.exists(ec))
             continue;

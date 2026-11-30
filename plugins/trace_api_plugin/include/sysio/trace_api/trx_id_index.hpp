@@ -115,7 +115,8 @@ public:
    bool valid() const { return _valid; }
 
    /// Return the block number for trx_id's prefix, or nullopt if not found.
-   std::optional<uint32_t> lookup(const chain::transaction_id_type& trx_id) const;
+   /// Invoke yield before each bucket probe.
+   std::optional<uint32_t> lookup(const chain::transaction_id_type& trx_id, const yield_function& yield = {}) const;
 
 private:
    /// Release the mapping and clear its bucket view.
