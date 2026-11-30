@@ -18,9 +18,9 @@ that issues requests: what it calls, how it learns what happened, and what it is
 - `window_sec` is the challenge window. It starts when the request is fully bonded.
 
 The contract is privileged: it pulls the issuer's tokens by an inline `transfer` under `issuer@active`,
-so `request` with a positive bounty, `addbounty` and `hold` must carry that permission itself; `owner`
-or a permission beneath `active` is refused. An issuer contract that sends them inline under its own
-`active` needs nothing extra.
+so `request` with a positive bounty, `addbounty`, and `hold` when its hold bond is positive must carry
+that permission itself; `owner` or a permission beneath `active` is refused. An issuer contract that
+sends them inline under its own `active` needs nothing extra.
 
 An issuer contract that sends `request` inline, where an abort would take its own action down, can
 check beforehand everything `request` checks, with the helpers `sysio.bond.hpp` exports:

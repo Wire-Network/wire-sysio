@@ -798,7 +798,7 @@ void bond::claim(uint64_t request_id, name account) {
          action(permission_level{get_self(), active_permission}, LIQ_ACCOUNT, settle_action,
                 std::make_tuple(get_self(), account, asset{static_cast<int64_t>(amount), custody_token->sym})).send();
       } else {
-         transfer_depot_native(get_self(), account, *custody_token, amount, memo);
+         transfer_depot_native(account, *custody_token, amount, memo);
       }
    };
    pay(forfeit_out, forfeit_memo);
@@ -829,7 +829,7 @@ void bond::claimwire(name account, name issuer) {
       balance->amount = 0;
       claims.set(same_payer, key, *balance);
    }
-   transfer_depot_native(get_self(), account, wire_custody(), amount, claim_yield_memo);
+   transfer_depot_native(account, wire_custody(), amount, claim_yield_memo);
 }
 
 // prune - erase terminal requests nothing is owed on, with their rows, and paid bond rows.

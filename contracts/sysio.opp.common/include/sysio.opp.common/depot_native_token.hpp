@@ -79,15 +79,15 @@ inline void send_transfer(const permission_level& authority, name from, name to,
 
 } // namespace detail
 
-/// Move `amount` base units of `token` out of `self`'s custody to `to` by an inline `transfer` on its
-/// custody contract, under `self@TRANSFER_PERMISSION`. `self` is the sending contract: it must be
-/// privileged (as `sysio.opreg` and `sysio.bond` are) or hold its own `sysio.code` permission. The
+/// Move `amount` base units of `token` out of the executing contract's (`current_receiver()`) custody to
+/// `to` by an inline `transfer` on its custody contract, under its own `TRANSFER_PERMISSION`. The contract
+/// must be privileged (as `sysio.opreg` and `sysio.bond` are) or hold its own `sysio.code` permission. The
 /// caller has checked `amount` fits an `asset`.
 ///
 /// Queue it after the caller's rows are committed: the custody contract notifies both parties, so a
 /// notification handler that re-enters the caller observes the committed state.
-inline void transfer_depot_native(name self, name to, const depot_native_token& token, uint64_t amount,
-                                  std::string_view memo) {
+inline void transfer_depot_native(name to, const depot_native_token& token, uint64_t amount, std::string_view memo) {
+   const name self = current_receiver();
    detail::send_transfer(permission_level{self, TRANSFER_PERMISSION}, self, to, token, amount, memo);
 }
 
