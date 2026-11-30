@@ -160,7 +160,11 @@ enum class epoch_in_revert {
    not_active_operator,
    /// `OPP_DigestMismatch(bytes32,bytes32)`: the envelope supplied for a
    /// continuation is not the one consensus settled on.
-   digest_mismatch
+   digest_mismatch,
+   /// `OPP_OutboundEpochNotPublished(uint32)`: the outbound envelope answering
+   /// the previous epoch waits for publication, and the outpost takes in no
+   /// epoch until it is published.
+   outbound_epoch_not_published
 };
 
 /// Classify an `epochIn` revert. `std::nullopt` for a protocol error (the node
@@ -508,14 +512,23 @@ public:
    /// elsewhere than this relay's call put it, or a publication that fails, is
    /// logged and left to the read path; neither fails the delivery.
    ///
+   /// The outpost takes in no epoch while the outbound envelope answering the
+   /// one before it is unpublished. That envelope reached the depot before the
+   /// depot built this epoch, so it was published; a reorg can still drop the
+   /// publication and keep the depot's copy. Before each call the relay checks
+   /// for a waiting envelope at the block it decides from, and publishes it
+   /// first; with its messages not yet in hand, nothing is sent this tick.
+   ///
    /// @return The last transaction hash sent, or EMPTY when nothing was sent
    ///         because the outpost had already finalized the epoch or there is
    ///         nothing for this relay to send (the epoch tipped on another
    ///         digest, or this relay's delivery is recorded and awaits peers).
    /// @throws chain::outpost_delivery_incomplete_exception when the tick ends
    ///         with the epoch still open for THIS relay to act on: the outpost
-   ///         is behind, the per-tick continuation bound was reached, or a
-   ///         call at the ceiling advanced nothing. The job retries next tick.
+   ///         is behind, the per-tick continuation bound was reached, a call
+   ///         at the ceiling advanced nothing, or the previous epoch's outbound
+   ///         envelope waits for messages this relay does not hold yet. The
+   ///         job retries next tick.
    /// @throws fc::exception on transport failure or deadline expiry.
    std::string deliver_outbound_envelope(uint32_t                 epoch_index,
                                          const std::vector<char>& envelope_bytes,
@@ -531,9 +544,10 @@ public:
    /// (`envelope_matches_finalized`).
    ///
    /// Publishing is part of reading. While the epoch is finalized but unpublished at the head, this relay
-   /// publishes it, and any unpublished epoch before it first: the followed messages (or, missing those, the
-   /// `OutboundMessage` logs from the envelope's first-message block on), re-chained here against the finalized
-   /// end before anything is paid for, are handed to `OPP.publishOutboundEnvelope` through the signer's journal.
+   /// publishes it. It is the only envelope that can be waiting: the outpost takes in no epoch, and so finalizes
+   /// none, while one is. The followed messages (or, missing those, the `OutboundMessage` logs from the envelope's
+   /// first-message block on), re-chained here against the finalized end before anything is paid for, are handed
+   /// to `OPP.publishOutboundEnvelope` through the signer's journal.
    /// The call then returns empty and the next poll reads the publication. It publishes nothing while a delivery
    /// holds the signer. Anyone may publish, and the outpost refuses every list but the finalized one, so relays
    /// racing to publish cost at most a no-op.
@@ -568,11 +582,11 @@ public:
    /// message by message against the chain hash each event carries.
    ///
    /// The first call, and the first after the cache broke, starts it from the outpost's state at the head: the
-   /// published cursor, and the block of the first message after it (the first unpublished finalized envelope,
-   /// early-closed envelope or open envelope that holds one), so every message of a pending epoch is in hand
-   /// after a restart. Logs are read in ranges of at most `MAX_LOG_SCAN_BLOCKS` blocks. A message that does not
-   /// follow from what the cache holds (a reorg, or a node that skipped a log) clears the cache, and the next
-   /// call starts it again. Messages the outpost's published cursor has passed are forgotten, whoever published
+   /// published cursor, and the block of the first message after it (the finalized envelope waiting for
+   /// publication, an early-closed envelope or the open envelope, whichever first holds one), so every message
+   /// of a pending epoch is in hand after a restart. Logs are read in ranges of at most `MAX_LOG_SCAN_BLOCKS`
+   /// blocks. A message that does not follow from what the cache holds (a reorg, or a node that skipped a log)
+   /// clears the cache, and the next call starts it again. Messages the outpost's published cursor has passed are forgotten, whoever published
    /// them, so the cache holds only what is pending. Idle without an OPP address.
    ///
    /// @throws fc::exception on transport failure or deadline expiry; the cache keeps what it held.
@@ -725,16 +739,20 @@ private:
              std::optional<outpost_ethereum_client_detail::finalized_epoch_event>>
    receipt_outbound_events(const epoch_in_receipt& receipt);
 
-   /// Publish, in order, every epoch the outpost has finalized but not published at `at_block`, through
-   /// `epoch_index`. Each publication is re-chained here against the finalized end before it is paid for; the
-   /// first epoch whose messages cannot be had, or that is not finalized at `at_block`, ends the run. `known`
-   /// stands in for the read of the epoch it names. Caller holds the signer journal's mutex.
-   /// @return How many publications were sent.
+   /// The outbound epoch the outpost has finalized but not published at `block`: the one after the latest
+   /// published, while it is finalized. The outpost takes in no epoch while one waits, so there is at most one.
+   /// @throws fc::exception on transport failure.
+   std::optional<uint32_t> waiting_outbound_epoch(const fc::network::ethereum::block_number_or_tag_t& block);
+
+   /// Publish `epoch_index`, the outbound epoch waiting at `at_block`, its messages re-chained here from the
+   /// published cursor to its finalized end before the publication is paid for. Caller holds the signer journal's
+   /// mutex.
+   /// @return The publication's receipt, or `std::nullopt`, with nothing sent, when the epoch is not finalized at
+   ///         `at_block` or its messages cannot be had.
    /// @throws fc::exception on transport failure or a publication the outpost refuses;
-   ///         `chain::outpost_delivery_incomplete_exception` when one was sent without a receipt.
-   uint32_t publish_through(uint32_t epoch_index, const fc::uint256& at_block,
-                            const std::optional<outpost_ethereum_client_detail::finalized_epoch_event>& known,
-                            fc::time_point deadline_abs);
+   ///         `chain::outpost_delivery_incomplete_exception` when it was sent without a receipt.
+   std::optional<epoch_in_receipt> publish_outbound_epoch(uint32_t epoch_index, const fc::uint256& at_block,
+                                                          fc::time_point deadline_abs);
 
    /// Send one `publishOutboundEnvelope` after settling the journal, and journal it, as `send_epoch_in` does.
    /// Caller holds the signer journal's mutex.

@@ -58,8 +58,9 @@ and its backlog makes the chain due.
 
 **Inbound (Outposts → WIRE):**
 1. The outpost closes its outbound envelope once it has dispatched the inbound one (ETH: the `epochIn` that
-   finishes dispatch finalizes it on the outbound hash chain, and the relay publishes it right after, at the
-   next nonce; SOL: the consensus-reaching `epoch_in` emits it)
+   finishes dispatch finalizes it on the outbound hash chain, publishing it too when it is empty; otherwise the
+   relay that sent that call publishes it once the finalization settles, and the outpost takes in no further
+   epoch until it is published; SOL: the consensus-reaching `epoch_in` emits it)
 2. Read the envelope: ETH, once the finalization is as deep as the read confirmation, from a publication that
    matches it; SOL, from outpost storage at finalized commitment
 3. Deliver its raw protobuf bytes to Depot (`sysio.msgch::deliver`)

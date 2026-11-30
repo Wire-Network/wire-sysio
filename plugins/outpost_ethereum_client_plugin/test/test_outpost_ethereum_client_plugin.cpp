@@ -474,12 +474,13 @@ constexpr std::string_view epoch_complete_topic =
    "e784b22f2061de501b77364cab02ee109528afe4ddc8d423d076f6b49021b58e";
 /// Selectors of the `epochIn` refusals the relay classifies, written out the
 /// same way (`keccak256(signature)[0..4]`).
-constexpr std::string_view dispatch_underfunded_selector       = "e76ff350";
-constexpr std::string_view handler_gas_exhausted_selector      = "a117d554";
-constexpr std::string_view non_sequential_epoch_selector       = "fa7d07a0";
-constexpr std::string_view operator_already_delivered_selector = "208216ac";
-constexpr std::string_view not_active_operator_selector        = "abc01454";
-constexpr std::string_view digest_mismatch_selector            = "40d6b4cd";
+constexpr std::string_view dispatch_underfunded_selector         = "e76ff350";
+constexpr std::string_view handler_gas_exhausted_selector        = "a117d554";
+constexpr std::string_view non_sequential_epoch_selector         = "fa7d07a0";
+constexpr std::string_view operator_already_delivered_selector   = "208216ac";
+constexpr std::string_view not_active_operator_selector          = "abc01454";
+constexpr std::string_view digest_mismatch_selector              = "40d6b4cd";
+constexpr std::string_view outbound_epoch_not_published_selector = "33ec9123";
 /// `keccak256` of the empty byte string, pinning `envelope_digest_word`.
 constexpr std::string_view keccak256_of_empty =
    "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470";
@@ -746,16 +747,19 @@ struct scripted_opp {
    std::vector<std::string>        waiting_cuts;
    uint64_t                        open_first_block         = 0;
    std::string cursor = encode_outbound_cursor_result(std::string(evm_abi_word_hex_chars, '0'), 0);
-   /// Every publication sent: the epoch, and the messages as hex.
+   /// Every publication sent: the epoch, and the messages as hex. Each one is the latest published at the head
+   /// from then on.
    std::vector<std::pair<uint32_t, std::vector<std::string>>> publications;
    /// The block every `getFinalizedOutbound` read was pinned to.
    std::vector<block_number_or_tag_t>                          finalized_read_blocks;
    /// Thrown by the publication stub before anything is signed, when set.
    std::optional<fc::network::json_rpc::json_rpc_error>        publication_refusal;
 
+   /// Record `epoch` finalized at the read confirmation, and as the latest finalized from then on.
    void finalize(uint32_t epoch, std::string_view end_hash, uint64_t message_end, uint64_t published_block = 0) {
       finalized[epoch] = encode_finalized_outbound_result(end_hash, message_end, test_finalized_timestamp,
                                                           test_first_message_block, published_block);
+      latest_finalized = std::max(latest_finalized, epoch);
    }
 };
 
@@ -806,6 +810,7 @@ void stub_opp(sysio::opp_contract_client& opp, scripted_opp& script, const std::
       std::vector<std::string> hex;
       for (const auto& message : messages) hex.push_back(message.as_string());
       raw->publications.emplace_back(epoch, std::move(hex));
+      raw->head_latest_published = std::max(raw->head_latest_published, epoch);
       const auto       nonce = rpc->pending_nonce;
       const eip1559_tx transaction{.chain_id                 = test_evm_chain_id,
                                    .nonce                    = nonce,
@@ -872,6 +877,9 @@ struct whole_envelope_delivery_fixture {
    /// Per attempt, in order, a refusal the stub throws instead of confirming;
    /// attempts past the end confirm.
    std::vector<std::optional<fc::network::json_rpc::json_rpc_error>> refusals;
+   /// Run when the stub refuses an attempt (0-based), before it throws: what
+   /// the chain did that the refusal reveals.
+   std::function<void(size_t)> on_refusal;
    /// Per `dispatchSpill` read attempt, in order, an error the stub throws
    /// instead of answering — a backend that cannot serve the pinned block yet.
    /// Attempts past the end answer. A refused attempt consumes no response.
@@ -1140,7 +1148,10 @@ create_whole_envelope_delivery_fixture(ethereum_transaction_policy transaction_p
       const size_t attempt = raw->attempted_budgets.size();
       raw->attempted_budgets.push_back(gas_budget);
       raw->attempted_deadlines.push_back(deadline);
-      if (attempt < raw->refusals.size() && raw->refusals[attempt]) throw *raw->refusals[attempt];
+      if (attempt < raw->refusals.size() && raw->refusals[attempt]) {
+         if (raw->on_refusal) raw->on_refusal(attempt);
+         throw *raw->refusals[attempt];
+      }
 
       raw->delivery_calls.push_back(observed_delivery_call{epoch_index, envelope_hex, gas_budget});
       if (raw->delivery_calls.size() == 1 && raw->first_call_delay.count() > 0) {
@@ -1903,11 +1914,11 @@ std::unique_ptr<outbound_read_fixture> create_outbound_read_fixture() {
 }
 
 /// The two-message epoch the publication cases finalize: `0x01` and `0x0203` after a zero-word cursor at message
-/// `test_cursor_message_end`, scripted as logs from `test_first_message_block` on.
-void script_two_message_epoch(outbound_read_fixture& fixture, uint32_t epoch) {
-   fixture.cursor = encode_outbound_cursor_result(std::string(evm_abi_word_hex_chars, '0'), test_cursor_message_end);
-   fixture.finalize(epoch, chain_after_second_sample, test_cursor_message_end + 2);
-   fixture.stack.rpc->logs = {
+/// `test_cursor_message_end`, scripted on `opp` and as logs on `rpc` from `test_first_message_block` on.
+void script_two_message_epoch(scripted_opp& opp, scripted_rpc& rpc, uint32_t epoch) {
+   opp.cursor = encode_outbound_cursor_result(std::string(evm_abi_word_hex_chars, '0'), test_cursor_message_end);
+   opp.finalize(epoch, chain_after_second_sample, test_cursor_message_end + 2);
+   rpc.logs = {
       outbound_message_log(test_first_message_block, test_cursor_message_end, chain_after_first_sample, {0x01}),
       outbound_message_log(test_first_message_block + 1, test_cursor_message_end + 1, chain_after_second_sample,
                            {0x02, 0x03}),
@@ -1934,7 +1945,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_the_next_finalized_epoch) t
    auto fixture = create_outbound_read_fixture();
    fixture->settled_latest_published = test_stale_wire_epoch;
    fixture->head_latest_published    = test_stale_wire_epoch;
-   script_two_message_epoch(*fixture, test_wire_epoch);
+   script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
 
    BOOST_CHECK(fixture->read(test_wire_epoch).empty());
 
@@ -1947,19 +1958,6 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_the_next_finalized_epoch) t
    const auto& filter = fixture->stack.rpc->log_filters.front();
    BOOST_CHECK_EQUAL(filter["fromBlock"].as_string(), pinned_block_hex(test_first_message_block));
    BOOST_CHECK_EQUAL(filter["toBlock"].as_string(), pinned_block_hex(test_head_block));
-} FC_LOG_AND_RETHROW();
-
-/// Publication is ordered: asked for a later epoch, a relay publishes the one after the latest published first.
-BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_an_earlier_epoch_first) try {
-   auto fixture = create_outbound_read_fixture();
-   fixture->settled_latest_published = test_stale_wire_epoch - 1;
-   fixture->head_latest_published    = test_stale_wire_epoch - 1;
-   script_two_message_epoch(*fixture, test_stale_wire_epoch);
-   fixture->finalize(test_wire_epoch, std::string(evm_abi_word_hex_chars, 'f'), test_cursor_message_end + 5);
-
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
-   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
-   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_stale_wire_epoch);
 } FC_LOG_AND_RETHROW();
 
 /// An epoch with no messages publishes with an empty list, and reads no logs to do it.
@@ -1983,7 +1981,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       auto fixture = create_outbound_read_fixture();
       fixture->settled_latest_published = test_stale_wire_epoch;
       fixture->head_latest_published    = test_stale_wire_epoch;
-      script_two_message_epoch(*fixture, test_wire_epoch);
+      script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
       fixture->stack.rpc->logs.pop_back();
       BOOST_CHECK(fixture->read(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
@@ -1992,7 +1990,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       auto fixture = create_outbound_read_fixture();
       fixture->settled_latest_published = test_stale_wire_epoch;
       fixture->head_latest_published    = test_stale_wire_epoch;
-      script_two_message_epoch(*fixture, test_wire_epoch);
+      script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
       fixture->finalize(test_wire_epoch, chain_after_first_sample, test_cursor_message_end + 2);
       BOOST_CHECK(fixture->read(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
@@ -2001,7 +1999,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       auto fixture = create_outbound_read_fixture();
       fixture->settled_latest_published = test_stale_wire_epoch;
       fixture->head_latest_published    = test_wire_epoch;
-      script_two_message_epoch(*fixture, test_wire_epoch);
+      script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
       BOOST_CHECK(fixture->read(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
    }
@@ -2119,7 +2117,7 @@ BOOST_AUTO_TEST_CASE(follow_outpost_reads_every_block_from_the_first_unpublished
    fixture->settled_latest_published = test_stale_wire_epoch;
    fixture->head_latest_published    = test_stale_wire_epoch;
    fixture->latest_finalized         = test_wire_epoch;
-   script_two_message_epoch(*fixture, test_wire_epoch);
+   script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
    auto& rpc = *fixture->stack.rpc;
 
    fixture->follow();
@@ -2150,7 +2148,7 @@ BOOST_AUTO_TEST_CASE(follow_outpost_forgets_what_the_outpost_published) try {
    fixture->settled_latest_published = test_stale_wire_epoch;
    fixture->head_latest_published    = test_stale_wire_epoch;
    fixture->latest_finalized         = test_wire_epoch;
-   script_two_message_epoch(*fixture, test_wire_epoch);
+   script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
    auto&      rpc    = *fixture->stack.rpc;
    const auto cursor = fixture->cursor;
    fixture->follow();
@@ -2232,7 +2230,7 @@ BOOST_AUTO_TEST_CASE(follow_outpost_starts_again_when_a_followed_message_is_repl
    fixture->settled_latest_published = test_stale_wire_epoch;
    fixture->head_latest_published    = test_stale_wire_epoch;
    fixture->latest_finalized         = test_wire_epoch;
-   script_two_message_epoch(*fixture, test_wire_epoch);
+   script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
    auto& rpc = *fixture->stack.rpc;
    fixture->follow();
 
@@ -2668,6 +2666,9 @@ BOOST_AUTO_TEST_CASE(epoch_in_revert_selectors_are_pinned) try {
                revert::not_active_operator);
    BOOST_CHECK(detail::classify_epoch_in_revert(contract_revert_rpc_code, data(digest_mismatch_selector, 2)) ==
                revert::digest_mismatch);
+   BOOST_CHECK(detail::classify_epoch_in_revert(contract_revert_rpc_code,
+                                                data(outbound_epoch_not_published_selector, 1)) ==
+               revert::outbound_epoch_not_published);
 
    // Wrong shape, wrong selector, a protocol error, or no bytes: not a known refusal.
    BOOST_CHECK(!detail::classify_epoch_in_revert(contract_revert_rpc_code, data(dispatch_underfunded_selector, 1)));
@@ -2946,6 +2947,7 @@ void settle_finalization(whole_envelope_delivery_fixture& fixture, std::string_v
    fixture.rpc->head_block = fc::uint256{test_head_block + blocks_past_the_call};
    fixture.opp_script.finalized[test_wire_epoch] = encode_finalized_outbound_result(
       finalized_end, message_end, timestamp_ms, test_first_message_block, 0);
+   fixture.opp_script.latest_finalized = std::max(fixture.opp_script.latest_finalized, test_wire_epoch);
 }
 
 /// One delivery tick for `envelope`.
@@ -3085,6 +3087,83 @@ BOOST_AUTO_TEST_CASE(delivery_publishes_the_messages_the_call_finalized_whatever
    BOOST_REQUIRE_EQUAL(filters.size(), 2u);
    BOOST_CHECK_EQUAL(filters[1]["fromBlock"].as_string(), pinned_block_hex(test_first_message_block));
    BOOST_CHECK_EQUAL(filters[1]["toBlock"].as_string(), pinned_block_hex(fixture->rpc->head_block.convert_to<uint64_t>()));
+} FC_LOG_AND_RETHROW();
+
+namespace {
+
+/// A relay with OPP whose outpost finalized `test_stale_wire_epoch` over two messages, scripted as logs, and
+/// published through `published`.
+void script_previous_epoch(whole_envelope_delivery_fixture& fixture, uint32_t published) {
+   fixture.attach_opp();
+   script_two_message_epoch(fixture.opp_script, *fixture.rpc, test_stale_wire_epoch);
+   fixture.opp_script.settled_latest_published = published;
+   fixture.opp_script.head_latest_published    = published;
+}
+
+} // namespace
+
+/// The outpost takes in no epoch while the envelope answering the one before it waits for publication. A relay
+/// that finds it waiting publishes it first, journaled ahead of the delivery, and decides the delivery again from
+/// the block the publication landed in.
+BOOST_AUTO_TEST_CASE(delivery_publishes_the_waiting_envelope_before_its_epoch_in) try {
+   auto fixture  = create_whole_envelope_delivery_fixture();
+   auto envelope = make_envelope(mid_envelope_bytes);
+   script_previous_epoch(*fixture, test_stale_wire_epoch - 1);
+   fixture->own_delivery_responses = {encode_word_result(zero_digest_word), encode_word_result(zero_digest_word),
+                                      encode_word_result(settled_digest_word)};
+
+   BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
+
+   const auto& publications = fixture->opp_script.publications;
+   BOOST_REQUIRE_EQUAL(publications.size(), 1u);
+   BOOST_CHECK_EQUAL(publications.front().first, test_stale_wire_epoch);
+   BOOST_REQUIRE_EQUAL(publications.front().second.size(), 2u);
+   BOOST_CHECK_EQUAL(fc::to_lower(publications.front().second[0]), "01");
+   BOOST_CHECK_EQUAL(fc::to_lower(publications.front().second[1]), "0203");
+   check_delivery_calls(fixture->delivery_calls, envelope, test_wire_epoch, 1);
+
+   const auto submissions = fixture->outpost->submissions();
+   BOOST_REQUIRE_EQUAL(submissions.size(), 2u);
+   BOOST_CHECK(submissions[0].purpose == sysio::submission_purpose::publish);
+   BOOST_CHECK_EQUAL(submissions[0].epoch_index, test_stale_wire_epoch);
+   BOOST_CHECK(submissions[1].purpose == sysio::submission_purpose::epoch_in);
+   BOOST_CHECK_EQUAL(submissions[1].epoch_index, test_wire_epoch);
+} FC_LOG_AND_RETHROW();
+
+/// A waiting envelope whose messages this relay cannot yet assemble blocks the delivery: nothing is sent, no
+/// `epochIn` the outpost would refuse and no publication it would revert, and the tick ends for a later one.
+BOOST_AUTO_TEST_CASE(delivery_sends_nothing_while_the_waiting_envelope_cannot_be_published) try {
+   auto fixture  = create_whole_envelope_delivery_fixture();
+   auto envelope = make_envelope(mid_envelope_bytes);
+   script_previous_epoch(*fixture, test_stale_wire_epoch - 1);
+   fixture->rpc->logs.pop_back();
+
+   BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+   BOOST_CHECK(fixture->opp_script.publications.empty());
+   BOOST_CHECK(fixture->attempted_budgets.empty());
+   BOOST_CHECK(fixture->outpost->submissions().empty());
+} FC_LOG_AND_RETHROW();
+
+/// The publication the pinned read showed can be gone by the time the call is estimated: a reorg dropped it. The
+/// outpost refuses the call (`OPP_OutboundEpochNotPublished`); the relay reads again at the head, publishes the
+/// envelope that waits there, and then delivers.
+BOOST_AUTO_TEST_CASE(delivery_publishes_first_when_the_outpost_refuses_for_a_waiting_envelope) try {
+   auto fixture  = create_whole_envelope_delivery_fixture();
+   auto envelope = make_envelope(mid_envelope_bytes);
+   script_previous_epoch(*fixture, test_stale_wire_epoch);
+   fixture->refusals   = {epoch_in_refusal(outbound_epoch_not_published_selector, 1)};
+   fixture->on_refusal = [raw = fixture.get()](size_t) {
+      raw->opp_script.head_latest_published = test_stale_wire_epoch - 1;
+   };
+   fixture->own_delivery_responses = {encode_word_result(zero_digest_word), encode_word_result(zero_digest_word),
+                                      encode_word_result(zero_digest_word), encode_word_result(settled_digest_word)};
+
+   BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
+
+   BOOST_REQUIRE_EQUAL(fixture->opp_script.publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->opp_script.publications.front().first, test_stale_wire_epoch);
+   BOOST_CHECK_EQUAL(fixture->attempted_budgets.size(), 2u);
+   check_delivery_calls(fixture->delivery_calls, envelope, test_wire_epoch, 1);
 } FC_LOG_AND_RETHROW();
 
 /// A continuation is sent only with the bytes consensus settled on: an

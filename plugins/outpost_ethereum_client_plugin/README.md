@@ -263,7 +263,8 @@ of a slot), whether or not the operator is elected. It reads the `OutboundMessag
 head, in ranges of at most 1,000 blocks, into a cache that checks every message against the chain hash its own
 event carries: no block is skipped whatever the spacing, which bounds only how stale the cache may be. The cache
 starts from the outpost's state at the head: the published cursor, and the block of the first message after it
-(the first unpublished finalized envelope, early-closed envelope or open envelope that holds one), so a restart
+(the finalized envelope waiting for publication, an early-closed envelope or the open envelope, whichever first
+holds one), so a restart
 rescans exactly the pending messages. A message that does not follow from what the cache holds (a reorg, or a
 node that skipped a log) clears it, and the next follow starts again.
 
@@ -275,7 +276,15 @@ again every tick until the depot holds the envelope, and the first tick that fin
 publishes it from the cache (or the logs from the envelope's first-message block). A finalization that settles
 elsewhere than the call put it (a reorg undid the call) is dropped, and the read path publishes the settled one.
 Publications go through the signer's journal (`submission_purpose::publish`) like `epochIn`, so they are repriced,
-replaced and settled the same way; one that fails is left to the read path and never fails the delivery.
+replaced and settled the same way; one that fails is left to the read path and never fails the delivery. An epoch
+whose envelope is empty needs no publication: the outpost's tip publishes it in the same call that finalizes it.
+
+**The previous envelope first.** The outpost takes in no epoch while the envelope answering the one before it is
+unpublished (`OPP_OutboundEpochNotPublished`), so at most one envelope ever waits for publication. Normally it was
+published long before: the depot builds the next epoch from it. A reorg can still drop the publication while the
+depot keeps its copy. Before every `epochIn` the relay checks for a waiting envelope at the block it decides from
+and publishes it first, through the journal at the earlier nonce; while its messages are not in hand, nothing is
+sent that tick. A call refused for a waiting envelope is read again at the head, like any stale refusal.
 
 **Reading.** `read_inbound_envelope` reads `getFinalizedOutbound(epoch)` at the client's **read confirmation**,
 never at the head. That record fixes the envelope: its end on the chain, its message count and its timestamp,
@@ -283,10 +292,10 @@ and the header's previous-envelope hash is fixed by the earlier epochs. Every pu
 same bytes, so once the finalization is settled the publication need not be: a settled one is read from the
 `OPPEnvelope` logs of the recorded block, and one at the head is read from its block and delivered once it matches
 the settled record (epoch, timestamp, and exactly the messages that chain from the previous epoch's settled end to
-this one's). While the epoch is finalized but unpublished at the head, the read publishes it, and any unpublished
-epoch before it first, from the cache (or, missing it, the `OutboundMessage` logs from the envelope's first-message
-block), re-chained against the finalized end before anything is paid for; it publishes nothing while a delivery
-holds the signer. `read_emitted_envelope_digest` (the underwriter's check) reads `outboundEnvelopes(epoch)` at the
+this one's). While the epoch is finalized but unpublished at the head, the read publishes it, the one envelope that
+can be waiting, from the cache (or, missing it, the `OutboundMessage` logs from the envelope's first-message block),
+re-chained against the finalized end before anything is paid for; it publishes nothing while a delivery holds the
+signer. `read_emitted_envelope_digest` (the underwriter's check) reads `outboundEnvelopes(epoch)` at the
 read confirmation. `read_outbound_backlog` reads `latestFinalizedOutboundEpoch()`, `outboundMessageCount()` and
 `finalizedOutboundMessageEnd()` at one block of the read confirmation: the latest epoch the outpost emitted for,
 and the messages past that epoch's envelope, which wait for the next one. The backlog goes undated

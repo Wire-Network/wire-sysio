@@ -70,12 +70,13 @@ constexpr int ethereum_execution_reverted_code = 3;
 /// can check them against the ABI directly; `epoch_in_revert_selectors_are_pinned` holds
 /// each to the four bytes the contract actually emits. `OPP_HandlerGasExhausted` carries the
 /// attestation type as the `uint16` the enum's ABI encoding is.
-constexpr auto dispatch_underfunded_signature        = "OPP_DispatchUnderfunded(uint256,uint256)";
-constexpr auto handler_gas_exhausted_signature       = "OPP_HandlerGasExhausted(address,uint16,uint256)";
-constexpr auto non_sequential_epoch_signature        = "OPP_NonSequentialEpoch(uint32,uint32)";
-constexpr auto operator_already_delivered_signature  = "OPP_OperatorAlreadyDelivered(uint32,address)";
-constexpr auto not_active_operator_signature         = "OPP_NotActiveOperator(address)";
-constexpr auto digest_mismatch_signature             = "OPP_DigestMismatch(bytes32,bytes32)";
+constexpr auto dispatch_underfunded_signature         = "OPP_DispatchUnderfunded(uint256,uint256)";
+constexpr auto handler_gas_exhausted_signature        = "OPP_HandlerGasExhausted(address,uint16,uint256)";
+constexpr auto non_sequential_epoch_signature         = "OPP_NonSequentialEpoch(uint32,uint32)";
+constexpr auto operator_already_delivered_signature   = "OPP_OperatorAlreadyDelivered(uint32,address)";
+constexpr auto not_active_operator_signature          = "OPP_NotActiveOperator(address)";
+constexpr auto digest_mismatch_signature              = "OPP_DigestMismatch(bytes32,bytes32)";
+constexpr auto outbound_epoch_not_published_signature = "OPP_OutboundEpochNotPublished(uint32)";
 
 /// Solidity signatures of the `OPPInbound` events a delivery's receipt carries, hashed to
 /// the topic the node reports; `delivery_event_topics_are_pinned` holds each to the bytes.
@@ -589,6 +590,7 @@ std::optional<epoch_in_revert> classify_epoch_in_revert(int rpc_code, std::strin
    if (is(operator_already_delivered_signature, 2)) return epoch_in_revert::operator_already_delivered;
    if (is(not_active_operator_signature, 1)) return epoch_in_revert::not_active_operator;
    if (is(digest_mismatch_signature, 2)) return epoch_in_revert::digest_mismatch;
+   if (is(outbound_epoch_not_published_signature, 1)) return epoch_in_revert::outbound_epoch_not_published;
    return std::nullopt;
 }
 
@@ -1611,6 +1613,24 @@ std::string outpost_ethereum_client::deliver_outbound_envelope(
          break;
       }
 
+      // The outpost takes in no epoch while the envelope answering the one
+      // before it waits for publication: publish that first, from the block this
+      // decision was read at, and decide again from the block it landed in.
+      if (_opp_client) {
+         if (const auto waiting = waiting_outbound_epoch(pinned(pinned_block))) {
+            const auto publication = publish_outbound_epoch(*waiting, pinned_block, deadline_abs);
+            if (!publication) {
+               SYS_THROW(chain::outpost_delivery_incomplete_exception,
+                         "outpost_ethereum_client[{}]: epoch={} waits for outbound epoch {} to be published, and "
+                         "its messages are not in hand yet",
+                         to_string(), epoch_index, *waiting);
+            }
+            pinned_block = publication->block_number;
+            before_last_send.reset();
+            continue;
+         }
+      }
+
       // The call this tick last paid for must have moved the outpost's cursor;
       // one that did not was under-funded for the attestation at the cursor
       // (the contract records a spill only when it dispatched at least one),
@@ -1683,10 +1703,13 @@ std::string outpost_ethereum_client::deliver_outbound_envelope(
          case detail::epoch_in_revert::operator_already_delivered:
          case detail::epoch_in_revert::not_active_operator:
          case detail::epoch_in_revert::digest_mismatch:
+         case detail::epoch_in_revert::outbound_epoch_not_published:
             // The outpost's state is not what the pinned read said — another
-            // relay's call landed since — or this relay has no standing for
-            // the call. Read again at the head and decide from that rather
-            // than guess; a refusal that survives fresh reads is reported.
+            // relay's call landed since, or a reorg dropped the previous
+            // epoch's publication — or this relay has no standing for the
+            // call. Read again at the head and decide from that rather than
+            // guess (a waiting publication is then sent first); a refusal that
+            // survives fresh reads is reported.
             if (++stale_refusals > MAX_STALE_REFUSALS_PER_TICK) throw;
             ilog("outpost_ethereum_client[{}]: epoch={} refused ({}); re-reading the outpost at the head",
                  to_string(), epoch_index, magic_enum::enum_name(*revert));
@@ -1851,20 +1874,16 @@ std::vector<detail::outbound_message> outpost_ethereum_client::read_outbound_mes
 }
 
 void outpost_ethereum_client::start_following(uint64_t head) {
-   const auto at        = pinned(fc::uint256{head});
-   const auto cursor    = read_published_cursor(at);
-   const auto published = read_opp_uint(_opp_client->latest_outbound_epoch, opp_abi_name::latest_outbound_epoch, at);
-   const auto finalized =
-      read_opp_uint(_opp_client->latest_finalized_outbound_epoch, opp_abi_name::latest_finalized_outbound_epoch, at);
+   const auto at     = pinned(fc::uint256{head});
+   const auto cursor = read_published_cursor(at);
 
    // The first message after the published cursor opens the first envelope that
-   // holds one: an unpublished finalized envelope, an early-closed envelope
-   // waiting for an epoch, or the open envelope, in that order. Messages are
-   // emitted in stream order, so none of the pending ones is in an earlier block.
+   // holds one: the finalized envelope waiting for publication, an early-closed
+   // envelope waiting for an epoch, or the open envelope, in that order. Messages
+   // are emitted in stream order, so none of the pending ones is in an earlier block.
    uint64_t first_block = 0;
-   for (uint64_t epoch = published + 1; epoch <= finalized && first_block == 0; ++epoch) {
-      const auto record = read_finalized_outbound(static_cast<uint32_t>(epoch), at);
-      if (record) first_block = record->first_message_block;
+   if (const auto waiting = waiting_outbound_epoch(at)) {
+      if (const auto record = read_finalized_outbound(*waiting, at)) first_block = record->first_message_block;
    }
    if (first_block == 0) {
       const auto assigned = read_opp_uint(_opp_client->outbound_cuts_assigned, opp_abi_name::outbound_cuts_assigned, at);
@@ -1888,9 +1907,8 @@ void outpost_ethereum_client::start_following(uint64_t head) {
 
    _followed.reset(cursor);
    _follow_next_block = first_block != 0 ? first_block : head + 1;
-   ilog("outpost_ethereum_client[{}]: following outbound messages from message {} (published through epoch {}), "
-        "reading from block {}",
-        to_string(), cursor.message_end, published, _follow_next_block);
+   ilog("outpost_ethereum_client[{}]: following outbound messages from message {}, reading from block {}",
+        to_string(), cursor.message_end, _follow_next_block);
 }
 
 bool outpost_ethereum_client::follow_messages(const std::vector<detail::outbound_message>& messages) {
@@ -2018,63 +2036,48 @@ epoch_in_receipt outpost_ethereum_client::send_publication(uint32_t             
              to_string(), epoch_index, nonce.str(), unconfirmed);
 }
 
-uint32_t outpost_ethereum_client::publish_through(uint32_t epoch_index, const fc::uint256& at_block,
-                                                  const std::optional<detail::finalized_epoch_event>& known,
-                                                  fc::time_point deadline_abs) {
-   const auto at        = pinned(at_block);
-   const auto published = read_opp_uint(_opp_client->latest_outbound_epoch, opp_abi_name::latest_outbound_epoch, at);
-   auto       cursor    = read_published_cursor(at);
-   uint32_t   sent      = 0;
-   // Publication is ordered: an epoch the outpost has not reached reverts, so
-   // an earlier one left unpublished goes first.
-   for (uint64_t next = published + 1; next <= epoch_index; ++next) {
-      const auto epoch = static_cast<uint32_t>(next);
-      throw_if_past_deadline(deadline_abs, OP_PUBLISH_OUTBOUND);
+std::optional<uint32_t> outpost_ethereum_client::waiting_outbound_epoch(const eth::block_number_or_tag_t& block) {
+   const auto published = read_opp_uint(_opp_client->latest_outbound_epoch, opp_abi_name::latest_outbound_epoch, block);
+   const auto finalized =
+      read_opp_uint(_opp_client->latest_finalized_outbound_epoch, opp_abi_name::latest_finalized_outbound_epoch, block);
+   if (finalized <= published) return std::nullopt;
+   return static_cast<uint32_t>(published + 1);
+}
 
-      detail::outbound_chain_point end;
-      uint64_t                     first_message_block = 0;
-      if (known && known->epoch_index == epoch) {
-         end = known->end;
-      } else {
-         const auto record = read_finalized_outbound(epoch, at);
-         if (!record) {
-            dlog("outpost_ethereum_client[{}]: outbound epoch {} is not finalized at block {}", to_string(), epoch,
-                 at_block.str());
-            break;
-         }
-         end                 = record->end;
-         first_message_block = record->first_message_block;
-      }
-      FC_ASSERT(cursor.message_end <= end.message_end,
-                "outpost_ethereum_client[{}]: outbound epoch {} ends at message {}, before the published cursor at {}",
-                to_string(), epoch, end.message_end, cursor.message_end);
-
-      auto messages = epoch_messages(cursor, end, first_message_block, at_block.convert_to<uint64_t>());
-      if (!messages && first_message_block == 0 && end.message_end > cursor.message_end) {
-         // Only the receipt's event was in hand; the record names where the logs start.
-         if (const auto record = read_finalized_outbound(epoch, at)) {
-            messages = epoch_messages(cursor, end, record->first_message_block, at_block.convert_to<uint64_t>());
-         }
-      }
-      if (!messages) {
-         // The outpost refuses any list but the finalized one: one that does not
-         // chain here would cost a revert and publish nothing.
-         wlog("outpost_ethereum_client[{}]: the messages of outbound epoch {} (through message {}) are not in hand "
-              "or do not chain to its finalized end {}; not publishing",
-              to_string(), epoch, end.message_end, end.chain_hash);
-         break;
-      }
-      ilog("outpost_ethereum_client[{}]: publishing outbound epoch {} ({} messages)", to_string(), epoch,
-           messages->size());
-      const auto receipt = send_publication(epoch, *messages, deadline_abs);
-      ilog("outpost_ethereum_client[{}]: published outbound epoch {} in block {} (tx={})", to_string(), epoch,
-           receipt.block_number.str(), receipt.tx_hash);
-      ++sent;
-      cursor = end;
-      const std::lock_guard lock(_follow_mutex);
-      _followed.forget_before(end.message_end);
+std::optional<epoch_in_receipt> outpost_ethereum_client::publish_outbound_epoch(uint32_t           epoch_index,
+                                                                                const fc::uint256& at_block,
+                                                                                fc::time_point     deadline_abs) {
+   throw_if_past_deadline(deadline_abs, OP_PUBLISH_OUTBOUND);
+   const auto at     = pinned(at_block);
+   const auto record = read_finalized_outbound(epoch_index, at);
+   if (!record) {
+      dlog("outpost_ethereum_client[{}]: outbound epoch {} is not finalized at block {}", to_string(), epoch_index,
+           at_block.str());
+      return std::nullopt;
    }
-   return sent;
+   const auto  cursor = read_published_cursor(at);
+   const auto& end    = record->end;
+   FC_ASSERT(cursor.message_end <= end.message_end,
+             "outpost_ethereum_client[{}]: outbound epoch {} ends at message {}, before the published cursor at {}",
+             to_string(), epoch_index, end.message_end, cursor.message_end);
+
+   const auto messages = epoch_messages(cursor, end, record->first_message_block, at_block.convert_to<uint64_t>());
+   if (!messages) {
+      // The outpost refuses any list but the finalized one: one that does not
+      // chain here would cost a revert and publish nothing.
+      wlog("outpost_ethereum_client[{}]: the messages of outbound epoch {} (through message {}) are not in hand "
+           "or do not chain to its finalized end {}; not publishing",
+           to_string(), epoch_index, end.message_end, end.chain_hash);
+      return std::nullopt;
+   }
+   ilog("outpost_ethereum_client[{}]: publishing outbound epoch {} ({} messages)", to_string(), epoch_index,
+        messages->size());
+   auto receipt = send_publication(epoch_index, *messages, deadline_abs);
+   ilog("outpost_ethereum_client[{}]: published outbound epoch {} in block {} (tx={})", to_string(), epoch_index,
+        receipt.block_number.str(), receipt.tx_hash);
+   const std::lock_guard lock(_follow_mutex);
+   _followed.forget_before(end.message_end);
+   return receipt;
 }
 
 void outpost_ethereum_client::note_finalizing_call(uint32_t epoch_index, const epoch_in_receipt& receipt) {
@@ -2130,7 +2133,9 @@ void outpost_ethereum_client::publish_settled_finalization(uint32_t epoch_index,
       }
       _finalized_here.erase(noted);
       if (settled->published_block != 0) return;
-      publish_through(epoch_index, _entry->client->get_block_number(), std::nullopt, deadline_abs);
+      // Published at the head already, by another relay or by the tip itself, and nothing is sent.
+      const auto head = _entry->client->get_block_number();
+      if (waiting_outbound_epoch(pinned(head)) == epoch_index) publish_outbound_epoch(epoch_index, head, deadline_abs);
    } catch (const fc::exception& e) {
       _finalized_here.erase(epoch_index);
       wlog("outpost_ethereum_client[{}]: publishing outbound epoch {} once its finalization settled failed; the "
@@ -2193,16 +2198,24 @@ std::vector<char> outpost_ethereum_client::read_inbound_envelope(
       return envelope;
    }
 
-   // Unpublished at the head: publish it, and any unpublished epoch before it.
-   // A delivery holds the signer for its whole run, and may itself publish the
-   // epoch it finalizes; publishing waits for the next poll rather than for it.
+   // Unpublished at the head: publish it. It is the one envelope that can be
+   // waiting, since the outpost takes in no epoch while one is. A delivery holds
+   // the signer for its whole run, and may itself publish the epoch it
+   // finalizes; publishing waits for the next poll rather than for it.
    std::unique_lock journal_lock(_entry->submissions->mutex, std::try_to_lock);
    if (!journal_lock.owns_lock()) {
       dlog("outpost_ethereum_client[{}]: a delivery holds the signer; publishing outbound epoch {} next poll",
            to_string(), epoch_index);
       return {};
    }
-   publish_through(epoch_index, head, std::nullopt, deadline_abs);
+   const auto waiting = waiting_outbound_epoch(pinned(head));
+   if (waiting != epoch_index) {
+      dlog("outpost_ethereum_client[{}]: outbound epoch {} is not the one waiting for publication at block {} ({}); "
+           "reading it again next poll",
+           to_string(), epoch_index, head.str(), waiting ? std::to_string(*waiting) : "none");
+      return {};
+   }
+   publish_outbound_epoch(epoch_index, head, deadline_abs);
    return {};
 }
 
