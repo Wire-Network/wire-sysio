@@ -37,6 +37,8 @@ using sysio::chain::make_kv_scoped_key;
 using sysio::chain::compute_table_id;
 
 constexpr account_name ROA = "sysio.roa"_n;
+namespace andon_cord = sysio_system::test_support::andon;
+namespace support = sysio_system::test_support;
 constexpr uint64_t NETWORK_GEN = 0;
 
 /// Weight fields of a `policies` row.
@@ -71,6 +73,10 @@ constexpr uint64_t DEFAULT_ACCOUNT_LIMIT = 1000;
 constexpr uint32_t DEFAULT_MAX_RAISE_MULTIPLIER_BPS = 15000;
 /// Basis points in 1x.
 constexpr uint32_t BPS_DENOMINATOR = 10000;
+/// Buckets newuser's account-creation rate window is divided into (sysio.roa ACCOUNT_RATE_BUCKETS).
+constexpr uint32_t ACCOUNT_RATE_BUCKETS = 60;
+/// The account-creation rate window before governance calls setacctrate, in seconds.
+constexpr uint32_t DEFAULT_ACCOUNT_RATE_WINDOW_SEC = 3600;
 /// A raise multiplier of 2x, in basis points.
 constexpr uint32_t DOUBLE_BPS = 2 * BPS_DENOMINATOR;
 /// setacctlim's abort for a multiplier that could not grow a limit.
@@ -903,6 +909,312 @@ BOOST_FIXTURE_TEST_CASE( raiseacctlim_rounds_fractional_bound_up, sysio_roa_test
    raise_account_limit("alice"_n, 5);
    produce_blocks(1);
    BOOST_REQUIRE_EQUAL(5, get_sponsorcount("alice"_n)["raised_limit"].as<uint64_t>());
+} FC_LOG_AND_RETHROW()
+
+// ===== Account-creation Andon cord (setacctrate / sysio.andon acctcord) =====
+
+/// A sysio_roa_tester with sysio.andon deployed as the depot deploys it, so newuser can pull and read the
+/// account-creation cord.
+class sysio_roa_andon_tester : public sysio_roa_tester {
+public:
+   sysio_roa_andon_tester() {
+      // Under sysio.system a new account gets only newaccount's RAM; give sysio.andon room for its code, as the
+      // depot's setsyscode gift does.
+      create_accounts({andon_cord::account});
+      set_limits(andon_cord::account, {.ram = -1, .net = -1, .cpu = -1});
+      produce_blocks();
+      andon_cord::deploy(*this, andon_ser, contracts::andon_wasm(), contracts::andon_abi());
+   }
+
+   /// Governance sets the newuser rate that pulls the account-creation cord.
+   action_result set_account_rate( uint64_t threshold, uint32_t window_sec )
+   {
+      return push_action(ROA, "setacctrate"_n, mvo()("threshold", threshold)("window_sec", window_sec));
+   }
+
+   /// The account-creation cord row, or null before it is first pulled.
+   fc::variant account_cord()
+   {
+      const auto bytes = get_row_by_account(andon_cord::account, andon_cord::account, "acctcord"_n, "acctcord"_n);
+      if (bytes.empty()) return fc::variant();
+      return andon_ser.binary_to_variant("account_cord_state", bytes, fixture_abi_yield_function());
+   }
+
+   /// Whether the account-creation cord is pulled.
+   bool account_cord_pulled()
+   {
+      const auto cord = account_cord();
+      return !cord.is_null() && cord["pulled"].as_bool();
+   }
+
+   /// Whether the custody cord is pulled.
+   bool custody_cord_pulled()
+   {
+      const auto bytes = get_row_by_account(andon_cord::account, andon_cord::account, "cord"_n, "cord"_n);
+      return !bytes.empty() &&
+             andon_ser.binary_to_variant("cord_state", bytes, fixture_abi_yield_function())["pulled"].as_bool();
+   }
+
+   /// Runs newuser for `creator` and requires the account-creation refusal; nothing is recorded for `nonce`.
+   void require_newuser_frozen( account_name creator, name nonce )
+   {
+      const uint64_t count = get_sponsor_count(creator);
+      BOOST_REQUIRE_EXCEPTION(newuser(creator, nonce, get_public_key(creator, "active")),
+                              sysio_assert_message_exception,
+                              sysio_assert_message_is(andon_cord::account_creation_frozen_message));
+      BOOST_REQUIRE(get_sponsorship(creator, nonce).is_null());
+      BOOST_REQUIRE_EQUAL(count, get_sponsor_count(creator));
+   }
+
+   /// Clears the account-creation cord without producing a block, so later actions share the clear's block. Two
+   /// clears in one block need distinct notes, or the second is a duplicate transaction.
+   void clear_account_creation_in_pending_block( const std::string& note = "test" )
+   {
+      support::push_contract_action_trace(*this, andon_cord::account, andon_ser, config::system_account_name,
+                                                     "clearacct"_n, mvo()("note", note),
+                                                     {{andon_cord::account, config::active_name}});
+   }
+
+   /// Produces blocks so the next pending block, and a newuser pushed into it, falls `buckets` one-second buckets
+   /// after the head block's. Block times are multiples of the block interval, so the target is exact.
+   void advance_pending_block_by_buckets( uint32_t buckets )
+   {
+      const fc::microseconds interval = fc::milliseconds(config::block_interval_ms);
+      const int64_t head_us = control->head().block_time().time_since_epoch().count();
+      const int64_t second_us = fc::seconds(1).count();
+      const int64_t target_us = (head_us / second_us + buckets) * second_us;
+      // produce_block(skip) lands the produced block at head + skip; the pending block opens one interval later.
+      produce_block(fc::microseconds(target_us - head_us - interval.count()));
+      BOOST_REQUIRE_EQUAL((control->head().block_time().time_since_epoch().count() + interval.count()) / second_us,
+                          target_us / second_us);
+   }
+
+   abi_serializer andon_ser;
+};
+
+/// A window of one-second buckets.
+constexpr uint32_t ACCOUNT_RATE_TEST_WINDOW_SEC = ACCOUNT_RATE_BUCKETS;
+
+/// setacctrate is governance-only and refuses a zero threshold or a window that does not divide into the buckets.
+BOOST_FIXTURE_TEST_CASE( setacctrate_requires_governance_and_valid_values, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(error("missing authority of sysio.roa"),
+                       push_action("alice"_n, "setacctrate"_n, mvo()("threshold", uint64_t{5})
+                                                                     ("window_sec", ACCOUNT_RATE_TEST_WINDOW_SEC)));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: threshold must be positive"),
+                       set_account_rate(0, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   for (uint32_t window_sec : {uint32_t{0}, ACCOUNT_RATE_BUCKETS - 1, ACCOUNT_RATE_BUCKETS + 1})
+      BOOST_REQUIRE_EQUAL(error("assertion failure with message: window_sec must be a positive multiple of " +
+                                std::to_string(ACCOUNT_RATE_BUCKETS)),
+                          set_account_rate(5, window_sec));
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(5, 2 * ACCOUNT_RATE_BUCKETS));
+} FC_LOG_AND_RETHROW()
+
+/// The newuser that brings every tier-1 owner's count in the window to the threshold creates its account and
+/// pulls the account-creation cord; every later newuser is refused, and the custody cord is untouched.
+BOOST_FIXTURE_TEST_CASE( newuser_pulls_account_cord_at_threshold, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("alice"_n, 1));
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("bob"_n, 1));
+   produce_blocks(1);
+
+   create_newuser("alice"_n);
+   create_newuser("bob"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+
+   const auto trace = newuser("alice"_n, "third"_n, get_public_key("alice"_n, "active"));
+   produce_blocks(1);
+   BOOST_REQUIRE(!get_sponsorship("alice"_n, "third"_n).is_null());
+   BOOST_REQUIRE(std::any_of(trace->action_traces.begin(), trace->action_traces.end(), [](const auto& at) {
+      return at.receiver == andon_cord::account && at.act.name == "pullacct"_n;
+   }));
+   BOOST_REQUIRE(account_cord_pulled());
+   BOOST_REQUIRE_EQUAL("account creation rate reached 3 newuser accounts in " +
+                          std::to_string(ACCOUNT_RATE_TEST_WINDOW_SEC) + " s (threshold 3)",
+                       account_cord()["reason"].as_string());
+   BOOST_REQUIRE(!custody_cord_pulled());
+
+   const int64_t sysio_ram = get_ram_limit("sysio"_n);
+   require_newuser_frozen("alice"_n, "fourth"_n);
+   require_newuser_frozen("bob"_n, "fourth"_n);
+   BOOST_REQUIRE_EQUAL(sysio_ram, get_ram_limit("sysio"_n));
+} FC_LOG_AND_RETHROW()
+
+/// Governance pulls and clears the account-creation cord by hand, and a clear starts a new window: the accounts
+/// counted before it never count toward the next pull.
+BOOST_FIXTURE_TEST_CASE( clearing_account_cord_restarts_the_window, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("alice"_n, 1));
+   produce_blocks(1);
+
+   BOOST_REQUIRE_EQUAL(success(), andon_cord::pull_account_creation(*this, andon_ser));
+   require_newuser_frozen("alice"_n, "frozen"_n);
+   BOOST_REQUIRE_EQUAL(success(), andon_cord::clear_account_creation(*this, andon_ser));
+
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+   BOOST_REQUIRE_EQUAL(success(), andon_cord::clear_account_creation(*this, andon_ser));
+
+   // All three accounts that pulled the cord are still inside the window, yet two more do not pull it again.
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// The window slides one bucket at a time: an account leaves the count once its bucket is a full window old.
+BOOST_FIXTURE_TEST_CASE( account_rate_window_slides, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("alice"_n, 1));
+   produce_blocks(1);
+
+   create_newuser("alice"_n);
+   produce_blocks(1);  // commit before skipping time, or the pending newuser expires
+   produce_block(fc::seconds(ACCOUNT_RATE_TEST_WINDOW_SEC / 2));
+   create_newuser("alice"_n);
+   // The first account's bucket is now a full window old; the second is not.
+   produce_blocks(1);  // commit before skipping time, or the pending newuser expires
+   produce_block(fc::seconds(ACCOUNT_RATE_TEST_WINDOW_SEC / 2 + 1));
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// After a quiet stretch longer than the window, the count starts from zero.
+BOOST_FIXTURE_TEST_CASE( account_rate_window_expires_after_a_quiet_window, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("alice"_n, 1));
+   produce_blocks(1);
+
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   produce_blocks(1);  // commit before skipping time, or the pending newuser expires
+   produce_block(fc::seconds(3 * ACCOUNT_RATE_TEST_WINDOW_SEC));
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// Changing the window's length restarts the count; changing only the threshold applies it to the live count.
+BOOST_FIXTURE_TEST_CASE( setacctrate_applies_to_the_next_newuser, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("alice"_n, 1));
+   produce_blocks(1);
+
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, 2 * ACCOUNT_RATE_TEST_WINDOW_SEC));
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+
+   // Two accounts in the new window; a threshold lowered below that count pulls the cord on the next newuser.
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(2, 2 * ACCOUNT_RATE_TEST_WINDOW_SEC));
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// Every newuser after a clear counts, also those in the clear's own block: each clear restarts the window once,
+/// even two clears in one block.
+BOOST_FIXTURE_TEST_CASE( every_newuser_after_a_clear_counts_in_its_block, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("alice"_n, 1));
+   produce_blocks(1);
+   BOOST_REQUIRE_EQUAL(success(), andon_cord::pull_account_creation(*this, andon_ser));
+
+   clear_account_creation_in_pending_block();
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+
+   // A second clear in the same block restarts the window again: the three accounts that pulled the cord do not
+   // count, so the next two do not pull it, and the third after it does.
+   clear_account_creation_in_pending_block("second clear");
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// A clear that lands together with a window-length change restarts the window once, not again on the next newuser.
+BOOST_FIXTURE_TEST_CASE( clear_with_window_change_restarts_once, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("alice"_n, 1));
+   produce_blocks(1);
+   BOOST_REQUIRE_EQUAL(success(), andon_cord::pull_account_creation(*this, andon_ser));
+   BOOST_REQUIRE_EQUAL(success(), andon_cord::clear_account_creation(*this, andon_ser));
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(3, 2 * ACCOUNT_RATE_TEST_WINDOW_SEC));
+
+   create_newuser("alice"_n);
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// An account still counts in the window's last bucket, 59 buckets on, and is gone a bucket later.
+BOOST_FIXTURE_TEST_CASE( account_rate_window_edge, sysio_roa_andon_tester ) try {
+   for (const auto& [buckets_later, pulls] : {std::pair{ACCOUNT_RATE_BUCKETS - 1, true},
+                                              std::pair{ACCOUNT_RATE_BUCKETS, false}}) {
+      BOOST_TEST_CONTEXT("second newuser " << buckets_later << " buckets after the first") {
+         sysio_roa_andon_tester t;
+         BOOST_REQUIRE_EQUAL(t.success(), t.set_account_rate(2, ACCOUNT_RATE_TEST_WINDOW_SEC));
+         BOOST_REQUIRE_EQUAL(t.success(), t.regnodeowner("alice"_n, 1));
+         t.produce_blocks(1);
+         t.create_newuser("alice"_n);
+         t.produce_blocks(1);  // the head block now holds the first newuser
+         t.advance_pending_block_by_buckets(buckets_later);
+         t.create_newuser("alice"_n);
+         BOOST_REQUIRE_EQUAL(pulls, t.account_cord_pulled());
+      }
+   }
+} FC_LOG_AND_RETHROW()
+
+/// Without setacctrate, newuser counts against DEFAULT_ACCOUNT_RATE_THRESHOLD over DEFAULT_ACCOUNT_RATE_WINDOW_SEC:
+/// governance setting exactly the defaults changes nothing, so the live count reaches the threshold on the same
+/// newuser either way. Probed by setting the default window with a threshold of the count already made plus one.
+BOOST_FIXTURE_TEST_CASE( account_rate_defaults_before_setacctrate, sysio_roa_andon_tester ) try {
+   BOOST_REQUIRE_EQUAL(success(), regnodeowner("alice"_n, 1));
+   produce_blocks(1);
+   for (int i = 0; i < 5; ++i) create_newuser("alice"_n);
+   BOOST_REQUIRE(!account_cord_pulled());
+   // Same window as the default, so the five accounts stay counted; the sixth reaches a threshold of six. The
+   // default threshold's value itself is not exercised here: reaching it takes 90,000 accounts.
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(6, DEFAULT_ACCOUNT_RATE_WINDOW_SEC));
+   create_newuser("alice"_n);
+   BOOST_REQUIRE(account_cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// Node-owner registration's account creation (newnameduser) is exempt: it neither counts toward the rate nor
+/// stops while the account-creation cord is pulled.
+BOOST_FIXTURE_TEST_CASE( newnameduser_is_exempt_from_account_cord, sysio_roa_andon_tester ) try {
+   auto& rlm = control->get_resource_limits_manager();
+   int64_t n, cpu;
+   BOOST_REQUIRE_EQUAL(success(), set_account_rate(1, ACCOUNT_RATE_TEST_WINDOW_SEC));
+   BOOST_REQUIRE_EQUAL(success(), andon_cord::pull_account_creation(*this, andon_ser));
+
+   int64_t sysio_q0;  rlm.get_account_limits("sysio"_n, sysio_q0, n, cpu);
+   const auto pub = get_public_key("alice"_n, "owner");
+   BOOST_REQUIRE_EQUAL(success(),
+      push_action(ROA, "newnameduser"_n, mvo()("account", "vanityname")("pubkey", pub)("tier", 2)));
+   produce_blocks();
+   int64_t sysio_q1;  rlm.get_account_limits("sysio"_n, sysio_q1, n, cpu);
+   BOOST_REQUIRE_EQUAL(sysio_q0 - sysio_q1, (int64_t)newaccount_ram);
+
+   // Cleared, a threshold of one still lets newnameduser through without pulling: it is not counted.
+   BOOST_REQUIRE_EQUAL(success(), andon_cord::clear_account_creation(*this, andon_ser));
+   BOOST_REQUIRE_EQUAL(success(),
+      push_action(ROA, "newnameduser"_n, mvo()("account", "othervanity")("pubkey", pub)("tier", 2)));
+   produce_blocks();
+   BOOST_REQUIRE(!account_cord_pulled());
 } FC_LOG_AND_RETHROW()
 
 /// Near the top of uint64 the multiplier bound saturates: from 2^63 a doubling exceeds uint64, so the

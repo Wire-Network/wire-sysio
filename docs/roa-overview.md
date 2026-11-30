@@ -377,7 +377,7 @@ owner.
   of `ram_weight` pays for that policy's own row, and 0.0002 SYS more for each policy it then
   issues.
 
-Every other `sysio.roa` row — `roastate`, `acctlimcfg`, `nodeowners`, `nodeownerreg` — is billed
+Every other `sysio.roa` row — `roastate`, `acctlimcfg`, `acctratecfg`, `acctrate`, `nodeowners`, `nodeownerreg` — is billed
 to `sysio`. Membership, the `nodeowners` row, is what confers the ability to issue.
 
 ### What differs between tiers
@@ -829,6 +829,13 @@ Three limits worth knowing:
   or time gate, but one call can multiply the current limit by at most 1.5, rounded up (the
   multiplier is also set by `setacctlim`, in basis points). An owner's limit is the larger of the
   default and the limit it last raised to, and it applies per network generation.
+- Every tier-1 owner's `newuser` calls together are held to an **account-creation rate**. Because an
+  owner can keep raising its own limit, the limit alone does not stop a compromised tier-1 key. When
+  the network-wide count in a sliding window reaches the threshold (90,000 accounts per 3,600 s, 25 a second,
+  until governance changes it with `setacctrate`), the `newuser` that reaches it pulls the
+  `sysio.andon` account-creation cord, and `newuser` is refused for everyone until a holder of
+  `sysio.andon@clear` clears it. Node-owner registration (`newnameduser`) is not counted and not
+  frozen. See the emergency-stop playbook's account-creation cord section.
 - Ordinary accounts cannot call the native `newaccount` directly: Wire gates it on the declared
   creator being privileged, which replaced Antelope's name-suffix ownership rule. A privileged
   creator that authorized the action can. For applications that means `sysio.roa` — `newuser`, or
@@ -918,6 +925,7 @@ and are omitted.
 | `newuser` | tier-1 node owner | Create a sponsored sub-account |
 | `raiseacctlim` | tier-1 node owner | Raise its own account limit, at most by the configured multiplier |
 | `setacctlim` | `sysio.roa` | Set the default account limit and the raise multiplier |
+| `setacctrate` | `sysio.roa` | Set the `newuser` rate (threshold and window) that pulls the account-creation cord |
 | `newnameduser` | `sysio.roa` | Privileged vanity-account creation; also called internally by `nodeownreg` |
 | `nodeownreg` | `sysio.roa` | Create and register a fresh node-owner account from an OPP attestation |
 | `nodeownfin` | `sysio.roa`, self-inline only | Allocate a validated claim after native account creation |

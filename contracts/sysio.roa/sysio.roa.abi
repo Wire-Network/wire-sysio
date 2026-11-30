@@ -18,6 +18,42 @@
             ]
         },
         {
+            "name": "account_rate_config",
+            "base": "",
+            "fields": [
+                {
+                    "name": "threshold",
+                    "type": "uint64"
+                },
+                {
+                    "name": "window_sec",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
+            "name": "account_rate_window",
+            "base": "",
+            "fields": [
+                {
+                    "name": "bucket_sec",
+                    "type": "uint32"
+                },
+                {
+                    "name": "head_bucket",
+                    "type": "uint64"
+                },
+                {
+                    "name": "clears_seen",
+                    "type": "uint64"
+                },
+                {
+                    "name": "counts",
+                    "type": "uint64[]"
+                }
+            ]
+        },
+        {
             "name": "activateroa",
             "base": "",
             "fields": [
@@ -418,6 +454,20 @@
             ]
         },
         {
+            "name": "setacctrate",
+            "base": "",
+            "fields": [
+                {
+                    "name": "threshold",
+                    "type": "uint64"
+                },
+                {
+                    "name": "window_sec",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
             "name": "setbyteprice",
             "base": "",
             "fields": [
@@ -583,6 +633,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "setacctrate",
+            "type": "setacctrate",
+            "ricardian_contract": ""
+        },
+        {
             "name": "setbyteprice",
             "type": "setbyteprice",
             "ricardian_contract": ""
@@ -606,6 +661,22 @@
             "key_names": ["name"],
             "key_types": ["name"],
             "table_id": 53885
+        },
+        {
+            "name": "acctrate",
+            "type": "account_rate_window",
+            "index_type": "i64",
+            "key_names": ["name"],
+            "key_types": ["name"],
+            "table_id": 24136
+        },
+        {
+            "name": "acctratecfg",
+            "type": "account_rate_config",
+            "index_type": "i64",
+            "key_names": ["name"],
+            "key_types": ["name"],
+            "table_id": 37602
         },
         {
             "name": "nodeownerreg",
