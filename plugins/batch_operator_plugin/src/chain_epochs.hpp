@@ -222,6 +222,21 @@ inline decoded_chain_epochs decode_chain_epochs(const fc::variants& state_rows, 
    return decoded;
 }
 
+/// Each chain's consensus epoch index, by chain code.
+using chain_epoch_indexes = std::map<uint64_t, uint32_t>;
+
+/// Each chain's consensus epoch index from all `epochstate` values; empty before any chain's genesis advance. Throws
+/// when a row does not decode.
+inline chain_epoch_indexes epoch_indexes_of(const fc::variants& state_rows) {
+   chain_epoch_indexes indexes;
+   for (const fc::variant& row : state_rows) {
+      const fc::variant_object& state = row.get_object();
+      indexes.emplace(state[epoch::field::chain_code].as_uint64(),
+                      state[epoch::field::current_epoch_index].as<uint32_t>());
+   }
+   return indexes;
+}
+
 /// Whether `view`'s chain is due its next advance at `now`: it has traffic and its `due_at` has passed. An idle chain
 /// is never due.
 inline bool is_advance_due(const chain_epoch_view& view, fc::time_point now) {

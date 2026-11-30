@@ -1419,6 +1419,72 @@ BOOST_FIXTURE_TEST_CASE(a_dispute_loser_is_slashed_at_resolution_before_its_with
    require_dropped_as_slashed(BATCHOP_ETH, 1);
 } FC_LOG_AND_RETHROW() }
 
+BOOST_FIXTURE_TEST_CASE(a_sustained_backlog_does_not_keep_a_sweep_from_revisiting_a_held_withdrawal,
+                        sysio_epoch_flushwtdw_tester) { try {
+   // Each released backlog operator requests again at once, so every flush has more matured requests ahead
+   // of it than it may release. A request a consensus wait held when the sweep passed it is still released
+   // once its wait passes: the sweep ends at the requests matured when it started, and the next starts at
+   // the head.
+   bootstrap_for_flushwtdw();
+   constexpr uint64_t HELD               = 1;   // the underwriter's request, waiting on both chains
+   constexpr uint32_t BACKLOG_OPERATORS  = 2 * MAX_WTDW_FLUSH_PER_EPOCH + 1;   // the first sweep takes three flushes
+   constexpr uint64_t BACKLOG_WITHDRAWAL = 1'000;
+
+   // ETH-only batch operators, so a stalled SOL holds none of their requests.
+   std::vector<name> backlog;
+   for (uint32_t i = 0; i < BACKLOG_OPERATORS; ++i) {
+      backlog.push_back(name{std::string{"backlog."} + char('a' + i / 26) + char('a' + i % 26)});
+   }
+   create_accounts(backlog);
+   for (const name op : backlog) register_serving_batch_operator(op, {ETH_OUTPOST}, OPERATOR_BOND);
+   BOOST_REQUIRE_EQUAL(success(), fund_and_bond(UWRIT_OP, "WIRE", "WIRE", OPERATOR_BOND));
+   BOOST_REQUIRE_EQUAL(success(), withdraw(UWRIT_OP, "WIRE", "WIRE", OPERATOR_WITHDRAWAL));
+
+   // Each backlog operator without a queued request makes one.
+   uint64_t              last_id = HELD;
+   std::vector<uint64_t> request_of(BACKLOG_OPERATORS, 0);
+   auto request_backlog = [&] {
+      for (uint32_t i = 0; i < BACKLOG_OPERATORS; ++i) {
+         if (request_of[i] != 0 && !get_wtdw(request_of[i]).is_null()) continue;
+         BOOST_REQUIRE_EQUAL(success(), withdraw(backlog[i], "WIRE", "WIRE", BACKLOG_WITHDRAWAL));
+         request_of[i] = ++last_id;
+      }
+      produce_blocks();
+   };
+   request_backlog();
+   const uint32_t eligible = eligible_economic_epoch(HELD);
+   BOOST_REQUIRE_EQUAL(eligible, eligible_economic_epoch(last_id));
+
+   // One flush per economic epoch, ETH closing an epoch before each and SOL only when `sol` is set.
+   auto flush_at = [&](uint32_t economic_epoch, bool sol) {
+      cross_epoch_boundary();
+      advance_chain(ETH_CHAIN);
+      if (sol) advance_chain(SOL_CHAIN);
+      tick_economy_to(economic_epoch);
+      request_backlog();
+   };
+   flush_at(eligible - 1, false);
+   BOOST_REQUIRE_EQUAL(BACKLOG_OPERATORS + 1, queued(HELD, last_id));
+
+   // The first sweep skips the held request and stops on its release budget.
+   flush_at(eligible, false);
+   BOOST_REQUIRE(!get_wtdw(HELD).is_null());
+   BOOST_REQUIRE_EQUAL(HELD + 1 + MAX_WTDW_FLUSH_PER_EPOCH, flush_resume_id());
+
+   // SOL closes the held request's wait over the next two flushes. The second ends the sweep at the first
+   // request that matured after it started, though newer matured requests fill more than its budget.
+   flush_at(eligible + 1, true);
+   flush_at(eligible + 2, true);
+   BOOST_REQUIRE(!get_wtdw(HELD).is_null());
+   BOOST_REQUIRE_EQUAL(0u, flush_resume_id());
+
+   // The next sweep starts at the head and releases it, then stops on its release budget, the backlog still queued.
+   flush_at(eligible + 3, true);
+   BOOST_REQUIRE(get_wtdw(HELD).is_null());
+   BOOST_REQUIRE_NE(0u, flush_resume_id());
+   BOOST_REQUIRE_EQUAL(OPERATOR_BOND - OPERATOR_WITHDRAWAL, balance_of(UWRIT_OP, "WIRE", "WIRE"));
+} FC_LOG_AND_RETHROW() }
+
 BOOST_FIXTURE_TEST_CASE(a_duration_change_waits_for_the_crank_and_spaces_only_later_boundaries,
                         sysio_epoch_flushwtdw_tester) { try {
    // While a boundary has passed without its tick the grid cannot change. Once the crank is current, a new duration

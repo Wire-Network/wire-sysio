@@ -42,9 +42,11 @@ starts the next period, writes the `epochlog` row (its total, with every categor
 zero) and resets the snapshot-attestation counters. It credits and pushes nothing,
 clears no block count and leaves the duty period open: the blocks and duty counted
 before and during the catch-up carry to the first payout that spends, which pays
-them from its own period's pools. Payouts therefore start at the first pay epoch
-after the tick that reaches the grid, which for a launch whose first tick runs on
-time is that first tick.
+them from its own period's pools. The tick that reaches the grid pays out even off
+the pay cadence, closing the open period: every share accrued before the clock
+caught up stays in the treasury, and the next period counts its cadence from there.
+Payouts therefore start at the first pay epoch after the tick that reaches the
+grid, which for a launch whose first tick runs on time is that first tick.
 
 ### Work counts toward the open period
 

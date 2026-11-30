@@ -110,12 +110,13 @@ struct emissions_gate_result {
 
 /// Decide what economic epoch `target_epoch`'s emissions may do. `spend` is whether the clock had caught up to the grid
 /// before this tick, which decides whether its payout spends; `defer_payout` is `spend` with a later economic boundary
-/// already passed. Never throws.
+/// already passed; `close_period` is the tick that reaches the grid, whose payout closes the open period even off the
+/// pay cadence. Never throws.
 ///
 /// `closed_epoch_duration_sec` is the length of the economic epoch the tick closes, the one whose share it accrues
 /// (`epoch::closing_epoch_duration_sec`); tickeconomy passes the same value on to sysio.system::accrueepoch.
 emissions_gate_result check_emissions_ready(uint32_t closed_epoch_duration_sec, uint32_t target_epoch,
-                                            bool defer_payout, bool spend) {
+                                            bool defer_payout, bool spend, bool close_period) {
    emissions_gate_result r;
 
    sysiosystem::emissions::emitcfg_t emit_cfg_tbl(SYSTEM_ACCOUNT);
@@ -150,8 +151,9 @@ emissions_gate_result check_emissions_ready(uint32_t closed_epoch_duration_sec, 
    // Pay fires once the target epoch is `pay_cadence_epochs - 1` past `period_start_epoch`. Genesis case:
    // t5s.period_start_epoch = 0, so the first period covers economic epochs 1..(pay_cadence - 1) (one short,
    // since 0 is the clock's pre-start index). A payout the balance could not cover stays open past its cadence
-   // and fires at the first economic epoch that can pay it.
-   r.is_pay_epoch = (target_epoch >= t5s.period_start_epoch + cfg.pay_cadence_epochs - 1);
+   // and fires at the first economic epoch that can pay it. The tick that reaches the grid pays off cadence too: its
+   // payout spends nothing, so no share accrued before the clock caught up is ever spent.
+   r.is_pay_epoch = close_period || target_epoch >= t5s.period_start_epoch + cfg.pay_cadence_epochs - 1;
    if (!r.is_pay_epoch) return r;
 
    // While the crank catches up, the payout waits for the tick that reaches the grid: one payout then pays the pools of
@@ -1056,11 +1058,13 @@ void epoch::tickeconomy(uint32_t epoch_index) {
    const time_point next_boundary = boundary + microseconds(static_cast<int64_t>(cfg.epoch_duration_sec) * 1'000'000);
 
    // A payout spends only if the clock had caught up to the grid before this tick, so the tick that reaches it spends
-   // nothing either. Until then each pay epoch closes its own period; from then on payouts merge while the crank is
-   // behind.
+   // nothing either, and closes the open period even off cadence. Until then each pay epoch closes its own period;
+   // from then on payouts merge while the crank is behind.
    const bool spend        = state.caught_up;
    const bool crank_behind = current_time_point() >= next_boundary;
-   const auto gate = check_emissions_ready(closed_epoch_duration_sec, epoch_index, crank_behind && spend, spend);
+   const bool reaches_grid = !spend && !crank_behind;
+   const auto gate =
+      check_emissions_ready(closed_epoch_duration_sec, epoch_index, crank_behind && spend, spend, reaches_grid);
    if (gate.blocked()) {
       sysio::print_f("epoch::tickeconomy: economic epoch %u emissions held -- see blocklog\n", epoch_index);
       record_gate_block(get_self(), epoch_index, gate);

@@ -409,6 +409,10 @@
                 {
                     "name": "flush_resume_id",
                     "type": "uint64"
+                },
+                {
+                    "name": "flush_sweep_epoch",
+                    "type": "uint32"
                 }
             ]
         },

@@ -3858,6 +3858,56 @@ public:
       BOOST_REQUIRE_EQUAL( open, open_block_episode() );
    }
 
+   /// Start a grid `reaching_tick` epochs less half of one in the past at pay cadence `cadence`, with Alice serving every
+   /// epoch, and tick it to the grid. `closed` maps each tick that closes a period on the way, the one reaching the grid
+   /// included, to that period's pools: each closes it without spending, and no other tick pays out. The first payout
+   /// that spends, `cadence` epochs after the reaching tick, then pays only its own period's pools, for all her units.
+   void catch_up_to_the_grid( uint16_t cadence, uint32_t reaching_tick, const std::map<uint32_t, int64_t>& closed ) {
+      create_t5_holding_accounts();
+      create_accounts({ alice }, false, false, false, true);
+      BOOST_REQUIRE_EQUAL( success(), register_operator(alice, OperatorType::OPERATOR_TYPE_BATCH, true) );
+      mvo cfg(flat_batch_pool_cfg(pool));
+      cfg("pay_cadence_epochs", cadence);
+      BOOST_REQUIRE_EQUAL( success(), setemitcfg(config::system_account_name, cfg) );
+      BOOST_REQUIRE_EQUAL( success(), seteconomy(T_EPOCH_SECS,
+                                                 tpsec(head_secs() - reaching_tick * T_EPOCH_SECS + T_EPOCH_SECS / 2)) );
+      BOOST_REQUIRE_EQUAL( success(), initt5(config::system_account_name) );
+
+      BOOST_REQUIRE_EQUAL( success(), rcrdduty(1, { alice }) );
+      for (uint32_t epoch = 1; epoch <= reaching_tick; ++epoch) {
+         BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
+         BOOST_REQUIRE_EQUAL( epoch == reaching_tick, economic_clock_caught_up() );
+         const auto closing = closed.find(epoch);
+         if (closing != closed.end()) {
+            require_catch_up_payout_row(epoch, closing->second * pool);
+         } else {
+            BOOST_REQUIRE( get_epoch_log(epoch).is_null() );
+         }
+         BOOST_REQUIRE_EQUAL( success(), rcrdduty(epoch + 1, { alice }) );
+      }
+      BOOST_REQUIRE_EQUAL( closed.size(), payouts() );
+      BOOST_REQUIRE_EQUAL( reaching_tick + 1, get_t5_state()["period_start_epoch"].as<uint32_t>() );
+      BOOST_REQUIRE_EQUAL( int64_t(0), get_t5_state()["pending_emission_amount"].as<int64_t>() );
+      BOOST_REQUIRE_EQUAL( int64_t(0), get_t5_state()["total_distributed"].as<int64_t>() );
+      BOOST_REQUIRE_EQUAL( uint64_t(reaching_tick + 1) * T_EPOCH_SECS,
+                           get_duty_state()["open_seat_seconds"].as<uint64_t>() );
+      BOOST_REQUIRE_EQUAL( int64_t(0), pay_claimable(alice) );
+
+      const uint32_t first_spending = reaching_tick + cadence;
+      for (uint32_t epoch = reaching_tick + 1; epoch <= first_spending; ++epoch) {
+         cross_economic_boundaries(1);
+         BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
+         BOOST_REQUIRE( !economic_epoch_due() );
+         BOOST_REQUIRE_EQUAL( epoch == first_spending, !get_epoch_log(epoch).is_null() );
+      }
+      BOOST_REQUIRE_EQUAL( closed.size() + 1, payouts() );
+      const fc::variant paid = get_epoch_log(first_spending);
+      BOOST_REQUIRE_EQUAL( cadence * pool, paid["total_emission"].as<int64_t>() );
+      BOOST_REQUIRE_EQUAL( cadence * pool, paid["batch_emission"].as<int64_t>() );
+      BOOST_REQUIRE_EQUAL( cadence * pool, pay_claimable(alice) );
+      BOOST_REQUIRE_EQUAL( cadence * pool, get_t5_state()["total_distributed"].as<int64_t>() );
+   }
+
    /// The open emissions block episode as JSON, or empty when none is open.
    std::string open_block_episode() {
       for (uint32_t index = 1; index <= economic_epoch_index(); ++index) {
@@ -3984,6 +4034,21 @@ BOOST_FIXTURE_TEST_CASE( a_past_start_keeps_each_pre_launch_batch_pool_in_the_tr
    BOOST_REQUIRE_EQUAL( 4u, payouts() );
    BOOST_REQUIRE_EQUAL( cadence * pool, get_epoch_log(7)["batch_emission"].as<int64_t>() );
    BOOST_REQUIRE_EQUAL( cadence * pool, pay_claimable(alice) );
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE( a_catch_up_ending_between_pay_ticks_closes_its_period_at_a_pay_cadence_of_two,
+                         merged_catch_up_tester ) try {
+   // Two economic epochs to a pay period and a grid three and a half epochs in the past: the periods ending at epochs 1
+   // and 3 spend nothing, and the tick reaching the grid at epoch 4, though no pay epoch, closes its one-epoch period
+   // the same way. The next period, epochs 5 and 6, pays only its own two pools.
+   catch_up_to_the_grid(2, 4, { {1, 1}, {3, 2}, {4, 1} });
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE( a_catch_up_ending_between_pay_ticks_closes_its_period_at_a_pay_cadence_of_three,
+                         merged_catch_up_tester ) try {
+   // Three economic epochs to a pay period: the period ending at epoch 2 spends nothing, and the tick reaching the grid
+   // at epoch 4 closes epochs 3 and 4 the same way. The next period, epochs 5 to 7, pays only its own three pools.
+   catch_up_to_the_grid(3, 4, { {2, 2}, {4, 2} });
 } FC_LOG_AND_RETHROW()
 
 BOOST_FIXTURE_TEST_CASE( a_catch_up_payout_spends_nothing_and_is_never_held_for_balance, merged_catch_up_tester ) try {
@@ -5411,12 +5476,17 @@ BOOST_FIXTURE_TEST_CASE( cadence_drop_midperiod_does_not_multiply_batch_payout,
    wait_for_producer_schedule();
    produce_complete_cycles(1, 2);
 
-   // Cadence 3: the first economic epoch accrues without paying.
+   // Cadence 3: the first economic epoch reaches the grid, so it closes its own period without spending, and the second
+   // accrues without paying.
    BOOST_REQUIRE_EQUAL( success(), setemitcfg_with_cadence( config::system_account_name, uint16_t(3) ) );
    BOOST_REQUIRE_EQUAL( success(), initt5( config::system_account_name ) );
 
    BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
-   BOOST_REQUIRE_EQUAL( get_t5_state()["epoch_count"].as<uint64_t>(), 0u ); // non-pay
+   BOOST_REQUIRE_EQUAL( get_t5_state()["epoch_count"].as<uint64_t>(), 1u );
+   BOOST_REQUIRE_EQUAL( get_t5_state()["total_distributed"].as<int64_t>(), 0 );
+   produce_blocks(130);
+   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
+   BOOST_REQUIRE_EQUAL( get_t5_state()["epoch_count"].as<uint64_t>(), 1u ); // non-pay
    BOOST_REQUIRE_GT( get_t5_state()["pending_emission_amount"].as<int64_t>(), 0 );
    // The group served consensus epoch 1, so the period holds its one seat's seat-seconds.
    BOOST_REQUIRE_EQUAL( success(), rcrdduty(1, { BATCH_OP }) );
@@ -5428,9 +5498,9 @@ BOOST_FIXTURE_TEST_CASE( cadence_drop_midperiod_does_not_multiply_batch_payout,
    produce_blocks(130);
    const uint32_t producer_blocks = unpaid_blocks_of("producera"_n);
    BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );   // pay-epoch
-   BOOST_REQUIRE_EQUAL( get_t5_state()["epoch_count"].as<uint64_t>(), 1u );
+   BOOST_REQUIRE_EQUAL( get_t5_state()["epoch_count"].as<uint64_t>(), 2u );
 
-   auto log = get_epoch_log(2);
+   auto log = get_epoch_log(3);
    const int64_t compute       = log["compute_amount"].as<int64_t>();
    const int64_t producer_pool = test_split_bps(compute, PRODUCER_BPS);
    const int64_t batch_pool    = compute - producer_pool;
@@ -5440,11 +5510,12 @@ BOOST_FIXTURE_TEST_CASE( cadence_drop_midperiod_does_not_multiply_batch_payout,
    BOOST_REQUIRE_EQUAL( got, batch_pool );
 
    // And the emission side is not double-paid either: the producer's count spans both accrued
-   // epochs and is paid once, over the two epochs' worth of slots.
+   // epochs, with the blocks carried from before the first one, and is paid once, over the two
+   // epochs' worth of slots or the blocks counted, whichever is more.
    const int64_t capex = log["capex_amount"].as<int64_t>();
    const int64_t gov   = log["governance_amount"].as<int64_t>();
-   const int64_t producer_pay = test_block_pay(test_active_pool(compute), producer_blocks,
-                                               2 * test_nominal_slots(T_EPOCH_SECS));
+   const uint64_t slot_divisor = std::max<uint64_t>(2 * test_nominal_slots(T_EPOCH_SECS), producer_blocks);
+   const int64_t producer_pay = test_block_pay(test_active_pool(compute), producer_blocks, slot_divisor);
    BOOST_REQUIRE_EQUAL( get_t5_state()["total_distributed"].as<int64_t>(),
                         producer_pay + batch_pool + capex + gov );
 } FC_LOG_AND_RETHROW()
@@ -6229,56 +6300,52 @@ BOOST_FIXTURE_TEST_CASE( pay_cadence_rotating_batch_rosters_receive_their_own_ep
 
 BOOST_FIXTURE_TEST_CASE( pay_cadence_pending_accumulates_then_drains, sysio_emissions_tester ) try {
    // Cadence=3 under period_start_epoch=0: pay-epoch condition is target >= 2,
-   // so target=1 (genesis) is NON-pay, target=2 is pay, target=3..4 non-pay,
-   // target=5 pay, etc. (First period covers two real epochs because epoch 0
-   // is genesis -- documented quirk of the period_start_epoch=0 default.)
+   // but target=1, run on time, reaches the grid and so closes its own period
+   // off cadence. From period_start_epoch=2, target=2..3 are non-pay and
+   // target=4 pays.
    create_t5_holding_accounts();
    BOOST_REQUIRE_EQUAL( success(), setemitcfg_with_cadence( config::system_account_name, uint16_t(3) ) );
 
    BOOST_REQUIRE_EQUAL( success(), initt5( config::system_account_name ) );
 
-   // First advance is target=1 -- non-pay under cadence=3. accrueepoch fires
-   // alone; pending grows from 0 by one per-epoch share.
-   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
-   const int64_t pending_after_genesis  = get_t5_state()["pending_emission_amount"].as<int64_t>();
-   const int64_t per_epoch_after_genesis = get_t5_state()["last_epoch_emission"].as<int64_t>();
-   BOOST_REQUIRE_EQUAL( get_t5_state()["epoch_count"].as<uint64_t>(), 0u );  // payepoch has not fired yet
-   BOOST_REQUIRE( pending_after_genesis > 0 );
-   BOOST_REQUIRE_EQUAL( pending_after_genesis, per_epoch_after_genesis );
-
-   // Second advance: target=2, pay-epoch fires. pending drains, epoch_count
-   // becomes 1, period_start_epoch advances to 3 for the next period.
-   produce_blocks(130);
+   // First advance is target=1: the tick reaching the grid pays its one per-epoch
+   // share out without spending it. pending drains, epoch_count becomes 1,
+   // period_start_epoch advances to 2.
    BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
    {
       auto state = get_t5_state();
       BOOST_REQUIRE_EQUAL( state["epoch_count"].as<uint64_t>(), 1u );
       BOOST_REQUIRE_EQUAL( state["pending_emission_amount"].as<int64_t>(), 0 );
-      BOOST_REQUIRE_EQUAL( state["period_start_epoch"].as<uint32_t>(), 3u );
+      BOOST_REQUIRE_EQUAL( state["period_start_epoch"].as<uint32_t>(), 2u );
+      BOOST_REQUIRE_EQUAL( state["total_distributed"].as<int64_t>(), 0 );
+      const int64_t per_epoch_after_genesis = state["last_epoch_emission"].as<int64_t>();
+      BOOST_REQUIRE( per_epoch_after_genesis > 0 );
+      require_catch_up_payout_row(1, per_epoch_after_genesis);
    }
 
-   // Third + fourth advances: target=3, target=4. Both non-pay (3 < 5 and
-   // 4 < 5 under the new period_start=3, cadence=3). pending grows by
+   // Second + third advances: target=2, target=3. Both non-pay (2 < 4 and
+   // 3 < 4 under period_start=2, cadence=3). pending grows by
    // per-epoch share each advance.
    produce_blocks(130);
-   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );  // target=3 non-pay
+   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );  // target=2 non-pay
    const int64_t pending_after_one = get_t5_state()["pending_emission_amount"].as<int64_t>();
    BOOST_REQUIRE( pending_after_one > 0 );
 
    produce_blocks(130);
-   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );  // target=4 non-pay
+   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );  // target=3 non-pay
    const int64_t pending_after_two = get_t5_state()["pending_emission_amount"].as<int64_t>();
    BOOST_REQUIRE( pending_after_two > pending_after_one );
+   BOOST_REQUIRE_EQUAL( get_t5_state()["epoch_count"].as<uint64_t>(), 1u );
 
-   // Fifth advance: target=5, pay-epoch (5 >= 3 + 3 - 1 = 5). pending drains,
-   // epoch_count==2, period_start_epoch advances to 6.
+   // Fourth advance: target=4, pay-epoch (4 >= 2 + 3 - 1 = 4). pending drains,
+   // epoch_count==2, period_start_epoch advances to 5.
    produce_blocks(130);
    BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
    {
       auto state = get_t5_state();
       BOOST_REQUIRE_EQUAL( state["epoch_count"].as<uint64_t>(), 2u );
       BOOST_REQUIRE_EQUAL( state["pending_emission_amount"].as<int64_t>(), 0 );
-      BOOST_REQUIRE_EQUAL( state["period_start_epoch"].as<uint32_t>(), 6u );
+      BOOST_REQUIRE_EQUAL( state["period_start_epoch"].as<uint32_t>(), 5u );
    }
 } FC_LOG_AND_RETHROW()
 
@@ -6357,29 +6424,35 @@ BOOST_FIXTURE_TEST_CASE( pay_cadence_change_via_setemitcfg_takes_effect, sysio_e
 
    BOOST_REQUIRE_EQUAL( success(), initt5( config::system_account_name ) );
 
-   // Advance 1 under cadence=3: target=1 is non-pay (1 < 0 + 3 - 1 = 2).
-   // pending grows; epoch_count stays at 0.
+   // Advance 1 under cadence=3: target=1 reaches the grid, so it closes its
+   // own period off cadence; period_start_epoch advances to 2.
+   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
+   BOOST_REQUIRE_EQUAL( get_t5_state()["epoch_count"].as<uint64_t>(), 1u );
+
+   // Advance 2 under cadence=3: target=2 is non-pay (2 < 2 + 3 - 1 = 4).
+   // pending grows; epoch_count stays at 1.
+   produce_blocks(130);
    BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
    {
       auto state = get_t5_state();
-      BOOST_REQUIRE_EQUAL( state["epoch_count"].as<uint64_t>(), 0u );
+      BOOST_REQUIRE_EQUAL( state["epoch_count"].as<uint64_t>(), 1u );
       BOOST_REQUIRE( state["pending_emission_amount"].as<int64_t>() > 0 );
    }
 
    // Lower cadence to 1 mid-period. Next advance should pay.
    BOOST_REQUIRE_EQUAL( success(), setemitcfg_with_cadence( config::system_account_name, uint16_t(1) ) );
 
-   // Advance 2 under cadence=1: target=2, period_start=0, condition
-   // (2 >= 0 + 1 - 1 = 0) TRUE -> pay-epoch. period_emission = pending +
+   // Advance 3 under cadence=1: target=3, period_start=2, condition
+   // (3 >= 2 + 1 - 1 = 2) TRUE -> pay-epoch. period_emission = pending +
    // this-epoch's share; payepoch drains pending to 0 and advances
-   // period_start_epoch to 3.
+   // period_start_epoch to 4.
    produce_blocks(130);
    BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
    {
       auto state = get_t5_state();
-      BOOST_REQUIRE_EQUAL( state["epoch_count"].as<uint64_t>(), 1u );
+      BOOST_REQUIRE_EQUAL( state["epoch_count"].as<uint64_t>(), 2u );
       BOOST_REQUIRE_EQUAL( state["pending_emission_amount"].as<int64_t>(), 0 );
-      BOOST_REQUIRE_EQUAL( state["period_start_epoch"].as<uint32_t>(), 3u );
+      BOOST_REQUIRE_EQUAL( state["period_start_epoch"].as<uint32_t>(), 4u );
    }
 } FC_LOG_AND_RETHROW()
 
@@ -6523,11 +6596,13 @@ BOOST_FIXTURE_TEST_CASE( tail_pay_period_stays_within_budget_at_cadence_4, t5_bu
 } FC_LOG_AND_RETHROW()
 
 BOOST_FIXTURE_TEST_CASE( genesis_pay_period_caps_its_shares_at_net_headroom, t5_budget_tail_tester ) try {
-   // Every genesis-period epoch accrues the initial share, capped only by the budget. With 1.5 shares of budget,
-   // epoch 1 takes a full share, epoch 2 the half left net of it, and boundary epoch 3 accrues nothing and pays the
-   // 1.5 shares. The budget is then spent, so epoch 4 halts.
-   constexpr uint16_t cadence = 4;
+   // Every genesis-period epoch accrues the initial share, capped only by the budget. The clock reaches the grid before
+   // initt5, so the genesis period is epochs 2 to 4. With 1.5 shares of budget, epoch 2 takes a full share, epoch 3 the
+   // half left net of it, and boundary epoch 4 accrues nothing and pays the 1.5 shares. The budget is then spent, so
+   // epoch 5 halts.
+   constexpr uint16_t cadence = 5;
    const int64_t budget = 3 * initial_share / 2;
+   reach_the_grid();
    start(cadence, budget);
    BOOST_REQUIRE_EQUAL( walk_epochs(cadence, budget, cadence - 1u), 1u );
    BOOST_REQUIRE_EQUAL( get_epoch_log(cadence - 1u)["total_emission"].as<int64_t>(), budget );
@@ -6541,17 +6616,18 @@ BOOST_FIXTURE_TEST_CASE( genesis_pay_period_caps_its_shares_at_net_headroom, t5_
 } FC_LOG_AND_RETHROW()
 
 BOOST_FIXTURE_TEST_CASE( zero_share_epochs_keep_the_decay_base, t5_budget_tail_tester ) try {
-   // The first full period opens with 1.5 shares left: a decayed share, then the clamped remainder, then two zero
-   // shares. The zero shares must leave the decay base at that remainder, so once governance raises the budget the
-   // curve resumes from it, not from the per-epoch minimum a reset base would give. The halted economic epoch is
-   // spent; the next one accrues.
+   // The clock reaches the grid before initt5, so the genesis period is epochs 2 and 3, and the first full period opens
+   // with 1.5 shares left: a decayed share, then the clamped remainder, then two zero shares. The zero shares must
+   // leave the decay base at that remainder, so once governance raises the budget the curve resumes from it, not from
+   // the per-epoch minimum a reset base would give. The halted economic epoch is spent; the next one accrues.
    constexpr uint16_t cadence = 4;
-   const int64_t budget = 9 * initial_share / 2;
+   const int64_t budget = 7 * initial_share / 2;
+   reach_the_grid();
    start(cadence, budget);
    BOOST_REQUIRE_EQUAL( walk_epochs(cadence, budget, 2u * cadence - 1), 2u );
 
    const int64_t decayed   = test_apply_decay(initial_share, TARGET_ANNUAL_DECAY_BPS, T_EPOCH_SECS);
-   const int64_t remainder = budget - 3 * initial_share - decayed;
+   const int64_t remainder = budget - 2 * initial_share - decayed;
    BOOST_REQUIRE_GT( remainder, 0 );
    BOOST_REQUIRE_LT( remainder, decayed );
    BOOST_REQUIRE_EQUAL( get_t5_state()["last_epoch_emission"].as<int64_t>(), remainder );
@@ -6580,6 +6656,7 @@ BOOST_FIXTURE_TEST_CASE( zero_curve_pays_the_open_period_then_blocks_with_budget
    // epoch.
    constexpr uint16_t cadence = 4;
    const int64_t budget = 100 * initial_share;
+   reach_the_grid();
    start(cadence, budget);
    walk_epochs(cadence, budget, cadence);   // the genesis period pays at epoch 3; epoch 4 accrues a decayed share
 
@@ -6632,11 +6709,12 @@ BOOST_FIXTURE_TEST_CASE( viewepoch_reports_headroom_net_of_pending, t5_budget_ta
    // share the gate then accrues: zero once the period holds the rest of the budget.
    constexpr uint16_t cadence = 4;
    const int64_t budget = 9 * initial_share / 2;
+   reach_the_grid();
    start(cadence, budget);
 
    bool saw_partial_commit = false; // pending > 0 with budget still uncommitted
    bool saw_full_commit    = false; // pending > 0 and nothing left uncommitted
-   for (uint32_t epoch = 1; epoch <= 2u * cadence - 1; ++epoch) {
+   for (uint32_t epoch = economic_epoch_index() + 1; epoch <= 2u * cadence - 1; ++epoch) {
       const auto state = get_t5_state();
       const int64_t pending = state["pending_emission_amount"].as<int64_t>();
       const int64_t net     = budget - state["total_distributed"].as<int64_t>() - pending;
@@ -6663,9 +6741,10 @@ BOOST_FIXTURE_TEST_CASE( balance_blocked_zero_share_boundary_records_the_period_
    const account_name DRAIN = "tailbaldrain"_n;
    constexpr uint16_t cadence = 4;
    const int64_t budget = 9 * initial_share / 2;
+   reach_the_grid();
    start(cadence, budget);
    const uint32_t boundary = 2u * cadence - 1;
-   for (uint32_t epoch = 1; epoch < boundary; ++epoch) advance_one();
+   while (economic_epoch_index() + 1 < boundary) advance_one();
 
    const auto state = get_t5_state();
    const int64_t pending = state["pending_emission_amount"].as<int64_t>();
@@ -6889,13 +6968,14 @@ BOOST_FIXTURE_TEST_CASE( a_catch_up_after_a_duration_change_accrues_each_epoch_a
 
 BOOST_FIXTURE_TEST_CASE( the_first_tick_accrues_one_epoch_of_the_duration_in_force, sysio_emissions_tester ) try {
    // The first tick has no earlier boundary: it closes one epoch of the duration configured when it runs, for both the
-   // share and the slots, even after initt5 seeded the decay base at another duration.
+   // share and the slots, even after initt5 seeded the decay base at another duration. The grid starts one and a half
+   // epochs in the past, so that tick does not reach it and, at cadence 3, accrues without paying.
    constexpr uint32_t long_secs = 10 * T_EPOCH_SECS;
    create_t5_holding_accounts();
    BOOST_REQUIRE_EQUAL( success(), setemitcfg_with_cadence(config::system_account_name, 3) );
    BOOST_REQUIRE_EQUAL( success(), initt5(config::system_account_name) );
    BOOST_REQUIRE_EQUAL( T_EPOCH_SECS, get_t5_state()["last_epoch_duration_sec"].as<uint32_t>() );
-   BOOST_REQUIRE_EQUAL( success(), push_seteconomy(long_secs, tpsec(head_secs() + UNANCHORED_ECONOMIC_START_SEC)) );
+   BOOST_REQUIRE_EQUAL( success(), seteconomy(long_secs, tpsec(head_secs() - long_secs - long_secs / 2)) );
 
    const int64_t share = test_scale_annual_to_epoch(ANNUAL_INITIAL_EMISSION, long_secs);
    BOOST_REQUIRE_EQUAL( share, viewepoch().next_emission_est );
@@ -7526,6 +7606,22 @@ struct producer_score_tester : public producer_eligibility_tester {
       return info["unpaid_blocks"].as<uint32_t>();
    }
 
+   /// The RAM quota `account` holds; -1 is unlimited.
+   int64_t ram_quota_of(account_name account) {
+      int64_t ram = 0, net = 0, cpu = 0;
+      control->get_resource_limits_manager().get_account_limits(account, ram, net, cpu);
+      return ram;
+   }
+
+   /// Create `producer` as an ACTIVE, collateral-backed PRODUCER operator, stopping short of `regproducer`.
+   void setup_collateralized_operator(account_name producer) {
+      BOOST_REQUIRE_EQUAL(success(), set_single_pair_collateral());
+      create_producer_accounts({producer});
+      BOOST_REQUIRE_EQUAL(success(), register_operator(producer, OperatorType::OPERATOR_TYPE_PRODUCER, false));
+      BOOST_REQUIRE_EQUAL(success(), credit_collateral(producer, base_min_bond));
+      produce_blocks(1);
+   }
+
    /// Register `count` producers as NON-bootstrapped operators, each bonded at `deposit` on the
    /// single required pair, with an active finalizer key.
    ///
@@ -7579,24 +7675,18 @@ struct producer_score_tester : public producer_eligibility_tester {
       return id;
    }
 
-   /// Credit `producer` one snapshot attestation that reaches quorum, voted by `snap_account`.
+   /// Credit `producer` one snapshot attestation that reaches quorum, voted by the producer itself.
    ///
-   /// With `min_providers` at 1 the provider's vote attests a fresh height on its own, and the
-   /// first-K credit lands on its producer.
-   void credit_snapshot_attestation(account_name producer, account_name snap_account) {
-      if (!control->db().find<account_object, by_name>(snap_account)) {
-         create_accounts({snap_account}, false, false, false, true);
-         produce_blocks(1);
-      }
-      BOOST_REQUIRE_EQUAL(success(), push_system_action(producer, "regsnapprov"_n, mvo()
-         ("producer", producer)("snap_account", snap_account)));
+   /// With `min_providers` at 1 the producer's vote attests a fresh height on its own, and the
+   /// first-K credit lands on it.
+   void credit_snapshot_attestation(account_name producer) {
       BOOST_REQUIRE_EQUAL(success(), push_system_action(config::system_account_name, "setsnpcfg"_n, mvo()
          ("min_providers", uint32_t{1})("block_spacing", snapshot_test_spacing)));
       // Past the next attestable height, so this vote is above any record already attested.
       produce_blocks(snapshot_test_spacing);
       const uint32_t height = control->head().block_num() / snapshot_test_spacing * snapshot_test_spacing;
-      BOOST_REQUIRE_EQUAL(success(), push_system_action(snap_account, "votesnaphash"_n, mvo()
-         ("snap_account", snap_account)
+      BOOST_REQUIRE_EQUAL(success(), push_system_action(producer, "votesnaphash"_n, mvo()
+         ("producer", producer)
          ("block_id", snapshot_block_id(height))
          ("snapshot_hash", fc::sha256::hash(std::to_string(height)))));
    }
@@ -7958,8 +8048,8 @@ BOOST_FIXTURE_TEST_CASE( snapshot_credit_scales_with_the_collateral_multiple, pr
    BOOST_REQUIRE_EQUAL( expected_composite(one_x, seniority_quantum_sec), composite_of(rank_score_of(names[0])) );
    BOOST_REQUIRE_EQUAL( expected_composite(2 * one_x, seniority_quantum_sec), composite_of(rank_score_of(names[1])) );
 
-   credit_snapshot_attestation(names[0], "snapprova"_n);
-   credit_snapshot_attestation(names[1], "snapprovb"_n);
+   credit_snapshot_attestation(names[0]);
+   credit_snapshot_attestation(names[1]);
    BOOST_REQUIRE_EQUAL( expected_composite(one_x, 2 * seniority_quantum_sec), composite_of(rank_score_of(names[0])) );
    BOOST_REQUIRE_EQUAL( expected_composite(2 * one_x, 2 * seniority_quantum_sec),
                         composite_of(rank_score_of(names[1])) );
@@ -8001,7 +8091,7 @@ BOOST_FIXTURE_TEST_CASE( collateral_is_minimum_across_required_pairs, producer_s
 // ship at weight 0 without disturbing any existing ordering.
 BOOST_FIXTURE_TEST_CASE( zero_weight_removes_factor_influence, producer_score_tester ) try {
    auto names = setup_collateralized_producers(3);
-   credit_snapshot_attestation(names[2], "snapprovc"_n);
+   credit_snapshot_attestation(names[2]);
    BOOST_REQUIRE_LT( rank_score_of(names[2]), rank_score_of(names[0]) );
 
    BOOST_REQUIRE_EQUAL( success(), set_score_config(/*snapshot_weight=*/0) );
@@ -8174,6 +8264,82 @@ BOOST_FIXTURE_TEST_CASE( demotion_fires_at_threshold_and_outweighs_collateral, p
    // Demotion does NOT touch the block count: the producer is paid for the blocks it made at the
    // first payepoch after regproducer brings it back into the pay walk.
    BOOST_REQUIRE_GT( unpaid_blocks_of(target), 0u );
+} FC_LOG_AND_RETHROW()
+
+// A collateral-backed producer's first registration moves `regproducer_ram` out of sysio's pool, and
+// only the first: producer rows are never erased, so parking and returning finds the row.
+BOOST_FIXTURE_TEST_CASE( regproducer_grants_ram_once_to_a_collateralized_producer, producer_score_tester ) try {
+   const account_name producer = producer_names(1).front();
+   setup_collateralized_operator(producer);
+
+   const int64_t producer_before = ram_quota_of(producer);
+   const int64_t pool_before     = ram_quota_of(config::system_account_name);
+   BOOST_REQUIRE_GE( producer_before, 0 );
+   BOOST_REQUIRE_GE( pool_before, 0 );
+   const int64_t grant = static_cast<int64_t>(regproducer_ram);
+
+   BOOST_REQUIRE_EQUAL( success(), push_regproducer(producer) );
+   BOOST_REQUIRE_EQUAL( producer_before + grant, ram_quota_of(producer) );
+   BOOST_REQUIRE_EQUAL( pool_before - grant, ram_quota_of(config::system_account_name) );
+
+   BOOST_REQUIRE_EQUAL( success(), push_system_action(producer, "unregprod"_n, mvo()("producer", producer)) );
+   BOOST_REQUIRE_EQUAL( success(), push_regproducer(producer) );
+   BOOST_REQUIRE_EQUAL( producer_before + grant, ram_quota_of(producer) );
+   BOOST_REQUIRE_EQUAL( pool_before - grant, ram_quota_of(config::system_account_name) );
+} FC_LOG_AND_RETHROW()
+
+// The grant exists because the seed account RAM cannot hold even one linked permission; with it, a producer
+// starting from exactly `newaccount_ram` can add a snapshot-vote key and a claim key.
+BOOST_FIXTURE_TEST_CASE( regproducer_grant_covers_snapshot_and_claim_permissions, producer_score_tester ) try {
+   const account_name producer = producer_names(1).front();
+   setup_collateralized_operator(producer);
+   BOOST_REQUIRE_EQUAL( success(), push_system_action(config::system_account_name, "setacctram"_n, mvo()
+      ("account", producer)("ram_bytes", static_cast<int64_t>(newaccount_ram))) );
+
+   const permission_name snapshot_permission = "snapshot"_n;
+   const permission_name claim_permission    = "claim"_n;
+   BOOST_REQUIRE_EXCEPTION( set_authority(producer, snapshot_permission,
+                                          authority(get_public_key(producer, snapshot_permission.to_string())),
+                                          config::active_name),
+                            ram_usage_exceeded, [](const auto&) { return true; } );
+
+   BOOST_REQUIRE_EQUAL( success(), push_regproducer(producer) );
+   set_authority(producer, snapshot_permission, authority(get_public_key(producer, snapshot_permission.to_string())),
+                 config::active_name);
+   link_authority(producer, config::system_account_name, snapshot_permission, "votesnaphash"_n);
+   set_authority(producer, claim_permission, authority(get_public_key(producer, claim_permission.to_string())),
+                 config::active_name);
+   link_authority(producer, config::system_account_name, claim_permission, "claimpay"_n);
+   link_authority(producer, OPREG, claim_permission, "claimremit"_n);
+   produce_blocks(1);
+   BOOST_REQUIRE_LE( control->get_resource_limits_manager().get_account_ram_usage(producer), ram_quota_of(producer) );
+} FC_LOG_AND_RETHROW()
+
+// Bootstrapped producers keep a single owner/active key, so their registration moves no RAM.
+BOOST_FIXTURE_TEST_CASE( regproducer_grants_no_ram_to_a_bootstrapped_producer, producer_score_tester ) try {
+   const account_name producer = producer_names(1).front();
+   create_producer_accounts({producer});
+   BOOST_REQUIRE_EQUAL( success(), register_operator(producer, OperatorType::OPERATOR_TYPE_PRODUCER, true) );
+
+   const int64_t producer_before = ram_quota_of(producer);
+   const int64_t pool_before     = ram_quota_of(config::system_account_name);
+   BOOST_REQUIRE_EQUAL( success(), push_regproducer(producer) );
+   BOOST_REQUIRE_EQUAL( producer_before, ram_quota_of(producer) );
+   BOOST_REQUIRE_EQUAL( pool_before, ram_quota_of(config::system_account_name) );
+} FC_LOG_AND_RETHROW()
+
+// An account with unlimited RAM needs no grant, and adding to its -1 limit would make it finite.
+BOOST_FIXTURE_TEST_CASE( regproducer_grants_no_ram_to_an_unlimited_account, producer_score_tester ) try {
+   const account_name producer = producer_names(1).front();
+   setup_collateralized_operator(producer);
+   constexpr int64_t unlimited = -1;
+   BOOST_REQUIRE_EQUAL( success(), push_system_action(config::system_account_name, "setalimits"_n, mvo()
+      ("account", producer)("ram_bytes", unlimited)("net_weight", unlimited)("cpu_weight", unlimited)) );
+
+   const int64_t pool_before = ram_quota_of(config::system_account_name);
+   BOOST_REQUIRE_EQUAL( success(), push_regproducer(producer) );
+   BOOST_REQUIRE_EQUAL( unlimited, ram_quota_of(producer) );
+   BOOST_REQUIRE_EQUAL( pool_before, ram_quota_of(config::system_account_name) );
 } FC_LOG_AND_RETHROW()
 
 // `regproducer` costs a signature and may be repeated, so pardoning a producer that still holds a
@@ -9005,12 +9171,12 @@ BOOST_FIXTURE_TEST_CASE( snapshot_credit_breaks_seniority_ties_but_not_more_seni
    // The newcomer returns with no seniority. Full credit brings it level with the veterans, who stay
    // ahead on registration order.
    BOOST_REQUIRE_EQUAL( success(), push_regproducer(newcomer) );
-   credit_snapshot_attestation(newcomer, "snapprovf"_n);
+   credit_snapshot_attestation(newcomer);
    BOOST_REQUIRE_EQUAL( veteran_composite, composite_of(rank_score_of(newcomer)) );
    BOOST_REQUIRE_EQUAL( names.size(), producer_rank_position(newcomer) );
 
    // Among equal veterans, full credit moves the second registration ahead of the first.
-   credit_snapshot_attestation(names[1], "snapprovb"_n);
+   credit_snapshot_attestation(names[1]);
    const uint64_t credited = expected_composite(one_x, seniority_quantum_sec + snapshot_weight + default_base_sec);
    BOOST_REQUIRE_EQUAL( credited, composite_of(rank_score_of(names[1])) );
    BOOST_REQUIRE_EQUAL( 1u, producer_rank_position(names[1]) );

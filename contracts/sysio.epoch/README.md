@@ -128,10 +128,11 @@ is recovered instead:
    spends only if the clock had caught up to the grid before its tick (`caught_up`, set by the first tick
    that finds no later boundary passed). Until then, and on the tick that sets it, each pay epoch's payout
    spends nothing and is never held for balance, and the blocks and duty counted meanwhile carry to the first
-   payout that spends. A first tick run on time reaches the grid itself, so it spends nothing either. Once
-   caught up, a pay epoch ticked while a later boundary has passed defers its payout, without a `blocklog`
-   row, to the tick that catches up, which pays every overdue period's pools in one payout, split over all
-   the work counted since the last one.
+   payout that spends. The tick that sets it pays out even off cadence, closing the open period, so no share
+   accrued before then is ever spent. A first tick run on time reaches the grid itself, so it does the same.
+   Once caught up, a pay epoch ticked while a later boundary has passed defers its payout, without a
+   `blocklog` row, to the tick that catches up, which pays every overdue period's pools in one payout, split
+   over all the work counted since the last one.
 2. Bump the economic epoch index; its boundaries come from the grid, never from when the crank ran,
    so a late or caught-up crank accrues exactly what an on-time one would.
 3. `sysio.opreg::flushwtdw` matures queued collateral withdrawals whose economic wait has passed and

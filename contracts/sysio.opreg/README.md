@@ -29,7 +29,7 @@ the collateral each has bonded, and the outpost chains each batch operator serve
 | `remitclaims` | `kv::table` | Collateral and yield owed to an account, per token, until `claimremit` |
 | `yielddebts` | `kv::table` | Shadow yield earned but not yet covered by the yield pool, kept across pruning and re-registration |
 | `yieldpool` | `kv::table` | Per shadow token: WIRE received from `sysio.liq` and WIRE already credited |
-| `opcounters` | `kv::global` | Next withdrawal and delivery-log ids, and the request id the next `flushwtdw` starts at |
+| `opcounters` | `kv::global` | Next withdrawal and delivery-log ids, and the `flushwtdw` sweep under way: the request id the next flush starts at and the economic epoch the sweep started at |
 
 ## Actions
 
@@ -67,10 +67,13 @@ undecided or disputed current epoch holds the request.
 - Only a chain whose epoch has started at the request is waited on. With no chain to wait on, only the
   economic wait applies.
 
-`flushwtdw` (from each `sysio.epoch::tickeconomy`) walks the queue in request order from where the last
-flush stopped, ends at the first request whose economic wait has not passed, and skips a request a
-consensus wait still holds. One flush releases at most `MAX_WTDW_FLUSH_PER_EPOCH` requests and skips at
-most `MAX_WTDW_HELD_SKIPS_PER_FLUSH`; the next resumes at the request it stopped on.
+`flushwtdw` (from each `sysio.epoch::tickeconomy`) releases requests in sweeps. A sweep walks the queue
+in request order from the head, skips a request a consensus wait still holds, and ends at the first
+request whose economic wait had not passed when the sweep started; the next flush starts a new sweep at
+the head. A request that matures during a sweep waits for the next one, so every sweep ends however many
+requests keep maturing, and the next sweep revisits the requests the last one skipped. One flush releases
+at most `MAX_WTDW_FLUSH_PER_EPOCH` requests and skips at most `MAX_WTDW_HELD_SKIPS_PER_FLUSH`; the next
+resumes the sweep at the request it stopped on.
 
 ## Served chains
 
