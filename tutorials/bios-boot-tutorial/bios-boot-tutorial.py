@@ -166,7 +166,7 @@ def createAccounts(b, e):
         print('#' * 80)
         print('# %d/%d %s' % (i, e, a['name']))
         print('#' * 80)
-        retry(args.clio + 'system newaccount sysio %s %s ' %
+        retry(args.clio + 'create account sysio %s %s ' %
             (a['name'], a['pub']))
 
 def regProducers(b, e):
@@ -198,13 +198,14 @@ def regProducers(b, e):
 def listProducers():
     run(args.clio + 'system listproducers')
 
-def claimRewards():
-    table = getJsonOutput(args.clio + 'get table sysio sysio producers -l 100')
+def claimPay():
+    table = getJsonOutput(args.clio + 'get table sysio payclaims -l 100')
     times = []
     for row in table['rows']:
-        if row['unpaid_blocks'] and not row['last_claim_time']:
-            times.append(getJsonOutput(args.clio + 'system claimrewards -j ' + row['owner'])['processed']['elapsed'])
-    print('Elapsed time for claimrewards:', times)
+        claim = row['value']
+        if int(claim['balance']):
+            times.append(getJsonOutput(args.clio + 'system claimpay -j ' + claim['account_name'])['processed']['elapsed'])
+    print('Elapsed time for claimpay:', times)
 
 def updateAuth(account, permission, parent, controller):
     run(args.clio + 'push action sysio updateauth' + jsonArg({
@@ -356,7 +357,7 @@ commands = [
     ('T', 'stake',              stepCreateAccounts,         True,    "Create accounts"),
     ('p', 'reg-prod',           stepRegProducers,           True,    "Register producers"),
     ('P', 'start-prod',         stepStartProducers,         True,    "Start producers"),
-    ('R', 'claim',              claimRewards,               True,    "Claim rewards"),
+    ('R', 'claim',              claimPay,                   True,    "Claim epoch pay"),
     ('q', 'resign',             stepResign,                 True,    "Resign sysio"),
     ('X', 'xfer',               stepTransfer,               False,   "Random transfer tokens (infinite loop)"),
     ('l', 'log',                stepLog,                    True,    "Show tail of node's log"),

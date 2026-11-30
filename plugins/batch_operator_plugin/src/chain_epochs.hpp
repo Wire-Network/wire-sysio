@@ -155,6 +155,21 @@ inline decoded_chain_epochs decode_chain_epochs(const fc::variants& state_rows, 
    return decoded;
 }
 
+/// Each chain's consensus epoch index, by chain code.
+using chain_epoch_indexes = std::map<uint64_t, uint32_t>;
+
+/// Each chain's consensus epoch index from all `epochstate` values; empty before any chain's genesis advance. Throws
+/// when a row does not decode.
+inline chain_epoch_indexes epoch_indexes_of(const fc::variants& state_rows) {
+   chain_epoch_indexes indexes;
+   for (const fc::variant& row : state_rows) {
+      const fc::variant_object& state = row.get_object();
+      indexes.emplace(state[epoch::field::chain_code].as_uint64(),
+                      state[epoch::field::current_epoch_index].as<uint32_t>());
+   }
+   return indexes;
+}
+
 /// Whether `now` lies in `view`'s safe operating window: at least the chain's edge buffer after its epoch started and
 /// not within it before the next epoch starts. Once that start has passed the epoch is overdue and the window is open.
 inline bool within_epoch_window(const chain_epoch_view& view, fc::time_point now) {

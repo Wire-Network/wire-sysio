@@ -33,7 +33,10 @@ namespace sysio { namespace client { namespace http {
    const string get_raw_block_func = chain_func_base + "/get_raw_block";
    const string get_block_header_func = chain_func_base + "/get_block_header";
    const string get_block_info_func = chain_func_base + "/get_block_info";
+   const string get_block_header_state_func = chain_func_base + "/get_block_header_state";
+   const string get_activated_protocol_features_func = chain_func_base + "/get_activated_protocol_features";
    const string get_account_func = chain_func_base + "/get_account";
+   const string get_accounts_by_authorizers_func = chain_func_base + "/get_accounts_by_authorizers";
    const string get_table_func = chain_func_base + "/get_table_rows";
    const string get_table_by_scope_func = chain_func_base + "/get_table_by_scope";
    const string get_code_func = chain_func_base + "/get_code";
@@ -44,13 +47,14 @@ namespace sysio { namespace client { namespace http {
    const string get_currency_balance_func = chain_func_base + "/get_currency_balance";
    const string get_currency_stats_func = chain_func_base + "/get_currency_stats";
    const string get_finalizer_info_func = chain_func_base + "/get_finalizer_info";
-   const string get_producers_func = chain_func_base + "/get_producers";
    const string get_schedule_func = chain_func_base + "/get_producer_schedule";
    const string get_required_keys = chain_func_base + "/get_required_keys";
 
    const string trace_api_func_base = "/v1/trace_api";
    const string get_transaction_trace_func = trace_api_func_base + "/get_transaction_trace";
    const string get_block_trace_func = trace_api_func_base + "/get_block";
+   const string get_actions_trace_func = trace_api_func_base + "/get_actions";
+   const string get_token_transfers_trace_func = trace_api_func_base + "/get_token_transfers";
 
    const string net_func_base = "/v1/net";
    const string net_connect = net_func_base + "/connect";
