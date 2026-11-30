@@ -70,7 +70,9 @@ public:
    /// the depot holds no delivery of its for it, which the depot credits as a
    /// late delivery; then for the chain's current epoch while this operator is
    /// elected on it. The late delivery goes first, its outpost read and depot
-   /// push bounded by what is left of the window. The outpost keeps only its
+   /// push sharing one deadline, the window's end or a delivery timeout away,
+   /// whichever is earlier: the push gets what the read left, and is skipped
+   /// once nothing is left. The outpost keeps only its
    /// latest emitted envelope, so the bytes read for an epoch are kept while
    /// the epoch is current, then while its late-delivery window is open,
    /// unless the depot refuses their late delivery.
@@ -106,8 +108,10 @@ private:
    /// Deliver the outpost's envelope for `epoch_index` to the depot unless the
    /// depot already holds this operator's delivery of it, the outpost read and
    /// the depot push each bounded by `timeout`. `late` marks the previous
-   /// epoch's delivery: its bytes are the kept ones when there are any, and no
-   /// `chkcons` follows it.
+   /// epoch's delivery: its read and push share one deadline `timeout` from
+   /// the call, so the push gets only what the read left and none once it is
+   /// spent; its bytes are the kept ones when there are any, and no `chkcons`
+   /// follows it.
    void deliver_inbound(uint64_t chain_code, uint32_t epoch_index, bool late, fc::microseconds timeout);
 
    outpost_client_ptr              _client;

@@ -19,7 +19,7 @@ The depot's two clocks, and batch operator scheduling, for the OPP (Outpost Prot
   advance needs no traffic. An epoch's books (deliveries, misses, duty) close once its late deliveries can
   no longer come: once the chain's `epochcfg.late_window_sec` from the next epoch's start has passed
   (`sysio.msgch::chkcons`, through `closebooks`), or at the advance after it, whichever runs first. A late
-  delivery made within that window counts, and an idle next epoch holds none of the epoch's duty back.
+  delivery made within that window counts, and an idle or disputed next epoch holds none of the epoch's duty back.
 - On an idle chain the schedule window stays as it is, so an operator it seats stays blocked from
   `sysio.opreg::regoperator` and `joinchain` until enough advances happen, each of which needs traffic or
   a `resendroster`; a seat in `previous_group` blocks them until its epoch's books close.

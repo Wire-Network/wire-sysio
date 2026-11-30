@@ -3785,8 +3785,10 @@ BOOST_FIXTURE_TEST_CASE(late_delivery_repeats_a_winner_resolved_by_dispute, sysi
    BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(late));
 } FC_LOG_AND_RETHROW() }
 
-/// A late delivery lands while a dispute pauses the current epoch: it is recorded without any evaluation, the
-/// dispute stays as it is, and once the resolution lets the chain advance the previous epoch's books record it.
+/// A late delivery lands while a dispute pauses the current epoch: it is recorded without any evaluation and the
+/// dispute stays as it is. Once the late-delivery window has passed, `chkcons` closes the previous epoch's books, which
+/// record it, once, and neither re-tallies nor advances the disputed epoch; the advance after the resolution records
+/// those books nothing more.
 BOOST_FIXTURE_TEST_CASE(late_delivery_lands_while_the_current_epoch_is_disputed, sysio_msgch_chain_tester) { try {
    const std::vector<std::vector<name>> window = bootstrap_disjoint_groups();
    const std::vector<name>&             first  = window[0];
@@ -3815,16 +3817,37 @@ BOOST_FIXTURE_TEST_CASE(late_delivery_lands_while_the_current_epoch_is_disputed,
    BOOST_REQUIRE(epoch_is_paused());
    BOOST_REQUIRE(get_dispute(SECOND_DISPUTE_ID).is_null());
 
-   // The open dispute holds `chkcons`, closing the books included, past the late-delivery window.
+   // Past the late-delivery window, the open dispute holds the re-tally and the advance, not the close of the books.
    open_block_at(epoch_start() + late_window());
-   BOOST_REQUIRE_EQUAL(success(), check_consensus(ETH_OUTPOST_ID));
+   const transaction_trace_ptr closed = check_consensus_trace(ETH_OUTPOST_ID, MSGCH_ACCOUNT);
    produce_blocks();
-   BOOST_REQUIRE(sorted(previous_group()) == sorted(first));
+   BOOST_REQUIRE_EQUAL(1u, action_count(closed, EPOCH_ACCOUNT, epoch_actions::CLOSE_BOOKS));
+   BOOST_REQUIRE_EQUAL(DISJOINT_GROUP_SIZE, action_count(closed, OPREG_ACCOUNT, opreg_actions::RECORD_DELIVERY));
+   BOOST_REQUIRE_EQUAL(1u, action_count(closed, SYSIO_ACCOUNT, system_actions::RECORD_DUTY));
+   BOOST_REQUIRE_EQUAL(0u, action_count(closed, MSGCH_ACCOUNT, msgch_actions::EVALUATE_CONSENSUS));
+   BOOST_REQUIRE_EQUAL(0u, action_count(closed, EPOCH_ACCOUNT, epoch_actions::ADVANCE));
+   BOOST_REQUIRE_EQUAL(epoch + 1, current_epoch());
+   BOOST_REQUIRE(epoch_is_paused());
+   BOOST_REQUIRE(previous_group().empty());
+   const auto require_closed_once = [&] {
+      for (const name member : first) {
+         require_booked(member, epoch, true);
+         BOOST_REQUIRE_EQUAL(uint64_t{EPOCH_DURATION_SEC}, batch_duty_seat_seconds(member, ETH_OUTPOST_ID));
+      }
+   };
+   require_closed_once();
+
+   const transaction_trace_ptr again = check_consensus_trace(ETH_OUTPOST_ID, MSGCH_ACCOUNT);
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(0u, action_count(again, EPOCH_ACCOUNT, epoch_actions::CLOSE_BOOKS));
+   BOOST_REQUIRE_EQUAL(0u, action_count(again, MSGCH_ACCOUNT, msgch_actions::EVALUATE_CONSENSUS));
+   BOOST_REQUIRE_EQUAL(0u, action_count(again, EPOCH_ACCOUNT, epoch_actions::ADVANCE));
 
    resolve_tie_dispute(epoch + 1, fc::sha256::hash(versions[0].data(), versions[0].size()));
    produce_blocks();
    advance_decided_epoch();
-   for (const name member : first) require_booked(member, epoch, true);
+   BOOST_REQUIRE_EQUAL(epoch + 2, current_epoch());
+   require_closed_once();
 } FC_LOG_AND_RETHROW() }
 
 /// A member of the previous group that has stopped being ACTIVE since its seat, UNKNOWN after a withdrawal below the

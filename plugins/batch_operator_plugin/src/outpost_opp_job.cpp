@@ -169,8 +169,9 @@ void outpost_opp_job::run_inbound() {
                  [epoch](const std::pair<const uint32_t, std::vector<char>>& kept) { return kept.first + 1 < epoch; });
 
    // A member of the previous epoch's group may still deliver it within the chain's late-delivery window, credited
-   // when that epoch's books close. It goes first, bounded by what is left of the window, which can be shorter than
-   // one outpost call for the current epoch. Once the window has closed the depot takes it no more, so its bytes go.
+   // when that epoch's books close. It goes first, its outpost read and depot push sharing one deadline: the window's
+   // end, which can come sooner than one outpost call for the current epoch, or a delivery timeout from now, whichever
+   // is earlier. Once the window has closed the depot takes it no more, so its bytes go.
    if (epoch > 1) {
       const fc::microseconds window_left = _depot.late_window_left(chain_code);
       if (window_left > fc::microseconds()) {
@@ -189,6 +190,10 @@ void outpost_opp_job::run_inbound() {
 
 void outpost_opp_job::deliver_inbound(uint64_t chain_code, uint32_t epoch_index, bool late,
                                       fc::microseconds timeout) {
+   // A late delivery's outpost read and depot push share one deadline, `timeout` from now, so the push gets only what
+   // the read left of it; the current epoch's read and push each take a whole `timeout`.
+   const fc::time_point deadline  = _clock() + timeout;
+   const auto           time_left = [&] { return late ? deadline - _clock() : timeout; };
    try {
       if (_depot.has_delivered_envelope(chain_code, epoch_index)) {
          dlog("outpost_opp_job[{}]: already delivered for epoch {}",
@@ -203,7 +208,7 @@ void outpost_opp_job::deliver_inbound(uint64_t chain_code, uint32_t epoch_index,
       if (late && kept != _inbound_envelopes.end()) {
          raw = kept->second;
       } else {
-         raw = _client->read_inbound_envelope(epoch_index, timeout);
+         raw = _client->read_inbound_envelope(epoch_index, time_left());
          if (raw.empty()) {
             dlog("outpost_opp_job[{}]: no inbound envelope for epoch {}",
                  _client->to_string(), epoch_index);
@@ -226,7 +231,15 @@ void outpost_opp_job::deliver_inbound(uint64_t chain_code, uint32_t epoch_index,
          });
       } FC_LOG_AND_DROP("outpost_opp_job[{}]: emit_debug_envelope threw", _client->to_string());
 
-      const push_outcome delivered = _depot.deliver_to_depot(chain_code, raw, timeout);
+      // Nothing is pushed once a late delivery's deadline has passed: its bytes stay kept for the next cycle while the
+      // window is open.
+      const fc::microseconds push_timeout = time_left();
+      if (push_timeout <= fc::microseconds()) {
+         ilog("outpost_opp_job[{}]: no time left to push the late delivery for epoch {}; the next cycle decides again",
+              _client->to_string(), epoch_index);
+         return;
+      }
+      const push_outcome delivered = _depot.deliver_to_depot(chain_code, raw, push_timeout);
       if (delivered != push_outcome::accepted) {
          // The push logged the depot's reason. Kept bytes the depot refused are not offered again: the next cycle
          // reads the outpost afresh, which has moved on once it emitted the following epoch. A push the depot never

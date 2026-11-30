@@ -156,11 +156,12 @@ namespace sysio {
       [[sysio::action]]
       void evalcons(uint64_t chain_code, uint32_t epoch_index);
 
-      /// Permissionless crank for outpost `chain_code`'s current epoch, held while a dispute is open
-      /// on it. Once the previous epoch's late-delivery window has passed with its books still open, it
-      /// closes them (`sysio.epoch::closebooks`), so an idle current epoch holds none of that epoch's duty
-      /// back. An undecided epoch is re-tallied (`evalcons` inline, at any time), since its eligible
-      /// members can change with no new delivery. A decided epoch
+      /// Permissionless crank for outpost `chain_code`'s current epoch. Once the previous epoch's
+      /// late-delivery window has passed with its books still open, it closes them
+      /// (`sysio.epoch::closebooks`), so an idle or disputed current epoch holds none of that epoch's duty
+      /// back. The rest is held while a dispute is open on the current epoch. An undecided epoch is
+      /// re-tallied (`evalcons` inline, at any time), since its eligible members can change with no new
+      /// delivery. A decided epoch
       /// advances once the chain is due (`sysio.epoch` `advance_due`: it has traffic, its minimum duration
       /// has passed since its epoch start, and its traffic wait since that traffic began); an idle chain stays in
       /// its decided epoch. No effect before the chain's genesis advance, which only `bootstrap` /

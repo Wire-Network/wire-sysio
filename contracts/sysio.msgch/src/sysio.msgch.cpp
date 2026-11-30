@@ -1446,17 +1446,9 @@ void msgch::chkcons(uint64_t chain_code) {
    if (!state || state->current_epoch_index == 0) return;
    const uint32_t epoch = state->current_epoch_index;
 
-   // Open-dispute gate: while this chain's current epoch has an OPEN OPP dispute, hold its
-   // advancement. Two overlapping holds protect a disputed epoch: the chain's
-   // `sysio.epoch::is_paused` (set by opendispute) is the hard stop -- advance() itself throws while
-   // paused -- and this gate is the soft one that returns BEFORE chkcons triggers advance, so it
-   // never hits that throw mid-dispute. chkdispute resolves the dispute (resolvedisp) and lifts the
-   // chain's pause. Another chain's dispute does not hold this one.
-   if (chalg::has_open_dispute(CHALG_ACCOUNT, chain_code, epoch)) return;
-
    // Close the previous epoch's books once its late deliveries can no longer come, so a current epoch that stays idle
-   // holds none of that epoch's duty back. The inline runs before the re-tally or advance below; an advance finds them
-   // closed.
+   // or disputed holds none of that epoch's duty back. It comes before the dispute gate below, which holds only the
+   // current epoch's re-tally and advance. The inline runs before either; an advance finds them closed.
    const std::optional<epoch::epoch_config> cfg =
       epoch::epochcfg_t(EPOCH_ACCOUNT).try_get(epoch::chain_key{chain_code});
    if (cfg && epoch::books_closable(*state, *cfg, current_time_point())) {
@@ -1464,6 +1456,14 @@ void msgch::chkcons(uint64_t chain_code) {
              std::make_tuple(sysio::slug_name{chain_code}))
          .send();
    }
+
+   // Open-dispute gate: while this chain's current epoch has an OPEN OPP dispute, hold its
+   // re-tally and advancement. Two overlapping holds protect a disputed epoch: the chain's
+   // `sysio.epoch::is_paused` (set by opendispute) is the hard stop -- advance() itself throws while
+   // paused -- and this gate is the soft one that returns BEFORE chkcons triggers advance, so it
+   // never hits that throw mid-dispute. chkdispute resolves the dispute (resolvedisp) and lifts the
+   // chain's pause. Another chain's dispute does not hold this one.
+   if (chalg::has_open_dispute(CHALG_ACCOUNT, chain_code, epoch)) return;
 
    // Readiness is the durable `epoch_index == current epoch` signal that apply_consensus writes on
    // dispatch. We intentionally do NOT also gate on `consensus_reached`: advance() can return without

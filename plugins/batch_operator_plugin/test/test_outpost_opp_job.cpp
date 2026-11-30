@@ -660,11 +660,13 @@ namespace {
 
 /// An operator that sat in epoch `kTestEpoch`'s group and is not elected on the next one: the outpost emitted
 /// `kTestEpoch`'s envelope, then (once `emitted_next`) the next epoch's, overwriting its one latest slot. Once the
-/// depot advances, the chain's late-delivery window is open until a case closes it.
+/// depot advances, the chain's late-delivery window is open until a case closes it. The job reads the fixture's
+/// clock, which moves only when a case moves it.
 struct late_delivery_fixture {
    std::shared_ptr<mock_outpost_client> client = make_client(CHAIN_KIND_EVM, 0, 31337);
    mock_depot_ops  depot;
-   outpost_opp_job job{client, depot};
+   fc::time_point  now = fc::time_point::now();
+   outpost_opp_job job{client, depot, [this] { return now; }};
    const std::vector<char> previous{'p', 'r', 'e', 'v'};
    const std::vector<char> next{'n', 'e', 'x', 't'};
    bool emitted_next = false;
@@ -815,6 +817,54 @@ BOOST_FIXTURE_TEST_CASE(run_inbound_bounds_a_late_delivery_by_what_is_left_of_it
    BOOST_CHECK(roomy.depot.deliver_calls[0].timeout == kDeadline);
    BOOST_REQUIRE_EQUAL(roomy.client->inbound_calls.size(), 1u);
    BOOST_CHECK(roomy.client->inbound_calls[0].deadline == kDeadline);
+}
+
+/// A late delivery's outpost read and depot push share one deadline, the window's end or a delivery timeout away,
+/// whichever is earlier: a read that spends part of it leaves the push only the rest, and one that spends all of it
+/// leaves nothing to push, its bytes kept for the next cycle, whose push gets a whole deadline of its own.
+BOOST_FIXTURE_TEST_CASE(run_inbound_gives_a_late_push_only_what_its_read_left, late_delivery_fixture) {
+   const fc::microseconds read_time = fc::microseconds(kDeadline.count() / 4);
+   // The outpost read spends `spent` of the clock before it answers.
+   const auto slow_reads = [](late_delivery_fixture& f, fc::microseconds spent) {
+      f.client->inbound_response = [&f, spent](const auto&) {
+         f.now += spent;
+         return f.previous;
+      };
+   };
+
+   // Bounded by a delivery timeout, then by a window shorter than one.
+   advance();
+   slow_reads(*this, read_time);
+   job.run_inbound();
+   BOOST_REQUIRE_EQUAL(client->inbound_calls.size(), 1u);
+   BOOST_CHECK(client->inbound_calls[0].deadline == kDeadline);
+   BOOST_REQUIRE_EQUAL(depot.deliver_calls.size(), 1u);
+   BOOST_CHECK(depot.deliver_calls[0].timeout == kDeadline - read_time);
+
+   const fc::microseconds short_window = fc::microseconds(kDeadline.count() / 2);
+   late_delivery_fixture  windowed;
+   windowed.advance();
+   windowed.depot.late_window_remaining = short_window;
+   slow_reads(windowed, read_time);
+   windowed.job.run_inbound();
+   BOOST_REQUIRE_EQUAL(windowed.client->inbound_calls.size(), 1u);
+   BOOST_CHECK(windowed.client->inbound_calls[0].deadline == short_window);
+   BOOST_REQUIRE_EQUAL(windowed.depot.deliver_calls.size(), 1u);
+   BOOST_CHECK(windowed.depot.deliver_calls[0].timeout == short_window - read_time);
+
+   // A read that spends the whole deadline: no push, and the next cycle pushes the kept bytes without a read.
+   late_delivery_fixture spent;
+   spent.advance();
+   slow_reads(spent, kDeadline);
+   spent.job.run_inbound();
+   BOOST_CHECK_EQUAL(spent.client->inbound_calls.size(), 1u);
+   BOOST_CHECK(spent.depot.deliver_calls.empty());
+   BOOST_CHECK_EQUAL(spent.depot.emitted_events.size(), 1u);
+   spent.job.run_inbound();
+   BOOST_CHECK_EQUAL(spent.client->inbound_calls.size(), 1u);
+   BOOST_REQUIRE_EQUAL(spent.depot.deliver_calls.size(), 1u);
+   BOOST_CHECK(spent.depot.deliver_calls[0].raw_messages == spent.previous);
+   BOOST_CHECK(spent.depot.deliver_calls[0].timeout == kDeadline);
 }
 
 /// Kept bytes the depot refused for a late delivery are not offered again: the next cycle reads the outpost afresh.

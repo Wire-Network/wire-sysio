@@ -261,8 +261,9 @@ enum class chkcons_reason {
    /// Elected, and the epoch has been undecided past the chain minimum: `chkcons` re-tallies it, since its eligible
    /// members can change with no new delivery. Paced: at most once per chain minimum from this operator.
    retally,
-   /// Elected, and the previous epoch's books are open past its late-delivery window: `chkcons` closes them, so an idle
-   /// current epoch holds none of that epoch's duty back. Paced, with the re-tally: one push does both.
+   /// Elected, or seated in the group on duty of a chain a dispute pauses, and the previous epoch's books are open past
+   /// its late-delivery window: `chkcons` closes them, so an idle or disputed current epoch holds none of that epoch's
+   /// duty back. Paced, with the re-tally: one push does both.
    books,
    /// Serving the chain, elected or not, and the decided epoch has stayed due past the liveness grace: `chkcons`
    /// advances it while its elected group does not.
@@ -292,17 +293,25 @@ inline fc::microseconds liveness_grace(const chain_epoch_view& view) {
 }
 
 /// Why this operator pushes `sysio.msgch::chkcons` for `view`'s chain at `now`, or nullopt when it does not. Nothing
-/// is pushed before the chain's genesis advance or while a dispute pauses it.
+/// is pushed before the chain's genesis advance. While a dispute pauses the chain, only the books close is: `chkcons`
+/// holds the re-tally and the advance, and nobody is elected, so the members seated in the group on duty push it.
 ///
 /// @param last_paced      when this operator last pushed a paced `chkcons` for the chain; zero when it never did.
 /// @param serves_actively this operator serves the chain and its status is ACTIVE, which the liveness push needs.
 inline std::optional<chkcons_reason> chkcons_reason_of(const chain_epoch_view& view, fc::time_point now,
                                                        fc::time_point last_paced, bool serves_actively) {
-   if (view.epoch_index == 0 || view.is_paused) return std::nullopt;
+   if (view.epoch_index == 0) return std::nullopt;
+   // The paced pushes come a chain minimum past this operator's last one.
+   const bool pace_elapsed = now >= last_paced + view.epoch_duration;
+   if (view.is_paused) {
+      const bool seated_on_duty =
+         view.election.my_group != GROUP_NONE && view.election.my_group == view.election.current_group;
+      if (seated_on_duty && pace_elapsed && books_closable(view, now)) return chkcons_reason::books;
+      return std::nullopt;
+   }
    if (view.election.is_elected) {
       if (view.decided && is_advance_due(view, now)) return chkcons_reason::due;
-      // The paced pushes: a chain minimum past this operator's last one.
-      if (now < last_paced + view.epoch_duration) return std::nullopt;
+      if (!pace_elapsed) return std::nullopt;
       // Undecided a chain minimum past its start.
       if (!view.decided && now >= view.epoch_start + view.epoch_duration) return chkcons_reason::retally;
       if (books_closable(view, now)) return chkcons_reason::books;

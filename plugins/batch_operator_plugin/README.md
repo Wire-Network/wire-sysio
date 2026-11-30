@@ -68,11 +68,13 @@ A member of the group that served the chain's previous epoch (`epochstate.previo
 no delivery recorded for that epoch delivers it late, credited when that epoch's books close, while
 the chain's late-delivery window is open (`epochcfg.late_window_sec` from the current epoch's start);
 the depot refuses one after it, and none is attempted. The late delivery goes first in each cycle,
-its outpost read and depot push bounded by what is left of the window, then the current epoch's.
+then the current epoch's. Its outpost read and depot push share one deadline, the window's end or a
+delivery timeout away, whichever is earlier: the push gets what the read left, and is skipped once
+nothing is left.
 The outpost keeps only its latest emitted
 envelope, so the job keeps the bytes it read for the current epoch, and for the previous one until the
-window closes. Only a late delivery the depot refuses drops them; one that times out or cannot be
-built is retried from them on the next cycle.
+window closes. Only a late delivery the depot refuses drops them; one that times out, is skipped or
+cannot be built is retried from them on the next cycle.
 
 **Backlog (Outposts → WIRE):**
 
@@ -104,11 +106,11 @@ passed since its epoch start, and its traffic wait since that traffic began) —
 | An elected operator, from the epoch tick | The epoch is decided (`sysio.msgch::outpcons` records it) and `due_at` has passed |
 | An elected operator, right after its own delivery of the current epoch | `due_at` has passed (the delivery may itself have decided the epoch) |
 | An elected operator, from the epoch tick | The epoch has stayed undecided one chain minimum past its start, at most once per chain minimum from this operator: its eligible members can change with no new delivery |
-| An elected operator, from the epoch tick | The previous epoch's books are still open past its late-delivery window, at most once per chain minimum from this operator, in step with the re-tally: `chkcons` closes them |
+| An elected operator, or a member of the group on duty of a chain a dispute pauses, from the epoch tick | The previous epoch's books are still open past its late-delivery window, at most once per chain minimum from this operator, in step with the re-tally: `chkcons` closes them, a dispute open on the current epoch included |
 | Any ACTIVE operator serving the chain, from the epoch tick | The epoch is decided and has stayed due one chain minimum past `due_at`, so its elected group is not advancing it |
 
-None goes to a chain before its genesis advance, to a paused chain, or to an idle decided
-chain whose books have closed. The
+None goes to a chain before its genesis advance, to a paused chain other than the books close, or to an
+idle decided chain whose books have closed. The
 rest come every `--batch-epoch-poll-ms` from their own cron job, from every ACTIVE
 operator, because the elected one may be the operator that is offline, and each is a
 cheap no-op once its work is done:
@@ -199,7 +201,8 @@ Each chain is paced by its own epoch duration:
 A chain's outbound, inbound and backlog jobs run at its own poll interval.
 The delivery timeout bounds each call to the chain's outpost (an outbound delivery, every
 transaction and confirmation wait included; an inbound read; a backlog read; the outpost
-crank) and each depot push for the chain (`sysio.msgch::deliver`, `chkcons`, `reportqueue`); an
+crank) and each depot push for the chain (`sysio.msgch::deliver`, `chkcons`, `reportqueue`),
+except that a late delivery's read and push share one; an
 outbound delivery cut short resumes from the outpost's on-chain cursor at the next poll. Depot reads and the depot cranks'
 pushes wait at most a push's 30 s expiration.
 The epoch tick, which reads every chain's `epochstate` and `epochcfg`, the operator's

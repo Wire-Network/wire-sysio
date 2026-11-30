@@ -677,7 +677,8 @@ struct batch_operator_plugin::impl {
    /// Push `sysio.msgch::chkcons` for every relayed chain `batch_operator_detail::chkcons_chains` names: as an
    /// elected operator, for a decided epoch once the chain is due (`chkcons` advances it), and at most once per chain
    /// minimum for an epoch undecided past the chain minimum (`chkcons` re-tallies it) or for previous-epoch books
-   /// open past the late-delivery window (`chkcons` closes them); as any ACTIVE operator serving the chain, for a
+   /// open past the late-delivery window (`chkcons` closes them), which the group on duty of a chain a dispute pauses
+   /// pushes too; as any ACTIVE operator serving the chain, for a
    /// decided epoch that has stayed due past the liveness grace, which its elected group has not advanced. A decided
    /// epoch on an idle chain whose books have closed needs nothing. The action is permissionless, but a push from every
    /// batch operator every poll would waste transaction slots. A failed push is logged and the next chain is still
