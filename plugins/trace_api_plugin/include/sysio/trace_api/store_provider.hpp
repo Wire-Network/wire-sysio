@@ -474,7 +474,8 @@ namespace sysio::trace_api {
       bool has_abi_entry(chain::name account) const;
 
       /**
-       * Read the trace for a given block
+       * Read the trace for a given block. Fall back to the metadata log if the block-offset
+       * sidecar yields no offset or the decoded trace has a different block height.
        * @param block_height : the height of the data being read
        * @return empty optional if the data cannot be read OTHERWISE
        *         optional containing a 2-tuple of the block_trace and a flag indicating irreversibility

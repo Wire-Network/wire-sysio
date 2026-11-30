@@ -117,12 +117,17 @@ namespace sysio::trace_api {
 
    get_block_t store_provider::get_block(uint32_t block_height, const yield_function& yield) {
       // Fast path: O(1) random-access lookup of the trace offset via the block-offset sidecar.
-      std::optional<uint64_t> trace_offset = _slice_directory.lookup_block_offset(block_height);
+      std::optional<data_log_entry> entry;
+      if (const auto trace_offset = _slice_directory.lookup_block_offset(block_height)) {
+         entry = read_data_log(block_height, *trace_offset);
+         if (entry && std::visit([block_height](const auto& trace) { return trace.number != block_height; }, *entry)) {
+            entry.reset();
+         }
+      }
 
-      if (!trace_offset) {
-         // Fallback: scan the metadata log.  Covers slices without a sidecar (e.g. corruption,
-         // missing sidecar file) or the rare case where a block exists in the metadata log but
-         // the sidecar write was interrupted.
+      if (!entry) {
+         // Keep the latest matching offset so fork rewrites win in the metadata log.
+         std::optional<uint64_t> trace_offset;
          scan_metadata_log_from(block_height, 0, [&block_height, &trace_offset](const metadata_log_entry& e) -> bool {
             if (std::holds_alternative<block_entry_v0>(e)) {
                const auto& block = std::get<block_entry_v0>(e);
@@ -132,19 +137,16 @@ namespace sysio::trace_api {
             }
             return true;
          }, yield);
+         if (trace_offset) {
+            entry = read_data_log(block_height, *trace_offset);
+         }
       }
 
-      if (!trace_offset) {
-         return get_block_t{};
-      }
-
-      const bool irreversible = block_height <= _slice_directory.best_known_lib();
-
-      std::optional<data_log_entry> entry = read_data_log(block_height, *trace_offset);
       if (!entry) {
          return get_block_t{};
       }
-      return std::make_tuple( entry.value(), irreversible );
+      const bool irreversible = block_height <= _slice_directory.best_known_lib();
+      return std::make_tuple(std::move(*entry), irreversible);
    }
 
    get_block_n store_provider::get_trx_block_number(const chain::transaction_id_type& trx_id, const yield_function& yield) {

@@ -859,6 +859,29 @@ BOOST_AUTO_TEST_SUITE(slice_tests)
       BOOST_REQUIRE(!block_missing);
    }
 
+   /// Verify that a sidecar offset pointing to another block triggers the metadata scan.
+   BOOST_FIXTURE_TEST_CASE(test_get_block_falls_back_on_wrong_sidecar_block, test_fixture)
+   {
+      constexpr uint32_t slice_width = 100;
+      fc::temp_directory tempdir;
+      test_store_provider sp(tempdir.path(), slice_width);
+      sp.append(bt1);
+      sp.append_lib(bt1.number);
+      sp.append(bt2);
+
+      const auto wrong_offset = sp._slice_directory.lookup_block_offset(bt2.number);
+      BOOST_REQUIRE(wrong_offset);
+      sp._slice_directory.write_block_offset(bt1.number, *wrong_offset);
+      BOOST_REQUIRE(sp._slice_directory.lookup_block_offset(bt1.number) == wrong_offset);
+
+      bool scanned_metadata = false;
+      const auto result = sp.get_block(bt1.number, [&] { scanned_metadata = true; });
+      BOOST_REQUIRE(result);
+      BOOST_CHECK(scanned_metadata);
+      BOOST_CHECK_EQUAL(std::get<block_trace_v0>(std::get<0>(*result)), bt1);
+      BOOST_CHECK(std::get<1>(*result));
+   }
+
    // Sidecar must be removed when its slice is cleaned up.
    BOOST_FIXTURE_TEST_CASE(test_blk_offset_sidecar_cleanup, test_fixture)
    {
