@@ -24,6 +24,8 @@
 ///   as any transaction billing sysio does.
 /// - Removing a sponsored permission or link, or shrinking a sponsored authority, returns exactly the bytes recorded
 ///   for it. The chain frees at least that much in the same action, so this never needs RAM the account lacks.
+/// - Exception: once the account or sysio has unlimited RAM (governance `setalimits` with -1), removal moves nothing
+///   and clears the record, writing the sponsored bytes off sysio's pool.
 namespace sysiosystem {
 
    using sysio::name;
