@@ -88,7 +88,11 @@ struct ram_quota_tester : sysio_system_tester {
       return static_cast<int64_t>(wasm.size()) * static_cast<int64_t>(config::setcode_ram_bytes_multiplier);
    }
 
-   static bool insufficient_ram(const action_result& result) { return result.find("insufficient ram") != std::string::npos; }
+   /// Whether sysio.system's check refused the transaction, as opposed to the chain's end-of-transaction check,
+   /// whose message has no assertion prefix.
+   static bool contract_refused(const action_result& result) {
+      return result.starts_with(wasm_assert_msg("account " + alice.to_string() + " has insufficient ram"));
+   }
 };
 
 } // namespace
@@ -100,7 +104,7 @@ BOOST_FIXTURE_TEST_CASE(setcode_must_fit_when_it_runs, ram_quota_tester) try {
    const vector<uint8_t> wasm = contracts::token_wasm();
    set_ram_headroom(code_ram(wasm) - 1);
    const int64_t usage_before = ram_usage();
-   BOOST_TEST(insufficient_ram(push_actions({setcode_action(wasm), setcode_action({})})));
+   BOOST_TEST(contract_refused(push_actions({setcode_action(wasm), setcode_action({})})));
    BOOST_TEST(ram_usage() == usage_before);
 } FC_LOG_AND_RETHROW()
 
@@ -109,7 +113,7 @@ BOOST_FIXTURE_TEST_CASE(setabi_must_fit_when_it_runs, ram_quota_tester) try {
    constexpr int64_t headroom = 1024;
    set_ram_headroom(headroom);
    const int64_t usage_before = ram_usage();
-   BOOST_TEST(insufficient_ram(push_actions({setabi_action(abi_of_size(2 * headroom)), setabi_action({})})));
+   BOOST_TEST(contract_refused(push_actions({setabi_action(abi_of_size(2 * headroom)), setabi_action({})})));
    BOOST_TEST(ram_usage() == usage_before);
 } FC_LOG_AND_RETHROW()
 
@@ -159,11 +163,11 @@ BOOST_FIXTURE_TEST_CASE(over_quota_mid_transaction, ram_quota_tester) try {
    };
 
    // Growing while over the quota fails.
-   BOOST_TEST(insufficient_ram(
+   BOOST_TEST(contract_refused(
       push_actions(after_links({setabi_action(abi_of_size(abi_size + 64)), setcode_action({})}))));
 
    // A shrink too small to bring the account back within its quota fails as well.
-   BOOST_TEST(insufficient_ram(
+   BOOST_TEST(contract_refused(
       push_actions(after_links({setabi_action(abi_of_size(abi_size - 64)), setcode_action({})}))));
 
    // Clearing the code first brings the account back within its quota, so it passes.

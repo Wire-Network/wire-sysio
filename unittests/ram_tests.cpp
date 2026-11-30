@@ -608,6 +608,25 @@ BOOST_AUTO_TEST_CASE(setabi_update_ram_billing) { try {
 // Native setcode, setabi and updateauth check the account's RAM quota at the end of the transaction, like linkauth
 // and contract rows.
 
+// sysio.bios has no setcode or setabi check, so the chain alone checks code and ABIs, at the end of the transaction.
+BOOST_FIXTURE_TEST_CASE(setcode_and_setabi_check_ram_quota_at_transaction_end, native_ram_quota_fixture) { try {
+    const auto& wasm = test_contracts::no_auth_table_wasm();
+    set_ram_headroom(code_ram(wasm) - 1);
+    const auto abi = abi_of_size(static_cast<size_t>(code_ram(wasm)));
+
+    // Code or an ABI that does not fit passes when the next action clears it again.
+    push_actions({setcode_action(wasm), setcode_action({})});
+    produce_block();
+    push_actions({setabi_action(abi), setabi_action({})});
+    produce_block();
+
+    // A transaction that ends over the quota fails with the chain's error.
+    BOOST_REQUIRE_EXCEPTION(push_actions({setcode_action(wasm)}), ram_usage_exceeded,
+                            fc_exception_message_starts_with("account " + account.to_string() + " has insufficient ram"));
+    BOOST_REQUIRE_EXCEPTION(push_actions({setabi_action(abi)}), ram_usage_exceeded,
+                            fc_exception_message_starts_with("account " + account.to_string() + " has insufficient ram"));
+} FC_LOG_AND_RETHROW() }
+
 BOOST_FIXTURE_TEST_CASE(updateauth_checks_ram_quota_at_transaction_end, native_ram_quota_fixture) { try {
     constexpr size_t key_count = 64;
     const auto large = keys_authority(key_count);
