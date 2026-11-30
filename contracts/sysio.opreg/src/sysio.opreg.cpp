@@ -1089,9 +1089,9 @@ void opreg::deposit(name account, sysio::slug_name token_code, uint64_t amount) 
       add_balance(o, opp::wire::chain_code, token_code, amount);
    });
 
-   // Custody transfer from operator -> opreg on the token's own contract, under the
-   // operator's authority, sent after the credit so a transfer-notification
-   // re-entry observes the already-committed balance.
+   // Custody transfer from operator -> opreg on the token's own contract, under
+   // `account@active`, which the action must carry, sent after the credit so a
+   // transfer-notification re-entry observes the already-committed balance.
    opp::custody::pull_depot_native(get_self(), account, *custody, amount, deposit_transfer_memo);
 
    auto deposit_action = build_deposit_action(

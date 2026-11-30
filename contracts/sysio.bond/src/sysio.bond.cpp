@@ -31,6 +31,7 @@ constexpr auto request_is_not_resolved_msg = "request is not resolved";
 
 using opp::custody::depot_native_token;
 using opp::custody::pull_depot_native;
+using opp::custody::pull_depot_native_linked;
 using opp::custody::transfer_depot_native;
 using opp::shadow::u128;
 
@@ -547,7 +548,9 @@ void bond::accept(name underwriter, uint64_t request_id, uint64_t amount) {
       }
    });
 
-   pull_depot_native(get_self(), underwriter, *custody, bonded_amount, accept_memo);
+   // batch_operator_plugin's underwriter signs `accept` with a dedicated permission linked to it, so that
+   // permission pulls the bond; the bond lands in this contract's custody and nowhere else.
+   pull_depot_native_linked(get_self(), underwriter, *custody, bonded_amount, accept_memo);
 
    // Only a system contract's request exempts its underwriters: anyone may issue a request and bond it.
    if (!existing && req->issuer.prefix() == SYSTEM_ACCOUNT) exempt_from_subjective_billing(get_self(), underwriter);

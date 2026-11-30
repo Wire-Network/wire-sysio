@@ -101,7 +101,8 @@ zero; configure challenge_extra`). The extra stays in the fee pot, and `sysio.sy
 through `sysio.bond::hold` naming the challenger as beneficiary. The envelope is HELD until a judge
 rules (the `sysio.bond` judge account or `sysio`). The release walk moves on past it, and recording the
 ruling rewinds the pair's `queue_epoch` to it so the ruling is processed. One challenge per request;
-contract accounts may challenge. The hold carries the challenger's authority, and its
+contract accounts may challenge. The challenge must carry `challenger@active` itself; `owner` or a
+permission beneath `active` is refused. The hold carries the same authority, and its
 hold-bond escrow on `sysio.bond` bills the challenger's RAM, so a challenger without that RAM cannot
 challenge. The fee pot row bills `sysio`.
 
@@ -149,7 +150,8 @@ quantity is refused. It needs no authorization and writes nothing; it does not c
 balances, the Andon cord or bucket capacity. Pass its `fee` as `max_fee` to protect against a governance
 fee increase between quoting and execution.
 
-`desyndicate(holder, quantity, max_fee)`, signed by the holder, sends shadow LIQ back to its outpost.
+`desyndicate(holder, quantity, max_fee)`, signed by `holder@active` (`owner` or a permission beneath
+`active` is refused), sends shadow LIQ back to its outpost.
 
 1. The holder must be AuthX-linked for the token's chain; the outpost pays that pubkey.
 2. The pair must have a `syndconfig` row (`desyndication budget is not configured`). The quantity

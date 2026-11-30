@@ -46,17 +46,18 @@ them directly, you own the sequencing the composites guarantee.
 A worked custodian:
 
 ```cpp
+#include <sysio.opp.common/require_privileged.hpp>
 #include <sysio.opp.common/shadow_custody.hpp>
 namespace custody = sysio::opp::shadow::custody;
 
 // Bond `amount` shadow for `holder`: the shadow transfer into this contract is sent in this same action.
 void vault::bond(name holder, uint64_t amount) {
-   require_auth(holder);
+   const permission_level holder_active = sysio::opp::forwarded_authority(holder);   // exactly holder@active
    holders_t rows(get_self());
    auto row = rows.get_or_create(holder);                                   // balance 0, position {}
    custody::settle_and_adjust(row.pos, row.balance, int64_t(amount), LIQ, SYM);
    rows.set(holder, row);
-   action({holder, "active"_n}, LIQ, "transfer"_n,                          // the shadow arrives
+   action(holder_active, LIQ, "transfer"_n,                                 // the shadow arrives
           std::make_tuple(holder, get_self(), asset(amount, SHADOW), std::string{})).send();
 }
 

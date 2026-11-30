@@ -59,7 +59,8 @@ each one:
 sysio.opreg::deposit(account, token_code, amount)
 ```
 
-Signed by your WIRE account, one `token_code` per call: `WIRE` or a shadow LIQ symbol such as
+Signed by your WIRE account's `active` permission (`owner` or a permission beneath `active` is
+refused), one `token_code` per call: `WIRE` or a shadow LIQ symbol such as
 `LIQETH` or `LIQSOL`. The action requires an existing non-bootstrapped operator row, transfers the
 token into `sysio.opreg` inline, and credits your balance. Collateral is held only on WIRE;
 nothing is deposited on the outpost chains.

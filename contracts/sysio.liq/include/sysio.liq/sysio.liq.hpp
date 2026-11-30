@@ -145,7 +145,7 @@ namespace sysio {
       [[sysio::action]] void claim(name holder, symbol_code sym);
       /// Distribute `quantity` WIRE to `target`'s holders: the index advances by
       /// quantity / supply with the remainder carried and the WIRE is pulled from
-      /// `from` by inline transfer. No treasury bonus is added.
+      /// `from` by inline transfer. No treasury bonus is added. Auth=`from@active`.
       [[sysio::action]] void addyield(name from, asset quantity, symbol_code target);
 
       // -----------------------------------------------------------------------

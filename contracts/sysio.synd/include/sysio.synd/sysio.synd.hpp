@@ -399,7 +399,7 @@ namespace sysio {
       /// it, and recording the ruling rewinds the pair's `queue_epoch` to it. A charge of zero (a hold bond
       /// that rounds to zero and no `challenge_extra`) is refused, and so is a request not yet fully
       /// bonded. One challenge per request. `challenger` may not be this contract or `sysio.bond`.
-      /// Challenger's authority, which the `hold` carries too: the hold-bond escrow it creates on
+      /// `challenger@active`, which the `hold` carries too: the hold-bond escrow it creates on
       /// `sysio.bond` bills the challenger's RAM. The token's fee pot row, shared by every pair of the
       /// token, bills the `sysio` RAM pool.
       [[sysio::action]] void challenge(name challenger, sysio::slug_name chain_code, sysio::slug_name token_code,
@@ -447,7 +447,7 @@ namespace sysio {
       /// final. Before writing its row the call erases up to `MAX_RETURNS_EXPIRED_PER_DESYNDICATE` rows of
       /// the outpost whose envelope the outpost has consumed. Governance repairs a release the outpost
       /// dropped with `refundreturn` while its row exists and with `sysio.liq::recredit` after. Refused while
-      /// the `sysio.andon` cord is pulled. Holder's authority.
+      /// the `sysio.andon` cord is pulled. Auth=`holder@active`.
       /// `max_fee` caps the fee in shadow base units before any bucket tick or movement.
       [[sysio::action]] void desyndicate(name holder, asset quantity, uint64_t max_fee);
 

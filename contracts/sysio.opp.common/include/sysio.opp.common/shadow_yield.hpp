@@ -50,9 +50,9 @@ inline constexpr name YIELD_INDEX_TABLE = "yieldidx"_n;
 /// what `owed` says from the token's own WIRE, and zero the row. Holder's authority.
 inline constexpr name CLAIM_ACTION = "claim"_n;
 /// `addyield(name from, asset quantity, symbol_code target)`: move `quantity` WIRE
-/// from `from` into `target`'s pot by inline transfer under `from`'s own authority
-/// (a token contract that is not privileged therefore needs `sysio.code` on
-/// `from`'s active), and advance the index by quantity / supply, carrying the
+/// from `from` into `target`'s pot by inline transfer under `from@active`, which the
+/// action must carry (a token contract that is not privileged also needs `sysio.code`
+/// on `from`'s active), and advance the index by quantity / supply, carrying the
 /// remainder.
 inline constexpr name ADDYIELD_ACTION = "addyield"_n;
 

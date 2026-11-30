@@ -137,6 +137,50 @@ typename Tester::action_result push_contract_action_and_produce_block(
 }
 
 // ---------------------------------------------------------------------------
+//  Permissions beneath `active`
+//
+//  An account can link a contract's action, or every action of the contract, to a permission beneath
+//  `active`. A system contract that moves the account's tokens on its behalf requires `active` itself
+//  (`opp::forwarded_authority`); these push an action under such a permission.
+// ---------------------------------------------------------------------------
+
+/// The refusal of an action that lacks `account@active` itself, as `require_auth` of that level words it.
+inline std::string missing_active_authority_msg(name account) {
+   return "missing authority of " + account.to_string() + "/" + config::active_name.to_string();
+}
+
+/// Add `account@permission` beneath `active`, satisfied by `get_private_key(account, permission)`, and
+/// link `code`'s `action_name` to it, or every action of `code` when `action_name` is empty.
+template <typename Tester>
+void add_linked_permission(Tester& tester, name account, name permission, name code, name action_name = {}) {
+   tester.set_authority(account, permission, authority(tester.get_public_key(account, permission.to_string())),
+                        config::active_name);
+   tester.link_authority(account, code, permission, action_name);
+   tester.produce_block();
+}
+
+/// Push one ABI-encoded action declared by `authorizations`, each signed with its own permission's key,
+/// in its own block.
+template <typename Tester>
+typename Tester::action_result push_contract_action_signed_as(Tester& tester, name contract, abi_serializer& serializer,
+                                                              const std::vector<permission_level>& authorizations,
+                                                              name action_name, const fc::variant_object& data) {
+   BOOST_REQUIRE(!authorizations.empty());
+   try {
+      signed_transaction trx = create_contract_action_transaction(
+         tester, contract, serializer, authorizations.front().actor, action_name, data, authorizations);
+      trx.signatures.clear();
+      for (const permission_level& auth : authorizations)
+         trx.sign(tester.get_private_key(auth.actor, auth.permission.to_string()), tester.control->get_chain_id());
+      tester.push_transaction(trx);
+      tester.produce_block();
+      return Tester::success();
+   } catch (const fc::exception& ex) {
+      return Tester::error(ex.top_message());
+   }
+}
+
+// ---------------------------------------------------------------------------
 //  Native permission delegation
 //
 //  A system contract delegates an action through a native child permission named after it and a

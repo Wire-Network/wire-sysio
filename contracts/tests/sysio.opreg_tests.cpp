@@ -21,7 +21,9 @@ using namespace fc;
 using namespace sysio::opp::types;
 
 using mvo = fc::mutable_variant_object;
+using sysio_system::test_support::add_linked_permission;
 using sysio_system::test_support::codename_mvo;
+using sysio_system::test_support::missing_active_authority_msg;
 
 namespace {
 
@@ -1413,6 +1415,42 @@ BOOST_FIXTURE_TEST_CASE(deposit_custodies_and_credits_wire_units, sysio_opreg_te
    BOOST_REQUIRE_EQUAL(cn(kWireCodename).value, balances[0]["token_code"].as<fc::slug_name>().value);
    BOOST_REQUIRE_EQUAL(DEPOSIT, balances[0]["balance"].as_uint64());
    BOOST_REQUIRE(OperatorStatus::OPERATOR_STATUS_ACTIVE == op["status"].as<OperatorStatus>());
+} FC_LOG_AND_RETHROW() }
+
+// The deposit moves the operator's tokens under `account@active`: a permission the operator linked beneath
+// `active` to the action cannot deposit, nor can `owner`.
+BOOST_FIXTURE_TEST_CASE(deposit_pulls_only_under_active, sysio_opreg_tester) { try {
+   constexpr uint64_t DEPOSIT  = 2 * kWireUnit;
+   constexpr name     linked   = "opreglink"_n;
+   const name         OPERATOR = "uwrit.alice"_n;
+   BOOST_REQUIRE_EQUAL(success(), setconfig());
+   BOOST_REQUIRE_EQUAL(success(),
+      regoperator(OPERATOR, OPERATOR_TYPE_UNDERWRITER, /*is_bootstrapped=*/false));
+   setup_wire_token_and_fund(OPERATOR, kWireFundingQuantity);
+   const mvo data = mvo()
+      (withdrawal_field::account,    OPERATOR)
+      (withdrawal_field::token_code, kWireCodename)
+      (withdrawal_field::amount,     DEPOSIT);
+   const auto deposit_as = [&](name permission) {
+      return sysio_system::test_support::push_contract_action_signed_as(
+         *this, OPREG_ACCOUNT, opreg_abi_ser, {{OPERATOR, permission}}, collateral_action::deposit, data);
+   };
+   const int64_t operator_before = wire_balance(OPERATOR);
+   const int64_t opreg_before    = wire_balance(OPREG_ACCOUNT);
+
+   add_linked_permission(*this, OPERATOR, linked, OPREG_ACCOUNT, collateral_action::deposit);
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg(OPERATOR)), deposit_as(linked));
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg(OPERATOR)), deposit_as(config::owner_name));
+   BOOST_REQUIRE_EQUAL(operator_before, wire_balance(OPERATOR));
+   BOOST_REQUIRE_EQUAL(opreg_before, wire_balance(OPREG_ACCOUNT));
+   BOOST_REQUIRE(get_operator(OPERATOR)["balances"].get_array().empty());
+
+   BOOST_REQUIRE_EQUAL(success(), deposit_as(config::active_name));
+   BOOST_REQUIRE_EQUAL(operator_before - static_cast<int64_t>(DEPOSIT), wire_balance(OPERATOR));
+   BOOST_REQUIRE_EQUAL(opreg_before + static_cast<int64_t>(DEPOSIT), wire_balance(OPREG_ACCOUNT));
+   const fc::variants balances = get_operator(OPERATOR)["balances"].get_array();
+   BOOST_REQUIRE_EQUAL(1u, balances.size());
+   BOOST_REQUIRE_EQUAL(DEPOSIT, balances[0]["balance"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
 // SEC-103 (PR #449 review): the deposit cap must hold under RE-ENTRANCY. An

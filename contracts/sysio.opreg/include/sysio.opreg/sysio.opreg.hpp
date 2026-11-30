@@ -201,10 +201,10 @@ namespace sysio {
       ///     the symbol code.
       ///
       /// Any other `token_code` reverts ("unsupported depot-native collateral token"). The tokens
-      /// move from `account` to this contract in the same transaction, under the operator's own
-      /// authority, and credit the `(opp::wire::chain_code, token_code)` balance row: the chain
-      /// is the depot for every depot-native row, because custody is on the depot whichever
-      /// outpost the shadow mirrors. Reverts on any validation failure — nothing is escrowed
+      /// move from `account` to this contract in the same transaction, under `account@active`,
+      /// which the action must carry, and credit the `(opp::wire::chain_code, token_code)` balance
+      /// row: the chain is the depot for every depot-native row, because custody is on the depot
+      /// whichever outpost the shadow mirrors. Reverts on any validation failure — nothing is escrowed
       /// yet, so the failure surfaces in the operator's signing transaction and they retry.
       ///
       /// A bonded shadow balance sits on this registry's holder row in `sysio.liq`, so the WIRE

@@ -76,7 +76,7 @@ in `liqpending` and queues once it does. The pre-launch positions are replayed b
 | `mintyield(chain_code, token_code, amount)` | `sysio.synd` | LIQ_YIELD into the pending balance |
 | `queueyield(sym)` | none | Pending yield into the swap's reservoir |
 | `transfer`, `close`, `claim` | holder | `sysio.token`'s shape, balance rows billed to `sysio`; `close` refuses while yield is owed |
-| `addyield(from, quantity, target)` | `from` | Distribute WIRE to `target`'s holders |
+| `addyield(from, quantity, target)` | `from@active` | Distribute WIRE to `target`'s holders |
 | `regliqpool(...)` | privileged caller | Seed a shadow's yield pool; mints the seed only in epoch 0 |
 
 ## Deployment
