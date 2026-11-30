@@ -242,6 +242,24 @@ namespace sysio {
             void raiseacctlim(const name& owner, uint64_t new_limit);
 
             /**
+             * @brief Sets the `newuser` rate that pulls the account-creation Andon cord.
+             *
+             * Governance-only (`sysio.roa` authority). Until it is first called, `newuser` uses
+             * DEFAULT_ACCOUNT_RATE_THRESHOLD and DEFAULT_ACCOUNT_RATE_WINDOW_SEC.
+             *
+             * The rate is every tier-1 owner's `newuser` calls together, counted over a sliding window of
+             * ACCOUNT_RATE_BUCKETS equal buckets of `window_sec / ACCOUNT_RATE_BUCKETS` seconds each. The
+             * `newuser` that brings the count to `threshold` creates its account and pulls the cord
+             * (`sysio.andon::pullacct`, sent with `sysio.andon@active`); every later `newuser` is refused
+             * until the cord is cleared. Changing the window restarts the count.
+             *
+             * @param threshold  Accounts created within the window that pull the cord. Must be positive.
+             * @param window_sec Window length in seconds: a positive multiple of ACCOUNT_RATE_BUCKETS.
+             */
+            [[sysio::action]]
+            void setacctrate(uint64_t threshold, uint32_t window_sec);
+
+            /**
              * @brief Create a node-owner account with a user-chosen (vanity) name and the holder's
              * K1 key as owner/active, funded with the fixed newaccount_ram from sysio's pool. The
              * creation helper called internally by nodeownreg before its queued allocation and AuthEx link.
@@ -535,6 +553,44 @@ namespace sysio {
 
             using acctlimcfg_t = kv::global<"acctlimcfg"_n, account_limit_config>;
 
+            /// Buckets the account-creation rate window is divided into.
+            static constexpr uint32_t ACCOUNT_RATE_BUCKETS = 60;
+            /// `newuser` calls within the window that pull the account-creation cord, before `setacctrate`.
+            static constexpr uint64_t DEFAULT_ACCOUNT_RATE_THRESHOLD = 90000;
+            /// Length of the account-creation rate window in seconds (one hour), before `setacctrate`.
+            static constexpr uint32_t DEFAULT_ACCOUNT_RATE_WINDOW_SEC = 3600;
+
+            /**
+             * @brief Account-creation rate policy, set by governance through `setacctrate`.
+             *
+             * Absent until the first `setacctrate`; readers fall back to the member defaults.
+             */
+            struct [[sysio::table("acctratecfg")]] account_rate_config {
+                uint64_t threshold  = DEFAULT_ACCOUNT_RATE_THRESHOLD;
+                uint32_t window_sec = DEFAULT_ACCOUNT_RATE_WINDOW_SEC;
+
+                SYSLIB_SERIALIZE(account_rate_config, (threshold)(window_sec))
+            };
+
+            using acctratecfg_t = kv::global<"acctratecfg"_n, account_rate_config>;
+
+            /**
+             * @brief The sliding window `newuser` counts every created account in.
+             *
+             * A ring of ACCOUNT_RATE_BUCKETS counts: the bucket of time `t` (seconds) is
+             * `t / bucket_sec`, stored at that index modulo ACCOUNT_RATE_BUCKETS. Billed to `sysio`.
+             */
+            struct [[sysio::table("acctrate")]] account_rate_window {
+                uint32_t              bucket_sec  = 0; ///< Bucket width the counts were taken at; 0 before any count.
+                uint64_t              head_bucket = 0; ///< Bucket of the most recent count.
+                uint64_t              clears_seen = 0; ///< The account-creation cord's `clears` the window last restarted at.
+                std::vector<uint64_t> counts;          ///< Accounts created per bucket, indexed as above.
+
+                SYSLIB_SERIALIZE(account_rate_window, (bucket_sec)(head_bucket)(clears_seen)(counts))
+            };
+
+            using acctrate_t = kv::global<"acctrate"_n, account_rate_window>;
+
             // ---- Private Functions ----
 
             /**
@@ -634,6 +690,17 @@ namespace sysio {
              *        exceeds `current_limit`, and saturated at the largest uint64.
              */
             static uint64_t max_raised_limit(const account_limit_config& config, uint64_t current_limit);
+
+            /**
+             * @brief Counts one `newuser` account in the account-creation rate window, and pulls the
+             *        account-creation Andon cord when the window's count reaches the configured threshold.
+             *
+             * Before counting, the window drops every bucket older than the configured window, and every
+             * bucket once for each clear of the account-creation cord it has not yet restarted for: accounts
+             * created before a clear, in its block too, never count toward the next pull, and those created
+             * after it, in its block too, all do. A changed bucket width also restarts the window.
+             */
+            void record_account_creation();
 
             /**
              * @brief RAM setsyscode / setsysabi gift an account ahead of their inline setcode / setabi.

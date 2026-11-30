@@ -79,9 +79,12 @@ Each item is a deploy or upgrade step. An item not done is a freeze that cannot 
    clio -u "$DEPOT_URL" set account permission sysio.andon clear "$AUTH" active -p sysio.andon@active
    clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon pull pull -p sysio.andon@active
    clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon clear clear -p sysio.andon@active
+   clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon pullacct pull -p sysio.andon@active
+   clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon clearacct clear -p sysio.andon@active
    clio -u "$DEPOT_URL" get account sysio.andon
    ```
-   Governance controls the account's active authority before these links exist. The panic
+   The last two links put the [account-creation cord](#the-account-creation-cord) on the same two
+   permissions. Governance controls the account's active authority before these links exist. The panic
    account signs using its own key but declares `sysio.andon@pull` or `sysio.andon@clear`.
    Privileged `sysio.synd` automatically pulls with `sysio.andon@active` on a custody shortfall;
    that declared permission must exist. Deploy Andon before syndication carries traffic.
@@ -293,11 +296,17 @@ step; while the cord is pulled the burn of an INVALID envelope waits for the cle
   clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon pull pull -p sysio.andon@owner
   clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon clear NULL -p sysio.andon@owner
   clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon clear clear -p sysio.andon@owner
+  clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon pullacct NULL -p sysio.andon@owner
+  clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon pullacct pull -p sysio.andon@owner
+  clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon clearacct NULL -p sysio.andon@owner
+  clio -u "$DEPOT_URL" set action permission sysio.andon sysio.andon clearacct clear -p sysio.andon@owner
   clio -u "$DEPOT_URL" get account sysio.andon
   ```
-  Where `sysio` is held by a multisig, propose the six as one transaction. Afterwards `get account`
-  must show `pull` and `clear` with the new authority, each linked to its own action; rewrite any
-  permission left beneath either to `sysio@active`, then delete it.
+  Where `sysio` is held by a multisig, propose the ten as one transaction. The last four restore the
+  account-creation cord's links, which the panic account can move the same way. Afterwards `get account`
+  must show `pull` and `clear` with the new authority, `pull` linked to `pull` and `pullacct` and `clear`
+  linked to `clear` and `clearacct`; rewrite any permission left beneath either to `sysio@active`, then
+  delete it.
 - Solana, as the admin:
   ```bash
   ANCHOR_PROVIDER_URL="$SOL_RPC" ANCHOR_WALLET="$SOL_ADMIN_KEYPAIR" npx ts-node scripts/wire-config/emergencyStop.ts set-panic "$NEW_SOL_PANIC"
@@ -760,6 +769,47 @@ cast send --rpc-url "$ETH_RPC_URL" --account crank "$SYNDICATION_POOL" 'payPendi
 once paid (or when nothing is stored), and with `WIRE_PendingDesyndicationUnpayable` when the pool
 cannot pay now (the record is kept; retry after the pool's state changes). There is no cancel.
 
+## The account-creation cord
+
+`sysio.andon` holds a second cord, independent of the custody cord: pulling or clearing one leaves the
+other as it was. While the account-creation cord is pulled, `sysio.roa::newuser` refuses with `the
+account-creation andon cord is pulled: account creation is frozen`. `newuser` is the account-creation
+path a tier-1 node owner's key reaches, so this is the stop for a compromised tier-1 key creating
+accounts to exhaust RAM. Node-owner registration (`newnameduser`, capped per tier) and governance's own
+`sysio::newaccount` are not frozen and are not counted.
+
+| | Account-creation cord |
+|---|---|
+| Row | `sysio.andon` `acctcord` (`pulled`, `when`, `reason`, `clears`) |
+| Pulled by | `sysio.andon::pullacct(reason)`: delegates of `sysio.andon@pull`; and `sysio.roa` automatically |
+| Cleared by | `sysio.andon::clearacct(note)`: delegates of `sysio.andon@clear` |
+| Refused while pulled | `sysio.roa::newuser` |
+
+**The automatic pull.** `sysio.roa` counts every `newuser` from every tier-1 owner in a sliding window
+of 60 equal buckets. The `newuser` that brings the window's count to the threshold creates its account
+and pulls the cord inline with `sysio.andon@active`; `sysio.roa` is privileged and needs no custom
+permission. The reason reads `account creation rate reached <count> newuser accounts in <window> s
+(threshold <threshold>)`. The defaults are 90,000 accounts in 3,600 s (25 a second); governance changes them with
+`sysio.roa::setacctrate(threshold, window_sec)`, where `window_sec` is a positive multiple of 60.
+Changing the window length restarts the count. Read the settings and the live window with:
+
+```bash
+clio -u "$DEPOT_URL" get table sysio.roa acctratecfg -S sysio.roa   # absent until setacctrate: the defaults apply
+clio -u "$DEPOT_URL" get table sysio.roa acctrate -S sysio.roa      # bucket_sec, head_bucket, clears_seen, counts
+```
+
+**Pulling and clearing.**
+
+```bash
+clio -u "$DEPOT_URL" push action sysio.andon pullacct "[\"$REASON\"]" -p sysio.andon@pull
+clio -u "$DEPOT_URL" get table sysio.andon acctcord -S sysio.andon    # pulled = true, when, reason, clears
+clio -u "$DEPOT_URL" push action sysio.andon clearacct "[\"$NOTE\"]" -p sysio.andon@clear
+```
+
+Before clearing after an automatic pull, find the owner (the sub-account names `newuser` mints are
+`<owner>.<generated>`) and stop it: the owner's key must be rotated before `newuser` reopens. A clear
+starts a new window: the accounts created before it never count toward the next pull.
+
 ## Funding the Solana relay signer
 
 Storing a payout creates a `PendingPayout` account (114 bytes) whose rent the relay's Solana signer
@@ -798,7 +848,8 @@ solana -u "$SOL_RPC" balance "$RELAY_SIGNER"
 ## Pullers
 
 Manage delegates with native `updateauth` and inspect them with `clio get account sysio.andon`.
-Pull and clear have separate authorities, so a delegated puller need not be able to clear.
+Pull and clear have separate authorities, so a delegated puller need not be able to clear. The same two
+authorities pull and clear the account-creation cord.
 Privileged contracts bypass inline authorization checks: revoking a permission delegate alone
 cannot constrain privileged `sysio.synd`. If that privilege is removed, change its inline
 permission to `sysio.andon@pull` and grant `sysio.synd@sysio.code` in that authority.
