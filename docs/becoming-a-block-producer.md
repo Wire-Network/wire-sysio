@@ -146,19 +146,12 @@ pick you up within about a minute of your finalizer key landing.
 
 **Signing.** Every action is signed by your account's `active` permission. An account the Hub
 creates is controlled by the key of the Ethereum wallet that created it, which the wallet exports as
-64 hex characters, with or without `0x`. Convert it to a `PVT_EM_` key and import that into a kiod
-wallet. `clio convert em_private_key` reads the key at a hidden prompt, so it stays out of your
-shell history, and writes both forms of it to the file you name; the file holds the private key, so
-delete it once the key is imported:
+64 hex characters, with or without `0x`. Import it into a kiod wallet at `clio wallet import`'s
+hidden prompt, which keeps it out of your shell history and off disk:
 
 ```bash
-clio convert em_private_key --file em.key               # paste the 64 hex characters at the prompt
-sed -n 's/^Private key: //p' em.key | clio wallet import
-rm em.key
+clio wallet import      # paste the 64 hex characters at the prompt
 ```
-
-A clio whose `wallet import` takes a raw Ethereum secret also accepts the 64 hex characters directly
-at its own prompt.
 
 **Before you start**, read what the chain requires and what the account holds. At launch,
 `req_prod_collat` requires 0.2 `LIQETH` and 5 `LIQSOL`, both of them:
@@ -191,8 +184,8 @@ The permissions in 6 and 7 come after `regproducer` because they are paid from i
 stops producing, before missed rounds demote you.
 
 `clio system createlink` builds the `createlink` action with its proof signed by the Ethereum or
-Solana key you give it at its prompt. Give the Ethereum key as its 64 hex characters or its
-`PVT_EM_` form. Give the Solana key as `PVT_ED_` followed by the base58 encoding of the 64-byte
+Solana key you give it at its prompt. Give the Ethereum key as its 64 hex characters, with or
+without `0x`. Give the Solana key as `PVT_ED_` followed by the base58 encoding of the 64-byte
 Solana secret key, the form a Solana wallet exports: without the prefix, clio reads the key as an
 Ethereum one and refuses it. With `-s -d -u -j` it prints the action instead of sending it; the
 proof's nonce is the head block time, and the chain accepts it for ten minutes:
