@@ -460,12 +460,15 @@ BOOST_FIXTURE_TEST_CASE(funding_boundary_is_exact, auth_sponsor_tester) try {
    BOOST_TEST(free_ram(bob) == permission_gift);
 } FC_LOG_AND_RETHROW()
 
-// An account that becomes unlimited after sponsorship keeps its limit when the permission is removed.
+// An account that becomes unlimited after sponsorship keeps its limit when the permission is removed, and the gift
+// is written off: sysio's limit does not change.
 BOOST_FIXTURE_TEST_CASE(unlimited_after_sponsorship, auth_sponsor_tester) try {
    BOOST_REQUIRE_EQUAL(success(), updateauth(alice, game1, active, one_key(alice, "game1")));
    set_ram_limit(alice, -1);
+   const int64_t pool_before = ram_limit(sysio_acc);
    BOOST_REQUIRE_EQUAL(success(), deleteauth(alice, game1));
    BOOST_TEST(ram_limit(alice) == -1);
+   BOOST_TEST(ram_limit(sysio_acc) == pool_before);
    BOOST_TEST(sponsorship(alice).is_null());
    BOOST_TEST(total_sponsored() == 0u);
 } FC_LOG_AND_RETHROW()
