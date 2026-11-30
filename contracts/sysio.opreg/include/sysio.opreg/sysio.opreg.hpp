@@ -283,10 +283,11 @@ namespace sysio {
 
       /// Internal: release matured rows from `wtdwqueue`. Called inline from `sysio.epoch::tickeconomy`
       /// each economic epoch with the current economic index. A row is matured once its economic wait
-      /// has passed and each chain in its `consensus_waits` has reached the row's index for it. The walk
-      /// runs in request order from where the last flush stopped and ends at the first row whose
-      /// economic wait has not passed; it skips a row still held by a consensus wait, and stops after
-      /// `MAX_WTDW_FLUSH_PER_EPOCH` released rows or `MAX_WTDW_HELD_SKIPS_PER_FLUSH` skipped ones.
+      /// has passed and each chain in its `consensus_waits` has reached the row's index for it. A sweep
+      /// walks the queue in request order from the head and ends at the first row whose economic wait
+      /// had not passed when the sweep started; the next sweep starts at the head again. The walk skips
+      /// a row still held by a consensus wait, and one flush stops after `MAX_WTDW_FLUSH_PER_EPOCH`
+      /// released rows or `MAX_WTDW_HELD_SKIPS_PER_FLUSH` skipped ones; the next resumes the sweep there.
       [[sysio::action]]
       void flushwtdw(uint32_t economic_epoch);
 
@@ -731,14 +732,17 @@ namespace sysio {
       using yieldpool_t = sysio::kv::table<"yieldpool"_n, yield_pool_key, opp::shadow::custody::yield_pool>;
 
       /// Singleton holding the next-issued `request_id` / `log_id`, which keeps the auto-increment
-      /// monotonic across action calls, and the withdraw flush's resume point.
+      /// monotonic across action calls, and the position of the withdraw flush's sweep.
       struct [[sysio::table("opcounters")]] op_counters {
-         uint64_t next_withdraw_id = 1;
-         uint64_t next_dellog_id   = 1;
-         /// The `request_id` the next `flushwtdw` walk starts at; 0 starts at the head of the queue.
-         uint64_t flush_resume_id  = 0;
+         uint64_t next_withdraw_id  = 1;
+         uint64_t next_dellog_id    = 1;
+         /// The `request_id` the next `flushwtdw` walk starts at; 0 starts a new sweep at the head of the queue.
+         uint64_t flush_resume_id   = 0;
+         /// The economic epoch the sweep under way started at: it ends at the first request not matured by
+         /// then. Read only while `flush_resume_id` is nonzero.
+         uint32_t flush_sweep_epoch = 0;
 
-         SYSLIB_SERIALIZE(op_counters, (next_withdraw_id)(next_dellog_id)(flush_resume_id))
+         SYSLIB_SERIALIZE(op_counters, (next_withdraw_id)(next_dellog_id)(flush_resume_id)(flush_sweep_epoch))
       };
 
       using opcounters_t = sysio::kv::global<"opcounters"_n, op_counters>;

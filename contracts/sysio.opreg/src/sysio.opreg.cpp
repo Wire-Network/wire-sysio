@@ -1302,28 +1302,31 @@ void opreg::deposit(name account, sysio::slug_name token_code, uint64_t amount) 
 void opreg::flushwtdw(uint32_t economic_epoch) {
    require_auth(EPOCH_ACCOUNT);
 
-   operators_t    ops(get_self());
-   wtdwqueue_t    queue(get_self());
-   opcounters_t   counters_tbl(get_self());
-   const uint64_t start_id = counters_tbl.get_or_default(op_counters{}).flush_resume_id;
+   operators_t       ops(get_self());
+   wtdwqueue_t       queue(get_self());
+   opcounters_t      counters_tbl(get_self());
+   const op_counters sweep       = counters_tbl.get_or_default(op_counters{});
+   const uint64_t    start_id    = sweep.flush_resume_id;
+   const uint32_t    sweep_epoch = start_id == 0 ? economic_epoch : sweep.flush_sweep_epoch;
 
-   // Walk in request order from where the last flush stopped, to the first row whose economic wait
-   // has not passed; the next walk then starts at the head. Economic maturity never decreases along
-   // the queue, since request ids and the economic grid both move forward (a `seteconomy` change can
-   // re-date boundaries not yet ticked and let a later request mature first; it then waits for the
-   // rows ahead of it).
+   // A sweep walks in request order from the head to the first row whose economic wait had not passed
+   // when it started (`sweep_epoch`); the next sweep then starts at the head. A request maturing later
+   // waits for the next sweep, so newer requests cannot keep a sweep from ending, and each sweep
+   // revisits the rows the last one skipped. Economic maturity never decreases along the queue, since
+   // request ids and the economic grid both move forward (a `seteconomy` change can re-date boundaries
+   // not yet ticked and let a later request mature first; it then waits for the rows ahead of it).
    //
    // A row a consensus wait still holds is skipped, so a stalled chain holds only the rows waiting on
    // it. Each flush releases at most MAX_WTDW_FLUSH_PER_EPOCH rows and skips at most
    // MAX_WTDW_HELD_SKIPS_PER_FLUSH, inside the CPU deadline it shares with the rest of the economic
-   // tick; the next flush resumes at the row this one stopped on. `flushed` is counted before the
-   // per-row `continue` branches, so it counts every released attempt.
+   // tick; the next flush resumes the sweep at the row this one stopped on. `flushed` is counted before
+   // the per-row `continue` branches, so it counts every released attempt.
    std::optional<std::vector<sysio::epoch::chain_epoch_index>> started;   // read at the first matured row
    uint64_t resume_id = 0;
    uint32_t flushed   = 0;
    uint32_t skipped   = 0;
    auto     it        = queue.lower_bound(withdraw_key{start_id});
-   while (it != queue.end() && it->eligible_at_economic_epoch <= economic_epoch) {
+   while (it != queue.end() && it->eligible_at_economic_epoch <= sweep_epoch) {
       if (flushed == MAX_WTDW_FLUSH_PER_EPOCH) {
          resume_id = it->request_id;
          break;
@@ -1413,8 +1416,9 @@ void opreg::flushwtdw(uint32_t economic_epoch) {
    }
 
    if (resume_id != start_id) {
-      op_counters counters     = counters_tbl.get_or_default(op_counters{});
-      counters.flush_resume_id = resume_id;
+      op_counters counters       = counters_tbl.get_or_default(op_counters{});
+      counters.flush_resume_id   = resume_id;
+      counters.flush_sweep_epoch = sweep_epoch;
       counters_tbl.set(counters, ram_payer);
    }
 }
