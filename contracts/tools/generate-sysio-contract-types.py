@@ -134,8 +134,12 @@ PRIMITIVE_SCHEMA = {
 
 
 def resolve_type(abi_type: str, type_aliases: dict) -> str:
-    """Resolve type aliases."""
+    """Resolve type aliases, refusing an alias chain that loops."""
+    seen: list[str] = []
     while abi_type in type_aliases:
+        if abi_type in seen:
+            raise ValueError(f"type alias chain {' -> '.join(seen + [abi_type])} loops")
+        seen.append(abi_type)
         abi_type = type_aliases[abi_type]
     return abi_type
 
@@ -537,46 +541,44 @@ def generate(abi_files: list[str], output_dir: str, style: str) -> None:
 
         for struct in abi.get('structs', []):
             sname = struct['name']
-            fields = struct.get('fields', [])
+            fields = visible_field_types(sname, structs_map, type_aliases)
             suffix = 'Action' if sname in action_names else 'Type'
 
             # Type name is always PascalCase regardless of --style
             ts_name = contract_prefix + to_pascal(sname) + suffix
             schema_key = f'{contract_name}::{sname}'
 
-            # JSON Schema
             properties = {}
             required = []
-            for field in fields:
-                ftype = field['type']
-                schema_val = abi_type_to_schema(ftype, structs_map, type_aliases, enums_map)
-                resolved = resolve_type(ftype, type_aliases)
-                for member in member_variants(field['name'], style):
-                    properties[member] = dict(schema_val)
-                    # In 'both' mode all properties are optional
-                    if style != 'both' and not resolved.endswith(('?', '$')):
+            kind_label = 'action' if sname in action_names else 'type'
+            ts_lines.append(f'/** {contract_name}::{sname} ({kind_label}) */')
+            ts_lines.append(f'export interface {ts_name} {{')
+            for field_name, field_types in fields.items():
+                schemas = []
+                ts_types = []
+                for field_type in field_types:
+                    schema = abi_type_to_schema(field_type, structs_map, type_aliases, enums_map)
+                    if schema not in schemas:
+                        schemas.append(schema)
+                    ts_type = abi_type_to_ts(field_type, structs_map, type_aliases, contract_prefix, enums_map)
+                    if ts_type not in ts_types:
+                        ts_types.append(ts_type)
+                schema = schemas[0] if len(schemas) == 1 else {'anyOf': schemas}
+                ts_type = ' | '.join(ts_types)
+                is_required = style != 'both' and any(
+                    not resolve_type(field_type, type_aliases).endswith(('?', '$')) for field_type in field_types
+                )
+                optional = '' if is_required else '?'
+                for member in member_variants(field_name, style):
+                    properties[member] = dict(schema)
+                    if is_required:
                         required.append(member)
+                    ts_lines.append(f'  {member}{optional}: {ts_type}')
 
             schema_def: dict = {'type': 'object', 'properties': properties}
             if required:
                 schema_def['required'] = required
             all_definitions[schema_key] = schema_def
-
-            # TypeScript
-            kind_label = 'action' if sname in action_names else 'type'
-            ts_lines.append(f'/** {contract_name}::{sname} ({kind_label}) */')
-            ts_lines.append(f'export interface {ts_name} {{')
-            for field in fields:
-                ftype = field['type']
-                resolved = resolve_type(ftype, type_aliases)
-                ts_type = abi_type_to_ts(ftype, structs_map, type_aliases, contract_prefix, enums_map)
-                for member in member_variants(field['name'], style):
-                    # In 'both' mode every property is optional
-                    if style == 'both':
-                        optional = '?'
-                    else:
-                        optional = '?' if resolved.endswith(('?', '$')) else ''
-                    ts_lines.append(f'  {member}{optional}: {ts_type}')
             ts_lines.append('}')
             ts_lines.append('')
 
