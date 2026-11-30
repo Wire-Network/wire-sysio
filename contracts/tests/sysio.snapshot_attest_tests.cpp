@@ -19,6 +19,7 @@
 
 #include "sysio.system_tester.hpp"
 #include "finalizer_test_keys.hpp"
+#include "registry_test_support.hpp"
 
 using namespace sysio_system;
 
@@ -202,8 +203,9 @@ public:
          ("req_uw_collat",                    fc::variants{}));
    }
 
-   /// `push_producer_min_bond`, then produce the block that commits it.
+   /// Seed collateral registry references, then `push_producer_min_bond` and produce the committing block.
    void set_producer_min_bond(uint64_t min_bond) {
+      test_support::registry::seed_depot_pair(*this);
       push_producer_min_bond(min_bond);
       produce_block();
    }
