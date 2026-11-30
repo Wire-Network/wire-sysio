@@ -310,7 +310,10 @@ transaction: replace the `unreg` key and remove the `unregprod` link, even when 
 names `unreg`, because it can move after you look. Sign with authority that satisfies the link's
 current requirement, which `clio get account myproducer1` shows: `active`, or `owner` if the link
 now names `owner`. If the link moved in the meantime, the transaction fails as a whole; look again
-and resend.
+and resend. Leave out the `unlinkauth` only when `clio get account myproducer1` shows no `unregprod`
+link, as when setup stopped before linking it: `unlinkauth` refuses a link that does not exist, and
+would take the key change down with it. Without a link, `unregprod` already needs `active`, and so
+does linking it, so the `updateauth` alone replaces the key.
 
 ```bash
 clio push transaction '{"actions": [
