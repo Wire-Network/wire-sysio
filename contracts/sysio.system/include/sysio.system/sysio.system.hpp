@@ -771,7 +771,8 @@ namespace sysiosystem {
          /**
           * Pay the emissions accrued over the pay period ending at economic epoch `epoch_index`.
           * Called inline by sysio.epoch::tickeconomy on a pay epoch (the period boundary defined by
-          * emit_cfg.pay_cadence_epochs) whose spendable balance covers the period and, once the economic
+          * emit_cfg.pay_cadence_epochs, or the tick that reaches the economic grid, which closes the
+          * open period off cadence too) whose spendable balance covers the period and, once the economic
           * clock has caught up to the grid, that no later boundary has passed, right after that epoch's
           * accrueepoch: a late crank pays every overdue period in one payout, split over all the work
           * counted since the last one. Auth: require_auth("sysio.epoch").
