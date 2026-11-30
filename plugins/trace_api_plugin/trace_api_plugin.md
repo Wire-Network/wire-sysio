@@ -327,8 +327,8 @@ requested window has been recorded yet, the response carries
 | Field | Description |
 |-------|-------------|
 | `block_num_start` | First block number actually scanned. |
-| `block_num_end` | Last block number actually scanned. Reduced below the requested end by the `trace-max-block-range` window, the last recorded block, or the `max_actions_per_response` (10,000) action ceiling — whichever stops the scan first. Resume the next page at `block_num_end + 1`. |
-| `actions` | Array of matching action objects, ordered by `(block_num, global_sequence)`. Capped per response by `max_actions_per_response` (see the Pagination guide). |
+| `block_num_end` | Last block included in the scan. The block window, last recorded block, 10,000-action ceiling, or page byte budget can shorten the range. Resume the next page at `block_num_end + 1`. |
+| `actions` | Array of matching action objects, ordered by `(block_num, global_sequence)`. See the Pagination guide for page limits. |
 
 **Action object fields:**
 
@@ -367,6 +367,7 @@ requested window has been recorded yet, the response carries
 | Code | Condition |
 |------|-----------|
 | 400 | Malformed request body, or `block_num_start > block_num_end`. |
+| 422 | The matching actions in one block exceed the byte budget for an empty page. |
 | 500 | Internal error reading the trace store. |
 
 #### Receiver vs account
@@ -470,9 +471,8 @@ just as much as general action consumers. See the `get_actions` field
 table above for its semantics, including the irreversible-mode operator
 note.
 
-Pagination is identical to `get_actions`: the same `trace-max-block-range`
-window and `max_actions_per_response` (10,000) ceiling apply, with matched
-transfers counted toward the ceiling, and the response's `block_num_end`
+Pagination is identical to `get_actions`. The same block window, 10,000-action
+ceiling, and byte budget apply to matching transfers. The response's `block_num_end`
 drives the `block_num_end + 1` resume cursor.  See the
 [Pagination guide](#pagination-guide).
 
@@ -481,6 +481,7 @@ drives the `block_num_end + 1` resume cursor.  See the
 | Code | Condition |
 |------|-----------|
 | 400 | Malformed request body, or `block_num_start > block_num_end`. |
+| 422 | The matching transfers in one block exceed the byte budget for an empty page. |
 | 500 | Internal error reading the trace store. |
 
 ---
@@ -490,7 +491,7 @@ drives the `block_num_end + 1` resume cursor.  See the
 `get_actions` and `get_token_transfers` cap the per-request scan window at
 `trace-max-block-range` blocks (default 1000). `block_num_end` is silently
 clamped to `block_num_start + trace-max-block-range - 1` if the client asks
-for more. The response always includes the actual `block_num_start` and
+for more. Successful responses include the actual `block_num_start` and
 `block_num_end` scanned so the client can page reliably.
 
 Within that window the number of actions returned in one response is
@@ -511,14 +512,15 @@ by consensus block limits). Resume at `block_num_end + 1` exactly as for
 the block-window clamp — block-boundary truncation means resuming neither
 skips nor duplicates actions.
 
-The server therefore reduces the reported `block_num_end` below the
-requested end for any of three reasons: the `trace-max-block-range`
-window, the last block it has actually recorded, or the
-`max_actions_per_response` ceiling.  Resuming at `block_num_end + 1` is
-safe in all three cases: blocks that had not been produced (or had not
-reached this node) when you asked are never reported as scanned, so they
-cannot be skipped, and a truncated block is always reported either as
-fully scanned or not at all.
+Both routes also have a 64 MiB assembly budget. It accounts for raw
+action and return bytes, the response values held in memory, and a
+conservative estimate of their JSON size. If adding a block would exceed
+the remaining budget, the page ends at the previous block.
+
+If the matching actions in a block exceed the budget of an empty page,
+the request returns HTTP 422. The error has the name `trace_block_exceeds_byte_budget`
+and includes top-level `block_num` and `byte_limit` fields. On `get_actions`,
+a narrower filter may bring the block within budget.
 
 To page across a wide range, advance `block_num_start` to the response's
 `block_num_end + 1` each call:

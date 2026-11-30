@@ -6,9 +6,11 @@
 #include <fc/bitset.hpp>
 #include <fc/io/varint.hpp>
 #include <fc/time.hpp>
+#include <fc/variant_size.hpp>
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/descriptor.pb.h>
 #include <google/protobuf/dynamic_message.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include <google/protobuf/util/json_util.h>
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <unordered_set>
 
 namespace sysio::chain {
 
@@ -110,20 +113,36 @@ namespace sysio::chain {
       return fc::variant( temp, [yield](){ yield(0); } );
    }
 
+   /// Charge a decoded value before it is retained in a result container.
+   static fc::variant charge_decoded_value(fc::variant value, fc::variant_size_budget* budget) {
+      if (budget)
+         budget->charge_value(value);
+      return value;
+   }
+
    /// Decodes a built-in `T[]`, calling `yield` every built_in_array_elements_per_yield elements.
    template <typename T>
-   fc::variant array_from_stream(fc::datastream<const char*>& stream, const abi_serializer::yield_function_t& yield) {
+   fc::variant array_from_stream(fc::datastream<const char*>& stream, const abi_serializer::yield_function_t& yield,
+                                 fc::variant_size_budget* budget) {
       fc::unsigned_int size;
       fc::raw::unpack( stream, size );
       FC_ASSERT( size.value <= MAX_NUM_ARRAY_ELEMENTS );
       fc::variants vars;
-      vars.reserve( std::min<size_t>( size.value, stream.remaining() ) ); // every built-in element takes a byte or more
+      if (budget) {
+         budget->charge_container();
+      } else {
+         // Every built-in element takes a byte or more.
+         vars.reserve(std::min<size_t>(size.value, stream.remaining()));
+      }
       for( uint32_t i = 0; i < size.value; ++i ) {
          if( i % abi_serializer::built_in_array_elements_per_yield == 0 )
             yield(0);
          T temp;
          fc::raw::unpack( stream, temp );
-         vars.emplace_back( temp );
+         if (budget)
+            vars.emplace_back(charge_decoded_value(fc::variant(temp), budget));
+         else
+            vars.emplace_back( temp );
       }
       return fc::variant( std::move(vars) );
    }
@@ -158,13 +177,14 @@ namespace sysio::chain {
 
    template <typename T>
    auto pack_unpack() {
-      return std::make_pair<abi_serializer::unpack_function, abi_serializer::pack_function>(
-         []( fc::datastream<const char*>& stream, bool is_array, bool is_optional, const abi_serializer::yield_function_t& yield) {
+      return std::make_pair(
+         [](fc::datastream<const char*>& stream, bool is_array, bool is_optional,
+            const abi_serializer::yield_function_t& yield, fc::variant_size_budget* budget) {
             if( is_array )
-               return array_from_stream<T>(stream, yield);
+               return array_from_stream<T>(stream, yield, budget);
             else if ( is_optional )
-               return variant_from_stream<std::optional<T>>(stream);
-            return variant_from_stream<T>(stream);
+               return charge_decoded_value(variant_from_stream<std::optional<T>>(stream), budget);
+            return charge_decoded_value(variant_from_stream<T>(stream), budget);
          },
          pack_function<T>()
       );
@@ -172,13 +192,14 @@ namespace sysio::chain {
 
    template <typename T>
    auto pack_unpack_deadline() {
-      return std::make_pair<abi_serializer::unpack_function, abi_serializer::pack_function>(
-         []( fc::datastream<const char*>& stream, bool is_array, bool is_optional, const abi_serializer::yield_function_t& yield) {
+      return std::make_pair(
+         [](fc::datastream<const char*>& stream, bool is_array, bool is_optional,
+            const abi_serializer::yield_function_t& yield, fc::variant_size_budget* budget) {
             if( is_array )
-               return array_from_stream<T>(stream, yield);
+               return array_from_stream<T>(stream, yield, budget);
             else if ( is_optional )
-               return variant_from_stream<std::optional<T>>(stream);
-            return variant_from_stream<T>(stream, yield);
+               return charge_decoded_value(variant_from_stream<std::optional<T>>(stream), budget);
+            return charge_decoded_value(variant_from_stream<T>(stream, yield), budget);
          },
          pack_function<T>()
       );
@@ -196,7 +217,13 @@ namespace sysio::chain {
 
    void abi_serializer::add_specialized_unpack_pack( const string& name,
                                                      std::pair<abi_serializer::unpack_function, abi_serializer::pack_function> unpack_pack ) {
-      built_in_types[name] = std::move( unpack_pack );
+      built_in_types[name] = {
+         [unpack = std::move(unpack_pack.first)](fc::datastream<const char*>& stream, bool is_array, bool is_optional,
+                                               const yield_function_t& yield, fc::variant_size_budget* budget) {
+            return charge_decoded_value(unpack(stream, is_array, is_optional, yield), budget);
+         },
+         std::move(unpack_pack.second)
+      };
    }
 
    void abi_serializer::configure_built_in_types() {
@@ -396,15 +423,155 @@ namespace sysio::chain {
       return pb_pool->FindMessageTypeByName(std::string(msg_name));
    }
 
-   // Helper: convert a protobuf message to fc::variant (JSON object)
-   static fc::variant pb_message_to_variant(const google::protobuf::Message& msg) {
+   namespace {
+      /// Limit the JSON intermediate while Protobuf writes it.
+      class bounded_protobuf_json : public google::protobuf::io::CopyingOutputStream {
+      public:
+         explicit bounded_protobuf_json(size_t limit) : limit(limit) {}
+
+         bool Write(const void* data, int size) override {
+            if (static_cast<size_t>(size) > limit - json.size()) {
+               exceeded = true;
+               return false;
+            }
+            json.append(static_cast<const char*>(data), size);
+            return true;
+         }
+
+         std::string json;
+         bool exceeded = false;
+
+      private:
+         size_t limit;
+      };
+
+      /// Reserve parser scratch ahead of a native Protobuf decode, including dynamically sized child messages.
+      void check_protobuf_decode_size(const google::protobuf::Message& prototype,
+                                      google::protobuf::DynamicMessageFactory& factory, size_t input_bytes,
+                                      fc::variant_size_budget budget) {
+         // Allow for containers, string storage, and spare capacity in the decoded message.
+         constexpr size_t wire_byte_work = 2 * (sizeof(std::string) + sizeof(void*));
+         constexpr size_t minimum_child_wire_bytes = 2; // tag and length, or start and end group tags
+         budget.charge(prototype.SpaceUsedLong());
+         budget.charge(input_bytes, wire_byte_work);
+         if (input_bytes < minimum_child_wire_bytes)
+            return;
+
+         // Each child can occupy the largest layout reachable from the root descriptor.
+         using descriptor = google::protobuf::Descriptor;
+         const auto* root = prototype.GetDescriptor();
+         std::vector<const descriptor*> pending{root};
+         std::unordered_set<const descriptor*> seen_children;
+         size_t largest_child_bytes = 0;
+         while (!pending.empty()) {
+            const auto* parent = pending.back();
+            pending.pop_back();
+            const auto visit_child = [&](const google::protobuf::FieldDescriptor* field) {
+               const auto* child = field->message_type();
+               if (!child || !seen_children.insert(child).second)
+                  return;
+               largest_child_bytes = std::max(largest_child_bytes, factory.GetPrototype(child)->SpaceUsedLong());
+               if (child != root)
+                  pending.push_back(child);
+            };
+            for (int i = 0; i < parent->field_count(); ++i)
+               visit_child(parent->field(i));
+            if (parent->extension_range_count()) {
+               std::vector<const google::protobuf::FieldDescriptor*> extensions;
+               parent->file()->pool()->FindAllExtensions(parent, &extensions);
+               for (const auto* extension : extensions)
+                  visit_child(extension);
+            }
+         }
+         budget.charge(input_bytes / minimum_child_wire_bytes, largest_child_bytes);
+      }
+
+      /// Account for native messages that ProtoJSON will decode to expand embedded Any payloads.
+      void charge_protobuf_any_messages(const google::protobuf::Message& msg,
+                                        google::protobuf::DynamicMessageFactory& factory,
+                                        fc::variant_size_budget& budget, size_t depth = 0) {
+         namespace gpb = google::protobuf;
+         constexpr size_t max_nested_messages = 200; // the legacy JSON parser's maximum depth
+         SYS_ASSERT(depth < max_nested_messages, unpack_exception, "Too many nested protobuf messages");
+         const auto* descriptor = msg.GetDescriptor();
+         const auto* reflection = msg.GetReflection();
+         if (descriptor->well_known_type() == gpb::Descriptor::WELLKNOWNTYPE_ANY) {
+            constexpr int type_url_field_number = 1;
+            constexpr int value_field_number = 2;
+            const auto* type_url_field = descriptor->FindFieldByNumber(type_url_field_number);
+            const auto* value_field = descriptor->FindFieldByNumber(value_field_number);
+            if (!type_url_field || type_url_field->is_repeated()
+                || type_url_field->type() != gpb::FieldDescriptor::TYPE_STRING
+                || !value_field || value_field->is_repeated()
+                || value_field->type() != gpb::FieldDescriptor::TYPE_BYTES)
+               return; // ProtoJSON reports an invalid Any schema.
+            std::string type_url_scratch;
+            const auto& type_url = reflection->GetStringReference(msg, type_url_field, &type_url_scratch);
+            const auto slash = type_url.rfind('/');
+            if (slash == std::string::npos)
+               return; // Leave invalid type URLs to the normal ProtoJSON error path.
+            const auto type_name = std::string_view(type_url).substr(slash + 1);
+            const auto* type = descriptor->file()->pool()->FindMessageTypeByName(type_name);
+            if (!type)
+               return;
+            std::string value_scratch;
+            const auto& value = reflection->GetStringReference(msg, value_field, &value_scratch);
+            const auto* prototype = factory.GetPrototype(type);
+            check_protobuf_decode_size(*prototype, factory, value.size(), budget);
+            std::unique_ptr<gpb::Message> decoded(prototype->New());
+            // ProtoJSON uses partial parsing for the embedded value.
+            decoded->ParsePartialFromString(value);
+            budget.charge(decoded->SpaceUsedLong());
+            charge_protobuf_any_messages(*decoded, factory, budget, depth + 1);
+            return;
+         }
+
+         std::vector<const gpb::FieldDescriptor*> present;
+         reflection->ListFields(msg, &present);
+         for (const auto* field : present) {
+            if (!field->message_type())
+               continue;
+            if (field->is_repeated()) {
+               const auto count = reflection->FieldSize(msg, field);
+               for (int i = 0; i < count; ++i) {
+                  const auto& child = reflection->GetRepeatedMessage(msg, field, i);
+                  charge_protobuf_any_messages(child, factory, budget, depth + 1);
+               }
+            } else {
+               charge_protobuf_any_messages(reflection->GetMessage(msg, field), factory, budget, depth + 1);
+            }
+         }
+      }
+   } // anonymous namespace
+
+   /// Write ProtoJSON using the same field mapping for bounded and unbounded callers.
+   static std::string pb_message_to_json(const google::protobuf::Message& msg,
+                                        google::protobuf::DynamicMessageFactory& factory,
+                                        fc::variant_size_budget* budget) {
       namespace gpb = google::protobuf;
-      std::string json;
       gpb::util::JsonPrintOptions opts;
       opts.preserve_proto_field_names = true;
+      if (budget) {
+         auto parse_budget = *budget;
+         parse_budget.charge(msg.SpaceUsedLong());
+         constexpr auto any_type_name = "google.protobuf.Any";
+         if (msg.GetDescriptor()->file()->pool()->FindMessageTypeByName(any_type_name))
+            charge_protobuf_any_messages(msg, factory, parse_budget);
+         bounded_protobuf_json json(parse_budget.remaining());
+         gpb::io::CopyingOutputStreamAdaptor stream(&json);
+         auto status = gpb::json::MessageToJsonStream(msg, &stream, opts);
+         stream.Flush();
+         if (json.exceeded)
+            throw fc::variant_size_limit_exceeded{};
+         SYS_ASSERT(status.ok(), unpack_exception, "Failed to convert protobuf message to JSON: {}", status.message());
+         // The ProtoJSON string stays live if numeric normalization needs a new buffer.
+         parse_budget.charge(json.json.size());
+         return fc::json::normalize_legacy_numbers(std::move(json.json), parse_budget);
+      }
+      std::string json;
       auto status = gpb::util::MessageToJsonString(msg, &json, opts);
       SYS_ASSERT( status.ok(), unpack_exception, "Failed to convert protobuf message to JSON: {}", std::string(status.message()) );
-      return fc::json::from_string(json);
+      return json;
    }
 
    // Helper: populate a protobuf message from fc::variant (JSON object)
@@ -417,7 +584,8 @@ namespace sysio::chain {
       SYS_ASSERT( status.ok(), pack_exception, "Failed to convert JSON to protobuf message: {}", std::string(status.message()) );
    }
 
-   fc::variant abi_serializer::pb_binary_to_variant(const std::string_view& type, fc::datastream<const char*>& stream) const {
+   fc::variant abi_serializer::pb_binary_to_variant(const std::string_view& type, fc::datastream<const char*>& stream,
+                                                    impl::binary_to_variant_context& ctx) const {
       auto desc = get_pb_descriptor(type);
       SYS_ASSERT( desc, unpack_exception, "Unknown protobuf type '{}'", impl::limit_size(type) );
 
@@ -441,12 +609,22 @@ namespace sysio::chain {
                   impl::limit_size(type), pb_len.value, inner_stream.remaining() );
 
       auto prototype = pb_factory->GetPrototype(desc);
+      if (ctx.budget)
+         check_protobuf_decode_size(*prototype, *pb_factory, pb_len.value, *ctx.budget);
       std::unique_ptr<google::protobuf::Message> msg(prototype->New());
       SYS_ASSERT( msg->ParseFromArray(inner_stream.pos(), pb_len.value), unpack_exception,
                   "Failed to parse protobuf message '{}'", impl::limit_size(type) );
       stream.skip(outer_len.value);
 
-      return pb_message_to_variant(*msg);
+      auto json = pb_message_to_json(*msg, *pb_factory, ctx.budget);
+      if (!ctx.fragments)
+         return fc::json::from_string(json);
+      constexpr std::string_view json_null = "null";
+      if (json == json_null)
+         return charge_decoded_value(fc::variant(), ctx.budget);
+      // Account for the fragment and its copy in the action JSON.
+      ctx.budget->charge(json.size(), fc::json_fragments::budget_copies);
+      return charge_decoded_value(ctx.fragments->add(std::move(json)), ctx.budget);
    }
 
    void abi_serializer::pb_variant_to_binary(const std::string_view& type, const fc::variant& var,
@@ -674,6 +852,8 @@ namespace sysio::chain {
          }
          auto h1 = ctx.push_to_path( impl::field_path_item{ .parent_struct_itr = s_itr, .field_ordinal = i } );
          auto field_type = resolve_type( extension ? _remove_bin_extension(field.type) : field.type );
+         if (ctx.budget)
+            ctx.budget->charge_key(field.name);
          auto v = _binary_to_variant(field_type, stream, ctx);
          if( ctx.is_logging() && v.is_string() && field_type == "bytes" ) {
             fc::mutable_variant_object sub_obj;
@@ -705,7 +885,11 @@ namespace sysio::chain {
                      stream.remaining() );
          ctx.hint_array_type_if_in_array();
          fc::variants vars;
-         vars.reserve(std::min(sz, 1024u)); // limit the maximum size that can be reserved before data is read
+         if (ctx.budget) {
+            ctx.budget->charge_container();
+         } else {
+            vars.reserve(std::min(sz, 1024u)); // limit the maximum size that can be reserved before data is read
+         }
          auto h1 = ctx.push_to_path( impl::array_index_path_item{} );
          for( fc::unsigned_int::base_uint i = 0; i < sz; ++i ) {
             ctx.set_array_index_of_path_back(i);
@@ -728,13 +912,18 @@ namespace sysio::chain {
          return read_array(*fixed_array_sz);
       } else if( auto btype = built_in_types.find(ftype ); btype != built_in_types.end() ) {
          try {
-            return btype->second.first(stream, is_array(rtype), is_optional(rtype), ctx.get_yield_function());
+            return btype->second.first(stream, is_array(rtype), is_optional(rtype),
+                                       ctx.get_yield_function(), ctx.budget);
+         } catch (const fc::variant_size_limit_exceeded&) {
+            throw;
          } SYS_RETHROW_EXCEPTIONS( unpack_exception, "Unable to unpack {} type '{}' while processing '{}'",
                                    is_array(rtype) ? "array of built-in" : is_optional(rtype) ? "optional of built-in" : "built-in",
                                    impl::limit_size(ftype), ctx.get_path_string() )
       } else if( is_protobuf_type(ftype) ) {
          try {
-            return pb_binary_to_variant(ftype, stream);
+            return pb_binary_to_variant(ftype, stream, ctx);
+         } catch (const fc::variant_size_limit_exceeded&) {
+            throw;
          } SYS_RETHROW_EXCEPTIONS( unpack_exception, "Unable to unpack protobuf type '{}' while processing '{}'",
                                    impl::limit_size(ftype), ctx.get_path_string() )
       }
@@ -749,19 +938,19 @@ namespace sysio::chain {
          try {
             fc::raw::unpack(stream, flag);
          } SYS_RETHROW_EXCEPTIONS( unpack_exception, "Unable to unpack presence flag of optional '{}'", ctx.get_path_string() )
-         return flag ? _binary_to_variant(ftype, stream, ctx) : fc::variant();
+         return flag ? _binary_to_variant(ftype, stream, ctx) : charge_decoded_value(fc::variant(), ctx.budget);
       } else if( auto e_itr = enums.find(rtype); e_itr != enums.end() ) {
          // Enum type: read as underlying integer, return member name string.
          // Falls back to integer for values not in the enum definition.
          auto btype = built_in_types.find(e_itr->second.type);
          SYS_ASSERT( btype != built_in_types.end(), invalid_type_inside_abi,
                      "Enum '{}' has unknown underlying type '{}'", impl::limit_size(rtype), impl::limit_size(e_itr->second.type) );
-         auto int_var = btype->second.first(stream, false, false, ctx.get_yield_function());
+         auto int_var = btype->second.first(stream, false, false, ctx.get_yield_function(), nullptr);
          if( const auto member_value = enum_member_value(int_var) ) {
             if( const auto* member = find_enum_member_by_value( e_itr->second, *member_value ) )
-               return fc::variant(member->name);
+               return charge_decoded_value(fc::variant(member->name), ctx.budget);
          }
-         return int_var; // Unknown value — return as integer
+         return charge_decoded_value(std::move(int_var), ctx.budget); // Unknown value — return as integer
       } else {
          auto v_itr = variants.find(rtype);
          if( v_itr != variants.end() ) {
@@ -773,11 +962,16 @@ namespace sysio::chain {
             SYS_ASSERT( (size_t)select < v_itr->second.types.size(), unpack_exception,
                         "Unpacked invalid tag ({}) for variant '{}'", select.value, ctx.get_path_string() );
             auto h1 = ctx.push_to_path( impl::variant_path_item{ .variant_itr = v_itr, .variant_ordinal = static_cast<uint32_t>(select) } );
-            return fc::variants{v_itr->second.types[select], _binary_to_variant(v_itr->second.types[select], stream, ctx)};
+            if (ctx.budget)
+               ctx.budget->charge_container();
+            return fc::variants{charge_decoded_value(fc::variant(v_itr->second.types[select]), ctx.budget),
+                                _binary_to_variant(v_itr->second.types[select], stream, ctx)};
          }
       }
 
       fc::mutable_variant_object mvo;
+      if (ctx.budget)
+         ctx.budget->charge_container();
       _binary_to_variant(rtype, stream, mvo, ctx);
       // QUESTION: Is this assert actually desired? It disallows unpacking empty structs from datastream.
       SYS_ASSERT( mvo.size() > 0, unpack_exception, "Unable to unpack '{}' from stream", ctx.get_path_string() );
@@ -796,6 +990,15 @@ namespace sysio::chain {
    fc::variant abi_serializer::binary_to_variant( const std::string_view& type, const bytes& binary, const yield_function_t& yield, bool short_path )const {
       impl::binary_to_variant_context ctx(*this, yield, fc::microseconds{}, type);
       ctx.short_path = short_path;
+      return _binary_to_variant(type, binary, ctx);
+   }
+
+   fc::variant abi_serializer::binary_to_variant(const std::string_view& type, const bytes& binary,
+                                                 const yield_function_t& yield, fc::variant_size_budget& budget,
+                                                 fc::json_fragments& fragments) const {
+      impl::binary_to_variant_context ctx(*this, yield, fc::microseconds{}, type);
+      ctx.budget = &budget;
+      ctx.fragments = &fragments;
       return _binary_to_variant(type, binary, ctx);
    }
 

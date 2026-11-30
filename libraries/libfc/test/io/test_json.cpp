@@ -2,6 +2,7 @@
 
 #include <fc/io/json.hpp>
 #include <fc/exception/exception.hpp>
+#include <fc/variant_size.hpp>
 
 using namespace fc;
 
@@ -304,6 +305,44 @@ BOOST_AUTO_TEST_CASE(parse_escape_lenient_fallback) {
    };
    BOOST_CHECK_EQUAL(parse(R"(\z)"), "z");
    BOOST_CHECK_EQUAL(parse(R"(\q)"), "q");
+}
+
+/// Serialized values are selected by registry ownership even when copied into another variant.
+BOOST_AUTO_TEST_CASE(serialized_json_fragments_use_object_identity) {
+   constexpr auto fragment_json = R"({"memo":"text"})";
+   json_fragments fragments;
+   const auto marker = fragments.add(fragment_json);
+   const auto marker_json = json::to_string(marker, json::yield_function_t{});
+   const auto lookalike = json::from_string(marker_json);
+   BOOST_TEST(json::to_string(lookalike, json::yield_function_t{}) == marker_json);
+   BOOST_TEST(!fragments.find(lookalike));
+   std::string output;
+   json::append_to(output, variant(variants{marker, lookalike}), fragments);
+   BOOST_TEST(output == std::string("[") + fragment_json + ',' + marker_json + ']');
+}
+
+/// Numeric normalization preserves the legacy wire types without replacing text within quoted strings.
+BOOST_AUTO_TEST_CASE(normalize_serialized_json_numbers) {
+   constexpr auto input = R"({"text":"123[\"456\\]","values":[3,4294967296,-0.25,1e-30,true,null]})";
+   const auto expected = json::to_string(json::from_string(input), json::yield_function_t{});
+   variant_size_budget budget(expected.size());
+   BOOST_TEST(json::normalize_legacy_numbers(input, budget) == expected);
+   BOOST_TEST(budget.remaining() == 0u);
+   variant_size_budget one_byte_short(expected.size() - 1);
+   BOOST_CHECK_THROW(json::normalize_legacy_numbers(input, one_byte_short), variant_size_limit_exceeded);
+
+   constexpr auto exponent = "1e+30";
+   variant_size_budget scalar_budget(1024);
+   BOOST_TEST(json::normalize_legacy_numbers(exponent, scalar_budget)
+              == json::to_string(json::from_string(exponent), json::yield_function_t{}));
+   BOOST_CHECK_THROW(json::normalize_legacy_numbers("[1e+30]", scalar_budget), fc::exception);
+
+   constexpr auto max_container_depth = json::default_max_recursion_depth / 2;
+   const auto openings = std::string(max_container_depth, '[');
+   const auto closings = std::string(max_container_depth, ']');
+   const auto empty_at_limit = openings + closings;
+   BOOST_TEST(json::normalize_legacy_numbers(empty_at_limit, scalar_budget) == empty_at_limit);
+   BOOST_CHECK_THROW(json::normalize_legacy_numbers(openings + '1' + closings, scalar_budget), fc::exception);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

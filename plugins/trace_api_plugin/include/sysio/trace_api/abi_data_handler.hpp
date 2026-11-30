@@ -8,6 +8,8 @@
 #include <unordered_map>
 #include <vector>
 #include <boost/container_hash/hash.hpp>
+#include <fc/io/json.hpp>
+#include <fc/variant_size.hpp>
 #include <sysio/chain/abi_def.hpp>
 #include <sysio/chain/name.hpp>
 #include <sysio/trace_api/trace.hpp>
@@ -84,9 +86,14 @@ namespace sysio {
       /**
        * Decode the data + return_value of an action using the ABI that was in
        * effect when it executed.  Callers inspect decode_result::status to decide
-       * whether to emit params/return_data or a decode_error field.
+       * whether to emit params/return_data or a decode_error field. Size-limit
+       * exceptions leave the decoder so range queries can stop at a block boundary.
        */
       decode_result decode(const action_trace_v0& action);
+
+      /// Decode for a JSON page, retaining Protobuf values as serialized fragments.
+      decode_result decode(const action_trace_v0& action, fc::variant_size_budget& budget,
+                           fc::json_fragments& fragments);
 
       /**
        * Tuple-shape wrapper used by the response_formatter::process_block pipeline
@@ -106,8 +113,10 @@ namespace sysio {
          :handler(handler)
          {}
 
-         decode_result decode(const action_trace_v0& action) {
-            return handler->decode(action);
+         /// Forward the caller's budget and fragment storage.
+         decode_result decode(const action_trace_v0& action, fc::variant_size_budget& budget,
+                              fc::json_fragments& fragments) {
+            return handler->decode(action, budget, fragments);
          }
 
          std::tuple<fc::variant, std::optional<fc::variant>> serialize_to_variant( const std::variant<action_trace_v0>& action ) {
@@ -118,6 +127,10 @@ namespace sysio {
       };
 
    private:
+      /// Share ABI lookup and error handling between block and range decoding.
+      decode_result decode_impl(const action_trace_v0& action, fc::variant_size_budget* budget,
+                                fc::json_fragments* fragments);
+
       // Look up or construct the abi_serializer in effect for the action.  Returns
       // nullptr if no ABI is available or construction failed.  The cache key is
       // (account, effective_abi_global_seq) so multiple actions sharing an ABI

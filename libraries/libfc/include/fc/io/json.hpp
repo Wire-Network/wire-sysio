@@ -5,11 +5,41 @@
 #include <fc/utility.hpp>
 #include <fc/exception/exception.hpp>
 
+#include <optional>
+#include <string_view>
+#include <unordered_map>
+
 #define DEFAULT_MAX_RECURSION_DEPTH 200
 
 namespace fc
 {
    using std::ostream;
+   class variant_size_budget;
+
+   /// Owns serialized JSON values used in one variant tree. Markers share immutable object
+   /// storage with the registry, so a value from decoded input cannot impersonate a marker.
+   class json_fragments {
+   public:
+      /// Account for both the retained fragment and its copy in the output buffer.
+      static constexpr size_t budget_copies = 2;
+
+      /// Make a marker for one complete JSON value emitted by a serializer.
+      variant add(std::string serialized);
+
+      /// Look up a marker by object identity. Ordinary variants have no associated JSON.
+      std::optional<std::string_view> find(const variant& marker) const;
+
+      /// The total serialized size of the registered values.
+      size_t size_bytes() const { return bytes; }
+
+   private:
+      struct fragment {
+         variant owner;
+         std::string serialized;
+      };
+      std::unordered_map<const void*, fragment> values;
+      size_t bytes = 0;
+   };
 
    /**
     *  Provides interface for json serialization.
@@ -28,9 +58,15 @@ namespace fc
          };
          using yield_function_t = fc::optional_delegate<void(size_t)>;
          static constexpr uint64_t max_length_limit = std::numeric_limits<uint64_t>::max();
+         static constexpr uint32_t default_max_recursion_depth = DEFAULT_MAX_RECURSION_DEPTH;
          static constexpr size_t escape_string_yield_check_count = 128;
          static variant  from_string( const std::string& utf8_str, const parse_type ptype = parse_type::legacy_parser, uint32_t max_depth = DEFAULT_MAX_RECURSION_DEPTH );
          static std::string to_string( const variant& v, const yield_function_t& yield );
+         /// Append a JSON value, substituting serialized values for markers from this registry.
+         static void append_to(std::string& out, const variant& value, const json_fragments& fragments);
+
+         /// Apply the legacy numeric formatting to valid, serialized JSON without building a variant tree.
+         static std::string normalize_legacy_numbers(std::string serialized, variant_size_budget& scratch);
          static std::string to_pretty_string( const variant& v, const yield_function_t& yield );
 
          static bool     is_valid( const std::string& json_str, const parse_type ptype = parse_type::legacy_parser, const uint32_t max_depth = DEFAULT_MAX_RECURSION_DEPTH );

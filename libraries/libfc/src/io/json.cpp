@@ -4,16 +4,43 @@
 #include <fc/log/logger.hpp>
 //#include <utfcpp/utf8.h>
 #include <fc/utf8.hpp>
+#include <fc/variant_size.hpp>
 #include <charconv>
 #include <iostream>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include <boost/iostreams/device/array.hpp>
 #include <boost/iostreams/stream.hpp>
 
 namespace fc
 {
+   namespace {
+      constexpr std::string_view json_scan_tokens = "\"-0123456789[{]}";
+      constexpr std::string_view json_number_terminators = ",]} \t\r\n";
+      constexpr std::string_view json_whitespace = " \t\r\n";
+      constexpr std::string_view decimal_digits = "0123456789";
+   }
+
+   variant json_fragments::add(std::string serialized) {
+      constexpr auto marker_key = "serialized_json";
+      variant marker(variant_object(marker_key, variant()));
+      const auto* identity = &*std::as_const(marker).get_object().begin();
+      bytes += serialized.size();
+      values.emplace(identity, fragment{marker, std::move(serialized)});
+      return marker;
+   }
+
+   std::optional<std::string_view> json_fragments::find(const variant& marker) const {
+      if (values.empty() || !marker.is_object() || marker.get_object().size() != 1)
+         return {};
+      const auto iter = values.find(&*marker.get_object().begin());
+      if (iter == values.end())
+         return {};
+      return iter->second.serialized;
+   }
+
     // forward declarations of provided functions
     template<typename T, json::parse_type parser_type> variant variant_from_stream( T& in, uint32_t max_depth );
     template<typename T> std::string parse_escape( T& in );
@@ -616,11 +643,15 @@ namespace fc
 
    // --- std::string-based serialization (indent=0 for compact, indent>0 for pretty) ---
 
-   void to_stream( std::string& os, const variants& a, const json::yield_function_t& yield, uint8_t indent, int level );
-   void to_stream( std::string& os, const variant_object& o, const json::yield_function_t& yield, uint8_t indent, int level );
-   void to_stream( std::string& os, const variant& v, const json::yield_function_t& yield, uint8_t indent, int level );
+   void to_stream(std::string& os, const variants& a, const json::yield_function_t& yield,
+                  uint8_t indent, int level, const json_fragments* fragments);
+   void to_stream(std::string& os, const variant_object& o, const json::yield_function_t& yield,
+                  uint8_t indent, int level, const json_fragments* fragments);
+   void to_stream(std::string& os, const variant& v, const json::yield_function_t& yield,
+                  uint8_t indent, int level, const json_fragments* fragments = nullptr);
 
-   void to_stream( std::string& os, const variants& a, const json::yield_function_t& yield, const uint8_t indent, const int level )
+   void to_stream(std::string& os, const variants& a, const json::yield_function_t& yield,
+                  uint8_t indent, int level, const json_fragments* fragments)
    {
       yield(os.size());
       os += '[';
@@ -632,7 +663,7 @@ namespace fc
       {
          if( indent )
             os.append( (level + 1) * indent, ' ' );
-         to_stream( os, *itr, yield, indent, level + 1 );
+         to_stream(os, *itr, yield, indent, level + 1, fragments);
          ++itr;
          if( itr != a.end() )
             os += ',';
@@ -644,7 +675,8 @@ namespace fc
       os += ']';
    }
 
-   void to_stream( std::string& os, const variant_object& o, const json::yield_function_t& yield, const uint8_t indent, const int level )
+   void to_stream(std::string& os, const variant_object& o, const json::yield_function_t& yield,
+                  uint8_t indent, int level, const json_fragments* fragments)
    {
        yield(os.size());
        os += '{';
@@ -660,7 +692,7 @@ namespace fc
           escape_string( itr->key(), os, yield );
           os += '"';
           os += indent ? ": " : ":";
-          to_stream( os, itr->value(), yield, indent, level + 1 );
+          to_stream(os, itr->value(), yield, indent, level + 1, fragments);
           ++itr;
           if( itr != o.end() )
              os += ',';
@@ -672,9 +704,17 @@ namespace fc
        os += '}';
    }
 
-   void to_stream( std::string& os, const variant& v, const json::yield_function_t& yield, const uint8_t indent, const int level )
+   void to_stream(std::string& os, const variant& v, const json::yield_function_t& yield,
+                  uint8_t indent, int level, const json_fragments* fragments)
    {
       yield(os.size());
+      if (fragments) {
+         if (const auto serialized = fragments->find(v)) {
+            yield(os.size() + serialized->size());
+            os.append(*serialized);
+            return;
+         }
+      }
       switch( v.get_type() )
       {
          case variant::null_type:
@@ -739,10 +779,10 @@ namespace fc
               os += '"';
               return;
          case variant::array_type:
-              to_stream( os, v.get_array(), yield, indent, level );
+              to_stream(os, v.get_array(), yield, indent, level, fragments);
               return;
          case variant::object_type:
-              to_stream( os, v.get_object(), yield, indent, level );
+              to_stream(os, v.get_object(), yield, indent, level, fragments);
               return;
          default:
             FC_THROW_EXCEPTION( fc::invalid_arg_exception, "Unsupported variant type: {}", std::to_string( v.get_type() ) );
@@ -755,6 +795,81 @@ namespace fc
       fc::to_stream( s, v, yield, 0, 0 );
       yield(s.size());
       return s;
+   }
+
+   void json::append_to(std::string& out, const variant& value, const json_fragments& fragments) {
+      fc::to_stream(out, value, {}, 0, 0, &fragments);
+   }
+
+   std::string json::normalize_legacy_numbers(std::string serialized, variant_size_budget& scratch) {
+      constexpr size_t short_integer_digits = 9; // All unsigned integers of at most this length emit unchanged.
+      const std::string_view input(serialized);
+      std::string result;
+      size_t pending_start = 0;
+      const auto append = [&](std::string_view part) {
+         scratch.charge(part.size());
+         result.append(part);
+      };
+
+      size_t pos = 0;
+      size_t depth = 0;
+      while ((pos = input.find_first_of(json_scan_tokens, pos)) != std::string_view::npos) {
+         const auto c = input[pos];
+         if (c == '"') {
+            // The input is valid JSON from a serializer. Skip escaped quotes and backslashes.
+            size_t end = pos;
+            do {
+               end = input.find_first_of("\"\\", end + 1);
+               FC_ASSERT(end != std::string_view::npos, "Unterminated serialized JSON string");
+               if (input[end] == '\\')
+                  ++end;
+               else
+                  break;
+            } while (true);
+            pos = end + 1;
+            continue;
+         }
+         if (c == '[' || c == '{') {
+            constexpr auto max_container_depth = default_max_recursion_depth / 2;
+            ++depth;
+            if (depth == max_container_depth) {
+               // The legacy parser has enough depth left for an empty container.
+               const auto next = input.find_first_not_of(json_whitespace, pos + 1);
+               const char closing = c == '[' ? ']' : '}';
+               FC_ASSERT(next != std::string_view::npos && input[next] == closing,
+                         "Too many nested items in JSON input");
+            }
+            ++pos;
+            continue;
+         }
+         if (c == ']' || c == '}') {
+            --depth;
+            ++pos;
+            continue;
+         }
+         const auto end = std::min(input.size(), input.find_first_of(json_number_terminators, pos));
+         const auto token = input.substr(pos, end - pos);
+         if (token.size() > short_integer_digits || token.find_first_not_of(decimal_digits) != std::string_view::npos) {
+            using stream_t = boost::iostreams::stream<boost::iostreams::array_source>;
+            stream_t stream(token.data(), token.size());
+            const auto number = number_from_stream<stream_t, parse_type::legacy_parser>(stream);
+            // The legacy parser accepts a numeric prefix at the root. In a container
+            // the unconsumed bytes would make the following delimiter invalid.
+            FC_ASSERT(depth == 0 || stream.peek() == std::char_traits<char>::eof(),
+                      "Unsupported JSON number '{}'", token);
+            const auto formatted = to_string(number, yield_function_t{});
+            if (formatted != token) {
+               append(input.substr(pending_start, pos - pending_start));
+               append(formatted);
+               pending_start = end;
+            }
+         }
+         pos = end;
+      }
+      if (pending_start == 0)
+         return serialized;
+      append(input.substr(pending_start));
+      return result;
    }
 
    std::string json::to_pretty_string( const variant& v, const json::yield_function_t& yield ) {
