@@ -23,7 +23,7 @@ token transfers.
 8. [Operations](#operations)
    - [Maintenance and retention](#maintenance-and-retention)
    - [Startup continuity check](#startup-continuity-check)
-   - [Plugin variants](#plugin-variants)
+   - [Running on a query node](#running-on-a-query-node)
 9. [Implementation details](#implementation-details)
    - [On-disk layout](#on-disk-layout)
    - [ABI capture mechanics](#abi-capture-mechanics)
@@ -755,16 +755,12 @@ so recovery actions take effect on the next startup.
 
 ---
 
-### Plugin variants
+### Running on a query node
 
-Two plugin classes are registered:
-
-| Class | Purpose |
-|-------|---------|
-| `trace_api_plugin` | Full plugin: captures trace data AND exposes HTTP endpoints. Use this in production. |
-| `trace_api_rpc_plugin` | HTTP-only: exposes endpoints against a trace directory written by another node. Use when separating the writer node from the query node. |
-
-Both accept the same configuration options.
+Enable `sysio::trace_api_plugin` on each node that serves Trace API
+requests. The plugin captures traces as that node applies blocks, writes
+them to its local `trace-dir`, and serves HTTP queries from the same
+store. Configure storage and retention on each query node.
 
 ---
 
