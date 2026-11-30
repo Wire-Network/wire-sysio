@@ -113,7 +113,7 @@ Holders of a node-owner NFT who commit it on the Ethereum outpost (`NODE_OWNER_R
 | **sysio.swap** | Depot-local constant-product AMM; every pair's second leg is WIRE |
 | **sysio.kicker** | Budgeted simple-accrual T5 WIRE gifts to LIQ holders, priced by swap TWAP with bounded accrual and daily payouts |
 | **sysio.dclaim** | Funded WIRE launch import, account linking and claims |
-| **sysio.andon** | Emergency stop: one cord freezing depot fund egress |
+| **sysio.andon** | Emergency stops: a custody cord freezing depot fund egress, and an account-creation cord freezing `newuser` |
 | **sysio.roa** | Resources and node-owner registry |
 | **sysio.authex** | Links a depot account to its external-chain keys |
 | **sysio.chains** / **sysio.tokens** | Chain (outpost) and token registries |
@@ -142,7 +142,7 @@ On Solana the outpost lives in the `liqsol-core` program (`instructions/opp/`), 
 - **Disputes**: A split opens a `sysio.chalg` dispute once no delivered version can still reach a strict majority; a split a silent operator can still decide waits for it, or for governance. The dispute pauses that chain's epoch until Tier-1 node owners vote a canonical envelope; other chains keep advancing.
 - **Slashing**: Operators that delivered a non-canonical envelope are slashed when the epoch's winner is accepted, by consensus or by the vote; silence is never slashed.
 - **Bonded syndication**: Syndicated value is released on the depot only after `sysio.bond` underwriters bond the syndication statement; anyone may challenge it during the challenge window.
-- **Emergency stop**: `sysio.andon` freezes depot fund egress; outposts pause independently (`SyndicationPool` pause on Ethereum, `frozen` on Solana).
+- **Emergency stop**: `sysio.andon` freezes depot fund egress; outposts pause independently (`SyndicationPool` pause on Ethereum, `frozen` on Solana). A second, independent depot cord freezes `sysio.roa::newuser`, pulled automatically when the network-wide account-creation rate reaches its threshold.
 
 ---
 
