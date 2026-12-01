@@ -532,7 +532,7 @@
             "type": "u32"
           },
           {
-            "name": "current_epoch_started_at",
+            "name": "_reserved_epoch_started_at",
             "type": "i64"
           },
           {
@@ -906,7 +906,7 @@
         "kind": "struct",
         "fields": [
           {
-            "name": "next_swap_id",
+            "name": "_reserved_swap_id",
             "type": "u64"
           },
           {

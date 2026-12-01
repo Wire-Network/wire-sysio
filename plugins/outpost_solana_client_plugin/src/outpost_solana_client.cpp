@@ -155,7 +155,8 @@ constexpr size_t REAP_GATE_HEADER_BYTES =
 namespace outbound_message_buffer {
    constexpr auto account_name            = "OutboundMessageBuffer";
    constexpr auto field_attestation_count = "attestation_count";
-   /// `attestation_count` u16, after the discriminator, a u64 (`next_swap_id`) and `used_data_bytes` u32.
+   /// `attestation_count` u16, after the discriminator, a reserved u64 placeholder (`_reserved_swap_id`) and
+   /// `used_data_bytes` u32.
    constexpr size_t attestation_count_offset = ANCHOR_DISCRIMINATOR_BYTES + sizeof(uint64_t) + sizeof(uint32_t);
    static_assert(attestation_count_offset == 20, "must equal the program's OutboundMessageBuffer layout");
    /// Bytes of the boot probe: past the program's whole account (9,752 bytes), so the IDL decode reaches every field

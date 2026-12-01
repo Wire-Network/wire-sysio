@@ -4153,7 +4153,7 @@ std::vector<std::optional<account_info>> reap_gate_accounts() {
    config.write_fixed_bytes(hash.data(), hash.size()); // previous_epoch_hash
    config.write_fixed_bytes(hash.data(), hash.size()); // previous_outbound_epoch_hash
    config.write_u32(empty_u32); // epoch_duration_sec
-   config.write_i64(empty_i64); // current_epoch_started_at
+   config.write_i64(empty_i64); // _reserved_epoch_started_at
    config.write_bool(false); // registry_initialized
    config.write_fixed_bytes(hash.data(), hash.size()); // last_message_id
    config.write_u64(empty_u64); // last_message_timestamp
@@ -4289,8 +4289,8 @@ namespace backlog_fixture {
    constexpr auto count_field  = "attestation_count";
    constexpr uint32_t emitted_epoch     = 17;
    constexpr uint16_t queued            = 3;
-   /// The buffer's unused `next_swap_id`, nonzero so a read that took it for an age would show.
-   constexpr uint64_t next_swap_id      = 1'800'000'123;
+   /// The buffer's `_reserved_swap_id` placeholder, nonzero (stale) so a read that took it for an age would show.
+   constexpr uint64_t reserved_swap_id  = 1'800'000'123;
    constexpr uint32_t used_data_bytes   = 211;
    constexpr uint8_t  bump              = 0xFE;
    constexpr uint8_t  version           = 1;
@@ -4305,14 +4305,14 @@ namespace backlog_fixture {
    constexpr size_t descriptor_bytes = 12;
 }
 
-/// An `OutboundMessageBuffer` header as the program lays it out: discriminator, `next_swap_id` u64,
+/// An `OutboundMessageBuffer` header as the program lays it out: discriminator, `_reserved_swap_id` u64,
 /// `used_data_bytes` u32, `attestation_count` u16, bump, version, then one zeroed descriptor of the tail.
 std::vector<uint8_t> outbound_buffer_header(uint16_t count) {
    using namespace backlog_fixture;
    borsh::encoder enc;
    const auto disc = idl::compute_account_discriminator(buffer_name);
    enc.write_fixed_bytes(disc.data(), disc.size());
-   enc.write_u64(next_swap_id);
+   enc.write_u64(reserved_swap_id);
    enc.write_u32(used_data_bytes);
    enc.write_u16(count);
    enc.write_u8(bump);

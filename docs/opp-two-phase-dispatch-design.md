@@ -100,7 +100,6 @@ if epoch_deliveries.dispatched_count < total_attestations {
 
 config.next_epoch_index = envelope.epoch_index.checked_add(1)?;
 config.previous_epoch_hash = digest;
-config.current_epoch_started_at = now_ts;
 emit_outbound_inner(...)?;               // the depot's only completion signal
 ```
 
@@ -114,7 +113,7 @@ the split.
 Four effects depend on the draining call:
 
 1. `config.next_epoch_index` advances.
-2. `previous_epoch_hash` / `current_epoch_started_at` are stamped.
+2. `previous_epoch_hash` is stamped.
 3. `emit_outbound_inner` fires — the outpost→depot envelope.
 4. The chunk buffer becomes eligible for cleanup once `next_epoch_index` has
    moved past its epoch and the outbound envelope has been emitted. It stays
