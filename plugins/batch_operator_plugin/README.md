@@ -187,9 +187,10 @@ requests `sysio.synd` issues for syndication envelopes. Each poll it:
    contract remains responsible for queue traversal, FIFO, rate limits and freezes.
    An empty queue still receives one crank per epoch, but does not crank every poll.
    Cursor-only progress emits no inline actions and waits for the next epoch.
-   If epochs are shorter than the polling interval (15 seconds by default), bucket
-   burst capacity needs headroom over refill or the polling interval must decrease
-   to avoid losing release capacity. A failed epoch read omits only that trigger.
+   Buckets refill per second, so bucket burst capacity needs headroom over refill
+   times the polling interval (15 seconds by default), or the polling interval must
+   decrease, to avoid losing release capacity. A failed epoch read omits only that
+   trigger.
 4. **Approves** its requests once their challenge window has passed by chain time,
    and **claims** them once approved or ruled VALID, and again while yield the pool
    could not yet cover is owed. Every 10 minutes it claims what a forfeited bond
