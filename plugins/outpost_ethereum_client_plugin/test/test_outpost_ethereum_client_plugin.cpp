@@ -484,8 +484,9 @@ constexpr std::string_view outbound_epoch_not_published_selector = "33ec9123";
 /// `keccak256` of the empty byte string, pinning `envelope_digest_word`.
 constexpr std::string_view keccak256_of_empty =
    "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470";
-/// A group of three.
+/// A group of three: a strict majority is two.
 constexpr uint32_t test_group_size = 3;
+constexpr uint32_t test_majority   = test_group_size / 2 + 1;
 /// A policy ceiling under what a full-cap envelope needs, for the refusal to build on it.
 constexpr uint64_t undeliverable_policy_gas_limit = 2'000'000;
 /// One ether, for the total-cost ceiling.

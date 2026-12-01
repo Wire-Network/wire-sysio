@@ -115,6 +115,16 @@ ethabi::contract epoch_deliveries_function(std::string name) {
    };
 }
 
+/** Build the `pendingConsensusForDigest(bytes32)` view ABI. */
+ethabi::contract bytes32_argument_function(std::string name) {
+   return ethabi::contract{
+      .name = std::move(name),
+      .type = ethabi::invoke_target_type::function,
+      .inputs = {ethabi::component_type{"digest", ethabi::data_type::bytes32}},
+      .outputs = {},
+   };
+}
+
 /** Build a function ABI with one uint16 argument. */
 ethabi::contract uint16_argument_function(std::string name) {
    return ethabi::contract{
@@ -619,7 +629,7 @@ BOOST_AUTO_TEST_CASE(epoch_in_waits_for_its_receipt_until_the_given_deadline) {
       std::string(contract_address),
       {whole_envelope_epoch_in_function("epochIn"), no_argument_function("nextEpochIndex"),
        uint32_argument_function("dispatchSpill"), epoch_deliveries_function("epochDeliveries"),
-       no_argument_function("pendingEpochHash"),
+       no_argument_function("pendingEpochHash"), bytes32_argument_function("pendingConsensusForDigest"),
        uint16_argument_function("attestationHandlers")},
    };
    uint32_t                   epoch_index = 1;
@@ -719,7 +729,7 @@ BOOST_AUTO_TEST_CASE(epoch_in_keeps_a_first_send_the_node_refused) {
       std::string(contract_address),
       {whole_envelope_epoch_in_function("epochIn"), no_argument_function("nextEpochIndex"),
        uint32_argument_function("dispatchSpill"), epoch_deliveries_function("epochDeliveries"),
-       no_argument_function("pendingEpochHash"),
+       no_argument_function("pendingEpochHash"), bytes32_argument_function("pendingConsensusForDigest"),
        uint16_argument_function("attestationHandlers")},
    };
    uint32_t                   epoch_index = 1;
@@ -768,7 +778,7 @@ BOOST_AUTO_TEST_CASE(all_typed_write_wrappers_share_the_policy_enforced_path) {
       std::string(contract_address),
       {whole_envelope_epoch_in_function("epochIn"), no_argument_function("nextEpochIndex"),
        uint32_argument_function("dispatchSpill"), epoch_deliveries_function("epochDeliveries"),
-       no_argument_function("pendingEpochHash"),
+       no_argument_function("pendingEpochHash"), bytes32_argument_function("pendingConsensusForDigest"),
        uint16_argument_function("attestationHandlers")},
    };
    // OPPInbound's one write wrapper: a budget above the policy ceiling (999

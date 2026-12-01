@@ -101,18 +101,16 @@ BOOST_AUTO_TEST_CASE(run_inbound_skips_when_not_elected) {
 
 // ─── run_follow ─────────────────────────────────────────────────────────────
 
-// Following is not gated on election or the epoch window: the operator elected
-// next must already hold what the outpost emitted.
+// Following is not gated on election: the operator elected next must already
+// hold what the outpost emitted.
 BOOST_AUTO_TEST_CASE(run_follow_follows_whether_or_not_elected) {
    auto client = make_client(CHAIN_KIND_EVM, 0, 31337);
    mock_depot_ops depot;
-   depot.elected     = false;
-   depot.window_open = false;
+   depot.elected = false;
 
    outpost_opp_job job(client, depot);
    job.run_follow();
-   depot.elected     = true;
-   depot.window_open = true;
+   depot.elected = true;
    job.run_follow();
 
    BOOST_REQUIRE_EQUAL(client->follow_deadlines.size(), 2u);

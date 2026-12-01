@@ -688,6 +688,12 @@ private:
    epoch_in_receipt send_epoch_in(uint32_t epoch_index, const std::string& envelope_hex, uint64_t gas_budget,
                                   fc::time_point deadline_abs);
 
+   /// Read `OPPInbound.pendingConsensusForDigest(digest)` at `block` and decode it.
+   /// @throws fc::exception on transport failure, deadline expiry, or an
+   ///         unparsable response.
+   outpost_ethereum_client_detail::pending_consensus read_pending_consensus(const std::string& digest_word,
+                                                                            const fc::uint256& block);
+
    /// `OPP.getFinalizedOutbound(epoch_index)` at `block`, or `std::nullopt` when the outpost holds no finalized
    /// record for it: not finalized yet, or pruned past its retention window.
    /// @throws fc::exception on transport failure or an unparsable response.

@@ -455,6 +455,7 @@ inline constexpr auto next_epoch_index             = "nextEpochIndex";
 inline constexpr auto dispatch_spill               = "dispatchSpill";
 inline constexpr auto epoch_deliveries             = "epochDeliveries";
 inline constexpr auto pending_epoch_hash           = "pendingEpochHash";
+inline constexpr auto pending_consensus_for_digest = "pendingConsensusForDigest";
 inline constexpr auto attestation_handlers         = "attestationHandlers";
 } // namespace opp_inbound_abi_name
 
@@ -542,6 +543,8 @@ struct opp_inbound_contract_client : ethereum_contract_client {
       , epoch_deliveries(
            create_call<fc::variant, uint32_t, std::string>(get_abi(opp_inbound_abi_name::epoch_deliveries)))
       , pending_epoch_hash(create_call<fc::variant>(get_abi(opp_inbound_abi_name::pending_epoch_hash)))
+      , pending_consensus_for_digest(
+           create_call<fc::variant, std::string>(get_abi(opp_inbound_abi_name::pending_consensus_for_digest)))
       , attestation_handlers(create_call<fc::variant, uint16_t>(get_abi(opp_inbound_abi_name::attestation_handlers))) {}
 };
 
