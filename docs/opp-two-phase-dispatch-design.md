@@ -100,7 +100,6 @@ if epoch_deliveries.dispatched_count < total_attestations {
 
 config.next_epoch_index = envelope.epoch_index.checked_add(1)?;
 config.previous_epoch_hash = digest;
-config.current_epoch_started_at = now_ts;
 emit_outbound_inner(...)?;               // the depot's only completion signal
 ```
 
@@ -114,7 +113,7 @@ the split.
 Four effects depend on the draining call:
 
 1. `config.next_epoch_index` advances.
-2. `previous_epoch_hash` / `current_epoch_started_at` are stamped.
+2. `previous_epoch_hash` is stamped.
 3. `emit_outbound_inner` fires — the outpost→depot envelope.
 4. The chunk buffer becomes eligible for cleanup once `next_epoch_index` has
    moved past its epoch and the outbound envelope has been emitted. It stays
@@ -157,11 +156,11 @@ The crank runs behind the existing `outpost_client` SPI, entirely inside
 - `read_inbound_envelope` = drain-then-read. `run_inbound` already calls it
   every tick for exactly as long as the epoch's outbound envelope is missing
   -- and that envelope only exists once the cursor drains -- so the read path
-  is the standing recovery driver. `within_epoch_window(chain)` stays open when
-  the chain's epoch is overdue, and every operator elected on the chain ticks
-  it, so any group operator's tick can unstick a wedged cursor. The envelope
-  bytes come from a client-side delivered-envelope memo, repopulated after a
-  restart by the next outbound tick's redelivery.
+  is the standing recovery driver. Every operator elected on the chain ticks
+  it however long the epoch runs, so any group operator's tick can unstick a
+  wedged cursor. The envelope bytes come from a client-side delivered-envelope
+  memo, repopulated after a restart by the next outbound tick, which finds the
+  delivery recorded and sends nothing.
 
 `_last_outbound_epoch` semantics are unchanged from master: it advances on
 successful **delivery**, which is its actual job (do not re-upload chunks).
