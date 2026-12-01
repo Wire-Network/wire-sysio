@@ -296,11 +296,11 @@ this one's). While the epoch is finalized but unpublished at the head, the read 
 can be waiting, from the cache (or, missing it, the `OutboundMessage` logs from the envelope's first-message block),
 re-chained against the finalized end before anything is paid for; it publishes nothing while a delivery holds the
 signer. `read_emitted_envelope_digest` (the underwriter's check) reads `outboundEnvelopes(epoch)` at the
-read confirmation. `read_outbound_backlog` reads `latestFinalizedOutboundEpoch()`, `outboundMessageCount()` and
-`finalizedOutboundMessageEnd()` at one block of the read confirmation: the latest epoch the outpost emitted for,
-and the messages past that epoch's envelope, which wait for the next one. The backlog goes undated
-(`oldest_pending_ms` 0, which the depot counts as the report's time): the outpost records the block a message
-was emitted in, not its time. WIRE consensus on inbound is committed forward against these reads, so an
+read confirmation. `read_outbound_backlog` reads `pendingOutbound()` at the read confirmation: the latest epoch
+the outpost finalized an envelope for, the messages no epoch has finalized yet, and when the oldest of them was
+emitted. The outpost records that message's block, not its time, and estimates the time from the block's age at
+12 seconds a slot, back from the reading block's timestamp; a missed slot makes the estimate later, never earlier.
+WIRE consensus on inbound is committed forward against these reads, so an
 operator that read a finalization a reorg then removes could reach WIRE-side consensus on it.
 
 The read confirmation is one of:
@@ -520,8 +520,8 @@ replacement that beats a signing the read backend does not show, a cancel at the
 cap when the market asks for more, a journaled call outbid when something
 else holds its nonce, the check before every send, the replacement and outbid fees and the per-transaction
 caps, and the network hash
-of a signed transaction against foundry's vectors — the outbound backlog read (the three views at one block of the read
-confirmation: a queued and an empty backlog, a malformed result, a finalized end past the emitted count) — and the
+of a signed transaction against foundry's vectors — the outbound backlog read (`pendingOutbound()` at the read
+confirmation: a dated and an empty backlog, one before the first finalized epoch, a clamped count, malformed results) — and the
 outpost crank: idle without the pool ABI or a registered handler, binding the
 registered pool and re-binding on a change, the pool's own three refusals, unrecognised reverts and protocol
 errors, and deadline abandonment.

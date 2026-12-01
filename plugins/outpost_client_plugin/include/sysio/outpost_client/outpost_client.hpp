@@ -41,8 +41,8 @@ struct outbound_backlog {
    /// Messages (Ethereum) or attestations (Solana) queued for the next emit.
    uint32_t pending_count     = 0;
    /// When the backlog began, in milliseconds since the Unix epoch; 0 while nothing is queued, or when the outpost does
-   /// not date it, which the depot counts as the report's time. Neither outpost dates it: Ethereum records only the
-   /// block a message was emitted in, and Solana reports 0.
+   /// not date it, which the depot counts as the report's time. Ethereum estimates it from the oldest pending
+   /// message's block, at 12 seconds a slot; Solana reports 0.
    uint64_t oldest_pending_ms = 0;
 };
 

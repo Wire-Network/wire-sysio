@@ -138,8 +138,7 @@ inline constexpr auto latest_outbound_epoch     = "latestOutboundEpoch";
 inline constexpr auto published_outbound_cursor = "publishedOutboundCursor";
 inline constexpr auto outbound_envelopes        = "outboundEnvelopes";
 inline constexpr auto latest_finalized_outbound_epoch = "latestFinalizedOutboundEpoch";
-inline constexpr auto outbound_message_count    = "outboundMessageCount";
-inline constexpr auto finalized_outbound_message_end = "finalizedOutboundMessageEnd";
+inline constexpr auto pending_outbound          = "pendingOutbound";
 inline constexpr auto outbound_cut_count        = "outboundCutCount";
 inline constexpr auto outbound_cuts_assigned    = "outboundCutsAssigned";
 inline constexpr auto outbound_cut              = "getOutboundCut";
@@ -389,11 +388,13 @@ struct opp_contract_client : ethereum_contract_client {
    /// View `latestFinalizedOutboundEpoch()`: the latest epoch whose envelope the consensus tip closed, published or
    /// not.
    ethereum_contract_call_fn<fc::variant> latest_finalized_outbound_epoch;
-   /// View `outboundMessageCount()`: outbound messages ever emitted; the next message's index.
-   ethereum_contract_call_fn<fc::variant> outbound_message_count;
-   /// View `finalizedOutboundMessageEnd()`: where the latest finalized envelope ends on the outbound stream. The
-   /// messages from here to `outboundMessageCount()` wait for the next epoch's envelope.
-   ethereum_contract_call_fn<fc::variant> finalized_outbound_message_end;
+   /// View `pendingOutbound()`: `(uint32 latestFinalizedOutboundEpoch_, uint256 pendingMessageCount_,
+   /// uint64 oldestPendingTimestampMs, uint64 oldestPendingBlock)`, the backlog the relay reports to the depot: the
+   /// latest finalized epoch, the messages no epoch has finalized yet, and the block of the oldest of them with the
+   /// outpost's estimate of its time. The outpost cannot read an earlier block's timestamp, so it counts the block's
+   /// age at 12 seconds a slot back from the reading block's time. The count, block and time are zero while nothing
+   /// is pending.
+   ethereum_contract_call_fn<fc::variant> pending_outbound;
    /// View `outboundCutCount()`: envelopes an in-flight overflow has closed early, ever.
    ethereum_contract_call_fn<fc::variant> outbound_cut_count;
    /// View `outboundCutsAssigned()`: how many of those an epoch has taken; the rest wait, in order.
@@ -439,9 +440,7 @@ struct opp_contract_client : ethereum_contract_client {
       , outbound_envelopes(create_call<fc::variant, uint32_t>(get_abi(opp_abi_name::outbound_envelopes)))
       , latest_finalized_outbound_epoch(
            create_call<fc::variant>(get_abi(opp_abi_name::latest_finalized_outbound_epoch)))
-      , outbound_message_count(create_call<fc::variant>(get_abi(opp_abi_name::outbound_message_count)))
-      , finalized_outbound_message_end(
-           create_call<fc::variant>(get_abi(opp_abi_name::finalized_outbound_message_end)))
+      , pending_outbound(create_call<fc::variant>(get_abi(opp_abi_name::pending_outbound)))
       , outbound_cut_count(create_call<fc::variant>(get_abi(opp_abi_name::outbound_cut_count)))
       , outbound_cuts_assigned(create_call<fc::variant>(get_abi(opp_abi_name::outbound_cuts_assigned)))
       , outbound_cut(create_call<fc::variant, uint64_t>(get_abi(opp_abi_name::outbound_cut)))

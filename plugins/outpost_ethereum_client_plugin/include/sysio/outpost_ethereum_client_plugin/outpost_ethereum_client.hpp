@@ -566,11 +566,10 @@ public:
    std::optional<fc::sha256> read_emitted_envelope_digest(uint32_t         epoch_index,
                                                           fc::microseconds deadline) override;
 
-   /// The outpost's backlog at the client's read confirmation (`read_settled_block`), from three views read at
-   /// that one block: `OPP.latestFinalizedOutboundEpoch()` as the latest epoch the outpost emitted for, and
-   /// `outboundMessageCount() - finalizedOutboundMessageEnd()` as the messages waiting for the next epoch's
-   /// envelope. Undated (`oldest_pending_ms` 0): the outpost records a message's block, not its time. Throws when
-   /// a view does not return one numeric word or the finalized end is past the emitted count.
+   /// The outpost's backlog at the client's read confirmation (`read_settled_block`), from `OPP.pendingOutbound()`:
+   /// the latest epoch the outpost finalized an envelope for, the messages no epoch has finalized yet, and the
+   /// outpost's estimate of the oldest one's time, which a missed slot makes later, never earlier. Throws when the
+   /// view does not return its four words or an output is not numeric.
    outbound_backlog read_outbound_backlog(fc::microseconds deadline) override;
 
    /// The Ethereum crank: `SyndicationPool.realizeYield()` on the pool the

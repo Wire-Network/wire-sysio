@@ -125,6 +125,11 @@ constexpr auto first_message_block = "firstMessageBlock";
 constexpr auto published_block     = "publishedBlock";
 /// `publishedOutboundCursor()` fields.
 constexpr auto chain_hash          = "chainHash";
+/// `pendingOutbound()` outputs.
+constexpr auto latest_finalized_outbound_epoch = "latestFinalizedOutboundEpoch_";
+constexpr auto pending_message_count           = "pendingMessageCount_";
+constexpr auto oldest_pending_timestamp_ms     = "oldestPendingTimestampMs";
+constexpr auto oldest_pending_block            = "oldestPendingBlock";
 /// `OutboundEpochFinalized` fields past its indexed epoch.
 constexpr auto first_message       = "firstMessage";
 /// The encoded message an `OutboundMessage` event carries.
@@ -269,6 +274,9 @@ constexpr size_t FINALIZED_OUTBOUND_WORDS = 5;
 constexpr size_t OUTBOUND_CURSOR_WORDS    = 2;
 /// Words `getOutboundCut(uint64)` returns: `(bytes32 endHash, uint64 messageEnd, uint64 firstMessageBlock)`.
 constexpr size_t OUTBOUND_CUT_WORDS       = 3;
+/// Words `pendingOutbound()` returns: `(uint32 latestFinalizedOutboundEpoch_, uint256 pendingMessageCount_,
+/// uint64 oldestPendingTimestampMs, uint64 oldestPendingBlock)`, all static.
+constexpr size_t PENDING_OUTBOUND_WORDS   = 4;
 
 /// The most blocks one `eth_getLogs` of the outbound messages spans. Hosted RPCs cap the range of one log query
 /// (commonly at a few thousand blocks); reading in ranges this size keeps a catch-up over a long idle stretch, or
@@ -2260,39 +2268,33 @@ outbound_backlog outpost_ethereum_client::read_outbound_backlog(fc::microseconds
    FC_ASSERT(_opp_client, "outpost_ethereum_client[{}]: read_outbound_backlog requires an OPP address", to_string());
 
    // At the read confirmation, as `read_inbound_envelope` reads: the epoch compared with the depot's is the one the
-   // relay delivered from there, and a message a reorg can still remove is not yet traffic. All three views are
-   // read at that one block, so the count and the epoch cannot disagree.
-   const auto settled = read_settled_block();
-   const auto read    = [&](const eth::ethereum_contract_call_fn<fc::variant>& view, const char* name) {
-      const auto raw = view_hex(view(settled), to_string(), name);
-      FC_ASSERT(raw.size() == HEX_PREFIX_CHARS + EVM_ABI_WORD_HEX_CHARS,
-                "outpost_ethereum_client[{}]: {} did not return one word", to_string(), name);
-      const auto value = abi_uint_output(eth::contract_decode_data(_opp_client->get_abi(name), raw));
-      FC_ASSERT(value.has_value(), "outpost_ethereum_client[{}]: {} was not a parsable numeric output", to_string(),
-                name);
-      return *value;
+   // relay delivered from there, and a message a reorg can still remove is not yet traffic. One view, so the epoch,
+   // the count and the date all come from that one block.
+   const auto raw =
+      view_hex(_opp_client->pending_outbound(read_settled_block()), to_string(), opp_abi_name::pending_outbound);
+   FC_ASSERT(raw.size() == HEX_PREFIX_CHARS + PENDING_OUTBOUND_WORDS * EVM_ABI_WORD_HEX_CHARS,
+             "outpost_ethereum_client[{}]: {} did not return {} words", to_string(), opp_abi_name::pending_outbound,
+             PENDING_OUTBOUND_WORDS);
+   const fc::variant decoded = eth::contract_decode_data(_opp_client->get_abi(opp_abi_name::pending_outbound), raw);
+   FC_ASSERT(decoded.is_object(), "outpost_ethereum_client[{}]: {} did not decode", to_string(),
+             opp_abi_name::pending_outbound);
+   const fc::variant_object& result = decoded.get_object();
+   const auto                read   = [&](std::string_view key) {
+      return uint_output(result, key, to_string(), opp_abi_name::pending_outbound);
    };
-   const uint64_t finalized_epoch =
-      read(_opp_client->latest_finalized_outbound_epoch, opp_abi_name::latest_finalized_outbound_epoch);
-   const uint64_t emitted = read(_opp_client->outbound_message_count, opp_abi_name::outbound_message_count);
-   const uint64_t finalized_end =
-      read(_opp_client->finalized_outbound_message_end, opp_abi_name::finalized_outbound_message_end);
-   FC_ASSERT(finalized_end <= emitted,
-             "outpost_ethereum_client[{}]: {} ({}) is past {} ({})", to_string(),
-             opp_abi_name::finalized_outbound_message_end, finalized_end, opp_abi_name::outbound_message_count,
-             emitted);
 
-   // The messages past the latest finalized envelope are what the next epoch's envelope carries. The outpost keeps
-   // only the block a message was emitted in, not its time, so the backlog goes undated, as Solana's does, and the
-   // depot counts it from the report.
-   const uint64_t   pending = emitted - finalized_end;
+   // The messages no epoch has finalized are what the next epochs' envelopes carry. The outpost dates the oldest of
+   // them from its block: it cannot read that block's timestamp, so it counts the block's age at the slot time back
+   // from the reading block's, and a missed slot only makes the backlog look younger than it is.
+   const uint64_t   pending      = read(opp_abi::field::pending_message_count);
+   const uint64_t   oldest_block = read(opp_abi::field::oldest_pending_block);
    outbound_backlog backlog{
-      .outbound_epoch    = static_cast<uint32_t>(finalized_epoch),
+      .outbound_epoch    = static_cast<uint32_t>(read(opp_abi::field::latest_finalized_outbound_epoch)),
       .pending_count     = static_cast<uint32_t>(std::min<uint64_t>(pending, std::numeric_limits<uint32_t>::max())),
-      .oldest_pending_ms = 0,
+      .oldest_pending_ms = read(opp_abi::field::oldest_pending_timestamp_ms),
    };
-   dlog("outpost_ethereum_client[{}]: outbound backlog finalized_epoch={} pending={}", to_string(),
-        backlog.outbound_epoch, backlog.pending_count);
+   dlog("outpost_ethereum_client[{}]: outbound backlog finalized_epoch={} pending={} oldest_block={} oldest_ms={}",
+        to_string(), backlog.outbound_epoch, backlog.pending_count, oldest_block, backlog.oldest_pending_ms);
    return backlog;
 }
 

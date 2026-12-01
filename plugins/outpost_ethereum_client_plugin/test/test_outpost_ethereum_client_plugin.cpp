@@ -1650,8 +1650,7 @@ BOOST_AUTO_TEST_CASE(opp_contract_client_construction) try {
    BOOST_CHECK(client->published_outbound_cursor);
    BOOST_CHECK(client->outbound_envelopes);
    BOOST_CHECK(client->latest_finalized_outbound_epoch);
-   BOOST_CHECK(client->outbound_message_count);
-   BOOST_CHECK(client->finalized_outbound_message_end);
+   BOOST_CHECK(client->pending_outbound);
    BOOST_CHECK(client->outbound_cut_count);
    BOOST_CHECK(client->outbound_cuts_assigned);
    BOOST_CHECK(client->outbound_cut);
@@ -2317,10 +2316,17 @@ BOOST_AUTO_TEST_CASE(read_emitted_envelope_digest_reads_the_outpost_record) try 
    BOOST_CHECK_THROW(outpost->read_emitted_envelope_digest(test_wire_epoch, deadline), fc::exception);
 } FC_LOG_AND_RETHROW();
 
-/// The outpost's backlog comes from three of OPP's views, read at one block of the read confirmation: the latest
-/// finalized epoch, and the messages emitted past that epoch's envelope. It goes undated, and a result that is not
-/// one numeric word, or a finalized end past the emitted count, is a failed read rather than an empty backlog.
-BOOST_AUTO_TEST_CASE(read_outbound_backlog_reads_the_outpost_views) try {
+/// `pendingOutbound()` returns `(uint32 latestFinalizedOutboundEpoch_, uint256 pendingMessageCount_,
+/// uint64 oldestPendingTimestampMs, uint64 oldestPendingBlock)`.
+std::string encode_pending_outbound_result(uint64_t epoch, uint64_t pending, uint64_t oldest_ms,
+                                           uint64_t oldest_block) {
+   return std::string(hex_prefix) + abi_word(epoch) + abi_word(pending) + abi_word(oldest_ms) + abi_word(oldest_block);
+}
+
+/// The outpost's backlog view decodes into the relay's report at the read confirmation: the latest finalized epoch,
+/// the messages no epoch has finalized, and the outpost's estimate of the oldest one's time. A result that is not
+/// the view's four words is a failed read rather than an empty backlog.
+BOOST_AUTO_TEST_CASE(read_outbound_backlog_reads_the_outpost_view) try {
    auto clean_app = gsl_lite::finally([]() {
       appbase::application::reset_app_singleton();
    });
@@ -2345,71 +2351,58 @@ BOOST_AUTO_TEST_CASE(read_outbound_backlog_reads_the_outpost_views) try {
    auto outpost = std::make_shared<sysio::outpost_ethereum_client>(
       entry, opp_address, "", abis, test_outpost_chain_code, test_evm_chain_id);
 
-   BOOST_REQUIRE(typed_opp->latest_finalized_outbound_epoch);
-   BOOST_REQUIRE(typed_opp->outbound_message_count);
-   BOOST_REQUIRE(typed_opp->finalized_outbound_message_end);
+   BOOST_REQUIRE(typed_opp->pending_outbound);
    const auto settled = block_number_or_tag_t{pinned_block_hex(scripted_rpc{}.settled_block())};
    size_t     reads   = 0;
-   // Every view answers at the settled block, so the three cannot disagree.
-   const auto stub = [&](ethereum_contract_call_fn<fc::variant>& view, fc::variant response) {
-      view = [&reads, settled, response = std::move(response)](const block_number_or_tag_t& block) {
+   // The view answers at the settled block, so the epoch, the count and the date cannot disagree.
+   const auto set_response = [&](fc::variant response) {
+      typed_opp->pending_outbound = [&reads, settled, response = std::move(response)](const block_number_or_tag_t& block) {
          BOOST_CHECK(block == settled);
          ++reads;
          return response;
       };
    };
-   const auto set_views = [&](fc::variant finalized_epoch, fc::variant emitted, fc::variant finalized_end) {
-      stub(typed_opp->latest_finalized_outbound_epoch, std::move(finalized_epoch));
-      stub(typed_opp->outbound_message_count, std::move(emitted));
-      stub(typed_opp->finalized_outbound_message_end, std::move(finalized_end));
-   };
-   const auto word = [](uint64_t value) { return fc::variant(std::string(hex_prefix) + abi_word(value)); };
    const auto deadline = fc::seconds(test_rpc_deadline_seconds);
-   constexpr uint64_t finalized_end = 17;
-   constexpr uint64_t queued        = 4;
+   constexpr uint64_t pending      = 4;
+   constexpr uint64_t oldest_ms    = 1'800'000'000'000;
+   constexpr uint64_t oldest_block = 24'000'017;
 
-   set_views(word(test_wire_epoch), word(finalized_end + queued), word(finalized_end));
+   set_response(fc::variant(encode_pending_outbound_result(test_wire_epoch, pending, oldest_ms, oldest_block)));
    const sysio::outbound_backlog backlog = outpost->read_outbound_backlog(deadline);
    BOOST_CHECK_EQUAL(backlog.outbound_epoch, test_wire_epoch);
-   BOOST_CHECK_EQUAL(backlog.pending_count, queued);
-   BOOST_CHECK_EQUAL(backlog.oldest_pending_ms, 0u);
-   BOOST_CHECK_EQUAL(reads, 3u);
+   BOOST_CHECK_EQUAL(backlog.pending_count, pending);
+   BOOST_CHECK_EQUAL(backlog.oldest_pending_ms, oldest_ms);
+   BOOST_CHECK_EQUAL(reads, 1u);
 
-   // Nothing emitted past the finalized envelope.
-   set_views(word(test_wire_epoch), word(finalized_end), word(finalized_end));
+   // Nothing pending: the outpost reports no date.
+   set_response(fc::variant(encode_pending_outbound_result(test_wire_epoch, 0, 0, 0)));
    const sysio::outbound_backlog empty = outpost->read_outbound_backlog(deadline);
    BOOST_CHECK_EQUAL(empty.outbound_epoch, test_wire_epoch);
    BOOST_CHECK_EQUAL(empty.pending_count, 0u);
+   BOOST_CHECK_EQUAL(empty.oldest_pending_ms, 0u);
 
    // Before the outpost's first finalized envelope, every message is pending.
-   set_views(word(0), word(queued), word(0));
+   set_response(fc::variant(encode_pending_outbound_result(0, pending, oldest_ms, oldest_block)));
    const sysio::outbound_backlog first = outpost->read_outbound_backlog(deadline);
    BOOST_CHECK_EQUAL(first.outbound_epoch, 0u);
-   BOOST_CHECK_EQUAL(first.pending_count, queued);
+   BOOST_CHECK_EQUAL(first.pending_count, pending);
 
    // A count past uint32 reports the most a report carries.
-   set_views(word(test_wire_epoch), word(finalized_end + (uint64_t{1} << 40)), word(finalized_end));
+   set_response(
+      fc::variant(encode_pending_outbound_result(test_wire_epoch, uint64_t{1} << 40, oldest_ms, oldest_block)));
    BOOST_CHECK_EQUAL(outpost->read_outbound_backlog(deadline).pending_count, std::numeric_limits<uint32_t>::max());
 
-   // A finalized end past the emitted count is a malformed read, never a negative backlog.
-   set_views(word(test_wire_epoch), word(finalized_end), word(finalized_end + 1));
-   BOOST_CHECK_THROW(outpost->read_outbound_backlog(deadline), fc::exception);
-
-   // A short, long, empty or non-string result from any view is a failed read, never an empty backlog.
-   const auto good = word(finalized_end);
-   for (const fc::variant& bad : {fc::variant(good.as_string().substr(0, good.as_string().size() - 2)),
-                                  fc::variant(good.as_string() + abi_word(0)), fc::variant(std::string(hex_prefix)),
+   // A short, long, empty or non-string result is a failed read, never an empty backlog.
+   const std::string good = encode_pending_outbound_result(test_wire_epoch, pending, oldest_ms, oldest_block);
+   for (const fc::variant& bad : {fc::variant(good.substr(0, good.size() - evm_abi_word_hex_chars)),
+                                  fc::variant(good + abi_word(0)), fc::variant(std::string(hex_prefix)),
                                   fc::variant()}) {
-      set_views(bad, good, good);
-      BOOST_CHECK_THROW(outpost->read_outbound_backlog(deadline), fc::exception);
-      set_views(word(test_wire_epoch), bad, good);
-      BOOST_CHECK_THROW(outpost->read_outbound_backlog(deadline), fc::exception);
-      set_views(word(test_wire_epoch), good, bad);
+      set_response(bad);
       BOOST_CHECK_THROW(outpost->read_outbound_backlog(deadline), fc::exception);
    }
 
    // An expired deadline reads nothing.
-   set_views(word(test_wire_epoch), word(finalized_end + queued), word(finalized_end));
+   set_response(fc::variant(good));
    const size_t before = reads;
    BOOST_CHECK_THROW(outpost->read_outbound_backlog(fc::microseconds(0)), fc::timeout_exception);
    BOOST_CHECK_EQUAL(reads, before);
