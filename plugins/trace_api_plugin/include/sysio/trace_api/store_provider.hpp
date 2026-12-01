@@ -475,7 +475,7 @@ namespace sysio::trace_api {
 
       /**
        * Read the trace for a given block. Fall back to the metadata log if the block-offset
-       * sidecar yields no offset or the decoded trace has a different block height.
+       * sidecar cannot locate a readable trace for the requested height.
        * @param block_height : the height of the data being read
        * @return empty optional if the data cannot be read OTHERWISE
        *         optional containing a 2-tuple of the block_trace and a flag indicating irreversibility
@@ -600,9 +600,16 @@ namespace sysio::trace_api {
       slice_directory _slice_directory;
 
    private:
-      // Check whether the canonical trace recorded for block_num contains trx_id, resolving the
-      // block through the block-offset sidecar.  Returns nullopt when the sidecar or trace data
-      // cannot resolve the block - callers fall back to scanning the slice's trx_id log.
+      /**
+       * Read a trace through the advisory block-offset sidecar. Return nullopt on a miss,
+       * read failure, or block height mismatch.
+       */
+      std::optional<data_log_entry> read_block_from_sidecar(uint32_t block_num);
+
+      /**
+       * Check whether the trace for block_num contains trx_id. Return nullopt if the sidecar
+       * cannot resolve the block so callers can scan the slice's trx_id log.
+       */
       std::optional<bool> confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id);
 
       // ABI sidecar: one global append-only log in the slice directory.  abi_log serialises its

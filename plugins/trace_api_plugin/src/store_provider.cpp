@@ -115,16 +115,23 @@ namespace sysio::trace_api {
       return bloom_reader{path};
    }
 
+   std::optional<data_log_entry> store_provider::read_block_from_sidecar(uint32_t block_num) {
+      try {
+         if (const auto offset = _slice_directory.lookup_block_offset(block_num)) {
+            auto entry = read_data_log(block_num, *offset);
+            if (entry && std::visit([block_num](const auto& trace) { return trace.number == block_num; }, *entry)) {
+               return entry;
+            }
+         }
+      } catch (...) {
+         // The offset is advisory. Let the caller retry through its log.
+      }
+      return std::nullopt;
+   }
+
    get_block_t store_provider::get_block(uint32_t block_height, const yield_function& yield) {
       // Fast path: O(1) random-access lookup of the trace offset via the block-offset sidecar.
-      std::optional<data_log_entry> entry;
-      if (const auto trace_offset = _slice_directory.lookup_block_offset(block_height)) {
-         entry = read_data_log(block_height, *trace_offset);
-         if (entry && std::visit([block_height](const auto& trace) { return trace.number != block_height; }, *entry)) {
-            entry.reset();
-         }
-      }
-
+      auto entry = read_block_from_sidecar(block_height);
       if (!entry) {
          // Keep the latest matching offset so fork rewrites win in the metadata log.
          std::optional<uint64_t> trace_offset;
@@ -257,28 +264,17 @@ namespace sysio::trace_api {
    }
 
    std::optional<bool> store_provider::confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id) {
-      // Resolve the block's canonical trace via the block-offset sidecar (fork re-writes overwrite the
-      // slot, so the offset always names the post-fork-resolution copy) and compare full transaction ids.
-      std::optional<bool> result;
-      try {
-         const std::optional<uint64_t> offset = _slice_directory.lookup_block_offset(block_num);
-         if (!offset)
-            return result;
-         std::optional<data_log_entry> entry = read_data_log(block_num, *offset);
-         if (!entry)
-            return result;
-         result = std::visit([&trx_id](const auto& bt) {
-            for (const auto& trx : bt.transactions) {
-               if (trx.id == trx_id)
-                  return true;
-            }
-            return false;
-         }, *entry);
-      } catch (...) {
-         // Unreadable trace data: stay disengaged so the caller falls back to the trx_id-log scan.
-         result.reset();
+      const auto entry = read_block_from_sidecar(block_num);
+      if (!entry) {
+         return std::nullopt;
       }
-      return result;
+      return std::visit([&trx_id](const auto& bt) {
+         for (const auto& trx : bt.transactions) {
+            if (trx.id == trx_id)
+               return true;
+         }
+         return false;
+      }, *entry);
    }
 
    slice_directory::slice_directory(const std::filesystem::path& slice_dir, uint32_t width, std::optional<uint32_t> minimum_irreversible_history_blocks, std::optional<uint32_t> minimum_uncompressed_irreversible_history_blocks, size_t compression_seek_point_stride)
