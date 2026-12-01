@@ -4,9 +4,27 @@
     "types": [],
     "structs": [
         {
+            "name": "notetraffic",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "since",
+                    "type": "time_point"
+                }
+            ]
+        },
+        {
             "name": "setindex",
             "base": "",
             "fields": [
+                {
+                    "name": "chain_codes",
+                    "type": "uint64[]"
+                },
                 {
                     "name": "index",
                     "type": "uint32"
@@ -15,6 +33,11 @@
         }
     ],
     "actions": [
+        {
+            "name": "notetraffic",
+            "type": "notetraffic",
+            "ricardian_contract": ""
+        },
         {
             "name": "setindex",
             "type": "setindex",
