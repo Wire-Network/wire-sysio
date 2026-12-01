@@ -71,6 +71,7 @@ constexpr int ethereum_execution_reverted_code = 3;
 /// each to the four bytes the contract actually emits. `OPP_HandlerGasExhausted` carries the
 /// attestation type as the `uint16` the enum's ABI encoding is.
 constexpr auto dispatch_underfunded_signature         = "OPP_DispatchUnderfunded(uint256,uint256)";
+constexpr auto finalize_underfunded_signature         = "OPP_FinalizeUnderfunded(uint256,uint256)";
 constexpr auto handler_gas_exhausted_signature        = "OPP_HandlerGasExhausted(address,uint16,uint256)";
 constexpr auto non_sequential_epoch_signature         = "OPP_NonSequentialEpoch(uint32,uint32)";
 constexpr auto operator_already_delivered_signature   = "OPP_OperatorAlreadyDelivered(uint32,address)";
@@ -548,15 +549,10 @@ delivery_action decide_delivery(uint32_t              next_epoch_index,
    if (next_epoch_index < epoch_index) {
       return delivery_action::outpost_behind;
    }
-   // Tipped but unfinished. The contract admits a continuation from a relay
-   // whose recorded delivery IS the settled digest, and from a member of the
-   // epoch's group that never delivered — consensus tips at a majority, so the
-   // rest of the group arrives after the tip. A relay that delivered a minority
-   // envelope has nothing to send.
-   if (spill.tipped) {
-      return settlement == delivery_settlement::divergent ? delivery_action::wait_for_deliverer
-                                                          : delivery_action::continue_dispatch;
-   }
+   // Tipped but unfinished. The contract admits a continuation from any
+   // caller holding the agreed bytes, so this relay's record does not matter:
+   // the continuation checks the bytes it holds against the settled digest.
+   if (spill.tipped) return delivery_action::continue_dispatch;
    if (settlement == delivery_settlement::never_delivered) return delivery_action::deliver;
    // Recorded and untipped: the rest of the group has yet to deliver. The
    // outpost tips on the delivery that completes a strict majority, so only a
@@ -585,6 +581,7 @@ std::optional<epoch_in_revert> classify_epoch_in_revert(int rpc_code, std::strin
       return argument_chars == words * EVM_ABI_WORD_HEX_CHARS && same_hex(selector, selector_hex(signature));
    };
    if (is(dispatch_underfunded_signature, 2)) return epoch_in_revert::dispatch_underfunded;
+   if (is(finalize_underfunded_signature, 2)) return epoch_in_revert::finalize_underfunded;
    if (is(handler_gas_exhausted_signature, 3)) return epoch_in_revert::handler_gas_exhausted;
    if (is(non_sequential_epoch_signature, 2)) return epoch_in_revert::non_sequential_epoch;
    if (is(operator_already_delivered_signature, 2)) return epoch_in_revert::operator_already_delivered;
@@ -1560,14 +1557,6 @@ std::string outpost_ethereum_client::deliver_outbound_envelope(
                    "outpost_ethereum_client[{}]: epoch={} not delivered — the outpost is still on epoch {}",
                    to_string(), epoch_index, progress.next_epoch_index);
 
-      case detail::delivery_action::wait_for_deliverer:
-         // The depot handed this relay different bytes than its peers.
-         wlog("outpost_ethereum_client[{}]: epoch={} tipped on digest {} but this relay delivered {}; its "
-              "deliverers carry the continuation (dispatched={} complete={})",
-              to_string(), epoch_index, progress.settled_digest, progress.own_digest, progress.spill.dispatched,
-              progress.spill.complete);
-         return handled();
-
       case detail::delivery_action::await_peers:
          if (sends == 0) {
             // Found recorded when the tick began: the epoch waits on the rest
@@ -1599,12 +1588,16 @@ std::string outpost_ethereum_client::deliver_outbound_envelope(
 
       case detail::delivery_action::continue_dispatch:
          // The contract resumes only from the bytes that hash to the settled
-         // digest. An envelope that does not is not this epoch's — nothing
-         // to continue with, and no transaction to pay for finding that out.
+         // digest, whoever sends them. An envelope that does not is not this
+         // epoch's (the depot handed this relay different bytes than the
+         // majority's) — nothing to continue with, and no transaction to pay
+         // for finding that out; the relays holding the agreed bytes carry it on.
          if (!same_hex(local_digest, progress.settled_digest)) {
             wlog("outpost_ethereum_client[{}]: epoch={} is tipped on digest {} but the envelope held hashes to "
-                 "{}; this relay cannot continue it",
-                 to_string(), epoch_index, progress.settled_digest, local_digest);
+                 "{} (this relay delivered {}); the relays holding the agreed envelope continue it "
+                 "(dispatched={} complete={})",
+                 to_string(), epoch_index, progress.settled_digest, local_digest, progress.own_digest,
+                 progress.spill.dispatched, progress.spill.complete);
             return handled();
          }
          break;
@@ -1686,6 +1679,7 @@ std::string outpost_ethereum_client::deliver_outbound_envelope(
          if (!revert) throw;
          switch (*revert) {
          case detail::epoch_in_revert::dispatch_underfunded:
+         case detail::epoch_in_revert::finalize_underfunded:
          case detail::epoch_in_revert::handler_gas_exhausted:
             // The budget's fault below the ceiling: retry once with everything
             // the policy allows. At the ceiling it is the envelope's — an

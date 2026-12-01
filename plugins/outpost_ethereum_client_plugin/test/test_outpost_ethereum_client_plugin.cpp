@@ -475,6 +475,7 @@ constexpr std::string_view epoch_complete_topic =
 /// Selectors of the `epochIn` refusals the relay classifies, written out the
 /// same way (`keccak256(signature)[0..4]`).
 constexpr std::string_view dispatch_underfunded_selector         = "e76ff350";
+constexpr std::string_view finalize_underfunded_selector         = "4a1faa63";
 constexpr std::string_view handler_gas_exhausted_selector        = "a117d554";
 constexpr std::string_view non_sequential_epoch_selector         = "fa7d07a0";
 constexpr std::string_view operator_already_delivered_selector   = "208216ac";
@@ -2569,13 +2570,14 @@ BOOST_AUTO_TEST_CASE(delivery_decision_table) try {
    // Not tipped, recorded: the tip waits on the rest of the group; nothing this relay sends can tip it.
    BOOST_CHECK(decide(test_wire_epoch, untipped, settlement::recorded) == action::await_peers);
 
-   // Tipped and unfinished: the settled digest's deliverer continues, and so does a member that never
-   // delivered (it arrived after the majority tipped); a minority deliverer waits.
-   BOOST_CHECK(decide(test_wire_epoch, mid_flight, settlement::settled) == action::continue_dispatch);
-   BOOST_CHECK(decide(test_wire_epoch, emit_pending, settlement::settled) == action::continue_dispatch);
-   BOOST_CHECK(decide(test_wire_epoch, mid_flight, settlement::never_delivered) == action::continue_dispatch);
-   BOOST_CHECK(decide(test_wire_epoch, mid_flight, settlement::divergent) == action::wait_for_deliverer);
-   BOOST_CHECK(decide(test_wire_epoch, emit_pending, settlement::divergent) == action::wait_for_deliverer);
+   // Tipped and unfinished: the outpost lets any caller continue with the agreed bytes, so every relay goes on to
+   // the continuation, which checks the bytes it holds; its own record, settled, missing or a minority's, decides
+   // nothing.
+   for (const auto spill : {mid_flight, emit_pending}) {
+      for (const auto s : {settlement::settled, settlement::never_delivered, settlement::divergent}) {
+         BOOST_CHECK(decide(test_wire_epoch, spill, s) == action::continue_dispatch);
+      }
+   }
 
    // Closed, by either signal: nothing to send.
    BOOST_CHECK(decide(test_wire_epoch, finalized, settlement::settled) == action::already_finalized);
@@ -2657,6 +2659,8 @@ BOOST_AUTO_TEST_CASE(epoch_in_revert_selectors_are_pinned) try {
 
    BOOST_CHECK(detail::classify_epoch_in_revert(contract_revert_rpc_code, data(dispatch_underfunded_selector, 2)) ==
                revert::dispatch_underfunded);
+   BOOST_CHECK(detail::classify_epoch_in_revert(contract_revert_rpc_code, data(finalize_underfunded_selector, 2)) ==
+               revert::finalize_underfunded);
    BOOST_CHECK(detail::classify_epoch_in_revert(contract_revert_rpc_code, data(handler_gas_exhausted_selector, 3)) ==
                revert::handler_gas_exhausted);
    BOOST_CHECK(detail::classify_epoch_in_revert(contract_revert_rpc_code, data(non_sequential_epoch_selector, 2)) ==
@@ -2673,6 +2677,7 @@ BOOST_AUTO_TEST_CASE(epoch_in_revert_selectors_are_pinned) try {
 
    // Wrong shape, wrong selector, a protocol error, or no bytes: not a known refusal.
    BOOST_CHECK(!detail::classify_epoch_in_revert(contract_revert_rpc_code, data(dispatch_underfunded_selector, 1)));
+   BOOST_CHECK(!detail::classify_epoch_in_revert(contract_revert_rpc_code, data(finalize_underfunded_selector, 3)));
    BOOST_CHECK(!detail::classify_epoch_in_revert(contract_revert_rpc_code, data(not_active_operator_selector, 2)));
    BOOST_CHECK(!detail::classify_epoch_in_revert(contract_revert_rpc_code, data(no_yield_selector, 0)));
    BOOST_CHECK(!detail::classify_epoch_in_revert(json_rpc_parse_error_code, data(dispatch_underfunded_selector, 2)));
@@ -3184,8 +3189,6 @@ BOOST_AUTO_TEST_CASE(delivery_does_not_continue_with_an_envelope_that_is_not_the
    BOOST_CHECK_EQUAL(fixture->attempted_budgets.size(), 0u);
 } FC_LOG_AND_RETHROW();
 
-/// A relay that never delivered has no claim on a tipped epoch's
-/// continuation: its deliverers carry it, and this relay sends nothing.
 /// A member of the group that never delivered arrives after the majority tipped the epoch: it carries the
 /// dispatch on with the agreed bytes, which the outpost admits without recording it.
 BOOST_AUTO_TEST_CASE(delivery_continues_a_tipped_epoch_it_arrived_late_for) try {
@@ -3216,6 +3219,24 @@ BOOST_AUTO_TEST_CASE(delivery_does_not_continue_late_with_bytes_that_are_not_the
 
    BOOST_CHECK(tx.empty());
    BOOST_CHECK_EQUAL(fixture->delivery_calls.size(), 0u);
+} FC_LOG_AND_RETHROW();
+
+/// A relay that delivered a minority digest and now holds the agreed bytes carries the dispatch on: the outpost
+/// checks the bytes of a continuation, not who sends it or what it delivered.
+BOOST_AUTO_TEST_CASE(delivery_continues_from_the_agreed_bytes_after_delivering_a_minority_digest) try {
+   auto fixture  = create_whole_envelope_delivery_fixture();
+   auto envelope = make_envelope(mid_envelope_bytes);
+   fixture->spill_responses        = {encode_dispatch_spill_result(true, 2, false, false),
+                                      encode_dispatch_spill_result(true, 9, true, true)};
+   fixture->own_delivery_responses = {encode_word_result(divergent_digest_word)};
+   fixture->pending_hash_response =
+      encode_word_result(sysio::outpost_ethereum_client_detail::envelope_digest_word(envelope));
+
+   const auto tx = fixture->outpost->deliver_outbound_envelope(
+      test_wire_epoch, envelope, fc::seconds(test_rpc_deadline_seconds));
+
+   BOOST_CHECK(!tx.empty());
+   check_delivery_calls(fixture->delivery_calls, envelope, test_wire_epoch, 1);
 } FC_LOG_AND_RETHROW();
 
 /// A relay whose delivery settled on a DIFFERENT digest — a minority envelope
@@ -3347,23 +3368,26 @@ BOOST_AUTO_TEST_CASE(delivery_awaits_each_receipt_until_the_delivery_deadline) t
    }
 } FC_LOG_AND_RETHROW();
 
-/// A node refusal for gas below the ceiling is retried once at the ceiling;
-/// one at the ceiling is the stalled-epoch report, with nothing sent.
+/// A node refusal for gas below the ceiling — short of the dispatch floor, or of the floor for closing an epoch
+/// whose dispatch is complete — is retried once at the ceiling; one at the ceiling is the stalled-epoch report,
+/// with nothing sent.
 BOOST_AUTO_TEST_CASE(delivery_retries_a_gas_refusal_at_the_ceiling_and_reports_one_there) try {
-   {
-      auto fixture  = create_whole_envelope_delivery_fixture();
-      auto envelope = serialize_envelope_with_attestations(test_wire_epoch, 2, 64);
-      fixture->refusals = {epoch_in_refusal(dispatch_underfunded_selector, 2)};
+   for (const auto selector : {dispatch_underfunded_selector, finalize_underfunded_selector}) {
+      BOOST_TEST_CONTEXT("refusal " << selector) {
+         auto fixture  = create_whole_envelope_delivery_fixture();
+         auto envelope = serialize_envelope_with_attestations(test_wire_epoch, 2, 64);
+         fixture->refusals = {epoch_in_refusal(selector, 2)};
 
-      const auto tx = fixture->outpost->deliver_outbound_envelope(
-         test_wire_epoch, envelope, fc::seconds(test_rpc_deadline_seconds));
+         const auto tx = fixture->outpost->deliver_outbound_envelope(
+            test_wire_epoch, envelope, fc::seconds(test_rpc_deadline_seconds));
 
-      BOOST_CHECK(!tx.empty());
-      check_delivery_calls(fixture->delivery_calls, envelope, test_wire_epoch, 1);
-      BOOST_REQUIRE_EQUAL(fixture->attempted_budgets.size(), 2u);
-      BOOST_CHECK(fixture->attempted_budgets[0] < sysio::EIP_7825_TX_GAS_CAP);
-      BOOST_CHECK_EQUAL(fixture->attempted_budgets[1], sysio::EIP_7825_TX_GAS_CAP);
-      BOOST_CHECK_EQUAL(fixture->delivery_calls[0].gas_budget, sysio::EIP_7825_TX_GAS_CAP);
+         BOOST_CHECK(!tx.empty());
+         check_delivery_calls(fixture->delivery_calls, envelope, test_wire_epoch, 1);
+         BOOST_REQUIRE_EQUAL(fixture->attempted_budgets.size(), 2u);
+         BOOST_CHECK(fixture->attempted_budgets[0] < sysio::EIP_7825_TX_GAS_CAP);
+         BOOST_CHECK_EQUAL(fixture->attempted_budgets[1], sysio::EIP_7825_TX_GAS_CAP);
+         BOOST_CHECK_EQUAL(fixture->delivery_calls[0].gas_budget, sysio::EIP_7825_TX_GAS_CAP);
+      }
    }
    {
       auto fixture  = create_whole_envelope_delivery_fixture();

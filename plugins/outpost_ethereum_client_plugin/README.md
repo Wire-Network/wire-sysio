@@ -151,8 +151,7 @@ From those reads the relay decides, per `outpost_ethereum_client_detail::decide_
 |---|---|
 | `nextEpochIndex > epoch`, or the spill cursor reports `finalized` | Nothing to send; an EMPTY tx id marks the epoch handled, once the read confirmation shows it too |
 | `nextEpochIndex < epoch` | The outpost is behind: `outpost_delivery_incomplete_exception`, retried next tick |
-| Tipped and unfinished, and this relay's recorded digest IS `pendingEpochHash`, or this relay never delivered (a late member of the group) | Continue: re-send the envelope (after checking its `keccak256` is the settled digest) |
-| Tipped and unfinished on a digest other than the one this relay delivered | Nothing to send; its deliverers carry the continuation |
+| Tipped and unfinished | Continue: the outpost admits a continuation from any caller with the agreed bytes, so whatever this relay recorded (the settled digest, a minority digest, or nothing), it re-sends the envelope when its `keccak256` is the settled digest, and otherwise sends nothing, leaving the epoch to the relays holding the agreed envelope |
 | Untipped, nothing recorded for this relay | Deliver |
 | Untipped, this relay recorded | Nothing to send until more of the group delivers: the outpost tips on the delivery that completes a strict majority; the tick logs `pendingConsensusForDigest(own digest)` at debug, and a failed read of it only drops the tally from that line |
 
@@ -172,8 +171,9 @@ refused before anything is signed.
 **Every call paid for must move the cursor.** After each confirmed call the relay reads the outpost again at
 the receipt's block; a call that advanced nothing (no delivery recorded, no tip, no dispatch progress, no
 finalization) was under-funded for the attestation at the cursor, and the next one is funded higher. A
-node refusal at estimate time is classified by its revert: `OPP_DispatchUnderfunded` and
-`OPP_HandlerGasExhausted` below the ceiling retry once at the ceiling; `OPP_NonSequentialEpoch`,
+node refusal at estimate time is classified by its revert: `OPP_DispatchUnderfunded`,
+`OPP_FinalizeUnderfunded` (a continuation of a fully dispatched epoch short of the gas to close it, which could
+only defer the close again) and `OPP_HandlerGasExhausted` below the ceiling retry once at the ceiling; `OPP_NonSequentialEpoch`,
 `OPP_OperatorAlreadyDelivered`, `OPP_NotActiveOperator` and `OPP_DigestMismatch` mean the outpost moved
 under the read (another relay's call landed), so the relay re-reads at the head and decides again, a
 bounded number of times. A call at the ceiling that advances nothing, or is refused for gas at the ceiling,

@@ -45,9 +45,10 @@ enum class delivery_settlement {
    /// this epoch's, so there is nothing to compare against.
    recorded,
    /// Recorded on a digest other than the one consensus settled: a minority
-   /// envelope, which must not be used to resume the epoch.
+   /// envelope. The record does not stop this relay continuing the epoch; the
+   /// bytes it holds do (see `delivery_action::continue_dispatch`).
    divergent,
-   /// Recorded on the settled digest: this relay may continue the epoch.
+   /// Recorded on the settled digest.
    settled
 };
 
@@ -83,15 +84,12 @@ enum class delivery_action {
    /// re-delivery changes nothing: nothing is sent until more of the group
    /// delivers.
    await_peers,
-   /// The epoch tipped and is not finished, and this relay may carry it on:
-   /// its delivery is the settled digest, or it never delivered (a late
-   /// member of the group, which the outpost admits with the agreed bytes).
-   /// Re-supply the envelope so the outpost dispatches the next stretch.
+   /// The epoch tipped and is not finished. The outpost lets any caller carry
+   /// it on with the agreed bytes, whatever that caller delivered or whether it
+   /// delivered at all, so the relay re-supplies its envelope when it hashes to
+   /// the settled digest; one that does not (a minority envelope) has nothing
+   /// to send, and nothing is paid to find that out.
    continue_dispatch,
-   /// The epoch tipped on a digest other than the one this relay delivered: a
-   /// minority envelope, which the outpost refuses to resume from, so there is
-   /// nothing for this one to send.
-   wait_for_deliverer,
    /// The outpost has already finalized this epoch: nothing to send.
    already_finalized,
    /// The outpost is still on an earlier epoch: a delivery for this one would
@@ -146,6 +144,10 @@ enum class epoch_in_revert {
    /// `OPP_DispatchUnderfunded(uint256,uint256)`: the budget does not reach
    /// the contract's dispatch floor.
    dispatch_underfunded,
+   /// `OPP_FinalizeUnderfunded(uint256,uint256)`: a continuation of an epoch
+   /// whose dispatch is complete does not reach the floor for closing it, so
+   /// it could only defer the close again.
+   finalize_underfunded,
    /// `OPP_HandlerGasExhausted(address,uint16,uint256)`: the first handler of
    /// the call ran out of its bounded gas — the budget is too small for the
    /// attestation at the cursor, or no budget is.
@@ -156,7 +158,7 @@ enum class epoch_in_revert {
    /// contract treats as already counted.
    operator_already_delivered,
    /// `OPP_NotActiveOperator(address)`: this signer is not in the epoch's
-   /// group, or is not the settled digest's deliverer for a continuation.
+   /// group. A continuation is never refused this way.
    not_active_operator,
    /// `OPP_DigestMismatch(bytes32,bytes32)`: the envelope supplied for a
    /// continuation is not the one consensus settled on.
