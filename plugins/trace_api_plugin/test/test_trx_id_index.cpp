@@ -7,7 +7,6 @@
 #include <sysio/trace_api/test_common.hpp>
 
 #include <cstring>
-#include <functional>
 
 using namespace sysio;
 using namespace sysio::trace_api;
@@ -41,29 +40,6 @@ struct trx_id_index_fixture {
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(trx_id_index_tests)
-
-/// A lookup can exhaust its budget between two bucket probes and succeed on a fresh call.
-BOOST_FIXTURE_TEST_CASE(lookup_checks_budget_between_index_buckets, trx_id_index_fixture) {
-   constexpr uint64_t first_prefix = 1;
-   constexpr uint64_t second_prefix = 9;
-   trx_id_index_writer writer;
-   writer.add(make_trx_id(first_prefix), first_move_block);
-   const auto trx_id = make_trx_id(second_prefix);
-   writer.add(trx_id, second_move_block);
-   writer.write(index_path());
-   trx_id_index_reader reader(index_path());
-   BOOST_REQUIRE(reader.valid());
-
-   // The two prefixes map to the same starting bucket in this eight-bucket index.
-   constexpr size_t one_probe = 1;
-   lookup_budget budget{one_probe};
-   BOOST_CHECK_THROW(reader.lookup(trx_id, std::ref(budget)), yield_exception);
-   BOOST_CHECK_EQUAL(budget.checks, one_probe + 1);
-
-   const auto found = reader.lookup(trx_id);
-   BOOST_REQUIRE(found);
-   BOOST_CHECK_EQUAL(*found, second_move_block);
-}
 
 /// Moving a reader transfers its bucket view and prevents further lookups through the source.
 BOOST_FIXTURE_TEST_CASE(move_constructor_transfers_mapping, trx_id_index_fixture) {

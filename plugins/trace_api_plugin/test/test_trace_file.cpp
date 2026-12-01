@@ -6,9 +6,6 @@
 #include <sysio/chain/config.hpp>
 #include <fc/crypto/elliptic_ed.hpp>
 
-#include <functional>
-#include <iterator>
-
 using namespace sysio;
 using namespace sysio::trace_api;
 using namespace sysio::trace_api::test_common;
@@ -1012,107 +1009,168 @@ BOOST_AUTO_TEST_SUITE(slice_tests)
       BOOST_REQUIRE_EQUAL(*block_num, block_num2);
    }
 
-   /// Check both directory discovery and sorting before handing an open slice to the callback.
-   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_stops_before_opening_a_slice, test_fixture)
+   /// Restore both lookup paths on startup and reuse them without reopening the transaction ID files.
+   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_restores_lookup_indexes, test_fixture)
    {
       constexpr uint32_t slice_width = 10;
-      const auto& trx_id = transaction_trace.id;
-      fc::temp_directory tempdir;
-      test_store_provider sp(tempdir.path(), slice_width);
-      sp.append_trx_ids({ .ids = {trx_id}, .block_num = block_trace1.number });
-      sp.append_trx_ids({ .ids = {}, .block_num = slice_width });
-
-      const auto directory_entries = static_cast<size_t>(
-         std::distance(std::filesystem::directory_iterator(tempdir.path()), std::filesystem::directory_iterator()));
-      constexpr size_t before_first_entry = 1;
-      const auto through_first_comparison = before_first_entry + directory_entries + 1;
-      for (const auto limit : {before_first_entry, through_first_comparison}) {
-         lookup_budget budget{limit};
-         bool opened_slice = false;
-         BOOST_CHECK_THROW(sp._slice_directory.for_each_trx_id_slice([&](fc::cfile&) {
-            opened_slice = true;
-            return true;
-         }, std::ref(budget)), yield_exception);
-         BOOST_CHECK_EQUAL(budget.checks, limit + 1);
-         BOOST_CHECK(!opened_slice);
-      }
-
-      const auto found = sp.get_trx_block_number(trx_id);
-      BOOST_REQUIRE(found);
-      BOOST_CHECK_EQUAL(*found, block_trace1.number);
-   }
-
-   /// Exhaust the budget at each observed checkpoint in both lookup paths, then retry successfully.
-   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_budget_exhaustion_and_recovery, test_fixture)
-   {
-      constexpr uint32_t slice_width = 10;
-      const auto& trx_id = transaction_trace.id;
-      const chain::transaction_id_type missing_id =
+      constexpr uint32_t live_block = slice_width + 1;
+      constexpr auto archived_index = "trace_trx_idx_0000000000-0000000010.log";
+      const auto& archived_id = transaction_trace.id;
+      const chain::transaction_id_type live_id =
          "a000000000000000000000000000000000000000000000000000000000000001"_h;
       fc::temp_directory tempdir;
-      test_store_provider sp(tempdir.path(), slice_width);
-      sp.append(block_trace1);
-      sp.append_trx_ids({ .ids = {trx_id}, .block_num = block_trace1.number });
-      sp.append_trx_ids({ .ids = {}, .block_num = block_trace1.number + 1 });
-
-      const auto slice = sp._slice_directory.slice_number(block_trace1.number);
-      for (const bool indexed : {false, true}) {
-         BOOST_TEST_CONTEXT("indexed = " << indexed) {
-            if (indexed)
-               sp._slice_directory.build_trx_id_index(slice, {});
-            BOOST_REQUIRE_EQUAL(sp._slice_directory.find_trx_id_index_slice(slice).has_value(), indexed);
-
-            size_t full_budget = 0;
-            const auto found = sp.get_trx_block_number(trx_id, [&] { ++full_budget; });
-            BOOST_REQUIRE(found);
-            BOOST_REQUIRE_EQUAL(*found, block_trace1.number);
-            BOOST_REQUIRE_GT(full_budget, 0u);
-
-            // Stop at each checkpoint, including reads inside a record and the final result check.
-            for (size_t limit = 0; limit < full_budget; ++limit) {
-               BOOST_TEST_CONTEXT("budget = " << limit) {
-                  lookup_budget budget{limit};
-                  BOOST_CHECK_THROW(sp.get_trx_block_number(trx_id, std::ref(budget)), yield_exception);
-                  BOOST_CHECK_EQUAL(budget.checks, limit + 1);
-               }
-            }
-
-            lookup_budget budget{full_budget};
-            const auto recovered = sp.get_trx_block_number(trx_id, std::ref(budget));
-            BOOST_REQUIRE(recovered);
-            BOOST_CHECK_EQUAL(*recovered, block_trace1.number);
-            BOOST_CHECK_EQUAL(budget.checks, full_budget);
-            BOOST_CHECK(!sp.get_trx_block_number(missing_id));
-         }
+      {
+         test_store_provider writer(tempdir.path(), slice_width);
+         writer.append(block_trace1);
+         writer.append_trx_ids({ .ids = {archived_id}, .block_num = block_trace1.number });
+         writer.append_trx_ids({ .ids = {live_id}, .block_num = live_block });
+         writer.append_lib(live_block);
       }
+
+      // Startup builds the missing sidecar for the already irreversible slice.
+      const auto archived_path = tempdir.path() / archived_index;
+      BOOST_REQUIRE(!std::filesystem::exists(archived_path));
+      {
+         test_store_provider rebuilding(tempdir.path(), slice_width);
+         BOOST_REQUIRE(std::filesystem::exists(archived_path));
+         BOOST_CHECK(rebuilding.get_trx_block_number(archived_id) == block_trace1.number);
+      }
+
+      // A second startup maps the existing sidecar and reconstructs the live slice.
+      test_store_provider reopened(tempdir.path(), slice_width);
+      BOOST_REQUIRE(std::filesystem::remove(archived_path));
+      reopened._slice_directory.run_maintenance_tasks(live_block, {});
+      BOOST_CHECK(!std::filesystem::exists(archived_path));
+
+      // The mapped reader and the exact live index should both remain usable after unlink.
+      for (const auto block_num : {block_trace1.number, live_block}) {
+         fc::cfile log;
+         BOOST_REQUIRE(reopened._slice_directory.find_trx_id_slice(
+            reopened.slice_number(block_num), open_state::read, log, false));
+         BOOST_REQUIRE(std::filesystem::remove(log.get_file_path()));
+      }
+      BOOST_CHECK(reopened.get_trx_block_number(archived_id) == block_trace1.number);
+      BOOST_CHECK(reopened.get_trx_block_number(live_id) == live_block);
+      BOOST_CHECK(!reopened.get_trx_block_number(chain::transaction_id_type{}));
    }
 
-   /// Check reads within an unindexed record even when the first ID matches.
-   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_checks_budget_while_decoding_ids, test_fixture)
+   /// Keep complete records when a crash left a partial record at the end of an unindexed slice.
+   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_restores_complete_records_before_partial_tail, test_fixture)
    {
       constexpr uint32_t slice_width = 10;
-      constexpr size_t trailing_ids = 4;
+      constexpr uint32_t newer_block = slice_width + 1;
+      constexpr char incomplete_varint = static_cast<char>(0x80u);
       const auto& trx_id = transaction_trace.id;
-      const auto block_num = block_trace1.number;
-      fc::temp_directory short_dir;
-      fc::temp_directory long_dir;
-      test_store_provider short_store(short_dir.path(), slice_width);
-      test_store_provider long_store(long_dir.path(), slice_width);
-      short_store.append_trx_ids({ .ids = {trx_id}, .block_num = block_num });
-      std::vector<chain::transaction_id_type> ids(1 + trailing_ids, trx_id);
-      long_store.append_trx_ids({ .ids = std::move(ids), .block_num = block_num });
+      const chain::transaction_id_type newer_id =
+         "a000000000000000000000000000000000000000000000000000000000000001"_h;
+      fc::temp_directory tempdir;
+      {
+         test_store_provider writer(tempdir.path(), slice_width);
+         writer.append_trx_ids({ .ids = {trx_id}, .block_num = block_trace1.number });
+         fc::cfile log;
+         BOOST_REQUIRE(writer._slice_directory.find_trx_id_slice(
+            writer.slice_number(block_trace1.number), open_state::write, log));
+         log.write(&incomplete_varint, sizeof(incomplete_varint));
+         log.close();
+         writer.append_trx_ids({ .ids = {newer_id}, .block_num = newer_block });
+      }
 
-      size_t short_budget = 0;
-      const auto short_result = short_store.get_trx_block_number(trx_id, [&] { ++short_budget; });
-      BOOST_REQUIRE(short_result);
-      BOOST_CHECK_EQUAL(*short_result, block_num);
-      lookup_budget budget{short_budget};
-      BOOST_CHECK_THROW(long_store.get_trx_block_number(trx_id, std::ref(budget)), yield_exception);
-      BOOST_CHECK_EQUAL(budget.checks, short_budget + 1);
+      test_store_provider reopened(tempdir.path(), slice_width);
+      BOOST_CHECK(reopened.get_trx_block_number(trx_id) == block_trace1.number);
+      BOOST_CHECK(reopened.get_trx_block_number(newer_id) == newer_block);
+   }
 
-      const auto recovered = long_store.get_trx_block_number(trx_id);
-      BOOST_REQUIRE(recovered);
-      BOOST_CHECK_EQUAL(*recovered, block_num);
+   /// Leave a slice past retention for pruning instead of rebuilding its sidecar on startup.
+   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_skips_expired_slice_on_startup, test_fixture)
+   {
+      constexpr uint32_t slice_width = 10;
+      constexpr uint32_t prune_lib = 2 * slice_width + 1;
+      const auto& trx_id = transaction_trace.id;
+      fc::temp_directory tempdir;
+      {
+         test_store_provider writer(tempdir.path(), slice_width, slice_width);
+         writer.append(block_trace1);
+         writer.append_trx_ids({ .ids = {trx_id}, .block_num = block_trace1.number });
+         writer.append_lib(prune_lib);
+      }
+
+      test_store_provider reopened(tempdir.path(), slice_width, slice_width);
+      BOOST_CHECK(!reopened._slice_directory.find_trx_id_index_slice(reopened.slice_number(block_trace1.number)));
+      BOOST_CHECK(!reopened.get_trx_block_number(trx_id));
+   }
+
+   /// Use a readable finalized ID log if startup cannot publish its sidecar.
+   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_recovers_when_sidecar_cannot_be_written, test_fixture)
+   {
+      constexpr uint32_t slice_width = 10;
+      constexpr uint32_t lib = slice_width + 1;
+      constexpr auto unavailable_index = "trace_trx_idx_0000000000-0000000010.log";
+      const auto& trx_id = transaction_trace.id;
+      fc::temp_directory tempdir;
+      {
+         test_store_provider writer(tempdir.path(), slice_width);
+         writer.append(block_trace1);
+         writer.append_trx_ids({ .ids = {trx_id}, .block_num = block_trace1.number });
+         writer.append_lib(lib);
+      }
+
+      BOOST_REQUIRE(std::filesystem::create_directory(tempdir.path() / unavailable_index));
+      test_store_provider reopened(tempdir.path(), slice_width);
+      BOOST_CHECK(reopened.get_trx_block_number(trx_id) == block_trace1.number);
+   }
+
+   /// Move a slice to the mapped index on finality and drop its lookup entries on prune.
+   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_publishes_and_prunes_indexes, test_fixture)
+   {
+      constexpr uint32_t slice_width = 10;
+      constexpr uint32_t recent_block = slice_width + 1;
+      constexpr uint32_t prune_lib = 2 * slice_width + 1;
+      const auto& trx_id = transaction_trace.id;
+      fc::temp_directory tempdir;
+      test_store_provider sp(tempdir.path(), slice_width, slice_width);
+      sp.append(block_trace1);
+      sp.append_trx_ids({ .ids = {trx_id}, .block_num = block_trace1.number });
+      sp._slice_directory.run_maintenance_tasks(recent_block, {});
+      BOOST_REQUIRE(sp._slice_directory.find_trx_id_index_slice(sp.slice_number(block_trace1.number)));
+      BOOST_CHECK(sp.get_trx_block_number(trx_id) == block_trace1.number);
+
+      sp.append_trx_ids({ .ids = {trx_id}, .block_num = recent_block });
+      BOOST_CHECK(sp.get_trx_block_number(trx_id) == recent_block);
+      sp.append_trx_ids({ .ids = {}, .block_num = recent_block });
+      BOOST_CHECK(sp.get_trx_block_number(trx_id) == block_trace1.number);
+
+      // Prune after the lookup captures its snapshot, but before it probes the mapped reader.
+      bool pruned = false;
+      BOOST_CHECK(!sp.get_trx_block_number(trx_id, [&] {
+         BOOST_REQUIRE(!pruned);
+         sp._slice_directory.run_maintenance_tasks(prune_lib, {});
+         pruned = true;
+      }));
+      BOOST_CHECK(pruned);
+      BOOST_CHECK(!sp._slice_directory.find_trx_id_index_slice(sp.slice_number(block_trace1.number)));
+      BOOST_CHECK(!sp.get_trx_block_number(trx_id));
+   }
+
+   /// Resolve exact IDs when an archived sidecar stores one shared prefix and only the ID log is available.
+   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_confirms_archived_prefix_hits, test_fixture)
+   {
+      constexpr uint32_t slice_width = 10;
+      const uint32_t first_block = block_trace1.number;
+      const uint32_t second_block = first_block + 1;
+      const auto& first_id = transaction_trace.id;
+      const chain::transaction_id_type second_id =
+         "0000000000000000000000000000000000000000000000000000000000000002"_h;
+      const chain::transaction_id_type missing_id =
+         "0000000000000000000000000000000000000000000000000000000000000003"_h;
+      fc::temp_directory tempdir;
+      test_store_provider sp(tempdir.path(), slice_width);
+      sp.append_trx_ids({ .ids = {missing_id}, .block_num = first_block });
+      sp.append_trx_ids({ .ids = {first_id}, .block_num = first_block });
+      sp.append_trx_ids({ .ids = {second_id}, .block_num = second_block });
+      sp._slice_directory.build_trx_id_index(sp.slice_number(first_block), {});
+      BOOST_CHECK(sp.get_trx_block_number(first_id) == first_block);
+      BOOST_CHECK(sp.get_trx_block_number(second_id) == second_block);
+      BOOST_CHECK(!sp.get_trx_block_number(missing_id));
    }
 
 // This test verifies the bug reported by https://github.com/AntelopeIO/spring/issues/942

@@ -216,8 +216,7 @@ void trx_id_index_reader::unmap() noexcept {
    _buckets = {};
 }
 
-std::optional<uint32_t> trx_id_index_reader::lookup(const chain::transaction_id_type& trx_id,
-                                                    const yield_function& yield) const {
+std::optional<uint32_t> trx_id_index_reader::lookup(const chain::transaction_id_type& trx_id) const {
    // Construction caps this count below uint32_t's limit; retain 32-bit arithmetic in the hot probe loop.
    const auto bucket_count = static_cast<uint32_t>(_buckets.size());
    if (!_valid || bucket_count == 0)
@@ -231,7 +230,6 @@ std::optional<uint32_t> trx_id_index_reader::lookup(const chain::transaction_id_
    // empty bucket terminates the chain.  The bound guards against a corrupt
    // file with no empty buckets at all (would otherwise loop forever).
    for (uint32_t probes = 0; probes < bucket_count; ++probes) {
-      yield();
       const trx_id_bucket bucket = _buckets[idx];
       if (bucket.block_num == 0)
          return std::nullopt;

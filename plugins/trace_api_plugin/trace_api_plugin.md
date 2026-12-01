@@ -204,10 +204,11 @@ Retrieve the trace for a single transaction by its ID.
 { "id": "abcd1234ef567890abcd1234ef567890abcd1234ef567890abcd1234ef567890" }
 ```
 
-The API looks up the block number by checking transaction ID slices from newest
-to oldest. An index can rule out an indexed slice without scanning its records.
-The lookup has a 250 ms deadline covering slice discovery, index probes, and
-fallback scans.
+The API resolves the block number from exact IDs in unindexed slices and from
+the mapped indexes of finalized slices. Lookups probe retained indexes in
+memory and skip older slices once a newer match is known. A candidate whose
+full ID cannot be confirmed from the canonical trace can require reading that
+slice's transaction ID log.
 
 **Response (200):** A single transaction object in the same shape as one
 element of `transactions` in the `get_block` response (`id`, `block_num`,
@@ -219,9 +220,8 @@ element of `transactions` in the `get_block` response (`id`, `block_num`,
 | Code | Condition |
 |------|-----------|
 | 400 | `id` missing or malformed |
-| 404 | Lookup completed without a matching transaction, or the matching block trace is unavailable |
+| 404 | Transaction or block trace not found |
 | 500 | Internal error reading the trace store |
-| 503 | Transaction lookup deadline exceeded before the search completed |
 
 ---
 
@@ -848,9 +848,17 @@ a transaction SHA-256 to the block number containing that transaction.
 - **Buckets** (16 bytes each): `prefix64 (u64)` + `block_num (u32)` +
   `reserved (u32)`. Empty slots have `block_num == 0`.
 
-On a hash hit, the lookup checks the candidate block for a full transaction ID
-match. If confirmation fails, it scans the slice's transaction ID log. The
-index is built once per slice when the slice's last block becomes irreversible.
+The store discovers the retained slices at startup and keeps their finalized
+indexes mapped. It restores exact IDs for slices that still need an index from
+their transaction ID logs. If startup encounters an incomplete log record, it
+logs the error and keeps the complete records it already read from that slice.
+New records update the live index when written, and a fork replacement at the
+same height replaces that block's IDs.
+
+When maintenance builds a finalized index, it publishes the mapped reader and
+releases the slice's live entries together. Retention pruning removes lookup
+entries when it deletes a transaction ID log. A request can keep using its
+captured mapping while maintenance publishes the next snapshot.
 
 #### Receiver bloom sidecar
 

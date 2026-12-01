@@ -10,7 +10,6 @@
 #include <sysio/chain/name.hpp>
 #include <sysio/chain/types.hpp>
 
-#include <sysio/trace_api/common.hpp>
 #include <sysio/trace_api/data_log.hpp>
 #include <sysio/trace_api/metadata_log.hpp>
 
@@ -20,19 +19,6 @@ namespace sysio::trace_api {
     */
 
    namespace test_common {
-      /// Simulate lookup deadline exhaustion after a fixed number of checks.
-      struct lookup_budget {
-         static constexpr auto exhausted_message = "Test transaction lookup budget exhausted";
-
-         size_t limit;
-         size_t checks = 0;
-
-         void operator()() {
-            if (++checks > limit)
-               throw yield_exception(exhausted_message);
-         }
-      };
-
       inline fc::sha256 operator""_h(const char* input, std::size_t) {
          return fc::sha256(input);
       }

@@ -10,13 +10,9 @@
 
 #include <sysio/resource_monitor_plugin/resource_monitor_plugin.hpp>
 
-#include <boost/beast/http/status.hpp>
 #include <boost/signals2/connection.hpp>
 
-#include <magic_enum/magic_enum.hpp>
-
 #include <algorithm>
-#include <chrono>
 
 using namespace sysio::trace_api;
 using namespace sysio::trace_api::configuration_utils;
@@ -24,9 +20,6 @@ using namespace sysio::chain::literals;
 using boost::signals2::scoped_connection;
 
 namespace {
-
-   constexpr auto transaction_lookup_timeout = std::chrono::milliseconds{250};
-   constexpr auto transaction_lookup_timeout_message = "Trace API: transaction lookup deadline exceeded";
 
    std::string to_detail_string(const std::exception_ptr& e) {
       try {
@@ -359,11 +352,8 @@ struct trace_api_rpc_plugin_impl : public std::enable_shared_from_this<trace_api
          }
 
          try {
-            const auto deadline = std::chrono::steady_clock::now() + transaction_lookup_timeout;
-            const get_block_n blk_num = self->common->store->get_trx_block_number(*trx_id, [deadline] {
-               if (std::chrono::steady_clock::now() >= deadline)
-                  throw yield_exception(transaction_lookup_timeout_message);
-            });
+            // search for the block that contains the transaction
+            get_block_n blk_num = self->common->store->get_trx_block_number(*trx_id);
             if (!blk_num.has_value()){
                error_results results{404, "Trace API: transaction id missing in the transaction id log files"};
                cb( 404, fc::variant( results ));
@@ -376,10 +366,6 @@ struct trace_api_rpc_plugin_impl : public std::enable_shared_from_this<trace_api
                   cb( 200, std::move(resp) );
                }
             }
-          } catch (const yield_exception&) {
-             constexpr auto unavailable = magic_enum::enum_integer(boost::beast::http::status::service_unavailable);
-             error_results results{unavailable, transaction_lookup_timeout_message};
-             cb(unavailable, fc::variant(results));
           } catch (...) {
              http_plugin::handle_exception("trace_api", "get_transaction", body, cb);
           }
