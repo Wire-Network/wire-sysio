@@ -652,9 +652,8 @@ try:
             extra="" if transitionCount==0 else " Diverged after expected killAtProducer transition at block %d." % (missedTransitionBlock)
             Utils.errorExit("Groups reported different block producers for block number %d.%s %s != %s." % (blockNum,extra,blockProducer0,blockProducer1))
 
-    #verify that the non producing node is not alive (and populate the producer nodes with current getInfo data to report if
-    #an error occurs)
-    if nonProdNode.verifyAlive():
+    # The groups diverge as soon as the bridge node starts shutting down; its exit can take several seconds more.
+    if not Utils.waitForBool(lambda: not nonProdNode.verifyAlive(), timeout=120):
         Utils.errorExit("Expected the non-producing node to have shutdown.")
 
     Print("Analyzing the producers leading up to the block after killing the non-producing node, expecting divergence at %d" % (blockNum))
