@@ -120,8 +120,20 @@ def fake_binds(port):
 
 
 def spawn_sleeper():
-    """Start a live process whose argv[0] basename is "sleep"."""
-    return subprocess.Popen(["sleep", "600"])
+    """Start a live process whose argv[0] basename is "sleep".
+
+    With procfs, returns once its cmdline reads "sleep": Popen can return before exec sets up the new argv, and
+    until then the cmdline reads empty.
+    """
+    sleeper = subprocess.Popen(["sleep", "600"])
+    deadline = time.monotonic() + CHILD_TIMEOUT_SECONDS
+    while HAS_PROCFS and bind_registry.process_basename(sleeper.pid) != "sleep":
+        if time.monotonic() > deadline:
+            sleeper.kill()
+            sleeper.wait()
+            raise AssertionError(f"pid {sleeper.pid} never showed argv[0] 'sleep' in procfs")
+        time.sleep(bind_registry.GROUP_POLL_SECONDS)
+    return sleeper
 
 
 def dead_pid():

@@ -8,12 +8,9 @@
 
 #include <sysio/trace_api/configuration_utils.hpp>
 
-#include <sysio/http_plugin/common.hpp>
 #include <sysio/resource_monitor_plugin/resource_monitor_plugin.hpp>
 
-#include <boost/beast/http/status.hpp>
 #include <boost/signals2/connection.hpp>
-#include <magic_enum/magic_enum.hpp>
 
 #include <algorithm>
 
@@ -23,26 +20,6 @@ using namespace sysio::chain::literals;
 using boost::signals2::scoped_connection;
 
 namespace {
-
-   constexpr auto bad_range_body = "Bad request body";
-   constexpr auto reversed_block_range = "block_num_start must be <= block_num_end";
-
-   /// Apply HTTP admission accounting to the finished JSON body before handing it to the socket.
-   void send_range_response(const sysio::detail::abstract_conn_ptr& conn, int code, std::string body) {
-      if (auto refusal = conn->verify_max_bytes_in_flight(body.size()); !refusal.empty()) {
-         conn->send_busy_response(std::move(refusal));
-         return;
-      }
-      conn->set_content_type_header(sysio::http_content_type::json);
-      conn->send_response(std::move(body), code);
-   }
-
-   /// Format a range query validation error using the standard HTTP error response.
-   void send_range_bad_request(const sysio::detail::abstract_conn_ptr& conn, const char* message) {
-      constexpr auto code = magic_enum::enum_integer(boost::beast::http::status::bad_request);
-      auto body = fc::json::to_string(fc::variant(sysio::error_results{code, message}), fc::json::yield_function_t{});
-      send_range_response(conn, code, std::move(body));
-   }
 
    std::string to_detail_string(const std::exception_ptr& e) {
       try {
@@ -394,9 +371,9 @@ struct trace_api_rpc_plugin_impl : public std::enable_shared_from_this<trace_api
           }
       }});
 
-      http.add_raw_handler("/v1/trace_api/get_actions",
+      http.add_async_handler({"/v1/trace_api/get_actions",
             api_category::trace_api,
-            [self = shared_from_this()](sysio::detail::abstract_conn_ptr conn, std::string&&, std::string&& body)
+            [self = shared_from_this()](std::string, std::string body, url_response_callback cb)
       {
          action_query query;
          bool include_notifications = false;
@@ -414,7 +391,8 @@ struct trace_api_rpc_plugin_impl : public std::enable_shared_from_this<trace_api
                if (obj.contains("include_notifications"))
                   include_notifications = obj["include_notifications"].as_bool();
             } catch (...) {
-               send_range_bad_request(conn, bad_range_body);
+               error_results results{400, "Bad request body"};
+               cb( 400, fc::variant( results ));
                return;
             }
          }
@@ -423,19 +401,27 @@ struct trace_api_rpc_plugin_impl : public std::enable_shared_from_this<trace_api
          apply_canonical_default(query, include_notifications);
 
          if (query.block_num_start > query.block_num_end) {
-            send_range_bad_request(conn, reversed_block_range);
+            error_results results{400, "block_num_start must be <= block_num_end"};
+            cb( 400, fc::variant( results ));
             return;
          }
 
          self->clamp_scan_range(query);
 
-         auto [status, response] = make_actions_response(self->req_handler->get_actions(query));
-         send_range_response(conn, status, std::move(response));
-      });
+         try {
+            auto result = self->req_handler->get_actions(query);
+            cb( 200, fc::mutable_variant_object()
+                        ("block_num_start", query.block_num_start)
+                        ("block_num_end",   result.last_block_num)
+                        ("actions",         std::move(result.actions)) );
+         } catch (...) {
+            http_plugin::handle_exception("trace_api", "get_actions", body, cb);
+         }
+      }});
 
-      http.add_raw_handler("/v1/trace_api/get_token_transfers",
+      http.add_async_handler({"/v1/trace_api/get_token_transfers",
             api_category::trace_api,
-            [self = shared_from_this()](sysio::detail::abstract_conn_ptr conn, std::string&&, std::string&& body)
+            [self = shared_from_this()](std::string, std::string body, url_response_callback cb)
       {
          // Convenience wrapper: receiver==account==token_contract, action="transfer"
          // gives exactly one result per transfer (inline notifications excluded).
@@ -457,21 +443,30 @@ struct trace_api_rpc_plugin_impl : public std::enable_shared_from_this<trace_api
                }
                parse_query_block_range(obj, query);
             } catch (...) {
-               send_range_bad_request(conn, bad_range_body);
+               error_results results{400, "Bad request body"};
+               cb( 400, fc::variant( results ));
                return;
             }
          }
 
          if (query.block_num_start > query.block_num_end) {
-            send_range_bad_request(conn, reversed_block_range);
+            error_results results{400, "block_num_start must be <= block_num_end"};
+            cb( 400, fc::variant( results ));
             return;
          }
 
          self->clamp_scan_range(query);
 
-         auto [status, response] = make_actions_response(self->req_handler->get_token_transfer_actions(query));
-         send_range_response(conn, status, std::move(response));
-      });
+         try {
+            auto result = self->req_handler->get_token_transfer_actions(query);
+            cb( 200, fc::mutable_variant_object()
+                        ("block_num_start", query.block_num_start)
+                        ("block_num_end",   result.last_block_num)
+                        ("transfers",       std::move(result.actions)) );
+         } catch (...) {
+            http_plugin::handle_exception("trace_api", "get_token_transfers", body, cb);
+         }
+      }});
    }
 
    void plugin_shutdown() {
@@ -616,36 +611,6 @@ void trace_api_plugin::plugin_shutdown() {
 }
 
 void trace_api_plugin::handle_sighup() {
-   fc::logger::update( logger_name, _log );
-}
-
-trace_api_rpc_plugin::trace_api_rpc_plugin() = default;
-
-trace_api_rpc_plugin::~trace_api_rpc_plugin() = default;
-
-void trace_api_rpc_plugin::set_program_options(appbase::options_description& cli, appbase::options_description& cfg) {
-   trace_api_common_impl::set_program_options(cli, cfg);
-}
-
-void trace_api_rpc_plugin::plugin_initialize(const appbase::variables_map& options) {
-   handle_sighup(); // setup logging
-
-   auto common = std::make_shared<trace_api_common_impl>();
-   common->plugin_initialize(options);
-
-   rpc = std::make_shared<trace_api_rpc_plugin_impl>(common);
-   rpc->plugin_initialize(options);
-}
-
-void trace_api_rpc_plugin::plugin_startup() {
-   rpc->plugin_startup();
-}
-
-void trace_api_rpc_plugin::plugin_shutdown() {
-   rpc->plugin_shutdown();
-}
-
-void trace_api_rpc_plugin::handle_sighup() {
    fc::logger::update( logger_name, _log );
 }
 

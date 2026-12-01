@@ -23,7 +23,7 @@ token transfers.
 8. [Operations](#operations)
    - [Maintenance and retention](#maintenance-and-retention)
    - [Startup continuity check](#startup-continuity-check)
-   - [Plugin variants](#plugin-variants)
+   - [Running on a query node](#running-on-a-query-node)
 9. [Implementation details](#implementation-details)
    - [On-disk layout](#on-disk-layout)
    - [ABI capture mechanics](#abi-capture-mechanics)
@@ -313,10 +313,9 @@ for the cursor pattern.
 `block_num_start` and `block_num_end` on the response reflect the actual
 range scanned (after clamping), so a client can detect a clamp and
 resume pagination from `block_num_end + 1`.  The reported `block_num_end`
-is also reduced when a response reaches the `max_actions_per_response`
-ceiling (see the [Pagination guide](#pagination-guide)); the resume rule
-is identical.  Because the server also clamps to its last recorded block,
-resuming at `block_num_end + 1` can never skip blocks that had not been
+is also reduced when a page reaches the action-count or raw-byte ceiling
+(see the [Pagination guide](#pagination-guide)). Because the server also
+clamps to its last recorded block, resuming at `block_num_end + 1` can never skip blocks that had not been
 produced (or recorded) at the time of the request.  When nothing in the
 requested window has been recorded yet, the response carries
 `block_num_end == block_num_start - 1`
@@ -327,7 +326,7 @@ requested window has been recorded yet, the response carries
 | Field | Description |
 |-------|-------------|
 | `block_num_start` | First block number actually scanned. |
-| `block_num_end` | Last block included in the scan. The block window, last recorded block, 10,000-action ceiling, or page byte budget can shorten the range. Resume the next page at `block_num_end + 1`. |
+| `block_num_end` | Last block number scanned. The block window, last recorded block, action-count ceiling, or raw-byte ceiling can shorten the range. Resume at `block_num_end + 1`. |
 | `actions` | Array of matching action objects, ordered by `(block_num, global_sequence)`. See the Pagination guide for page limits. |
 
 **Action object fields:**
@@ -367,7 +366,6 @@ requested window has been recorded yet, the response carries
 | Code | Condition |
 |------|-----------|
 | 400 | Malformed request body, or `block_num_start > block_num_end`. |
-| 422 | The matching actions in one block exceed the byte budget for an empty page. |
 | 500 | Internal error reading the trace store. |
 
 #### Receiver vs account
@@ -471,9 +469,9 @@ just as much as general action consumers. See the `get_actions` field
 table above for its semantics, including the irreversible-mode operator
 note.
 
-Pagination is identical to `get_actions`. The same block window, 10,000-action
-ceiling, and byte budget apply to matching transfers. The response's `block_num_end`
-drives the `block_num_end + 1` resume cursor.  See the
+Pagination is identical to `get_actions`. The same block window, action-count
+ceiling, and raw-byte ceiling apply to matching transfers. The response's
+`block_num_end` drives the `block_num_end + 1` resume cursor. See the
 [Pagination guide](#pagination-guide).
 
 **Error responses:**
@@ -481,7 +479,6 @@ drives the `block_num_end + 1` resume cursor.  See the
 | Code | Condition |
 |------|-----------|
 | 400 | Malformed request body, or `block_num_start > block_num_end`. |
-| 422 | The matching transfers in one block exceed the byte budget for an empty page. |
 | 500 | Internal error reading the trace store. |
 
 ---
@@ -491,36 +488,18 @@ drives the `block_num_end + 1` resume cursor.  See the
 `get_actions` and `get_token_transfers` cap the per-request scan window at
 `trace-max-block-range` blocks (default 1000). `block_num_end` is silently
 clamped to `block_num_start + trace-max-block-range - 1` if the client asks
-for more. Successful responses include the actual `block_num_start` and
+for more. The response always includes the actual `block_num_start` and
 `block_num_end` scanned so the client can page reliably.
 
-Within that window the number of actions returned in one response is
-bounded by a hard ceiling, `max_actions_per_response` (10,000). This
-complements the block-window cap: the window bounds how many blocks are
-scanned, the action ceiling bounds how many matching actions are decoded,
-serialized, and held in memory, so a broad or unfiltered query over a
-busy range cannot materialize an unbounded result set. The ceiling is a
-hard-coded constant, not a nodeop setting — it cannot be raised or
-disabled, so the bound holds on every node.
+Within that window, a page stops after the block that brings the running
+total to either `max_actions_per_response` (10,000 matching actions) or
+`max_action_bytes_per_response` (1 MiB of raw action and return data from
+matching actions). Both ceilings are fixed constants.
 
-The ceiling is enforced at block boundaries: the scan stops once a fully
-scanned block brings the running action total to the ceiling, and the
-response's `block_num_end` is set to that last fully-scanned block. A
-response is never split in the middle of a block, so it may exceed the
-ceiling by at most one block's worth of matching actions (itself bounded
-by consensus block limits). Resume at `block_num_end + 1` exactly as for
-the block-window clamp — block-boundary truncation means resuming neither
-skips nor duplicates actions.
-
-Both routes also have a 64 MiB assembly budget. It accounts for raw
-action and return bytes, the response values held in memory, and a
-conservative estimate of their JSON size. If adding a block would exceed
-the remaining budget, the page ends at the previous block.
-
-If the matching actions in a block exceed the budget of an empty page,
-the request returns HTTP 422. The error has the name `trace_block_exceeds_byte_budget`
-and includes top-level `block_num` and `byte_limit` fields. On `get_actions`,
-a narrower filter may bring the block within budget.
+The page includes all matching actions from the final block, even if that
+block takes the page over a ceiling or exceeds the byte ceiling by itself.
+The response reports the final scanned block as `block_num_end`. Resuming
+at `block_num_end + 1` avoids skipping or repeating matching actions.
 
 To page across a wide range, advance `block_num_start` to the response's
 `block_num_end + 1` each call:
@@ -555,12 +534,6 @@ Notes:
 - The maximum supported `trace-max-block-range` is 10,000. Raise it via
   `config.ini` on private/trusted nodes; public nodes should typically
   leave it at the default.
-- A response carries at most `max_actions_per_response` (10,000) matching
-  actions plus the overflow from the final block, then stops at that
-  block boundary (reported via `block_num_end`).  This caps result volume
-  independently of the block-window cap, so a busy receiver over a wide
-  window is paged across multiple responses instead of returned all at
-  once.
 - Retention pruning (`trace-minimum-irreversible-history-blocks`) deletes
   old slices.  A query into a pruned range returns an empty result
   indistinguishable from "no matches" — indexers backfilling history must
@@ -757,16 +730,12 @@ so recovery actions take effect on the next startup.
 
 ---
 
-### Plugin variants
+### Running on a query node
 
-Two plugin classes are registered:
-
-| Class | Purpose |
-|-------|---------|
-| `trace_api_plugin` | Full plugin: captures trace data AND exposes HTTP endpoints. Use this in production. |
-| `trace_api_rpc_plugin` | HTTP-only: exposes endpoints against a trace directory written by another node. Use when separating the writer node from the query node. |
-
-Both accept the same configuration options.
+Enable `sysio::trace_api_plugin` on each node that serves Trace API
+requests. The plugin captures traces as that node applies blocks, writes
+them to its local `trace-dir`, and serves HTTP queries from the same
+store. Configure storage and retention on each query node.
 
 ---
 

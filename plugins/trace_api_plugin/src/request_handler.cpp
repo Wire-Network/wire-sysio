@@ -1,65 +1,21 @@
 #include <sysio/trace_api/request_handler.hpp>
 
 #include <algorithm>
-#include <iterator>
 
 #include <fc/variant_object.hpp>
-#include <sysio/http_plugin/http_plugin.hpp>
-
-#include <boost/beast/http/status.hpp>
-#include <fmt/format.h>
-#include <magic_enum/magic_enum.hpp>
 
 namespace sysio::trace_api {
 
-namespace {
-   constexpr auto actions_field = "actions";
-   constexpr auto transfers_field = "transfers";
-   constexpr auto block_num_start_field = "block_num_start";
-   constexpr auto block_num_end_field = "block_num_end";
-   constexpr auto block_num_field = "block_num";
-   constexpr auto byte_limit_field = "byte_limit";
-   constexpr auto account_field = "account";
-   constexpr auto actor_field = "actor";
-   constexpr auto permission_field = "permission";
-   constexpr auto delta_field = "delta";
-   constexpr auto oversized_block_error = "trace_block_exceeds_byte_budget";
-   constexpr auto oversized_block_message = "Matching actions in this block exceed the Trace API page byte budget";
-
-   /// Format variable-length trace metadata, charging entries before growing the result vector.
-   template <typename Entries, typename Format>
-   fc::variants format_metadata(const Entries& entries, Format format, fc::variant_size_budget* budget) {
-      fc::variants result;
-      if (budget)
-         budget->charge_container();
-      else
-         result.reserve(entries.size());
-      for (const auto& entry : entries) {
-         fc::variant value(format(entry));
-         if (budget)
-            budget->charge_value(value);
-         result.emplace_back(std::move(value));
-      }
-      return result;
-   }
-} // namespace
-
 fc::mutable_variant_object build_action_variant(const action_trace_v0& a,
-                                                decoded_action decoded,
-                                                variant_shape shape,
-                                                fc::variant_size_budget* budget) {
+                                                const decoded_action& decoded,
+                                                variant_shape shape) {
    fc::mutable_variant_object v;
-   const auto format_authorization = [](const auto& auth) {
-      return fc::mutable_variant_object()
-         (actor_field, auth.actor.to_string())
-         (permission_field, auth.permission.to_string());
-   };
    // Fields common to all shapes.
    v("global_sequence",  a.global_sequence)
     ("receiver",         a.receiver.to_string())
-    (account_field,      a.account.to_string())
+    ("account",          a.account.to_string())
     ("name",             a.action.to_string())
-    ("authorization",    format_metadata(a.authorization, format_authorization, budget))
+    ("authorization",    serialize_authorizations(a.authorization))
     ("data",             fc::to_hex(a.data.data(), a.data.size()))
     ("return_value",     fc::to_hex(a.return_value.data(), a.return_value.size()));
 
@@ -72,12 +28,14 @@ fc::mutable_variant_object build_action_variant(const action_trace_v0& a,
        ("code_sequence",                              a.code_sequence)
        ("abi_sequence",                               a.abi_sequence);
 
-      const auto format_delta = [](const auto& delta) {
-         return fc::mutable_variant_object()
-            (account_field, delta.account.to_string())
-            (delta_field, delta.delta);
-      };
-      v("account_ram_deltas", format_metadata(a.account_ram_deltas, format_delta, budget));
+      fc::variants deltas;
+      deltas.reserve(a.account_ram_deltas.size());
+      for (const auto& d : a.account_ram_deltas) {
+         deltas.emplace_back(fc::mutable_variant_object()
+            ("account", d.account.to_string())
+            ("delta",   d.delta));
+      }
+      v("account_ram_deltas", std::move(deltas));
 
       if (a.cpu_usage_us.has_value())
          v("cpu_usage_us", *a.cpu_usage_us);
@@ -86,35 +44,13 @@ fc::mutable_variant_object build_action_variant(const action_trace_v0& a,
    }
 
    if (!decoded.params.is_null())
-      v("params", std::move(decoded.params));
+      v("params", decoded.params);
    if (decoded.return_data.has_value())
-      v("return_data", std::move(*decoded.return_data));
+      v("return_data", *decoded.return_data);
    if (!decoded.error_message.empty())
-      v("decode_error", std::move(decoded.error_message));
+      v("decode_error", decoded.error_message);
 
    return v;
-}
-
-std::string start_actions_response(uint32_t block_num_start, variant_shape shape) {
-   return fmt::format("{{\"{}\":{},\"{}\":[", block_num_start_field, block_num_start,
-                      shape == variant_shape::full ? actions_field : transfers_field);
-}
-
-std::pair<int, std::string> make_actions_response(actions_result result) {
-   using boost::beast::http::status;
-   if (result.budget_error) {
-      constexpr auto code = magic_enum::enum_integer(status::unprocessable_entity);
-      error_results error{code, oversized_block_message};
-      error.error.name = oversized_block_error;
-      error.error.what = oversized_block_message;
-      fc::mutable_variant_object response(fc::variant(error).get_object());
-      response(block_num_field, result.budget_error->block_num)
-              (byte_limit_field, uint64_t{result.budget_error->limit});
-      return {code, fc::json::to_string(fc::variant(std::move(response)), fc::json::yield_function_t{})};
-   }
-
-   fmt::format_to(std::back_inserter(result.body), "],\"{}\":{}}}", block_num_end_field, result.last_block_num);
-   return {magic_enum::enum_integer(status::ok), std::move(result.body)};
 }
 
 } // namespace sysio::trace_api
@@ -145,7 +81,7 @@ namespace {
          // convey decode_error, so leave the field empty here; callers that want the
          // error path should go through get_actions instead.
 
-         fc::mutable_variant_object action_variant = build_action_variant(a, std::move(decoded), variant_shape::full);
+         fc::mutable_variant_object action_variant = build_action_variant(a, decoded, variant_shape::full);
          // block-trace-local fields (populated by the enclosing transaction, not here)
          result.emplace_back( std::move(action_variant) );
       }

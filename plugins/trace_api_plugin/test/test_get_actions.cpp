@@ -1,51 +1,23 @@
 #include <boost/test/unit_test.hpp>
-#include <boost/asio/local/stream_protocol.hpp>
-#include <boost/beast/core/flat_buffer.hpp>
-#include <boost/beast/http.hpp>
-#include <magic_enum/magic_enum.hpp>
 
 #include <array>
-#include <chrono>
-#include <future>
 #include <limits>
 #include <set>
 #include <stdexcept>
-#include <thread>
+#include <utility>
 
 #include <fc/filesystem.hpp>
-#include <fc/io/json.hpp>
-#include <fc/io/raw.hpp>
 
-#include <sysio/chain/abi_serializer.hpp>
 #include <sysio/trace_api/abi_data_handler.hpp>
 #include <sysio/trace_api/bloom_sidecar.hpp>
 #include <sysio/trace_api/request_handler.hpp>
-#include <sysio/trace_api/store_provider.hpp>
 #include <sysio/trace_api/test_common.hpp>
-#include <sysio/trace_api/trace_api_plugin.hpp>
 
 using namespace sysio;
 using namespace sysio::trace_api;
 using namespace sysio::trace_api::test_common;
 
 namespace {
-
-constexpr auto ok = magic_enum::enum_integer(boost::beast::http::status::ok);
-constexpr auto unprocessable_entity = magic_enum::enum_integer(boost::beast::http::status::unprocessable_entity);
-constexpr auto oversized_block_error = "trace_block_exceeds_byte_budget";
-constexpr auto actions_field = "actions";
-constexpr auto transfers_field = "transfers";
-constexpr auto block_num_start_field = "block_num_start";
-constexpr auto block_num_end_field = "block_num_end";
-constexpr auto block_num_field = "block_num";
-constexpr auto byte_limit_field = "byte_limit";
-constexpr auto global_sequence_field = "global_sequence";
-constexpr auto error_field = "error";
-constexpr auto error_name_field = "name";
-constexpr auto params_field = "params";
-constexpr auto return_data_field = "return_data";
-const auto token_contract = "sysio.token"_n;
-const auto transfer_action = "transfer"_n;
 
 // ---------------------------------------------------------------------------
 // Fixture
@@ -90,18 +62,9 @@ struct get_actions_fixture {
       // Production shared_provider exposes decode(); the request_handler's
       // get_actions path calls decode() directly so a decode_error field can
       // be surfaced on failure.  The mock builds a decode_result from the
-      // tuple returned by mock_data_handler, subject to the page's byte budget.
-      abi_data_handler::decode_result decode(const action_trace_v0& a, fc::variant_size_budget& budget,
-                                             fc::json_fragments& fragments) {
+      // tuple returned by mock_data_handler -- decode never fails in tests.
+      abi_data_handler::decode_result decode(const action_trace_v0& a) {
          auto [params, return_data] = fixture.mock_data_handler(a);
-         if (!fixture.mock_serialized_params.empty()) {
-            budget.charge(fixture.mock_serialized_params.size(), fc::json_fragments::budget_copies);
-            params = fragments.add(fixture.mock_serialized_params);
-         }
-         if (!params.is_null())
-            budget.charge_value(params);
-         if (return_data)
-            budget.charge_value(*return_data);
          abi_data_handler::decode_result r;
          r.params      = std::move(params);
          r.return_data = std::move(return_data);
@@ -116,41 +79,17 @@ struct get_actions_fixture {
 
    using impl_type = request_handler<mock_logfile_provider, mock_data_handler_provider>;
 
-   explicit get_actions_fixture(size_t page_bytes = max_action_page_bytes)
+   get_actions_fixture()
    : impl(mock_logfile_provider(*this), mock_data_handler_provider(*this),
-          [](const std::string& msg){ fc_dlog(fc::logger::default_logger(), "{}", msg); }, page_bytes)
+          [](const std::string& msg){ fc_dlog(fc::logger::default_logger(), "{}", msg); })
    {}
 
-   struct parsed_page {
-      fc::variants actions;
-      uint32_t last_block_num;
-   };
-
-   /// Decode the wire page for the assertions shared with existing range tests.
-   static parsed_page parse_page(actions_result result, const char* field) {
-      auto [status, body] = make_actions_response(std::move(result));
-      BOOST_REQUIRE_EQUAL(status, ok);
-      const auto page = fc::json::from_string(body);
-      return {page[field].get_array(), page[block_num_end_field].as<uint32_t>()};
+   actions_result get_actions(const action_query& query) {
+      return impl.get_actions(query);
    }
 
-   parsed_page get_actions(const action_query& query) {
-      return parse_page(impl.get_actions(query), actions_field);
-   }
-
-   parsed_page get_token_transfer_actions(const action_query& query) {
-      return parse_page(impl.get_token_transfer_actions(query), transfers_field);
-   }
-
-   /// Exercise the request and response paths shared with the registered range routes.
-   std::pair<int, fc::variant> get_range_response(action_query query, variant_shape shape) {
-      if (shape == variant_shape::slim) {
-         query.receiver = query.account = token_contract;
-         query.action = transfer_action;
-      }
-      auto [status, body] = make_actions_response(shape == variant_shape::full ? impl.get_actions(query)
-                                                                              : impl.get_token_transfer_actions(query));
-      return {status, fc::json::from_string(body)};
+   actions_result get_token_transfer_actions(const action_query& query) {
+      return impl.get_token_transfer_actions(query);
    }
 
    // Default: no ABI decoding — params/return_data absent from result
@@ -158,7 +97,6 @@ struct get_actions_fixture {
    mock_data_handler = [](const action_trace_v0&) -> std::tuple<fc::variant, std::optional<fc::variant>> {
       return {};
    };
-   std::string mock_serialized_params;
 
    std::map<uint32_t, block_trace_v0> blocks;
    std::set<uint32_t>                 pending_blocks; // blocks that should report "pending" instead of the default "irreversible"
@@ -1135,314 +1073,90 @@ BOOST_FIXTURE_TEST_CASE(ceiling_applies_to_token_transfers, get_actions_fixture)
    BOOST_TEST(r.last_block_num <  q.block_num_end);
 }
 
-/// A byte-limited page rolls back all tentative results from the next block.
-BOOST_AUTO_TEST_CASE(byte_budget_preserves_block_pagination)
-{
-   constexpr uint32_t first_block = 20;
-   constexpr uint32_t middle_block = 21;
-   constexpr uint32_t last_block = 22;
-   get_actions_fixture baseline;
-   baseline.blocks[first_block] = make_block_with_actions(first_block, 1, 1);
-   baseline.blocks[middle_block] = make_block_with_actions(middle_block, 2, 2);
-   baseline.blocks[last_block] = make_block_with_actions(last_block, 1, 4);
+namespace {
 
-   for (const auto shape : {variant_shape::full, variant_shape::slim}) {
-      const auto* field = shape == variant_shape::full ? actions_field : transfers_field;
-      action_query middle_query{.block_num_start = middle_block, .block_num_end = middle_block};
-      const auto [status, response] = baseline.get_range_response(middle_query, shape);
-      BOOST_REQUIRE_EQUAL(status, ok);
-      const auto& actions = response[field].get_array();
-      BOOST_REQUIRE_EQUAL(actions.size(), 2u);
+/// Exercise both range handlers with raw data before the cutoff and raw return bytes in the cutoff block.
+void check_action_byte_ceiling(get_actions_fixture& fixture, size_t preceding_data_bytes,
+                               size_t crossing_return_bytes) {
+   constexpr uint32_t preceding_block = 1;
+   constexpr uint32_t cutoff_block = 2;
+   constexpr uint32_t following_block = 3;
+   constexpr uint64_t preceding_sequence = 1;
+   constexpr uint64_t cutoff_first_sequence = 3;
+   constexpr uint64_t cutoff_last_sequence = 4;
+   constexpr uint64_t following_sequence = 5;
+   constexpr auto sequence_field = "global_sequence";
+   constexpr auto filtered_action = "issue";
 
-      // These fixtures have no raw payload; the two complete variants and the envelope exactly fill a page.
-      fc::variant_size_budget measured(max_action_page_bytes);
-      measured.charge(action_page_envelope_bytes);
-      for (const auto& action : actions)
-         measured.charge_value(action);
-      const auto limit = max_action_page_bytes - measured.remaining();
-
-      get_actions_fixture limited(limit);
-      limited.blocks = baseline.blocks;
-      action_query query{.block_num_start = first_block, .block_num_end = last_block};
-      std::vector<uint64_t> sequences;
-      for (const auto expected_end : {first_block, middle_block, last_block}) {
-         const auto [page_status, page] = limited.get_range_response(query, shape);
-         BOOST_REQUIRE_EQUAL(page_status, ok);
-         BOOST_TEST(page[block_num_start_field].as_uint64() == query.block_num_start);
-         BOOST_REQUIRE_EQUAL(page[block_num_end_field].as_uint64(), expected_end);
-         for (const auto& action : page[field].get_array())
-            sequences.push_back(action[global_sequence_field].as_uint64());
-         query.block_num_start = expected_end + 1;
-      }
-      const std::vector<uint64_t> expected{1, 2, 3, 4};
-      BOOST_TEST(sequences == expected, boost::test_tools::per_element());
-
-      get_actions_fixture one_byte_short(limit - 1);
-      one_byte_short.blocks = baseline.blocks;
-      const auto [error_status, error] = one_byte_short.get_range_response(middle_query, shape);
-      BOOST_REQUIRE_EQUAL(error_status, unprocessable_entity);
-      BOOST_TEST(error[block_num_field].as_uint64() == middle_block);
-      BOOST_TEST(error[byte_limit_field].as_uint64() == limit - 1);
-   }
-}
-
-/// An oversized action or return payload is refused before decode, and the same handler can serve the next request.
-BOOST_AUTO_TEST_CASE(byte_budget_rejects_oversized_block_and_recovers)
-{
-   constexpr size_t limit = 16 * 1024;
-   constexpr uint32_t oversized_block = 2;
-   constexpr uint32_t normal_block = 3;
-   constexpr uint64_t oversized_sequence = 2;
-
-   for (const auto shape : {variant_shape::full, variant_shape::slim}) {
-      const auto* field = shape == variant_shape::full ? actions_field : transfers_field;
-      for (bool oversized_return : {false, true}) {
-         get_actions_fixture fixture(limit);
-         fixture.blocks[oversized_block] = make_block_with_actions(oversized_block, 2, 1);
-         fixture.blocks[normal_block] = make_block_with_actions(normal_block, 1, 3);
-         auto& oversized = fixture.blocks[oversized_block].transactions.front().actions.back();
-         auto& payload = oversized_return ? oversized.return_value : oversized.data;
-         payload.resize(limit / 3); // Raw bytes fit, while raw bytes plus their hex copies overflow.
-
-         std::vector<uint64_t> decoded_sequences;
-         fixture.mock_data_handler = [&](const action_trace_v0& action) {
-            decoded_sequences.push_back(action.global_sequence);
-            return std::tuple<fc::variant, std::optional<fc::variant>>{};
-         };
-         // Start before the oversized block to cover a fully scanned block with zero matches.
-         action_query query{.block_num_start = oversized_block - 1, .block_num_end = normal_block};
-         const auto [status, error] = fixture.get_range_response(query, shape);
-         BOOST_REQUIRE_EQUAL(status, unprocessable_entity);
-         BOOST_TEST(error[error_field][error_name_field].as_string() == oversized_block_error);
-         BOOST_TEST(error[block_num_field].as_uint64() == oversized_block);
-         BOOST_TEST(error[byte_limit_field].as_uint64() == limit);
-         BOOST_TEST(!error.get_object().contains(block_num_end_field));
-         BOOST_REQUIRE_EQUAL(decoded_sequences.size(), 1u);
-         BOOST_TEST(decoded_sequences.front() < oversized_sequence);
-
-         query.block_num_start = normal_block;
-         const auto [normal_status, normal] = fixture.get_range_response(query, shape);
-         BOOST_REQUIRE_EQUAL(normal_status, ok);
-         BOOST_TEST(normal[block_num_end_field].as_uint64() == normal_block);
-         const auto& actions = normal[field].get_array();
-         BOOST_REQUIRE_EQUAL(actions.size(), 1u);
-         BOOST_TEST(actions.front()[global_sequence_field].as_uint64() == 3u);
-         BOOST_REQUIRE_EQUAL(decoded_sequences.size(), 2u);
-      }
-   }
-}
-
-/// Escaped decoded output can exceed the byte allowance even with no raw action or return payload.
-BOOST_AUTO_TEST_CASE(byte_budget_includes_decoded_output_and_json_escaping)
-{
-   constexpr size_t limit = 16 * 1024;
-   constexpr size_t decoded_size = limit / 4;
-   for (const auto shape : {variant_shape::full, variant_shape::slim}) {
-      get_actions_fixture fixture(limit);
-      fixture.blocks[1] = make_block_with_actions(1, 1, 1);
-      for (char decoded_byte : {'x', '\x01'}) {
-         fixture.mock_data_handler = [decoded_byte](const action_trace_v0&) {
-            return std::tuple<fc::variant, std::optional<fc::variant>>{
-               fc::variant(), fc::variant(std::string(decoded_size, decoded_byte))};
-         };
-         const auto [status, response] =
-            fixture.get_range_response(action_query{.block_num_start = 1, .block_num_end = 1}, shape);
-         BOOST_TEST(status == (decoded_byte == 'x' ? ok : unprocessable_entity));
-      }
-   }
-}
-
-/// Serialized fragments already in a page reduce the allowance for its next block.
-BOOST_AUTO_TEST_CASE(byte_budget_counts_serialized_fragments_across_blocks)
-{
-   constexpr size_t limit = 64 * 1024;
-   constexpr size_t memo_bytes = 20 * 1024;
-   constexpr auto memo_field = "memo";
-   constexpr uint32_t first_block = 1;
-   constexpr uint32_t second_block = 2;
-   const std::string memo(memo_bytes, 'x');
-   const auto fragment = fc::json::to_string(fc::variant(fc::mutable_variant_object()(memo_field, memo)),
-                                             fc::json::yield_function_t{});
-
-   for (const auto shape : {variant_shape::full, variant_shape::slim}) {
-      auto* field = shape == variant_shape::full ? actions_field : transfers_field;
-      get_actions_fixture fixture(limit);
-      fixture.mock_serialized_params = fragment;
-      fixture.blocks[first_block] = make_block_with_actions(first_block, 1, first_block);
-      fixture.blocks[second_block] = make_block_with_actions(second_block, 1, second_block);
-
-      action_query query{.block_num_start = first_block, .block_num_end = second_block};
-      for (const auto expected_end : {first_block, second_block}) {
-         const auto [status, page] = fixture.get_range_response(query, shape);
-         BOOST_REQUIRE_EQUAL(status, ok);
-         BOOST_REQUIRE_EQUAL(page[block_num_end_field].as_uint64(), expected_end);
-         const auto& actions = page[field].get_array();
-         BOOST_REQUIRE_EQUAL(actions.size(), 1u);
-         BOOST_TEST(actions.front()[global_sequence_field].as_uint64() == expected_end);
-         BOOST_TEST(actions.front()[params_field][memo_field].get_string().size() == memo.size());
-         query.block_num_start = expected_end + 1;
-      }
-   }
-}
-
-/// Exercise both raw HTTP routes, including Protobuf field types and recovery after a budget rejection.
-BOOST_AUTO_TEST_CASE(range_routes_recover_after_byte_budget_rejection)
-{
-   namespace http = boost::beast::http;
-   namespace asio = boost::asio;
-   using namespace std::chrono_literals;
-   constexpr uint32_t first_block = 1;
-   constexpr uint32_t oversized_block = 2;
-   constexpr uint32_t last_block = 3;
-   constexpr uint32_t slice_stride = 10'000;
-   constexpr size_t compression_stride = 64 * 1024;
-   constexpr size_t oversized_memo_bytes = max_action_page_bytes / 48;
-   constexpr int http_version = 11;
-   constexpr auto message_type = "protobuf::test.Transfer";
-   constexpr auto receipt_type = "receipt";
-   constexpr auto memo_field = "memo";
-   constexpr auto amount_field = "amount";
-   constexpr auto ratio_field = "ratio";
-   constexpr auto receipt_code_field = "code";
-   constexpr auto receipt_value_field = "value";
-   constexpr auto memo_value = "quotes \" and backslash \\ and newline \n";
-   constexpr auto large_amount = "9007199254740993";
-   constexpr double ratio = 1.25;
-
-   chain::abi_def abi;
-   abi.version = "sysio::abi/1.3";
-   abi.actions.emplace_back(chain::action_def{transfer_action, message_type, ""});
-   abi.structs.emplace_back(chain::struct_def{receipt_type, "", {
-      {receipt_code_field, "uint8"}, {receipt_value_field, message_type}}});
-   abi.action_results.value.emplace_back(chain::action_result_def{transfer_action, receipt_type});
-   abi.protobuf_types.value = R"({"file":[{"name":"transfer.proto","package":"test","syntax":"proto3",
-      "messageType":[{"name":"Transfer","field":[{"name":"memo","number":1,"type":"TYPE_STRING"},
-      {"name":"amount","number":2,"type":"TYPE_UINT64"},{"name":"ratio","number":3,"type":"TYPE_DOUBLE"}]}]}]})";
-   const auto yield = chain::abi_serializer::create_depth_yield_function();
-   chain::abi_serializer serializer(abi, yield);
-   const fc::variant payload(fc::mutable_variant_object()
-      (memo_field, memo_value)(amount_field, large_amount)(ratio_field, ratio));
-   const auto protobuf_data = serializer.variant_to_binary(message_type, payload, yield);
-   const auto nested_return = serializer.variant_to_binary(receipt_type, fc::mutable_variant_object()
-      (receipt_code_field, 1)(receipt_value_field, payload), yield);
-
-   fc::temp_directory directory;
-   const auto trace_dir = directory.path() / "traces";
-   const auto socket_path = directory.path() / "trace.sock";
-   {
-      store_provider store(trace_dir, slice_stride, {}, {}, compression_stride);
-      store.append_abi(first_block, token_contract, 0, fc::raw::pack(abi));
-      for (auto number : {first_block, oversized_block, last_block}) {
-         auto block = make_block_with_actions(number, 1, number);
-         auto& action = block.transactions.front().actions.front();
-         if (number == oversized_block) {
-            action.data = serializer.variant_to_binary(message_type,
-               fc::mutable_variant_object()(memo_field, std::string(oversized_memo_bytes, 'x')), yield);
-         } else {
-            action.data = protobuf_data;
-            action.return_value = nested_return;
-         }
-         store.append(block);
-      }
-      store.append_lib(last_block);
+   auto first_block = cutoff_block;
+   std::vector<uint64_t> expected_sequences;
+   if (preceding_data_bytes) {
+      first_block = preceding_block;
+      expected_sequences.push_back(preceding_sequence);
+      auto block = make_block_with_actions(preceding_block, 2, preceding_sequence);
+      auto& actions = block.transactions.front().actions;
+      actions.front().data.resize(preceding_data_bytes);
+      // The scan must reach the cutoff block even if a filtered action carries a full page of bytes.
+      actions.back().action = chain::name(filtered_action);
+      actions.back().data.resize(max_action_bytes_per_response);
+      fixture.blocks[preceding_block] = std::move(block);
    }
 
-   appbase::scoped_app app;
-   const std::array args{"trace-test", "--data-dir", directory.path().c_str(), "--config-dir", directory.path().c_str(),
-                         "--http-server-address", "", "--unix-socket-path", socket_path.c_str()};
-   BOOST_REQUIRE(app->initialize<trace_api_rpc_plugin>(args.size(), const_cast<char**>(args.data())));
-   std::promise<void> listening;
-   auto ready = listening.get_future();
-   bool ready_sent = false;
-   std::thread app_thread([&] {
-      try {
-         app->startup();
-         app->executor().set_main_thread_id();
-         app->executor().post(appbase::priority::low, appbase::exec_queue::read_write, [&] {
-            ready_sent = true;
-            listening.set_value();
-         });
-         app->exec();
-      } catch (...) {
-         if (!ready_sent)
-            listening.set_exception(std::current_exception());
-      }
-   });
-   auto shutdown = fc::make_scoped_exit([&] {
-      app->quit();
-      app_thread.join();
-   });
-   BOOST_REQUIRE(ready.wait_for(10s) == std::future_status::ready);
-   ready.get();
+   fixture.blocks[cutoff_block] = make_block_with_actions(cutoff_block, 2, cutoff_first_sequence);
+   auto& first_match = fixture.blocks[cutoff_block].transactions.front().actions.front();
+   first_match.return_value.resize(crossing_return_bytes);
+   fixture.blocks[following_block] = make_block_with_actions(following_block, 1, following_sequence);
+   expected_sequences.push_back(cutoff_first_sequence);
+   expected_sequences.push_back(cutoff_last_sequence);
 
-   const auto request_page = [&](const char* route, uint32_t start) {
-      asio::io_context io;
-      asio::local::stream_protocol::socket socket(io);
-      socket.connect(asio::local::stream_protocol::endpoint(socket_path.string()));
-      http::request<http::string_body> request{http::verb::post, route, http_version};
-      request.body() = fc::json::to_string(fc::mutable_variant_object()
-         (block_num_start_field, start)(block_num_end_field, last_block), fc::time_point::maximum());
-      request.prepare_payload();
-      http::write(socket, request);
-      http::response<http::string_body> response;
-      boost::beast::flat_buffer buffer;
-      std::optional<boost::system::error_code> read_error;
-      http::async_read(socket, buffer, response, [&](boost::system::error_code error, size_t) {
-         read_error = error;
-      });
-      io.run_for(10s);
-      if (!read_error) {
-         socket.cancel();
-         io.restart();
-         io.run();
-         BOOST_FAIL("Timed out waiting for a Trace API response");
-      }
-      BOOST_REQUIRE_MESSAGE(!*read_error, read_error->message());
-      BOOST_TEST(response[http::field::content_type] == "application/json");
-      BOOST_TEST(response.body().size() <= max_action_page_bytes);
-      return std::pair{response.result(), fc::json::from_string(response.body())};
+   constexpr auto routes = std::array{
+      std::pair{"get_actions", &get_actions_fixture::get_actions},
+      std::pair{"get_token_transfers", &get_actions_fixture::get_token_transfer_actions}
    };
+   for (const auto& [route, get_page] : routes) {
+      BOOST_TEST_CONTEXT(route) {
+         action_query query;
+         query.receiver = first_match.receiver;
+         query.account = first_match.account;
+         query.action = first_match.action;
+         query.block_num_start = first_block;
+         query.block_num_end = following_block;
 
-   constexpr std::array routes{
-      std::pair{"/v1/trace_api/get_actions", actions_field},
-      std::pair{"/v1/trace_api/get_token_transfers", transfers_field}
-   };
-   for (const auto& [route, field] : routes) {
-      const auto [first_status, first] = request_page(route, first_block);
-      BOOST_REQUIRE(first_status == http::status::ok);
-      BOOST_TEST(first[block_num_end_field].as_uint64() == first_block);
-      const auto& first_actions = first[field].get_array();
-      BOOST_REQUIRE_EQUAL(first_actions.size(), 1u);
-      const auto& action = first_actions.front();
-      const auto check_payload = [&](const fc::variant& value) {
-         BOOST_REQUIRE(value.is_object());
-         BOOST_TEST(value[memo_field].as_string() == memo_value);
-         BOOST_REQUIRE(value[amount_field].is_string());
-         BOOST_TEST(value[amount_field].as_string() == large_amount);
-         BOOST_REQUIRE(value[ratio_field].is_string());
-         BOOST_TEST(value[ratio_field].as_string() == fc::variant(ratio).as_string());
-      };
-      check_payload(action[params_field]);
-      BOOST_REQUIRE(action[return_data_field].is_object());
-      BOOST_TEST(action[return_data_field][receipt_code_field].as_uint64() == 1u);
-      check_payload(action[return_data_field][receipt_value_field]);
-      BOOST_TEST(action["data"].as_string() == fc::to_hex(protobuf_data.data(), protobuf_data.size()));
-      BOOST_TEST(action["return_value"].as_string() == fc::to_hex(nested_return.data(), nested_return.size()));
+         const auto page = (fixture.*get_page)(query);
+         BOOST_REQUIRE_EQUAL(page.last_block_num, cutoff_block);
+         BOOST_REQUIRE_EQUAL(page.actions.size(), expected_sequences.size());
+         for (size_t i = 0; i < expected_sequences.size(); ++i)
+            BOOST_TEST(page.actions[i][sequence_field].as_uint64() == expected_sequences[i]);
 
-      const auto [rejection_status, rejection] = request_page(route, oversized_block);
-      BOOST_REQUIRE(rejection_status == http::status::unprocessable_entity);
-      BOOST_TEST(rejection[error_field][error_name_field].as_string() == oversized_block_error);
-      BOOST_TEST(rejection[block_num_field].as_uint64() == oversized_block);
-      BOOST_TEST(rejection[byte_limit_field].as_uint64() == max_action_page_bytes);
-
-      const auto [normal_status, normal] = request_page(route, last_block);
-      BOOST_REQUIRE(normal_status == http::status::ok);
-      BOOST_TEST(normal[block_num_end_field].as_uint64() == last_block);
-      const auto& actions = normal[field].get_array();
-      BOOST_REQUIRE_EQUAL(actions.size(), 1u);
-      BOOST_TEST(actions.front()[global_sequence_field].as_uint64() == 3u);
-      check_payload(actions.front()[params_field]);
+         query.block_num_start = page.last_block_num + 1;
+         const auto next = (fixture.*get_page)(query);
+         BOOST_REQUIRE_EQUAL(next.last_block_num, following_block);
+         BOOST_REQUIRE_EQUAL(next.actions.size(), 1u);
+         BOOST_TEST(next.actions.front()[sequence_field].as_uint64() == following_sequence);
+      }
    }
+}
+
+} // namespace
+
+/// An exact fit stops after all actions from the cutoff block have been returned.
+BOOST_FIXTURE_TEST_CASE(action_byte_ceiling_exact_fit, get_actions_fixture)
+{
+   constexpr size_t preceding_bytes = max_action_bytes_per_response / 4;
+   check_action_byte_ceiling(*this, preceding_bytes, max_action_bytes_per_response - preceding_bytes);
+}
+
+/// Crossing the ceiling by one byte keeps the cutoff block whole and preserves the next cursor.
+BOOST_FIXTURE_TEST_CASE(action_byte_ceiling_one_byte_over, get_actions_fixture)
+{
+   constexpr size_t preceding_bytes = max_action_bytes_per_response / 4;
+   check_action_byte_ceiling(*this, preceding_bytes, max_action_bytes_per_response - preceding_bytes + 1);
+}
+
+/// A block that exceeds the entire byte allowance still returns all of its matching actions.
+BOOST_FIXTURE_TEST_CASE(action_byte_ceiling_oversized_first_block, get_actions_fixture)
+{
+   check_action_byte_ceiling(*this, 0, max_action_bytes_per_response + 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

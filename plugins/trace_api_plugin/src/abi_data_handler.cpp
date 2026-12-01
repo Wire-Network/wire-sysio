@@ -64,17 +64,6 @@ namespace sysio::trace_api {
    }
 
    abi_data_handler::decode_result abi_data_handler::decode(const action_trace_v0& a) {
-      return decode_impl(a, nullptr, nullptr);
-   }
-
-   abi_data_handler::decode_result abi_data_handler::decode(const action_trace_v0& a, fc::variant_size_budget& budget,
-                                                           fc::json_fragments& fragments) {
-      return decode_impl(a, &budget, &fragments);
-   }
-
-   abi_data_handler::decode_result abi_data_handler::decode_impl(const action_trace_v0& a,
-                                                                fc::variant_size_budget* budget,
-                                                                fc::json_fragments* fragments) {
       // Named local return so NRVO constructs directly into the caller's slot.
       decode_result result;
 
@@ -90,18 +79,12 @@ namespace sysio::trace_api {
                      chain::abi_recursion_depth_exception,
                      "exceeded max_recursion_depth {}", chain::abi_serializer::max_recursion_depth );
       };
-      const auto decode_value = [&](const std::string_view& type, const chain::bytes& bytes) {
-         return budget ? serializer->binary_to_variant(type, bytes, abi_yield, *budget, *fragments)
-                       : serializer->binary_to_variant(type, bytes, abi_yield);
-      };
 
       // Separate try blocks so that a failure decoding return_value does not
       // discard successfully-decoded params (and vice versa).
       try {
-         result.params = decode_value(type_name, a.data);
+         result.params = serializer->binary_to_variant(type_name, a.data, abi_yield);
          result.status = decode_status::ok;
-      } catch (const fc::variant_size_limit_exceeded&) {
-         throw;
       } catch (const std::exception& e) {
          result.status        = decode_status::failed;
          result.error_message = e.what();
@@ -118,9 +101,7 @@ namespace sysio::trace_api {
          auto return_type_name = serializer->get_action_result_type(a.action);
          if (!return_type_name.empty()) {
             try {
-               result.return_data = decode_value(return_type_name, a.return_value);
-            } catch (const fc::variant_size_limit_exceeded&) {
-               throw;
+               result.return_data = serializer->binary_to_variant(return_type_name, a.return_value, abi_yield);
             } catch (const std::exception& e) {
                // Params decoded OK but return_value failed: keep params, flag failure
                // and surface the error message.  Callers can still emit params.

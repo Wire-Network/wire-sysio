@@ -4,12 +4,9 @@
 #include <limits>
 #include <optional>
 #include <type_traits>
-#include <utility>
 #include <fc/exception/exception.hpp>
-#include <fc/io/json.hpp>
 #include <fc/variant.hpp>
 #include <fc/variant_object.hpp>
-#include <fc/variant_size.hpp>
 #include <sysio/chain/name.hpp>
 #include <sysio/trace_api/bloom_sidecar.hpp>
 #include <sysio/trace_api/metadata_log.hpp>
@@ -26,6 +23,19 @@ namespace sysio::trace_api {
       };
    }
 
+   // Serialise an action's authorization vector to {actor, permission} JSON
+   // objects.  Shared by get_block (response_formatter) and the get_actions
+   // / get_token_transfers handlers below.
+   inline fc::variants serialize_authorizations(const std::vector<authorization_trace_v0>& auths) {
+      fc::variants result;
+      result.reserve(auths.size());
+      for (const auto& a : auths)
+         result.emplace_back(fc::mutable_variant_object()
+            ("actor",      a.actor.to_string())
+            ("permission", a.permission.to_string()));
+      return result;
+   }
+
    // ABI decode payload used by the shared variant builder below.  Mirrors
    // abi_data_handler::decode_result fields that end up in the HTTP response.
    struct decoded_action {
@@ -39,12 +49,12 @@ namespace sysio::trace_api {
       slim,  // get_token_transfers: drops ordinals, receipt seqs, ram_deltas, resource usage
    };
 
-   /// Format an action for a range query or block response. For a range query,
-   /// the scratch budget limits construction of variable-length metadata arrays.
+   // Shared action->variant builder used by get_actions, get_token_transfers,
+   // and the legacy process_block path.  Lives in request_handler.cpp so the
+   // formatting logic isn't duplicated in every template instantiation.
    fc::mutable_variant_object build_action_variant(const action_trace_v0& a,
-                                                   decoded_action decoded,
-                                                   variant_shape shape,
-                                                   fc::variant_size_budget* budget = nullptr);
+                                                   const decoded_action& decoded,
+                                                   variant_shape shape);
 
    /**
     * Filter parameters for the get_actions endpoint.
@@ -74,36 +84,20 @@ namespace sysio::trace_api {
     */
    inline constexpr uint32_t max_actions_per_response = 10'000;
 
-   /// Per-page assembly allowance shared by both range routes.
-   inline constexpr size_t max_action_page_bytes = 64 * 1024 * 1024;
-   /// Covers the response object, range metadata, and the top-level result array.
-   inline constexpr size_t action_page_envelope_bytes = 1024;
-
-   /// The matching actions of this block cannot fit even with an empty page.
-   struct action_page_budget_error {
-      uint32_t block_num;
-      size_t limit;
-   };
+   /// Soft ceiling on matched raw action and return bytes for either range route.
+   /// A page includes all matching actions from the block that reaches this ceiling.
+   inline constexpr size_t max_action_bytes_per_response = 1024 * 1024;
 
    /**
     * Result returned by get_actions.
     */
    struct actions_result {
-      /// The JSON envelope and its accumulated action array, ready for the range end.
-      std::string body;
+      fc::variants actions;
       /// Highest block number fully scanned by the request.  Equals the clamped block_num_end on a
-      /// complete scan; lower when an assembly limit stopped the scan early.  Clients resume
+      /// complete scan; lower when a response ceiling stopped the scan early.  Clients resume
       /// at last_block_num + 1.
       uint32_t     last_block_num = 0;
-      /// Set when the query cannot produce a complete block of matches within its budget.
-      std::optional<action_page_budget_error> budget_error;
    };
-
-   /// Open the JSON envelope and its action or transfer array.
-   std::string start_actions_response(uint32_t block_num_start, variant_shape shape);
-
-   /// Finish the JSON envelope or replace it with an oversized-block rejection.
-   std::pair<int, std::string> make_actions_response(actions_result result);
 
    /**
     * Fill query.block_num_start / block_num_end from an already-parsed request body object.
@@ -165,13 +159,10 @@ namespace sysio::trace_api {
    template<typename LogfileProvider, typename DataHandlerProvider>
    class request_handler {
    public:
-      /// Construct a handler with a byte limit applied independently to each range request.
-      request_handler(LogfileProvider&& logfile_provider, DataHandlerProvider&& data_handler_provider, log_handler log,
-                      size_t action_page_bytes = max_action_page_bytes)
+      request_handler(LogfileProvider&& logfile_provider, DataHandlerProvider&& data_handler_provider, log_handler log)
       :logfile_provider(std::move(logfile_provider))
       ,data_handler_provider(std::move(data_handler_provider))
       ,_log(log)
-      ,action_page_bytes(action_page_bytes)
       {
          _log("Constructed request_handler");
       }
@@ -274,9 +265,9 @@ namespace sysio::trace_api {
        *
        * Blocks are scanned in ascending order.  Within each block, actions are visited in ascending
        * global_sequence order.  Matching actions in the (caller-clamped) block range are returned up
-       * to the action and byte limits. A successful page stops at a block boundary, so the client
-       * can resume at last_block_num + 1. A block too large for an empty page is a budget error.
-       * Capping the block window itself remains the
+       * to the action-count or raw-byte ceiling; when either is reached the scan stops at the next block
+       * boundary and actions_result::last_block_num reports the last block fully scanned, so the
+       * client can resume at last_block_num + 1.  Capping the block window itself remains the
        * caller's responsibility (trace-max-block-range).
        *
        * @param query - filter parameters
@@ -288,19 +279,15 @@ namespace sysio::trace_api {
 
       /// Slim response for get_token_transfers: transfer-relevant fields only.
       /// Omits execution-tree ordinals, receipt sequences, ram_deltas, and resource usage.
-      /// Subject to the same action and byte limits as get_actions.
+      /// Subject to the same action-count and raw-byte ceilings as get_actions.
       actions_result get_token_transfer_actions(const action_query& query) {
          return get_actions_impl(query, variant_shape::slim);
       }
 
    private:
-      /// Assemble complete blocks of results within the route's per-page limits.
       actions_result get_actions_impl(const action_query& query, variant_shape shape) {
          actions_result result;
-         fc::variant_size_budget budget(action_page_bytes);
-         budget.charge(action_page_envelope_bytes);
-         result.body = start_actions_response(query.block_num_start, shape);
-         size_t action_count = 0;
+         size_t action_bytes = 0;
 
          // Hoist filter state out of the hot loop: avoids re-loading the optional's discriminator and value on every
          // action comparison in the inner scan.
@@ -334,7 +321,7 @@ namespace sysio::trace_api {
          // back to 0 at ++block_num and spin forever.  bn stays in [start, end+1] and never wraps; the
          // HTTP-side clamp is then only a range bound, not the sole thing preventing an infinite loop.
 
-         // Default to reporting a complete scan; lowered below if a page limit stops us
+         // Default to reporting a complete scan; lowered below only if a response ceiling stops us
          // early.  On natural completion this stays at the clamped end, so trailing blocks with no
          // recorded data are still counted as scanned and a client resumes past them, not before.
          result.last_block_num = query.block_num_end;
@@ -379,9 +366,7 @@ namespace sysio::trace_api {
             const bool        irreversible_block = std::get<1>(*data);
             const char* const block_status_str   = irreversible_block ? "irreversible" : "pending";
 
-            const auto block_start = result.body.size();
-            const auto previous_action_count = action_count;
-            const auto append_block = [&](const auto& bt) {
+            std::visit([&](const auto& bt) {
                for (const auto& trx : bt.transactions) {
                   // Filter first, sort after.  trx.actions is stored in schedule order (how apply_context scheduled
                   // action slots), which is NOT global_sequence order when a parent action queues both inline actions
@@ -415,17 +400,12 @@ namespace sysio::trace_api {
 
                   for (const action_trace_v0* ap : matches) {
                      const auto& a = *ap;
-                     // Reserve raw inputs and check the hex copies (in the variant and its JSON) before decoding.
-                     constexpr size_t hex_work_bytes_per_input_byte = 4;
-                     budget.charge(a.data.size());
-                     budget.charge(a.return_value.size());
-                     auto decode_budget = budget;
-                     decode_budget.charge(a.data.size(), hex_work_bytes_per_input_byte);
-                     decode_budget.charge(a.return_value.size(), hex_work_bytes_per_input_byte);
-                     fc::json_fragments fragments;
-                     auto dec = data_handler_provider.decode(a, decode_budget, fragments);
+                     action_bytes += a.data.size() + a.return_value.size();
+                     // Decode via the provider; build the variant via the shared helper so get_actions /
+                     // get_token_transfers / get_block all agree on field shapes.
+                     auto dec = data_handler_provider.decode(a);
                      decoded_action da{std::move(dec.params), std::move(dec.return_data), std::move(dec.error_message)};
-                     fc::mutable_variant_object av = build_action_variant(a, std::move(da), shape, &decode_budget);
+                     fc::mutable_variant_object av = build_action_variant(a, da, shape);
                      av("trx_id",            trx_id_str)
                        ("block_num",         trx_block)
                        ("block_time",        trx_time)
@@ -435,32 +415,16 @@ namespace sysio::trace_api {
                         av("trx_cpu_usage_us",    trx.cpu_usage_us)
                           ("trx_net_usage_words", trx.net_usage_words);
                      }
-                     fc::variant response_action(std::move(av));
-                     budget.charge_value(response_action);
-                     budget.charge(fragments.size_bytes(), fc::json_fragments::budget_copies);
-                     if (action_count)
-                        result.body += ',';
-                     fc::json::append_to(result.body, response_action, fragments);
-                     ++action_count;
+                     result.actions.emplace_back(std::move(av));
                   }
                }
-            };
-            try {
-               std::visit(append_block, std::get<0>(*data));
-            } catch (const fc::variant_size_limit_exceeded&) {
-               result.body.resize(block_start);
-               if (previous_action_count == 0)
-                  result.budget_error = action_page_budget_error{block_num, action_page_bytes};
-               else
-                  result.last_block_num = block_num - 1;
-               return result;
-            }
+            }, std::get<0>(*data));
 
-            // Stop at this block boundary once the response reaches the ceiling.  The current block
+            // Stop at this block boundary once the response reaches either ceiling.  The current block
             // was scanned in full above, so no partial block is ever returned and a client resuming
             // at last_block_num + 1 neither skips nor duplicates actions.  Worst-case overshoot is
             // one block's matching actions.
-            if (action_count >= max_actions_per_response) {
+            if (result.actions.size() >= max_actions_per_response || action_bytes >= max_action_bytes_per_response) {
                result.last_block_num = block_num;
                break;
             }
@@ -472,7 +436,6 @@ namespace sysio::trace_api {
       LogfileProvider logfile_provider;
       DataHandlerProvider data_handler_provider;
       log_handler _log;
-      const size_t action_page_bytes;
    };
 
 

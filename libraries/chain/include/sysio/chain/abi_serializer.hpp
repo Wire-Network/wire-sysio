@@ -15,11 +15,6 @@ namespace google::protobuf {
    class Descriptor;
 }
 
-namespace fc {
-   class json_fragments;
-   class variant_size_budget;
-}
-
 namespace sysio::chain {
 
 using std::map;
@@ -79,10 +74,6 @@ struct abi_serializer {
    std::optional<string>  get_error_message( uint64_t error_code )const;
 
    fc::variant binary_to_variant( const std::string_view& type, const bytes& binary, const yield_function_t& yield, bool short_path = false )const;
-   /// Bound decoded values as they are assembled. Protobuf values become serialized JSON fragments.
-   /// Serialize the result with fc::json::append_to and the same fragment registry.
-   fc::variant binary_to_variant( const std::string_view& type, const bytes& binary, const yield_function_t& yield,
-                                  fc::variant_size_budget& budget, fc::json_fragments& fragments )const;
    fc::variant binary_to_variant( const std::string_view& type, const bytes& binary, const fc::microseconds& max_action_data_serialization_time, bool short_path = false )const;
    fc::variant binary_to_variant( const std::string_view& type, fc::datastream<const char*>& binary, const yield_function_t& yield, bool short_path = false )const;
    fc::variant binary_to_variant( const std::string_view& type, fc::datastream<const char*>& binary, const fc::microseconds& max_action_data_serialization_time, bool short_path = false )const;
@@ -214,10 +205,7 @@ private:
    map<type_name, enum_def, std::less<>>      enums;
    map<name,type_name>                        action_results;
 
-   /// The optional budget is supplied only by callers that limit decoded output.
-   using budgeted_unpack_function = std::function<fc::variant(fc::datastream<const char*>&, bool, bool,
-                                                              const yield_function_t&, fc::variant_size_budget*)>;
-   map<type_name, pair<budgeted_unpack_function, pack_function>, std::less<>> built_in_types;
+   map<type_name, pair<unpack_function, pack_function>, std::less<>> built_in_types;
    void configure_built_in_types();
 
    // Protobuf support — shared_ptr keeps abi_serializer copyable.
@@ -227,8 +215,7 @@ private:
 
    bool is_protobuf_type(const std::string_view& type) const;
    const google::protobuf::Descriptor* get_pb_descriptor(const std::string_view& type) const;
-   fc::variant pb_binary_to_variant(const std::string_view& type, fc::datastream<const char*>& stream,
-                                    impl::binary_to_variant_context& ctx) const;
+   fc::variant pb_binary_to_variant(const std::string_view& type, fc::datastream<const char*>& stream) const;
    void pb_variant_to_binary(const std::string_view& type, const fc::variant& var, pack_stream& ds) const;
 
    fc::variant _binary_to_variant( const std::string_view& type, const bytes& binary, impl::binary_to_variant_context& ctx )const;
@@ -384,11 +371,6 @@ namespace impl {
 
    struct binary_to_variant_context : public abi_traverse_context_with_path {
       using abi_traverse_context_with_path::abi_traverse_context_with_path;
-
-      /// The result budget, when the caller requested bounded decoding.
-      fc::variant_size_budget* budget = nullptr;
-      /// Owns the serialized Protobuf values for a bounded decode.
-      fc::json_fragments* fragments = nullptr;
 
       /// Array elements that decode from no bytes this conversion may still produce.
       uint32_t zero_size_elements_left = abi_serializer::max_zero_size_array_elements;

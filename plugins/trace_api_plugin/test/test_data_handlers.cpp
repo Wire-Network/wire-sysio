@@ -1,6 +1,5 @@
 #include <boost/test/unit_test.hpp>
 
-#include <sysio/chain/abi_serializer.hpp>
 #include <sysio/trace_api/abi_data_handler.hpp>
 
 #include <sysio/trace_api/test_common.hpp>
@@ -316,87 +315,5 @@ BOOST_AUTO_TEST_SUITE(abi_data_handler_tests)
       BOOST_TEST(!oversized.error_message.empty());
    }
 
-
-   /// Params and return data share the decoded-output budget, including inside a built-in array.
-   BOOST_AUTO_TEST_CASE(decoded_output_budget_applies_to_params_and_return_values)
-   {
-      auto abi = chain::abi_def(
-         {}, {{"payload", "", {{"items", "uint8[]"}}}}, {{"foo"_n, "payload", ""}}, {}, {}, {});
-      abi.version = "sysio::abi/1.2";
-      abi.action_results.value.emplace_back(chain::action_result_def{"foo"_n, "payload"});
-      size_t decode_errors = 0;
-      abi_data_handler handler([&](const exception_with_context&) { ++decode_errors; },
-                               make_resolver("alice"_n), make_fetcher("alice"_n, pack_abi(abi)));
-      action_trace_v0 action{};
-      action.account = "alice"_n;
-      action.action = "foo"_n;
-      const auto small = fc::raw::pack(std::vector<uint8_t>{1, 2});
-      const auto large = fc::raw::pack(std::vector<uint8_t>(512, 1));
-      constexpr size_t limit = 4 * 1024;
-      for (bool oversized_return : {false, true}) {
-         action.data = oversized_return ? small : large;
-         action.return_value = oversized_return ? large : small;
-         fc::variant_size_budget budget(limit);
-         fc::json_fragments fragments;
-         BOOST_CHECK_THROW(handler.decode(action, budget, fragments), fc::variant_size_limit_exceeded);
-         BOOST_TEST(budget.remaining() < limit);
-      }
-      BOOST_TEST(decode_errors == 0u);
-
-      action.data = action.return_value = small;
-      fc::variant_size_budget budget(limit);
-      fc::json_fragments fragments;
-      const auto decoded = handler.decode(action, budget, fragments);
-      BOOST_REQUIRE(decoded.status == abi_data_handler::decode_status::ok);
-      BOOST_TEST(decoded.params["items"].get_array().size() == 2u);
-      BOOST_REQUIRE(decoded.return_data);
-      BOOST_TEST((*decoded.return_data)["items"].get_array().size() == 2u);
-   }
-
-   /// Bounded Protobuf decoding preserves the legacy field names and aborts oversized output.
-   BOOST_AUTO_TEST_CASE(protobuf_output_obeys_decode_budget)
-   {
-      constexpr auto message_type = "protobuf::test.Payload";
-      constexpr auto any_type = "protobuf::google.protobuf.Any";
-      constexpr auto payload_type_url = "type.googleapis.com/test.Payload";
-      chain::abi_def abi;
-      abi.version = "sysio::abi/1.3";
-      abi.actions.emplace_back(chain::action_def{"foo"_n, message_type, ""});
-      abi.actions.emplace_back(chain::action_def{"wrap"_n, any_type, ""});
-      abi.protobuf_types.value = R"({"file":[{"name":"test.proto","package":"test","syntax":"proto3",
-         "messageType":[{"name":"Payload","field":[{"name":"test_values","number":1,
-         "label":"LABEL_REPEATED","type":"TYPE_UINT32"}]}]},
-         {"name":"google/protobuf/any.proto","package":"google.protobuf","syntax":"proto3",
-         "messageType":[{"name":"Any","field":[{"name":"type_url","number":1,"type":"TYPE_STRING"},
-         {"name":"value","number":2,"type":"TYPE_BYTES"}]}]}]})";
-      const auto yield = chain::abi_serializer::create_depth_yield_function();
-      chain::abi_serializer serializer(abi, yield);
-      abi_data_handler handler(exception_handler{}, make_resolver("alice"_n), make_fetcher("alice"_n, pack_abi(abi)));
-      action_trace_v0 action{};
-      action.account = "alice"_n;
-      constexpr size_t limit = 4 * 1024;
-      constexpr size_t large_count = 200;
-      constexpr size_t larger_limit = 64 * 1024;
-      for (bool wrap : {false, true}) {
-         auto input = fc::mutable_variant_object()("test_values", std::vector<uint32_t>(large_count, 100));
-         if (wrap)
-            input("@type", payload_type_url);
-         action.action = wrap ? "wrap"_n : "foo"_n;
-         action.data = serializer.variant_to_binary(wrap ? any_type : message_type, input, yield);
-         fc::variant_size_budget small_budget(limit);
-         fc::json_fragments oversized_fragments;
-         BOOST_CHECK_THROW(handler.decode(action, small_budget, oversized_fragments), fc::variant_size_limit_exceeded);
-
-         fc::variant_size_budget large_budget(larger_limit);
-         fc::json_fragments fragments;
-         const auto bounded = handler.decode(action, large_budget, fragments);
-         BOOST_REQUIRE(bounded.status == abi_data_handler::decode_status::ok);
-         BOOST_REQUIRE(fragments.find(bounded.params));
-         std::string json;
-         fc::json::append_to(json, bounded.params, fragments);
-         const auto unbounded = handler.decode(action);
-         BOOST_TEST(json == fc::json::to_string(unbounded.params, fc::json::yield_function_t{}));
-      }
-   }
 
 BOOST_AUTO_TEST_SUITE_END()
