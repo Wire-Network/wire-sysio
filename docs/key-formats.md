@@ -66,6 +66,26 @@ fields (e.g. `actor_pub_key`): those carry the bare key bytes with **no** index,
 type is supplied out of band by `ChainKind` (see the OPP section below) -- which is why
 those fields only cover the external-chain key types.
 
+### Private keys
+
+A `PVT_<TYPE>_` body is the key's native secret encoding, and it differs by type the same
+way. libfc's `private_key::to_string` writes these forms and its `from_string` reads them:
+
+- **`K1`, `R1`** -- base58check of the 32-byte secret, salted by the type string as for
+  public keys. `K1` also has the legacy WIF form (`5...`).
+- **`EM`** -- `0x` hex of the 32-byte secret, the form an Ethereum wallet exports:
+  `PVT_EM_0x` followed by 64 hex characters. The `0x` is optional on input.
+- **`ED`** -- plain base58, with no checksum, of the 64-byte secret key (the 32-byte seed,
+  then the 32-byte public key), the form a Solana wallet exports. At most 88 characters
+  follow `PVT_ED_`.
+- **`BLS`** -- base64url of the 32-byte secret and the unsalted checksum, as for public
+  keys (`PVT_BLS_...`).
+
+`@wireio/sdk-core`'s `PrivateKey.toString()` / `PrivateKey.from()` use the same forms from
+the first release that includes
+[wire-libraries-ts#172](https://github.com/Wire-Network/wire-libraries-ts/pull/172);
+earlier releases write `EM` and `ED` keys as salted base58check, which libfc rejects.
+
 ## Signing performance: K1 vs R1
 
 K1 (secp256k1) is faster than R1 (secp256r1 / NIST P-256), both for signing and
