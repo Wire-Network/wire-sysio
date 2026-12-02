@@ -41,7 +41,9 @@ using namespace sysio::opp::types;
 using namespace fc;
 
 using mvo = fc::mutable_variant_object;
+using sysio_system::test_support::add_linked_permission;
 using sysio_system::test_support::codename_mvo;
+using sysio_system::test_support::missing_active_authority_msg;
 
 namespace {
 
@@ -298,6 +300,13 @@ public:
    action_result push(name code, abi_serializer& ser, name signer, name action_name, const variant_object& data) {
       return sysio_system::test_support::push_contract_action_and_produce_block(*this, code, ser, signer,
                                                                                 action_name, data, last_trace);
+   }
+   /// Push one sysio.synd action declared by `authorizations`, each signed with its own permission's key,
+   /// in its own block.
+   action_result push_synd_as(const std::vector<permission_level>& authorizations, name action_name,
+                              const variant_object& data) {
+      return sysio_system::test_support::push_contract_action_signed_as(*this, SYND_ACCOUNT, synd_abi_ser,
+                                                                        authorizations, action_name, data);
    }
    static bool mentions(const action_result& r, std::string_view text) { return r.find(text) != std::string::npos; }
    /// Every action's console of the last pushed transaction, inline actions included.
@@ -881,7 +890,8 @@ public:
    /// its consensus path writes, which this fixture has no operators to drive.
    void accept_outpost_epoch(std::string_view chain_code, uint32_t epoch) {
       const mvo row = mvo()("chain_code", slug_value(chain_code))("epoch_index", epoch)("consensus_reached", true)
-         ("winning_checksum", fc::sha256())("envelope_digest", fc::sha256())("message_tip", fc::sha256());
+         ("winning_checksum", fc::sha256())("envelope_digest", fc::sha256())("message_tip", fc::sha256())
+         ("previous_epoch_index", 0)("previous_winning_checksum", fc::sha256());
       sysio_system::test_support::write_kv_row(
          *this, MSGCH_ACCOUNT, "outpcons"_n, slug_value(chain_code),
          msgch_abi_ser.variant_to_binary("outpost_consensus_entry", row, fixture_abi_yield_function()));
@@ -1616,6 +1626,38 @@ BOOST_FIXTURE_TEST_CASE(desyndicate_burns_and_queues_the_attestation, sysio_synd
    BOOST_REQUIRE_EQUAL(3u, counters_row()["next_request_id"].as_uint64());
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>(50 * UNIT), liq_balance("alice"_n));
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>(150 * UNIT), supply());
+} FC_LOG_AND_RETHROW()
+
+// The desyndication moves the holder's shadow under `holder@active`: a permission the holder linked beneath
+// `active`, to the action or to all of sysio.synd, cannot desyndicate, nor can `owner`.
+BOOST_FIXTURE_TEST_CASE(desyndicate_moves_shadow_only_under_active, sysio_synd_tester) try {
+   constexpr name linked = "syndlink"_n;
+   const name     holder = "alice"_n;
+   BOOST_REQUIRE_EQUAL(success(), liq_mint(holder, LIQSOL, 100 * UNIT));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {}));
+   BOOST_REQUIRE_EQUAL(success(), link_svm(holder, ed_signer()));
+   const mvo data = mvo()("holder", holder)("quantity", asset(static_cast<int64_t>(40 * UNIT), LIQSOL_SYM))
+      ("max_fee", std::numeric_limits<uint64_t>::max());
+   const int64_t supply_before = supply();
+   BOOST_REQUIRE(counters_row().is_null());   // no desyndication yet
+
+   add_linked_permission(*this, holder, linked, SYND_ACCOUNT, "desyndicate"_n);
+   BOOST_REQUIRE(mentions(push_synd_as({{holder, linked}}, "desyndicate"_n, data),
+                          missing_active_authority_msg(holder)));
+   unlink_authority(holder, SYND_ACCOUNT, "desyndicate"_n);
+   link_authority(holder, SYND_ACCOUNT, linked);
+   produce_block();
+   BOOST_REQUIRE(mentions(push_synd_as({{holder, linked}}, "desyndicate"_n, data),
+                          missing_active_authority_msg(holder)));
+   BOOST_REQUIRE(mentions(push_synd_as({{holder, config::owner_name}}, "desyndicate"_n, data),
+                          missing_active_authority_msg(holder)));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(100 * UNIT), liq_balance(holder));
+   BOOST_REQUIRE_EQUAL(supply_before, supply());
+   BOOST_REQUIRE(counters_row().is_null());
+
+   BOOST_REQUIRE_EQUAL(success(), push_synd_as({{holder, config::active_name}}, "desyndicate"_n, data));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(60 * UNIT), liq_balance(holder));
+   BOOST_REQUIRE_EQUAL(2u, counters_row()["next_request_id"].as_uint64());
 } FC_LOG_AND_RETHROW()
 
 // WIRE-415: once the outpost's outbound queue is full, `queueout` refuses the DESYNDICATE_LIQ and the
@@ -4211,6 +4253,34 @@ BOOST_FIXTURE_TEST_CASE(challenge_charges_bond_plus_extra_and_holds, sysio_synd_
    BOOST_REQUIRE_EQUAL(success(), crank());
    BOOST_REQUIRE_EQUAL(STATE_HELD, envelope_row(SOLANA, LIQSOL, 1)["state"].as_string());
    BOOST_REQUIRE_EQUAL(10 * UNIT, item_row(1)["remaining"].as_uint64());
+} FC_LOG_AND_RETHROW()
+
+// The challenge charge moves the challenger's shadow under `challenger@active`, and the hold carries that
+// authority on: a permission the challenger linked beneath `active` cannot challenge, nor can `owner`.
+BOOST_FIXTURE_TEST_CASE(challenge_charges_only_under_active, sysio_synd_tester) try {
+   constexpr name linked     = "syndlink"_n;
+   const name     challenger = "carol"_n;
+   syndicate_and_close(1, 1, ed_bytes(ed_key()), LIQSOL, 10 * UNIT);
+   const uint64_t id = envelope_row(SOLANA, LIQSOL, 1)["request_id"].as_uint64();
+   underwrite_envelope(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(success(), liq_mint(challenger, LIQSOL, 5 * UNIT));
+   const mvo data = mvo()("challenger", challenger)("chain_code", codename_mvo(SOLANA))
+      ("token_code", codename_mvo(LIQSOL))("epoch_index", 1);
+   const std::string envelope_state = envelope_row(SOLANA, LIQSOL, 1)["state"].as_string();
+
+   add_linked_permission(*this, challenger, linked, SYND_ACCOUNT);   // every sysio.synd action
+   for (const name permission : {linked, config::owner_name}) {
+      BOOST_REQUIRE(mentions(push_synd_as({{challenger, permission}}, "challenge"_n, data),
+                             missing_active_authority_msg(challenger)));
+   }
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(5 * UNIT), liq_balance(challenger));
+   BOOST_REQUIRE_EQUAL(REQUEST_BONDED, bond_request(id)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(envelope_state, envelope_row(SOLANA, LIQSOL, 1)["state"].as_string());
+
+   BOOST_REQUIRE_EQUAL(success(), push_synd_as({{challenger, config::active_name}}, "challenge"_n, data));
+   BOOST_REQUIRE_EQUAL(REQUEST_HELD, bond_request(id)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(challenger.to_string(), bond_request(id)["hold_beneficiary"].as_string());
+   BOOST_REQUIRE_EQUAL(STATE_HELD, envelope_row(SOLANA, LIQSOL, 1)["state"].as_string());
 } FC_LOG_AND_RETHROW()
 
 // The hold a challenge sends carries the challenger's authority, so its hold-bond escrow on sysio.bond

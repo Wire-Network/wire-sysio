@@ -59,7 +59,8 @@ each one:
 sysio.opreg::deposit(account, token_code, amount)
 ```
 
-Signed by your WIRE account, one `token_code` per call: `WIRE` or a shadow LIQ symbol such as
+Signed by your WIRE account's `active` permission (`owner` or a permission beneath `active` is
+refused), one `token_code` per call: `WIRE` or a shadow LIQ symbol such as
 `LIQETH` or `LIQSOL`. The action requires an existing non-bootstrapped operator row, transfers the
 token into `sysio.opreg` inline, and credits your balance. Collateral is held only on WIRE;
 nothing is deposited on the outpost chains.
@@ -90,11 +91,12 @@ reordered on its own.
 Your first registration also takes a **registration order** from a chain-wide counter, which breaks
 ties between equal scores. Registering again, or parking and returning, keeps it.
 
-It also moves 4,576 bytes of RAM from the system pool to your account. Permissions and their action
-links are billed to your own account, and a new account's RAM has room for none, so this is what pays
-for the keys producers usually add: a claim key for `claimpay` and `claimremit`, the snapshot key a
-provider node votes with, an operations key, extra `owner`/`active` keys. Producer rows are never
-erased, so the grant comes once per account; genesis producers, which keep a single key, receive none.
+It also moves 4,576 bytes of RAM from the system pool to your account. The keys producers usually add
+(a claim key for `claimpay` and `claimremit`, the snapshot key a provider node votes with, an operations
+key) are permissions and action links, which sysio sponsors for every account up to 10 of each. The
+grant pays for the rest: extra `owner`/`active` keys, the `regpeerkey` and `limitauthchg` rows, links
+past 10, and WebAuthn or BLS key bytes. Producer rows are never erased, so the grant comes once per
+account; genesis producers, which keep a single key, receive none.
 
 Creating a producer row, or reactivating one parked with `unregprod`, succeeds only after
 `sysio.opreg` reports your account as an `ACTIVE` producer that meets the live minimums. Calling
@@ -420,9 +422,8 @@ of free points.
 
 Snapshot service is optional. While you hold one of the top 30 rank positions you can vote snapshot
 hashes, with no registration: give your provider node the key of a `snapshot` permission linked to
-`votesnaphash`, and it votes for you. Vote rows are billed to `sysio`; the permission and its link
-come out of the RAM your first registration granted (see
-[snapshot attestation](snapshot-attestation.md)). Only votes that reach quorum are
+`votesnaphash`, and it votes for you. Vote rows are billed to `sysio`, and sysio sponsors the
+permission and its link (see [snapshot attestation](snapshot-attestation.md)). Only votes that reach quorum are
 credited, so running a provider node alone earns nothing. The credit is a rating of the CURRENT pay period and
 is stamped with it, so it expires at the period boundary rather than being consumed when you leave:
 attestations you earned this period still count if you park and come back inside it, and none of

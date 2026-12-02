@@ -83,9 +83,10 @@ namespace sysiosystem {
    /// next payout rather than being lost.
    static constexpr uint32_t max_rank_walk_rows     = 500;
    /// RAM moved from sysio's pool to a collateral-backed producer when `regproducer` first creates its row.
-   /// The chain bills an account's permissions and action links to the account, and `newaccount_ram` leaves
-   /// room for none; this covers the claim, snapshot and operations keys producers typically add. Granted once:
-   /// producer rows are never erased. A multiple of `newaccount_ram`, so it is exact at every sysio.roa byte price.
+   /// sysio sponsors a few permissions and links per account (auth_sponsor.hpp); this covers what producers add
+   /// beyond that: extra `owner`/`active` keys, the `regpeerkey` and `limitauthchg` rows, links past the cap and
+   /// WebAuthn or BLS key bytes. Granted once: producer rows are never erased. A multiple of `newaccount_ram`, so
+   /// it is exact at every sysio.roa byte price.
    static constexpr uint64_t regproducer_ram        = 4 * newaccount_ram;
 
    static constexpr uint32_t seconds_per_year      = 52 * 7 * 24 * 3600;
@@ -389,6 +390,7 @@ namespace sysiosystem {
          producer_state_singleton _prodstate;
 
       public:
+         static constexpr sysio::name owner_permission{"owner"_n};
          static constexpr sysio::name active_permission{"active"_n};
          static constexpr sysio::name token_account{"sysio.token"_n};
          static constexpr sysio::name null_account{"sysio.null"_n};
@@ -669,8 +671,7 @@ namespace sysiosystem {
           * If both allow_perms and disallow_perms are empty, then opts out of the restrictions. limitauthchg
           * aborts if both allow_perms and disallow_perms are non-empty.
           *
-          * The row is billed to `account`. When it grows, the account must be within its RAM quota right
-          * after the write, not only at the end of the transaction.
+          * The row is billed to `account`.
           *
           * @param account - account to change
           * @param allow_perms - permissions which may use the restricted actions
@@ -678,6 +679,20 @@ namespace sysiosystem {
           */
          [[sysio::action]]
          void limitauthchg( const name& account, const std::vector<name>& allow_perms, const std::vector<name>& disallow_perms );
+
+         /**
+          * Set how many permissions and action links sysio sponsors per account (auth_sponsor.hpp), and an optional
+          * ceiling on the bytes moved to accounts across all of them. A lower limit stops new sponsorship only: what
+          * is already sponsored stays until its permission or link is removed.
+          *
+          * @param max_permissions - sponsored permissions per account
+          * @param max_links - sponsored action links per account
+          * @param max_total_bytes - ceiling on the bytes moved to accounts, not counting sysio's own sponsorship rows;
+          *                          none when absent
+          */
+         [[sysio::action]]
+         void setauthspon( uint32_t max_permissions, uint32_t max_links,
+                           const std::optional<uint64_t>& max_total_bytes );
 
          /**
           * Rescore a producer whose collateral standing just changed on sysio.opreg.
@@ -819,11 +834,12 @@ namespace sysiosystem {
          /**
           * Credit `duty_seconds` seat-seconds to each of `members`, the batch-operator group that
           * served consensus epoch `epoch_index` of outpost chain `chain_code`, on the member's row for
-          * that chain; `duty_seconds` is that epoch's scheduled length. Every chain's duty accrues to
-          * the one pay period open when it is recorded. A member whose sysio.opreg membership of the
-          * chain is EVICTED is credited nothing. A member still holding seat-seconds of the settling
-          * period on the chain is settled first. A zero `duty_seconds` credits nothing. Called inline
-          * by sysio.epoch::advance; never throws. Auth: require_auth("sysio.epoch").
+          * that chain; `duty_seconds` is the chain's minimum duration as configured when the epoch's books
+          * close, however long the epoch ran. Every chain's duty accrues to the one pay period open when it
+          * is recorded. A member whose sysio.opreg membership of the chain is EVICTED is credited nothing. A
+          * member still holding seat-seconds of the settling period on the chain is settled first. A zero
+          * `duty_seconds` credits nothing. Called inline by sysio.epoch::advance when the epoch after
+          * `epoch_index` closes; never throws. Auth: require_auth("sysio.epoch").
           */
          [[sysio::action]]
          void rcrdduty(sysio::slug_name chain_code, uint32_t epoch_index, std::vector<sysio::name> members,

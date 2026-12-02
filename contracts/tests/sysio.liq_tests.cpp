@@ -216,6 +216,39 @@ BOOST_FIXTURE_TEST_CASE(addyield_distributes_only_supplied_wire, sysio_liq_teste
    BOOST_CHECK_EQUAL(0, owed("alice"_n));
 } FC_LOG_AND_RETHROW()
 
+/// addyield pulls the WIRE under `from@active`, so it needs that permission itself: a permission `from`
+/// linked beneath `active`, to the action or to all of sysio.liq, cannot move the WIRE, nor can `owner`.
+BOOST_FIXTURE_TEST_CASE(addyield_pulls_only_under_active, sysio_liq_tester) try {
+   using sysio_system::test_support::add_linked_permission;
+   using sysio_system::test_support::missing_active_authority_msg;
+   constexpr name linked = "yieldlink"_n;
+   const name     from   = "carol"_n;
+   BOOST_REQUIRE_EQUAL(success(), mint("alice"_n, 100 * UNIT));
+   const mvo data = mvo()("from", from)("quantity", asset(UNIT, WIRE_SYM))("target", LIQSOL_SYM.to_symbol_code());
+   const auto addyield_as = [&](name permission) {
+      return sysio_system::test_support::push_contract_action_signed_as(*this, LIQ_ACCOUNT, liq_abi_ser,
+                                                                        {{from, permission}}, "addyield"_n, data);
+   };
+   const int64_t from_before = wire_balance(from);
+   const int64_t liq_before  = wire_balance(LIQ_ACCOUNT);
+
+   add_linked_permission(*this, from, linked, LIQ_ACCOUNT, "addyield"_n);
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg(from)), addyield_as(linked));
+   unlink_authority(from, LIQ_ACCOUNT, "addyield"_n);
+   link_authority(from, LIQ_ACCOUNT, linked);
+   produce_block();
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg(from)), addyield_as(linked));
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg(from)), addyield_as(config::owner_name));
+   BOOST_REQUIRE_EQUAL(from_before, wire_balance(from));
+   BOOST_REQUIRE_EQUAL(liq_before, wire_balance(LIQ_ACCOUNT));
+   BOOST_REQUIRE_EQUAL(0, owed("alice"_n));
+
+   BOOST_REQUIRE_EQUAL(success(), addyield_as(config::active_name));
+   BOOST_REQUIRE_EQUAL(from_before - UNIT, wire_balance(from));
+   BOOST_REQUIRE_EQUAL(liq_before + UNIT, wire_balance(LIQ_ACCOUNT));
+   BOOST_REQUIRE_EQUAL(UNIT, owed("alice"_n));
+} FC_LOG_AND_RETHROW()
+
 // ---------------------------------------------------------------------------
 // Yield in: LIQ_YIELD -> pending -> the swap's reservoir -> clips -> holders
 // ---------------------------------------------------------------------------

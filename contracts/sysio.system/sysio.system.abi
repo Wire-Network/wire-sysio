@@ -105,6 +105,52 @@
             ]
         },
         {
+            "name": "auth_sponsor_config",
+            "base": "",
+            "fields": [
+                {
+                    "name": "max_permissions",
+                    "type": "uint32"
+                },
+                {
+                    "name": "max_links",
+                    "type": "uint32"
+                },
+                {
+                    "name": "max_total_bytes",
+                    "type": "uint64?"
+                }
+            ]
+        },
+        {
+            "name": "auth_sponsor_state",
+            "base": "",
+            "fields": [
+                {
+                    "name": "total_bytes",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "auth_sponsorship",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "permissions",
+                    "type": "sponsored_permission[]"
+                },
+                {
+                    "name": "links",
+                    "type": "sponsored_link[]"
+                }
+            ]
+        },
+        {
             "name": "authority",
             "base": "",
             "fields": [
@@ -119,6 +165,16 @@
                 {
                     "name": "accounts",
                     "type": "permission_level_weight[]"
+                }
+            ]
+        },
+        {
+            "name": "authspons_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "uint64"
                 }
             ]
         },
@@ -193,24 +249,6 @@
                 {
                     "name": "new_producers",
                     "type": "producer_schedule?"
-                }
-            ]
-        },
-        {
-            "name": "block_info_record",
-            "base": "",
-            "fields": [
-                {
-                    "name": "version",
-                    "type": "uint8"
-                },
-                {
-                    "name": "block_height",
-                    "type": "uint32"
-                },
-                {
-                    "name": "block_timestamp",
-                    "type": "time_point"
                 }
             ]
         },
@@ -303,16 +341,6 @@
                 {
                     "name": "notify_cpu_stipend",
                     "type": "uint32"
-                }
-            ]
-        },
-        {
-            "name": "blockinfo_key",
-            "base": "",
-            "fields": [
-                {
-                    "name": "block_height",
-                    "type": "uint64"
                 }
             ]
         },
@@ -1422,6 +1450,24 @@
             ]
         },
         {
+            "name": "setauthspon",
+            "base": "",
+            "fields": [
+                {
+                    "name": "max_permissions",
+                    "type": "uint32"
+                },
+                {
+                    "name": "max_links",
+                    "type": "uint32"
+                },
+                {
+                    "name": "max_total_bytes",
+                    "type": "uint64?"
+                }
+            ]
+        },
+        {
             "name": "setcode",
             "base": "",
             "fields": [
@@ -1633,6 +1679,34 @@
             ]
         },
         {
+            "name": "sponsored_link",
+            "base": "",
+            "fields": [
+                {
+                    "name": "code",
+                    "type": "name"
+                },
+                {
+                    "name": "type",
+                    "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "sponsored_permission",
+            "base": "",
+            "fields": [
+                {
+                    "name": "permission",
+                    "type": "name"
+                },
+                {
+                    "name": "bytes",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
             "name": "sysio_global_state",
             "base": "blockchain_parameters",
             "fields": [
@@ -1799,6 +1873,34 @@
                 {
                     "name": "settings",
                     "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "block_info_record",
+            "base": "",
+            "fields": [
+                {
+                    "name": "version",
+                    "type": "uint8"
+                },
+                {
+                    "name": "block_height",
+                    "type": "uint32"
+                },
+                {
+                    "name": "block_timestamp",
+                    "type": "time_point"
+                }
+            ]
+        },
+        {
+            "name": "blockinfo_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "block_height",
+                    "type": "uint64"
                 }
             ]
         },
@@ -2167,6 +2269,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "setauthspon",
+            "type": "setauthspon",
+            "ricardian_contract": ""
+        },
+        {
             "name": "setcode",
             "type": "setcode",
             "ricardian_contract": ""
@@ -2307,6 +2414,30 @@
             "table_id": 49446
         },
         {
+            "name": "authsponcfg",
+            "type": "auth_sponsor_config",
+            "index_type": "i64",
+            "key_names": ["name"],
+            "key_types": ["name"],
+            "table_id": 26028
+        },
+        {
+            "name": "authspons",
+            "type": "auth_sponsorship",
+            "index_type": "i64",
+            "key_names": ["account"],
+            "key_types": ["uint64"],
+            "table_id": 25042
+        },
+        {
+            "name": "authsponst",
+            "type": "auth_sponsor_state",
+            "index_type": "i64",
+            "key_names": ["name"],
+            "key_types": ["name"],
+            "table_id": 33688
+        },
+        {
             "name": "batchduty",
             "type": "batch_duty",
             "index_type": "i64",
@@ -2320,14 +2451,6 @@
                     "table_id": 52253
                 }
             ]
-        },
-        {
-            "name": "blockinfo",
-            "type": "block_info_record",
-            "index_type": "i64",
-            "key_names": ["block_height"],
-            "key_types": ["uint64"],
-            "table_id": 21782
         },
         {
             "name": "codehash",
@@ -2530,6 +2653,14 @@
             "key_names": ["name"],
             "key_types": ["name"],
             "table_id": 22391
+        },
+        {
+            "name": "blockinfo",
+            "type": "block_info_record",
+            "index_type": "i64",
+            "key_names": ["block_height"],
+            "key_types": ["uint64"],
+            "table_id": 21782
         },
         {
             "name": "limitauthchg",
