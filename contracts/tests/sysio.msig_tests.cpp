@@ -1834,4 +1834,150 @@ BOOST_FIXTURE_TEST_CASE( cancel_chunked_by_non_proposer_past_expiration, sysio_m
    );
 } FC_LOG_AND_RETHROW()
 
+namespace {
+   /// A whole-second expiration far enough past the pending block to propose and approve before it.
+   fc::time_point_sec whole_second_expiration( sysio_msig_tester& t ) {
+      return fc::time_point_sec( t.control->pending_block_time() + fc::seconds(10) );
+   }
+
+   /// Produces one block so that the next pending block is the one at `block_time`.
+   void produce_until_pending_block_at( sysio_msig_tester& t, fc::time_point block_time ) {
+      BOOST_REQUIRE( block_time > t.control->pending_block_time() );
+      t.produce_block( block_time - t.control->pending_block_time() );
+      BOOST_REQUIRE_EQUAL( block_time.time_since_epoch().count(),
+                           t.control->pending_block_time().time_since_epoch().count() );
+   }
+
+   /// `reqauth` by `from`, expiring at `expiration`, pushed as an ordinary transaction.
+   transaction_trace_ptr push_reqauth_expiring_at( sysio_msig_tester& t, account_name from,
+                                                   fc::time_point_sec expiration ) {
+      signed_transaction trx;
+      trx.actions.emplace_back( t.get_action( config::system_account_name, "reqauth"_n,
+                                              { { from, config::active_name } }, mvo()("from", from) ) );
+      t.set_transaction_headers( trx );
+      trx.expiration = expiration;
+      trx.sign( t.get_private_key( from, "active" ), t.control->get_chain_id() );
+      return t.push_transaction( trx );
+   }
+}
+
+// `exec` treats a proposal as expired exactly when the chain treats a transaction with the same expiration as
+// expired: still valid in the block at the expiration second, expired in the block 500 ms later.
+BOOST_FIXTURE_TEST_CASE( exec_expiration_matches_chain_expiration, sysio_msig_tester ) try {
+   const vector<permission_level> perm = { { "alice"_n, config::active_name } };
+   const fc::time_point_sec expiration = whole_second_expiration( *this );
+   transaction trx = reqauth( "alice"_n, perm );
+   trx.expiration = expiration;
+   const fc::sha256 trx_hash = fc::sha256::hash( trx );
+
+   for( const char* proposal : { "atexpiry", "afterexpiry" } ) {
+      push_action( "alice"_n, "propose"_n, mvo()
+                     ("proposer",      "alice")
+                     ("proposal_name", proposal)
+                     ("trx",           trx)
+                     ("requested",     perm)
+      );
+      push_action( "alice"_n, "approve"_n, mvo()
+                     ("proposer",      "alice")
+                     ("proposal_name", proposal)
+                     ("level",         perm[0])
+                     ("proposal_hash", trx_hash)
+      );
+   }
+
+   // The block at the expiration second accepts a transaction with that expiration, and executes the proposal.
+   produce_until_pending_block_at( *this, expiration.to_time_point() );
+   push_reqauth_expiring_at( *this, "alice"_n, expiration );
+   transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
+                                             ("proposer",      "alice")
+                                             ("proposal_name", "atexpiry")
+                                             ("executer",      "alice")
+   );
+   check_traces( trace, {
+                        {{"receiver", "sysio.msig"_n}, {"act_name", "exec"_n}},
+                        {{"receiver", config::system_account_name}, {"act_name", "reqauth"_n}}
+                        } );
+
+   // The next block, 500 ms past the expiration, rejects both.
+   BOOST_REQUIRE_EQUAL( ( expiration.to_time_point() + fc::milliseconds(config::block_interval_ms) )
+                           .time_since_epoch().count(),
+                        control->pending_block_time().time_since_epoch().count() );
+   BOOST_REQUIRE_THROW( push_reqauth_expiring_at( *this, "bob"_n, expiration ), expired_tx_exception );
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "exec"_n, mvo()
+                                          ("proposer",      "alice")
+                                          ("proposal_name", "afterexpiry")
+                                          ("executer",      "alice")
+                            ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("transaction expired")
+   );
+} FC_LOG_AND_RETHROW()
+
+// `propose` accepts a transaction in the block at its expiration second and rejects it 500 ms later.
+BOOST_FIXTURE_TEST_CASE( propose_expiration_matches_chain_expiration, sysio_msig_tester ) try {
+   const vector<permission_level> perm = { { "alice"_n, config::active_name } };
+   const fc::time_point_sec expiration = whole_second_expiration( *this );
+   transaction trx = reqauth( "alice"_n, perm );
+   trx.expiration = expiration;
+
+   produce_until_pending_block_at( *this, expiration.to_time_point() );
+   push_action( "alice"_n, "propose"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "atexpiry")
+                  ("trx",           trx)
+                  ("requested",     perm)
+   );
+
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "propose"_n, mvo()
+                                          ("proposer",      "alice")
+                                          ("proposal_name", "afterexpiry")
+                                          ("trx",           trx)
+                                          ("requested",     perm)
+                            ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("transaction expired")
+   );
+} FC_LOG_AND_RETHROW()
+
+// A non-proposer cannot cancel in the block at the expiration second, while the proposal can still execute, and
+// can cancel in the block 500 ms later, once it cannot.
+BOOST_FIXTURE_TEST_CASE( cancel_by_non_proposer_from_first_expired_block, sysio_msig_tester ) try {
+   const vector<permission_level> perm = { { "alice"_n, config::active_name } };
+   const fc::time_point_sec expiration = whole_second_expiration( *this );
+   transaction trx = reqauth( "alice"_n, perm );
+   trx.expiration = expiration;
+
+   push_action( "alice"_n, "propose"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("trx",           trx)
+                  ("requested",     perm)
+   );
+
+   produce_until_pending_block_at( *this, expiration.to_time_point() );
+   BOOST_REQUIRE_EXCEPTION( push_action( "bob"_n, "cancel"_n, mvo()
+                                          ("proposer",      "alice")
+                                          ("proposal_name", "first")
+                                          ("canceler",      "bob")
+                            ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("cannot cancel until expiration")
+   );
+
+   produce_block();
+   push_action( "bob"_n, "cancel"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("canceler",      "bob")
+   );
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "exec"_n, mvo()
+                                          ("proposer",      "alice")
+                                          ("proposal_name", "first")
+                                          ("executer",      "alice")
+                            ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("proposal not found")
+   );
+} FC_LOG_AND_RETHROW()
+
 BOOST_AUTO_TEST_SUITE_END()

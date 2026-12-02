@@ -595,6 +595,19 @@ void fill_tier1(Tester& tester, abi_serializer& serializer, uint32_t occupancy =
 } // namespace nodeowners
 
 // ---------------------------------------------------------------------------
+//  sysio.msgch's envelope limits, mirrored for the host: contract headers are not host-compilable
+// ---------------------------------------------------------------------------
+
+namespace envelope_limits {
+/// Mirrors `sysio.msgch::MAX_ENVELOPE_BYTES`: the cap on an envelope's encoded size in either direction,
+/// shared with the Ethereum and Solana outposts.
+inline constexpr size_t MAX_ENVELOPE_BYTES = 32'768;
+/// Mirrors `sysio.msgch::MAX_ENVELOPE_ATTESTATIONS`: the most attestations `buildenv` packs into one
+/// envelope, and the Ethereum outpost's ceiling on its own (`OPP.MAX_OUTBOUND_ATTESTATIONS`).
+inline constexpr size_t MAX_ENVELOPE_ATTESTATIONS = 64;
+} // namespace envelope_limits
+
+// ---------------------------------------------------------------------------
 //  sysio.andon: the depot's emergency stop, for the suites of the contracts it freezes
 // ---------------------------------------------------------------------------
 
