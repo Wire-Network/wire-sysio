@@ -290,14 +290,14 @@ void liq::claim(name holder, symbol_code sym) {
 }
 
 void liq::addyield(name from, asset quantity, symbol_code target) {
-   require_auth(from);
+   const permission_level from_authority = opp::forwarded_authority(from);
    check(quantity.symbol == WIRE_SYM, "yield must be in WIRE");
    check(quantity.amount > 0, "yield must be positive");
    const currency_stats st = stat_of(target);
    check(st.supply.amount > 0, "no holders to distribute to");
 
    distribute(target, static_cast<uint64_t>(quantity.amount));
-   action(active_of(from), TOKEN_ACCOUNT, "transfer"_n,
+   action(from_authority, TOKEN_ACCOUNT, "transfer"_n,
           std::make_tuple(from, get_self(), quantity, std::string{ YIELD_MEMO })).send();
 }
 

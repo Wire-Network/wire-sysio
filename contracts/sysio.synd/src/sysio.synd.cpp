@@ -374,8 +374,8 @@ void expire_consumed_returns(name self, sysio::slug_name chain_code) {
    }
 }
 
-/// `account`'s `active` authority: this contract's own on every inline action it sends, and the
-/// holder's on the transfer a desyndication makes on the holder's behalf.
+/// `account`'s `active` authority, for an inline action this contract sends under its own or another system
+/// contract's authority. A caller's authority comes from `opp::forwarded_authority` instead.
 permission_level active_of(name account) { return permission_level{account, active_permission}; }
 
 /// Credit `wire` WIRE this contract holds for `account` -- what a held or parked position banked and
@@ -1419,7 +1419,7 @@ void synd::dropenv(sysio::slug_name chain_code, sysio::slug_name token_code, uin
 
 void synd::challenge(name challenger, sysio::slug_name chain_code, sysio::slug_name token_code,
                      uint32_t epoch_index) {
-   require_auth(challenger);
+   const permission_level challenger_authority = opp::forwarded_authority(challenger);
    check(challenger != get_self() && challenger != BOND_ACCOUNT, challenger_role_msg.data());
 
    envelopes_t        envelopes(get_self());
@@ -1455,13 +1455,13 @@ void synd::challenge(name challenger, sysio::slug_name chain_code, sysio::slug_n
 
    // The extra stays in the fee pot; its position settles before the charge that backs it arrives.
    add_to_feepot(get_self(), token_code, st->supply.symbol.code(), extra);
-   action(active_of(challenger), LIQ_ACCOUNT, transfer_action,
+   action(challenger_authority, LIQ_ACCOUNT, transfer_action,
           std::make_tuple(challenger, get_self(), asset{static_cast<int64_t>(charge), st->supply.symbol},
                           std::string{challenge_memo}))
       .send();
    // sysio.bond pulls the hold bond back out of this contract's row, where the charge put it. The
    // challenger signs the hold too: it is the beneficiary, and the hold-bond escrow bills its RAM.
-   action(std::vector<permission_level>{active_of(get_self()), active_of(challenger)}, BOND_ACCOUNT, hold_action,
+   action(std::vector<permission_level>{active_of(get_self()), challenger_authority}, BOND_ACCOUNT, hold_action,
           std::make_tuple(req->id, challenger))
       .send();
 
@@ -1549,7 +1549,7 @@ synd::desynd_quote synd::quotedesynd(slug_name chain_code, slug_name token_code,
 }
 
 void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
-   require_auth(holder);
+   const permission_level holder_authority = opp::forwarded_authority(holder);
    andon::check_clear(andon::ANDON_ACCOUNT);
    check(quantity.is_valid() && quantity.amount > 0, quantity_message.data());
    liq::stats                statstable(LIQ_ACCOUNT);
@@ -1583,10 +1583,10 @@ void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
 
    // The fee pot's position settles before the transfer that backs the fee arrives; no distribution runs
    // between this action and its inline transfer, so both settle at one index. The quantity moves to this
-   // contract under the holder's authority and the net is burned out of this contract's row. sysio.liq
+   // contract under `holder@active` and the net is burned out of this contract's row. sysio.liq
    // settles both rows first, so the holder keeps the yield it earned.
    add_to_feepot(get_self(), st.token_code, st.supply.symbol.code(), fee);
-   action(active_of(holder), LIQ_ACCOUNT, transfer_action,
+   action(holder_authority, LIQ_ACCOUNT, transfer_action,
           std::make_tuple(holder, get_self(), quantity, std::string{desyndicate_memo})).send();
    action(active_of(get_self()), LIQ_ACCOUNT, burn_action, std::make_tuple(st.token_code, amount)).send();
 
