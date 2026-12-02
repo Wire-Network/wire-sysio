@@ -27,6 +27,10 @@ namespace sysiosystem {
    /// Move `bytes` of RAM quota from `from` to `to`; asserts that `from` holds that much.
    void transfer_ram( const name& from, const name& to, uint64_t bytes );
 
+   /// Require `account` to be within its RAM quota now, not only once the transaction ends. An unlimited quota
+   /// (negative) always passes.
+   void check_ram_within_quota( const name& account );
+
    /**
     * A weighted permission.
     *
@@ -252,6 +256,9 @@ namespace sysiosystem {
          /**
           * Set abi action sets the contract abi for an account.
           *
+          * The account must be within its RAM quota once the chain has stored the abi: RAM freed later in the
+          * transaction does not count.
+          *
           * @param account - the account for which to set the contract abi.
           * @param abi - the abi content to be set, in the form of a blob binary.
           * @param memo - may be omitted
@@ -261,6 +268,9 @@ namespace sysiosystem {
 
          /**
           * Set code action sets the contract code for an account.
+          *
+          * The account must be within its RAM quota once the chain has stored the code: RAM freed later in the
+          * transaction does not count, so code cannot be deployed, run and cleared without the RAM to hold it.
           *
           * @param account - the account for which to set the contract code.
           * @param vmtype - reserved, set it to zero.
@@ -272,6 +282,7 @@ namespace sysiosystem {
          [[sysio::action]]
          void setcode( const name& account, uint8_t vmtype, uint8_t vmversion, ignore<std::vector<char>> code,
                        ignore<binary_extension<std::string>> memo ) {
+            check_ram_within_quota(account);
             record_code(get_self(), account);
          }
 
