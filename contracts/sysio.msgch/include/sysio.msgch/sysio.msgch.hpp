@@ -232,7 +232,8 @@ namespace sysio {
       /// own current epoch index.
       /// Walks only this outpost's READY rows, schedule lane first, and stops at MAX_ENVELOPE_BYTES or
       /// MAX_ENVELOPE_ATTESTATIONS, so its cost does not grow with the backlog. Packs the rows into an
-      /// OPP Envelope, stores it in outenvelopes and erases them.
+      /// OPP Envelope, stores it in outenvelopes and erases them. With nothing READY the envelope carries
+      /// no attestations: an outpost takes the depot's epochs in sequence.
       /// Stamps the envelope's route endpoints (start = WIRE, end = the
       /// destination's `sysio.chains` `{kind, external_chain_id}`) so the
       /// receiving outpost can reject an envelope a misconfigured relay

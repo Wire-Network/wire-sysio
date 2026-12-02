@@ -147,10 +147,12 @@ struct traffic {
    fc::time_point due_at{};
 };
 
-/// An `epochstate` value as the chain renders it; `previous` is the group that served the previous epoch.
+/// An `epochstate` value as the chain renders it; `previous` is the group that served the previous epoch, and
+/// `announced` the group a fixed schedule announced.
 fc::variant_object state_row(fc::slug_name chain, uint32_t epoch, int64_t start_sec, uint8_t on_duty,
                              const traffic& pending = traffic(), bool paused = false,
-                             std::initializer_list<const char*> previous = {}) {
+                             std::initializer_list<const char*> previous = {},
+                             std::initializer_list<const char*> announced = {}) {
    return mvo()(epoch::field::chain_code, chain.value)
                (epoch::field::current_epoch_index, epoch)
                (epoch::field::current_epoch_start, at_sec(start_sec))
@@ -159,7 +161,8 @@ fc::variant_object state_row(fc::slug_name chain, uint32_t epoch, int64_t start_
                (epoch::field::current_batch_op_group, on_duty)
                (epoch::field::batch_op_groups, sliding_window())
                (epoch::field::is_paused, paused)
-               (epoch::field::previous_group, group(previous));
+               (epoch::field::previous_group, group(previous))
+               (epoch::field::next_group, group(announced));
 }
 
 /// Parts of a chain's minimum that make its late-delivery window in these rows: half of it, the contract's default.
@@ -653,6 +656,35 @@ BOOST_AUTO_TEST_CASE(the_next_group_reports_the_backlog_once_the_chain_stays_not
    unseated.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name("batchop.z"));
    BOOST_CHECK(!in_next_group(unseated));
    BOOST_CHECK(!reports_backlog(unseated, reports_from + fc::days(1)));
+} FC_LOG_AND_RETHROW();
+
+/// A member of the group a fixed schedule announced (`next_group`) sits in the next group though the window seats it
+/// nowhere, so it reports the chain's backlog under the next group's rule; a row without the field does not decode.
+BOOST_AUTO_TEST_CASE(the_announced_group_reports_the_backlog_as_the_next_group) try {
+   constexpr auto newcomer = "batchop.z";
+   const auto view_announcing = [&](std::initializer_list<const char*> announced) {
+      return decode_chain_epoch(
+         state_row(slow_chain, slow_epoch, slow_start_sec, on_duty_group, traffic(), false, {}, announced),
+         config_row(slow_chain, slow_duration_sec), decided_epochs{}, sysio::chain::name(newcomer), max_poll);
+   };
+   const chain_epoch_view announced = view_announcing({on_duty_peer, newcomer});
+   BOOST_CHECK(announced.in_announced_group);
+   BOOST_CHECK_EQUAL(static_cast<unsigned>(announced.election.my_group), static_cast<unsigned>(GROUP_NONE));
+   BOOST_CHECK(in_next_group(announced));
+   const fc::time_point reports_from = announced.epoch_start + liveness_grace(announced);
+   BOOST_CHECK(!reports_backlog(announced, reports_from - fc::milliseconds(1)));
+   BOOST_CHECK(reports_backlog(announced, reports_from));
+
+   const chain_epoch_view not_announced = view_announcing({on_duty_peer});
+   BOOST_CHECK(!not_announced.in_announced_group);
+   BOOST_CHECK(!in_next_group(not_announced));
+   BOOST_CHECK(!reports_backlog(not_announced, reports_from));
+
+   fc::mutable_variant_object without(state_row(slow_chain, slow_epoch, slow_start_sec, on_duty_group));
+   without.erase(epoch::field::next_group);
+   BOOST_CHECK_THROW(decode_chain_epoch(without, config_row(slow_chain, slow_duration_sec), decided_epochs{},
+                                        sysio::chain::name(newcomer), max_poll),
+                     fc::exception);
 } FC_LOG_AND_RETHROW();
 
 /// Once a decided epoch has stayed due past the liveness grace, every ACTIVE operator serving the chain pushes

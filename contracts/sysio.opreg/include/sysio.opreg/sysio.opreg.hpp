@@ -149,7 +149,7 @@ namespace sysio {
       /// stored epoch config) and `sysio.epoch::setconfig` (against the stored
       /// opreg config) so no ordering of the two setters can accept a vacuous pair.
       /// Inputs are pre-bounded by `sysio.epoch::setconfig` (duration 10 s .. 30
-      /// days, groups 2 .. 8), so the interval is positive and cannot overflow.
+      /// days, groups 1 .. 8), so the interval is positive and cannot overflow.
       static uint64_t duties_in_window(uint64_t window_ms, uint32_t epoch_duration_sec, uint32_t batch_op_groups) {
          constexpr int64_t         us_per_ms     = 1000;
          const sysio::microseconds duty_interval = sysio::seconds(int64_t{epoch_duration_sec} * batch_op_groups);
@@ -248,8 +248,8 @@ namespace sysio {
       /// it. Auth = `account`, or `sysio.opreg` (the bootstrap path). Requires a batch operator that is
       /// neither SLASHED nor TERMINATED, an active outpost, and the operator's `sysio.authex` link for
       /// the chain's kind. A LEFT or EVICTED operator rejoins only once it holds no seat in that chain's
-      /// schedule window nor in its `previous_group`, whose books are still open; rejoining restarts the
-      /// chain's miss rails.
+      /// schedule window, its announced `next_group` or its `previous_group`, whose books are still open;
+      /// rejoining restarts the chain's miss rails.
       [[sysio::action]]
       void joinchain(name account, sysio::slug_name chain_code);
 
