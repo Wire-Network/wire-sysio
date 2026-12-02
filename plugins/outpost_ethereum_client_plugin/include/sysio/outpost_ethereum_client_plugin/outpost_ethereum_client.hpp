@@ -427,6 +427,9 @@ public:
    uint64_t end() const { return _start.message_end + _messages.size(); }
    /// Whether it holds no message.
    bool empty() const { return _messages.empty(); }
+   /// Bumped by every `reset` and `clear`, so a reader that let go of the cache's lock while it read the node can
+   /// tell whether the cache was started again meanwhile.
+   uint64_t generation() const { return _generation; }
 
    /// Take one followed message. An unstarted cache takes nothing and reports `discontinuous`.
    follow_result follow(outbound_message message);
@@ -445,6 +448,7 @@ private:
    outbound_chain_point        _start;
    std::vector<outbound_message> _messages;
    bool                        _started = false;
+   uint64_t                    _generation = 0;
 };
 
 /**
@@ -586,11 +590,16 @@ public:
    /// published cursor, and the block of the first message after it (the finalized envelope waiting for
    /// publication, an early-closed envelope or the open envelope, whichever first holds one), so every message
    /// of a pending epoch is in hand after a restart. Logs are read in ranges of at most `MAX_LOG_SCAN_BLOCKS`
-   /// blocks. A message that does not follow from what the cache holds (a reorg, or a node that skipped a log)
-   /// clears the cache, and the next call starts it again. Messages the outpost's published cursor has passed are forgotten, whoever published
-   /// them, so the cache holds only what is pending. Idle without an OPP address.
+   /// blocks, and each range is taken in, and the cursor moved past it, before the next is read: a catch-up
+   /// longer than one call's deadline keeps what it finished. The cache is locked only to take a range in, never
+   /// across a read of the node, so the delivery path waits on it for no RPC. A message that does not follow from
+   /// what the cache holds (a reorg, or a node that skipped a log) clears the cache, and the next call starts it
+   /// again; so does a range read while another path started the cache again. Messages the outpost's published
+   /// cursor has passed are forgotten, whoever published them, so the cache holds only what is pending. Idle
+   /// without an OPP address.
    ///
-   /// @throws fc::exception on transport failure or deadline expiry; the cache keeps what it held.
+   /// @throws fc::exception on transport failure or deadline expiry; the cache keeps what it held, and every
+   ///         range it finished.
    void follow_outpost(fc::microseconds deadline) override;
 
    // Expose for inspection / tests
@@ -722,9 +731,16 @@ private:
    std::vector<outpost_ethereum_client_detail::outbound_message> read_outbound_message_logs(uint64_t from_block,
                                                                                          uint64_t to_block);
 
-   /// Start the followed-message cache from the outpost's state at `head`. Caller holds `_follow_mutex`.
+   /// Where `follow_outpost` starts the followed-message cache: the published cursor, and the block of the first
+   /// message after it.
+   struct follow_start {
+      outpost_ethereum_client_detail::outbound_chain_point cursor;
+      uint64_t                                             first_block = 0;
+   };
+
+   /// Where following starts, from the outpost's state at `head`. Reads the outpost only; takes no lock.
    /// @throws fc::exception on transport failure.
-   void start_following(uint64_t head);
+   follow_start read_follow_start(uint64_t head);
 
    /// Feed `messages` to the cache, clearing it at the first that does not follow. Caller holds
    /// `_follow_mutex`.

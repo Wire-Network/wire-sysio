@@ -266,8 +266,12 @@ event carries: no block is skipped whatever the spacing, which bounds only how s
 starts from the outpost's state at the head: the published cursor, and the block of the first message after it
 (the finalized envelope waiting for publication, an early-closed envelope or the open envelope, whichever first
 holds one), so a restart
-rescans exactly the pending messages. A message that does not follow from what the cache holds (a reorg, or a
-node that skipped a log) clears it, and the next follow starts again.
+rescans exactly the pending messages. Each range is taken in, and the cursor moved past it, before the next is
+read, so a catch-up longer than one call's deadline (after an RPC outage, say) keeps what it finished. The cache
+is locked only to take a range in, never across a read of the node: the delivery path reads the same cache under
+the signer journal's lock and waits on no follow RPC. A message that does not follow from what the cache holds (a
+reorg, or a node that skipped a log) clears it, and the next follow starts again; a range read while another path
+started the cache again is dropped.
 
 **Publishing.** The relay whose `epochIn` finalized the epoch publishes the envelope that call closed, once the
 finalization is as deep as the read confirmation, i.e. once `getFinalizedOutbound(epoch)` there is the record the

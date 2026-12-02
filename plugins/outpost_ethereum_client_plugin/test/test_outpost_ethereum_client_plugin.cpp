@@ -553,6 +553,9 @@ struct scripted_rpc {
    std::vector<fc::variant> logs;
    /// Every `eth_getLogs` filter, in order.
    std::vector<fc::variant_object> log_filters;
+   /// How many `eth_getLogs` calls the node answers before an outage leaves the rest unanswered; unset, it answers
+   /// every one.
+   std::optional<size_t> log_queries_before_outage;
 
    /// Record that the transaction `hash` at `nonce` landed in `block`: its
    /// receipt appears and the signer's counts move past its nonce.
@@ -623,6 +626,9 @@ private:
       if (method == "eth_getLogs") {
          const auto& filter = params.get_array().front().get_object();
          _script->log_filters.push_back(filter);
+         if (_script->log_queries_before_outage && _script->log_filters.size() > *_script->log_queries_before_outage) {
+            FC_THROW_EXCEPTION(fc::timeout_exception, "the scripted node did not answer eth_getLogs");
+         }
          const auto from    = parse_rpc_quantity(filter["fromBlock"], "fromBlock");
          const auto to      = parse_rpc_quantity(filter["toBlock"], "toBlock");
          const auto address = fc::to_lower(filter["address"].as_string());
@@ -1820,7 +1826,11 @@ BOOST_AUTO_TEST_CASE(outbound_message_cache_holds_only_a_chain_it_can_check) try
    BOOST_CHECK(!cache.started());
    BOOST_CHECK(cache.follow(followed(c, first_hash, first, 1)) == result::discontinuous);
 
+   // Every start and every clear moves the generation; taking messages in and forgetting them does not.
+   const uint64_t unstarted = cache.generation();
    cache.reset({.chain_hash = zero, .message_end = c});
+   const uint64_t generation = cache.generation();
+   BOOST_CHECK_NE(generation, unstarted);
    BOOST_CHECK(cache.follow(followed(c - 1, first_hash, first, 1)) == result::behind);
    BOOST_CHECK(cache.follow(followed(c + 1, second_hash, second, 2)) == result::discontinuous);   // a gap
    BOOST_CHECK(cache.follow(followed(c, second_hash, first, 1)) == result::discontinuous);       // a broken link
@@ -1853,10 +1863,12 @@ BOOST_AUTO_TEST_CASE(outbound_message_cache_holds_only_a_chain_it_can_check) try
    BOOST_CHECK(cache.between({.chain_hash = first_hash, .message_end = c + 1},
                              {.chain_hash = second_hash, .message_end = c + 2}));
    BOOST_CHECK(cache.follow(followed(c, first_hash, first, 1)) == result::behind);
+   BOOST_CHECK_EQUAL(cache.generation(), generation);
 
    cache.clear();
    BOOST_CHECK(!cache.started());
    BOOST_CHECK_EQUAL(cache.end(), 0u);
+   BOOST_CHECK_NE(cache.generation(), generation);
 } FC_LOG_AND_RETHROW();
 
 /// A publication matches the settled finalization only with the epoch, the timestamp and exactly the messages
@@ -2192,6 +2204,31 @@ BOOST_AUTO_TEST_CASE(follow_outpost_reads_a_long_stretch_in_bounded_ranges) try 
       next = to + 1;
    }
    BOOST_CHECK_EQUAL(next, test_first_message_block + stretch + 1);
+} FC_LOG_AND_RETHROW();
+
+/// A catch-up that fails partway keeps every range it finished: each range is taken in and the cursor moved past
+/// it before the next is read, so the next follow resumes at the range that failed instead of starting over. A
+/// catch-up longer than one deadline therefore still gets through.
+BOOST_AUTO_TEST_CASE(follow_outpost_keeps_the_ranges_a_failed_catch_up_finished) try {
+   constexpr uint64_t stretch = 2'500;
+   auto fixture = create_outbound_read_fixture();
+   auto& rpc    = *fixture->stack.rpc;
+   fixture->open_first_block    = test_first_message_block;
+   rpc.head_block               = fc::uint256{test_first_message_block + stretch};
+   rpc.log_queries_before_outage = 1;
+
+   BOOST_CHECK_THROW(fixture->follow(), fc::exception);
+   BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 2u);
+   const auto finished_to = parse_rpc_quantity(rpc.log_filters[0]["toBlock"], "toBlock").convert_to<uint64_t>();
+
+   rpc.log_queries_before_outage.reset();
+   fixture->follow();
+   BOOST_REQUIRE_GT(rpc.log_filters.size(), 2u);
+   // The retry starts after the range the first call finished, and reads on to the head.
+   BOOST_CHECK_EQUAL(parse_rpc_quantity(rpc.log_filters[2]["fromBlock"], "fromBlock").convert_to<uint64_t>(),
+                     finished_to + 1);
+   BOOST_CHECK_EQUAL(parse_rpc_quantity(rpc.log_filters.back()["toBlock"], "toBlock").convert_to<uint64_t>(),
+                     test_first_message_block + stretch);
 } FC_LOG_AND_RETHROW();
 
 /// Following starts at the first envelope that holds a message: an early-closed envelope waiting for an epoch,

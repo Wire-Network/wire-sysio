@@ -673,12 +673,14 @@ void outbound_message_cache::reset(outbound_chain_point start) {
    _start = std::move(start);
    _messages.clear();
    _started = true;
+   ++_generation;
 }
 
 void outbound_message_cache::clear() {
    _start = {};
    _messages.clear();
    _started = false;
+   ++_generation;
 }
 
 follow_result outbound_message_cache::follow(outbound_message message) {
@@ -1875,7 +1877,7 @@ std::vector<detail::outbound_message> outpost_ethereum_client::read_outbound_mes
    return messages;
 }
 
-void outpost_ethereum_client::start_following(uint64_t head) {
+outpost_ethereum_client::follow_start outpost_ethereum_client::read_follow_start(uint64_t head) {
    const auto at     = pinned(fc::uint256{head});
    const auto cursor = read_published_cursor(at);
 
@@ -1907,10 +1909,7 @@ void outpost_ethereum_client::start_following(uint64_t head) {
          read_opp_uint(_opp_client->open_envelope_first_block, opp_abi_name::open_envelope_first_block, at);
    }
 
-   _followed.reset(cursor);
-   _follow_next_block = first_block != 0 ? first_block : head + 1;
-   ilog("outpost_ethereum_client[{}]: following outbound messages from message {}, reading from block {}",
-        to_string(), cursor.message_end, _follow_next_block);
+   return {.cursor = cursor, .first_block = first_block != 0 ? first_block : head + 1};
 }
 
 bool outpost_ethereum_client::follow_messages(const std::vector<detail::outbound_message>& messages) {
@@ -1934,15 +1933,50 @@ void outpost_ethereum_client::follow_outpost(fc::microseconds deadline) {
    throw_if_past_deadline(deadline_abs, OP_FOLLOW_OUTPOST);
    if (!_opp_client) return;
 
-   const std::lock_guard lock(_follow_mutex);
-   const auto            head = _entry->client->get_block_number().convert_to<uint64_t>();
-   if (!_followed.started()) start_following(head);
-   if (_follow_next_block > head) return;
-   // The cursor moves only past blocks whose logs were all taken in.
-   if (!follow_messages(read_outbound_message_logs(_follow_next_block, head))) return;
-   _follow_next_block = head + 1;
+   // Every read of the node happens with the cache unlocked: the delivery path takes the same lock to read the
+   // cache, under the signer journal's, and must not wait on this job's RPC. A range read while another path
+   // started the cache again (its generation moved) is dropped rather than taken in.
+   const auto head = _entry->client->get_block_number().convert_to<uint64_t>();
+   uint64_t   next_block = 0;
+   uint64_t   generation = 0;
+   bool       started    = false;
+   {
+      const std::lock_guard lock(_follow_mutex);
+      started    = _followed.started();
+      next_block = _follow_next_block;
+      generation = _followed.generation();
+   }
+   if (!started) {
+      const auto start = read_follow_start(head);
+      const std::lock_guard lock(_follow_mutex);
+      if (_followed.generation() != generation) return;
+      _followed.reset(start.cursor);
+      _follow_next_block = start.first_block;
+      next_block         = start.first_block;
+      generation         = _followed.generation();
+      ilog("outpost_ethereum_client[{}]: following outbound messages from message {}, reading from block {}",
+           to_string(), start.cursor.message_end, start.first_block);
+   }
+   if (next_block > head) return;
+   // One range at a time, the cursor moved past each before the next is read: a catch-up that runs past the
+   // deadline resumes after the last range it finished.
+   while (next_block <= head) {
+      const uint64_t last     = head - next_block < MAX_LOG_SCAN_BLOCKS ? head : next_block + MAX_LOG_SCAN_BLOCKS - 1;
+      const auto     messages = read_outbound_message_logs(next_block, last);
+      const std::lock_guard lock(_follow_mutex);
+      if (_followed.generation() != generation || _follow_next_block != next_block) return;
+      if (!follow_messages(messages)) return;
+      _follow_next_block = last + 1;
+      next_block         = last + 1;
+   }
    // Messages published, by this relay or any other, are not needed again.
-   if (!_followed.empty()) _followed.forget_before(read_published_cursor(pinned(fc::uint256{head})).message_end);
+   {
+      const std::lock_guard lock(_follow_mutex);
+      if (_followed.generation() != generation || _followed.empty()) return;
+   }
+   const auto            published = read_published_cursor(pinned(fc::uint256{head})).message_end;
+   const std::lock_guard lock(_follow_mutex);
+   if (_followed.generation() == generation) _followed.forget_before(published);
 }
 
 std::optional<std::vector<std::vector<char>>>
