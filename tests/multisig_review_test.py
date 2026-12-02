@@ -310,10 +310,12 @@ try:
         for approver in ("alice", "bob")
     }
 
-    # clio's parser refuses it before contacting a node.
+    # clio's parser refuses it before contacting a node. The harness arguments
+    # keep it on the test endpoints with wallet auto-start disabled.
     Print("`multisig approve` without a proposal hash is refused")
     hashless = subprocess.run(
-        [Utils.SysClientPath, "multisig", "approve", "alice", "chunkprop",
+        [Utils.SysClientPath, *shlex.split(apiNode.sysClientArgs()),
+         "multisig", "approve", "alice", "chunkprop",
          json.dumps({"actor": "alice", "permission": "active"})],
         capture_output=True, text=True)
     assert hashless.returncode != 0, f"approve without a proposal hash was accepted: {hashless.stdout}"
