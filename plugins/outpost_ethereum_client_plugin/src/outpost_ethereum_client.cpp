@@ -1660,7 +1660,7 @@ std::string outpost_ethereum_client::deliver_outbound_envelope(
       throw_if_past_deadline(deadline_abs, OP_DELIVER_OUTBOUND);
       // Before the tip nothing is dispatched, so every attestation is still
       // to carry; after it the outpost's cursor says how many remain, and a
-      // complete dispatch leaves only the emit.
+      // complete dispatch leaves only the close.
       std::optional<uint32_t> remaining;
       if (attestation_count) {
          const uint32_t done = progress.spill.tipped ? progress.spill.dispatched : 0;

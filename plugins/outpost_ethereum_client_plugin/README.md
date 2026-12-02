@@ -69,8 +69,8 @@ observe readiness. The batch operator skips pending entries and builds their job
 
 A client that delivers OPP envelopes (one handed an `OPPInbound` address by `create_outpost_client`) must
 also fund a delivery: its `max_gas_limit`, bounded by EIP-7825's 16 777 216 per-transaction cap, has to
-reach `DELIVERY_MINIMUM_GAS_CEILING` (9 932 160 gas — what an envelope at the 32 768-byte platform cap
-costs to deliver and tip, dispatch one attestation at its allowance, and emit). The relay refuses to be
+reach `DELIVERY_MINIMUM_GAS_CEILING` (6 232 160 gas — what an envelope at the 32 768-byte platform cap
+costs to deliver and tip, dispatch one attestation at its allowance, and close). The relay refuses to be
 built on a smaller ceiling, since a full-cap envelope could never complete on it. The total-cost term binds
 at the fee a call is sent at: when `max_total_native_cost_wei / max_fee_per_gas_wei` is below that minimum
 the relay starts with a warning, and deliveries at fees near the policy maximum spill into more
@@ -159,7 +159,8 @@ The outpost keeps no time: its consensus is a count, so nothing here reads when 
 depot's epochs last.
 
 **Each call is funded to what it has left to carry** (`delivery_gas_budget`): a fixed cost, a per-byte cost,
-an allowance per attestation the cursor says is still to dispatch, and the emit — doubled for each call this
+an allowance per attestation the cursor says is still to dispatch, and the close (`FINALIZE_GAS_ALLOWANCE`,
+the outpost's 300 000-gas floor for closing the envelope) — doubled for each call this
 tick that fell short, never above the ceiling. The ceiling (`delivery_gas_ceiling`) is the policy's
 `max_gas_limit` bounded by EIP-7825's cap AND by what `max_total_native_cost` pays for at the current fee,
 so a budget it admits is never refused by the policy at signing. The node's estimate is deliberately not

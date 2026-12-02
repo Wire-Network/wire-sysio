@@ -490,6 +490,9 @@ constexpr uint32_t test_group_size = 3;
 constexpr uint32_t test_majority   = test_group_size / 2 + 1;
 /// A policy ceiling under what a full-cap envelope needs, for the refusal to build on it.
 constexpr uint64_t undeliverable_policy_gas_limit = 2'000'000;
+/// wire-ethereum `OPPInbound.FinalizeOutboundGasFloor`: the gas the outpost needs left to close an epoch's
+/// outbound envelope.
+constexpr uint64_t outpost_finalize_gas_floor = 300'000;
 /// One ether, for the total-cost ceiling.
 constexpr uint64_t one_ether_wei = 1'000'000'000'000'000'000ULL;
 constexpr uint64_t hundred_gwei  = 100'000'000'000ULL;
@@ -2445,7 +2448,7 @@ BOOST_AUTO_TEST_CASE(delivery_gas_ceiling_is_bounded_by_the_total_cost_at_the_fe
 } FC_LOG_AND_RETHROW();
 
 /// A delivery is funded to what it has left to carry — fixed cost, bytes, an
-/// allowance per attestation still to dispatch, the emit — doubled per spill
+/// allowance per attestation still to dispatch, the close — doubled per spill
 /// already met this tick and never past the ceiling; an envelope the relay
 /// cannot read is funded to the ceiling outright.
 BOOST_AUTO_TEST_CASE(delivery_gas_budget_follows_the_remaining_work_and_escalates_to_the_ceiling) try {
@@ -2455,14 +2458,15 @@ BOOST_AUTO_TEST_CASE(delivery_gas_budget_follows_the_remaining_work_and_escalate
       return sysio::delivery_gas_budget(sysio::delivery_gas_request{
          .envelope_bytes = bytes, .remaining_attestations = remaining, .escalations = escalations, .ceiling = ceiling});
    };
-   const uint64_t base = sysio::DELIVERY_FIXED_GAS + bytes * sysio::DELIVERY_GAS_PER_BYTE + sysio::EMIT_GAS_ALLOWANCE;
+   const uint64_t base = sysio::DELIVERY_FIXED_GAS + bytes * sysio::DELIVERY_GAS_PER_BYTE + sysio::FINALIZE_GAS_ALLOWANCE;
 
    BOOST_CHECK_EQUAL(budget(0, 0), base);
    BOOST_CHECK_EQUAL(budget(1, 0), base + sysio::ATTESTATION_GAS_ALLOWANCE);
    BOOST_CHECK_EQUAL(budget(3, 0), base + 3 * sysio::ATTESTATION_GAS_ALLOWANCE);
    // Each spill doubles, and the ceiling is where doubling stops.
    BOOST_CHECK_EQUAL(budget(1, 1), 2 * (base + sysio::ATTESTATION_GAS_ALLOWANCE));
-   BOOST_CHECK_EQUAL(budget(1, 2), ceiling);
+   BOOST_CHECK_EQUAL(budget(1, 2), 4 * (base + sysio::ATTESTATION_GAS_ALLOWANCE));
+   BOOST_CHECK_EQUAL(budget(1, 3), ceiling);
    BOOST_CHECK_EQUAL(budget(1, 40), ceiling);
    // A full envelope's worth of attestations is above the ceiling on its own.
    BOOST_CHECK_EQUAL(budget(70, 0), ceiling);
@@ -2478,8 +2482,11 @@ BOOST_AUTO_TEST_CASE(delivery_gas_budget_follows_the_remaining_work_and_escalate
    // The least ceiling the relay accepts is one full-cap delivery's worth.
    BOOST_CHECK_EQUAL(sysio::DELIVERY_MINIMUM_GAS_CEILING,
                      sysio::DELIVERY_FIXED_GAS + sysio::OPP_MAX_ENVELOPE_BYTES * sysio::DELIVERY_GAS_PER_BYTE +
-                        sysio::ATTESTATION_GAS_ALLOWANCE + sysio::EMIT_GAS_ALLOWANCE);
+                        sysio::ATTESTATION_GAS_ALLOWANCE + sysio::FINALIZE_GAS_ALLOWANCE);
    BOOST_CHECK(sysio::DELIVERY_MINIMUM_GAS_CEILING < sysio::EIP_7825_TX_GAS_CAP);
+   // The close is funded to the outpost's own floor for it, no more: a call with only the close left
+   // costs the tip's fixed cost, its bytes and that floor.
+   BOOST_CHECK_EQUAL(sysio::FINALIZE_GAS_ALLOWANCE, outpost_finalize_gas_floor);
 } FC_LOG_AND_RETHROW();
 
 /// A relay that delivers is refused a policy whose ceiling cannot complete a
@@ -2502,8 +2509,23 @@ BOOST_AUTO_TEST_CASE(relay_refuses_a_policy_ceiling_below_one_full_delivery) try
    appbase::application::reset_app_singleton();
 } FC_LOG_AND_RETHROW();
 
+/// A relay that delivers is built on a policy ceiling of exactly one full-cap delivery's worth: the least
+/// ceiling it accepts is what that delivery costs, and nothing on top.
+BOOST_AUTO_TEST_CASE(relay_accepts_a_policy_ceiling_of_one_full_delivery) try {
+   auto stack = create_relay_test_stack(relay_test_policy(fc::uint256{sysio::DELIVERY_MINIMUM_GAS_CEILING}));
+   auto abis  = load_abi_fixture(opp_inbound_abi_fixture);
+   const auto opp_abis = load_abi_fixture(opp_abi_fixture);
+   abis.insert(abis.end(), opp_abis.begin(), opp_abis.end());
+
+   BOOST_CHECK_NO_THROW(sysio::outpost_ethereum_client(stack.entry, std::string{}, std::string(test_opp_inbound_address),
+                                                       abis, test_outpost_chain_code, test_evm_chain_id));
+
+   stack.tester.reset();
+   appbase::application::reset_app_singleton();
+} FC_LOG_AND_RETHROW();
+
 /// Across a tipped-and-spilled epoch the budget tracks the outpost's cursor:
-/// everything before the tip, what remains after it, only the emit once
+/// everything before the tip, what remains after it, only the close once
 /// dispatch is complete — each continuation doubled for the spill before it.
 /// Every read is pinned: the head when the tick starts, then the block each
 /// confirmed call landed in.
@@ -2513,7 +2535,7 @@ BOOST_AUTO_TEST_CASE(delivery_funds_each_call_to_its_remaining_work) try {
    fixture->spill_responses = {
       encode_dispatch_spill_result(false, 0, false, false),   // before the delivery
       encode_dispatch_spill_result(true, 1, false, false),    // tipped, spilled after 1
-      encode_dispatch_spill_result(true, 2, true, false),     // dispatched, emit outstanding
+      encode_dispatch_spill_result(true, 2, true, false),     // dispatched, close outstanding
       encode_dispatch_spill_result(true, 2, true, true),      // finalized
    };
    fixture->settle_on(envelope, /*recorded_from_read=*/1);
@@ -2837,7 +2859,7 @@ BOOST_AUTO_TEST_CASE(delivery_that_tips_and_spills_continues_in_the_same_tick) t
    fixture->spill_responses = {
       encode_dispatch_spill_result(false, 0, false, false),   // before the delivery
       encode_dispatch_spill_result(true, 4, false, false),    // tipped, spilled after 4
-      encode_dispatch_spill_result(true, 11, true, false),    // dispatched, emit outstanding
+      encode_dispatch_spill_result(true, 11, true, false),    // dispatched, close outstanding
       encode_dispatch_spill_result(true, 11, true, true),     // finalized
    };
    fixture->settle_on(envelope, /*recorded_from_read=*/1);
@@ -3321,21 +3343,25 @@ BOOST_AUTO_TEST_CASE(delivery_escalates_after_a_call_that_advanced_nothing_and_s
          .escalations            = escalations,
          .ceiling                = sysio::EIP_7825_TX_GAS_CAP});
    };
-   BOOST_REQUIRE_EQUAL(expected(2), sysio::EIP_7825_TX_GAS_CAP);
-   check_delivery_calls(fixture->delivery_calls, envelope, test_wire_epoch, 3);
-   BOOST_CHECK_EQUAL(fixture->delivery_calls[0].gas_budget, expected(0));
-   BOOST_CHECK_EQUAL(fixture->delivery_calls[1].gas_budget, expected(1));
-   BOOST_CHECK_EQUAL(fixture->delivery_calls[2].gas_budget, sysio::EIP_7825_TX_GAS_CAP);
+   // The calls double from the first budget until one is funded to the ceiling.
+   uint32_t to_ceiling = 0;
+   while (expected(to_ceiling) < sysio::EIP_7825_TX_GAS_CAP) ++to_ceiling;
+   BOOST_REQUIRE_GE(to_ceiling, 2u);
+   check_delivery_calls(fixture->delivery_calls, envelope, test_wire_epoch, to_ceiling + 1);
+   for (uint32_t escalation = 0; escalation < to_ceiling; ++escalation) {
+      BOOST_CHECK_EQUAL(fixture->delivery_calls[escalation].gas_budget, expected(escalation));
+   }
+   BOOST_CHECK_EQUAL(fixture->delivery_calls[to_ceiling].gas_budget, sysio::EIP_7825_TX_GAS_CAP);
    // Each read after a send was pinned to that send's block.
-   BOOST_CHECK_EQUAL(fixture->blocks_read().size(), 4u);
+   BOOST_CHECK_EQUAL(fixture->blocks_read().size(), to_ceiling + 2);
 
-   // The next tick finds the same stall and reports it the same way, without
-   // paying for the under-funded calls again: straight to the ceiling.
+   // The next tick finds the same stall and climbs to the ceiling the same way; the stall is reported at error
+   // once, and at debug after.
    fixture->delivery_calls.clear();
    BOOST_CHECK_THROW(fixture->outpost->deliver_outbound_envelope(
                         test_wire_epoch, envelope, fc::seconds(test_rpc_deadline_seconds)),
                      sysio::chain::outpost_delivery_incomplete_exception);
-   BOOST_CHECK_EQUAL(fixture->delivery_calls.size(), 3u);
+   BOOST_CHECK_EQUAL(fixture->delivery_calls.size(), to_ceiling + 1);
 } FC_LOG_AND_RETHROW();
 
 /// Every `epochIn` attempt, the retry after a refusal included, waits for its

@@ -203,18 +203,22 @@ inline constexpr uint64_t DELIVERY_GAS_PER_BYTE = 120;
 /// thousands; a routine rotation seating seven unseen operators is ~1.15M.
 /// An attestation that costs more spills, and the next call escalates.
 inline constexpr uint64_t ATTESTATION_GAS_ALLOWANCE = 1'500'000;
-/// Gas left for the outbound emit the finishing call attempts:
-/// `OPPInbound.EmitAttemptGasFloor`, below which the contract defers it.
-inline constexpr uint64_t EMIT_GAS_ALLOWANCE = 4'000'000;
+/// Gas left for closing the epoch's outbound envelope, which the finishing
+/// call attempts: `OPPInbound.FinalizeOutboundGasFloor`, below which the
+/// contract defers the close, or refuses a continuation that has nothing else
+/// to do (`OPP_FinalizeUnderfunded`). The close only records the envelope's end
+/// on the outbound chain (an empty envelope is also published, header alone);
+/// the publication of the messages is a transaction of its own.
+inline constexpr uint64_t FINALIZE_GAS_ALLOWANCE = 300'000;
 
 /// The least static ceiling the relay accepts: what a full-cap envelope costs
-/// to deliver and tip, dispatch one attestation at its allowance, and emit.
+/// to deliver and tip, dispatch one attestation at its allowance, and close.
 /// Under less, the largest envelope the platform allows cannot complete on
 /// this client, so the relay refuses to be built on it rather than discover
 /// that one epoch at a time.
 inline constexpr uint64_t DELIVERY_MINIMUM_GAS_CEILING = DELIVERY_FIXED_GAS +
                                                         OPP_MAX_ENVELOPE_BYTES * DELIVERY_GAS_PER_BYTE +
-                                                        ATTESTATION_GAS_ALLOWANCE + EMIT_GAS_ALLOWANCE;
+                                                        ATTESTATION_GAS_ALLOWANCE + FINALIZE_GAS_ALLOWANCE;
 
 /// What one `epochIn` has to carry, from which its gas budget is sized.
 struct delivery_gas_request {
@@ -254,7 +258,7 @@ inline uint64_t delivery_gas_budget(const delivery_gas_request& request) {
    if (!request.remaining_attestations) return request.ceiling;
    uint64_t budget = DELIVERY_FIXED_GAS + request.envelope_bytes * DELIVERY_GAS_PER_BYTE +
                      uint64_t{*request.remaining_attestations} * ATTESTATION_GAS_ALLOWANCE +
-                     EMIT_GAS_ALLOWANCE;
+                     FINALIZE_GAS_ALLOWANCE;
    for (uint32_t i = 0; i < request.escalations && budget < request.ceiling; ++i) budget *= 2;
    return std::min(budget, request.ceiling);
 }
