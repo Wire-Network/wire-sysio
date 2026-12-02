@@ -26,9 +26,9 @@
 #      that prove the proposal actually went through the chunked path.
 #   6. Run `clio multisig review --show-approvals` against an unapproved
 #      proposal and verify the approvals section parses cleanly.
-#   7. Verify `clio multisig approve` refuses to run without a proposal hash,
-#      then approve from both signers with the review's `transaction_id` and
-#      verify both approvals are recorded.
+#   7. Verify clio's parser refuses `multisig approve` without a proposal
+#      hash, then approve from both signers with the review's
+#      `transaction_id` and verify both approvals are recorded.
 #
 # If clio's review path were still using get_table_rows, step 5 would return
 # an empty `packed_transaction` (chunked proposals' parent row carries no
@@ -40,6 +40,7 @@ import copy
 import hashlib
 import json
 import shlex
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -309,11 +310,15 @@ try:
         for approver in ("alice", "bob")
     }
 
+    # clio's parser refuses it before contacting a node.
     Print("`multisig approve` without a proposal hash is refused")
-    hashless = apiNode.processClioCmd(
-        f"multisig approve -j alice chunkprop {approver_levels['alice']} -p alice@active",
-        "multisig approve without a proposal hash", silentErrors=True, exitOnError=False)
-    assert hashless is None, f"approve without a proposal hash was accepted: {hashless}"
+    hashless = subprocess.run(
+        [Utils.SysClientPath, "multisig", "approve", "alice", "chunkprop",
+         json.dumps({"actor": "alice", "permission": "active"})],
+        capture_output=True, text=True)
+    assert hashless.returncode != 0, f"approve without a proposal hash was accepted: {hashless.stdout}"
+    assert "proposal_hash is required" in hashless.stderr, \
+        f"unexpected diagnostic for approve without a proposal hash: {hashless.stderr}"
 
     Print("`multisig approve` with the reviewed transaction_id")
     for approver, level in approver_levels.items():

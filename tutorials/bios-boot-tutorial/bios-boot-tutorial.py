@@ -14,7 +14,6 @@ args = None
 logFile = None
 
 unlockTimeout = 999999999
-fastUnstakeSystem = './fast.refund/sysio.system/sysio.system.wasm'
 
 systemAccounts = [
     'sysio.bpay',
@@ -234,26 +233,6 @@ def randomTransfer(b, e):
         while dest == src:
             dest = accounts[random.randint(b, e - 1)]['name']
         run(args.clio + 'transfer -f ' + src + ' ' + dest + ' "0.0001 ' + args.symbol + '"' + ' || true')
-
-def msigProposeReplaceSystem(proposer, proposalName):
-    requestedPermissions = []
-    for i in range(firstProducer, firstProducer + numProducers):
-        requestedPermissions.append({'actor': accounts[i]['name'], 'permission': 'active'})
-    trxPermissions = [{'actor': 'sysio', 'permission': 'active'}]
-    with open(fastUnstakeSystem, mode='rb') as f:
-        setcode = {'account': 'sysio', 'vmtype': 0, 'vmversion': 0, 'code': f.read().hex()}
-    run(args.clio + 'multisig propose ' + proposalName + jsonArg(requestedPermissions) +
-        jsonArg(trxPermissions) + 'sysio setcode' + jsonArg(setcode) + ' -p ' + proposer)
-
-def msigApproveReplaceSystem(proposer, proposalName):
-    proposalHash = getJsonOutput(args.clio + 'multisig review ' + proposer + ' ' + proposalName)['transaction_id']
-    for i in range(firstProducer, firstProducer + numProducers):
-        run(args.clio + 'multisig approve ' + proposer + ' ' + proposalName +
-            jsonArg({'actor': accounts[i]['name'], 'permission': 'active'}) +
-            proposalHash + ' -p ' + accounts[i]['name'])
-
-def msigExecReplaceSystem(proposer, proposalName):
-    retry(args.clio + 'multisig exec ' + proposer + ' ' + proposalName + ' -p ' + proposer)
 
 def produceNewAccounts():
     with open('newusers', 'w') as f:
