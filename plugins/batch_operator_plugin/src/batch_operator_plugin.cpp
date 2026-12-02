@@ -84,8 +84,9 @@ namespace {
    /// discovered at startup — keeps `epoch_tick` viable so a cold-sync node
    /// that finds outposts later still responds.
    constexpr std::size_t MIN_CRON_THREADS = 5;
-   /// Inbound, outbound, backlog and follow cron entries for each relayed outpost.
-   constexpr std::size_t OPP_CRON_JOBS_PER_OUTPOST = 3;
+   /// Inbound, outbound, backlog and follow cron entries for each relayed outpost. Each holds a pool thread while
+   /// it runs (the follow entry for up to the delivery timeout on a slow log scan), so the pool has one per entry.
+   constexpr std::size_t OPP_CRON_JOBS_PER_OUTPOST = 4;
    /// The plugin-wide epoch polling cron entry.
    constexpr std::size_t EPOCH_TICK_CRON_JOBS = 1;
    /// The depot cranks' polling cron entry (disputes, economic clock, yield).
@@ -400,6 +401,9 @@ struct batch_operator_plugin::impl {
       cron_service::job_id_t follow   = 0;
       fc::microseconds       interval;
    };
+   static_assert(sizeof(scheduled_opp_job_ids) ==
+                    OPP_CRON_JOBS_PER_OUTPOST * sizeof(cron_service::job_id_t) + sizeof(fc::microseconds),
+                 "OPP_CRON_JOBS_PER_OUTPOST sizes the cron pool: one thread for each per-outpost entry held here");
    std::map<uint64_t, scheduled_opp_job_ids> scheduled_opp_jobs;
    std::atomic<bool>                 shutting_down{false};
 

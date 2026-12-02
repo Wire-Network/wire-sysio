@@ -209,7 +209,8 @@ Each chain is paced by its own epoch duration:
 | Delivery timeout | 1/2 of the chain minimum, from 5 s to 60 s | 60 s | 5 s |
 
 A chain's outbound, inbound and backlog jobs run at its own poll interval; its follow job runs every
-`--batch-outpost-follow-ms`.
+`--batch-outpost-follow-ms`. The cron pool has a thread for each of the four, per outpost, so a follow waiting on
+a slow log read never holds up a delivery or a publication.
 The delivery timeout bounds each call to the chain's outpost (an outbound delivery, every
 transaction and confirmation wait included; an inbound read; a backlog read; the outpost
 crank) and each depot push for the chain (`sysio.msgch::deliver`, `chkcons`, `reportqueue`),
