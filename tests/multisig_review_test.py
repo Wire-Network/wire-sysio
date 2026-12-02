@@ -26,6 +26,9 @@
 #      that prove the proposal actually went through the chunked path.
 #   6. Run `clio multisig review --show-approvals` against an unapproved
 #      proposal and verify the approvals section parses cleanly.
+#   7. Verify `clio multisig approve` refuses to run without a proposal hash,
+#      then approve from both signers with the review's `transaction_id` and
+#      verify both approvals are recorded.
 #
 # If clio's review path were still using get_table_rows, step 5 would return
 # an empty `packed_transaction` (chunked proposals' parent row carries no
@@ -295,6 +298,37 @@ try:
         assert ap["status"] == "unapproved", f"unexpected approval status: {ap}"
         assert ap["level"]["permission"] == "active"
         assert ap["level"]["actor"] in ("alice", "bob")
+
+    # ----- Approve names the reviewed contents: the review's `transaction_id`
+    # is the hash `multisig approve` requires, and equals the stored trx_hash.
+    assert review_result["transaction_id"] == review_result["trx_hash"], \
+        "review transaction_id differs from the stored trx_hash"
+    proposal_hash = review_result["transaction_id"]
+    approver_levels = {
+        approver: shlex.quote(json.dumps({"actor": approver, "permission": "active"}))
+        for approver in ("alice", "bob")
+    }
+
+    Print("`multisig approve` without a proposal hash is refused")
+    hashless = apiNode.processClioCmd(
+        f"multisig approve -j alice chunkprop {approver_levels['alice']} -p alice@active",
+        "multisig approve without a proposal hash", silentErrors=True, exitOnError=False)
+    assert hashless is None, f"approve without a proposal hash was accepted: {hashless}"
+
+    Print("`multisig approve` with the reviewed transaction_id")
+    for approver, level in approver_levels.items():
+        approve_result = apiNode.processClioCmd(
+            f"multisig approve -j alice chunkprop {level} {proposal_hash} -p {approver}@active",
+            f"multisig approve by {approver}", silentErrors=False, exitOnError=True)
+        assert apiNode.waitForTransactionInBlock(approve_result["transaction_id"]), \
+            f"approve by {approver} did not land in a block"
+
+    review_approved = apiNode.processClioCmd(
+        "multisig review --show-approvals alice chunkprop",
+        "multisig review --show-approvals after approving",
+        silentErrors=False, exitOnError=True)
+    for ap in review_approved["approvals"]:
+        assert ap["status"] == "approved", f"unexpected approval status after approving: {ap}"
 
     testSuccessful = True
 

@@ -86,11 +86,13 @@ public:
       );
    }
 
-   void approve( name proposer, name proposal_name, name approver ) {
+   /// `approver@active` approves the proposal, naming `trx`, the transaction it was proposed with.
+   void approve( name proposer, name proposal_name, name approver, const transaction& trx ) {
       push_action( "sysio.msig"_n, "approve"_n,  vector<permission_level>{{approver, config::active_name}}, mvo()
                      ("proposer",      proposer)
                      ("proposal_name", proposal_name)
                      ("level",         permission_level{approver, config::active_name} )
+                     ("proposal_hash", trx.id())
       );
    }
 
@@ -244,13 +246,13 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig, sysio_wrap_tester ) try {
               {"prod1"_n, "active"_n}, {"prod2"_n, "active"_n}, {"prod3"_n, "active"_n}, {"prod4"_n, "active"_n}, {"prod5"_n, "active"_n} },
             wrap_trx );
 
-   approve( "carol"_n, "first"_n, "alice"_n ); // alice must approve since she is the executer of the wrap::exec action
+   approve( "carol"_n, "first"_n, "alice"_n, wrap_trx ); // alice must approve since she is the executer of the wrap::exec action
 
    // More than 2/3 of block producers approve
-   approve( "carol"_n, "first"_n, "prod1"_n );
-   approve( "carol"_n, "first"_n, "prod2"_n );
-   approve( "carol"_n, "first"_n, "prod3"_n );
-   approve( "carol"_n, "first"_n, "prod4"_n );
+   approve( "carol"_n, "first"_n, "prod1"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod2"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod3"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod4"_n, wrap_trx );
 
    // Now the proposal should be ready to execute
    transaction_trace_ptr trace = push_action( "sysio.msig"_n, "exec"_n, "alice"_n, mvo()
@@ -276,18 +278,18 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig_unapprove, sysio_wrap_tester ) try {
               {"prod1"_n, "active"_n}, {"prod2"_n, "active"_n}, {"prod3"_n, "active"_n}, {"prod4"_n, "active"_n}, {"prod5"_n, "active"_n} },
             wrap_trx );
 
-   approve( "carol"_n, "first"_n, "alice"_n ); // alice must approve since she is the executer of the wrap::exec action
+   approve( "carol"_n, "first"_n, "alice"_n, wrap_trx ); // alice must approve since she is the executer of the wrap::exec action
 
    // 3 of the 4 needed producers approve
-   approve( "carol"_n, "first"_n, "prod1"_n );
-   approve( "carol"_n, "first"_n, "prod2"_n );
-   approve( "carol"_n, "first"_n, "prod3"_n );
+   approve( "carol"_n, "first"_n, "prod1"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod2"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod3"_n, wrap_trx );
 
    // first producer takes back approval
    unapprove( "carol"_n, "first"_n, "prod1"_n );
 
    // fourth producer approves but the total number of approving producers is still 3 which is less than two-thirds of producers
-   approve( "carol"_n, "first"_n, "prod4"_n );
+   approve( "carol"_n, "first"_n, "prod4"_n, wrap_trx );
 
    produce_block();
 
@@ -313,11 +315,11 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig_producers_change, sysio_wrap_tester ) tr
               {"prod1"_n, "active"_n}, {"prod2"_n, "active"_n}, {"prod3"_n, "active"_n}, {"prod4"_n, "active"_n}, {"prod5"_n, "active"_n} },
             wrap_trx );
 
-   approve( "carol"_n, "first"_n, "alice"_n ); // alice must approve since she is the executer of the wrap::exec action
+   approve( "carol"_n, "first"_n, "alice"_n, wrap_trx ); // alice must approve since she is the executer of the wrap::exec action
 
    // 2 of the 4 needed producers approve
-   approve( "carol"_n, "first"_n, "prod1"_n );
-   approve( "carol"_n, "first"_n, "prod2"_n );
+   approve( "carol"_n, "first"_n, "prod1"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod2"_n, wrap_trx );
 
    produce_block();
 
@@ -328,8 +330,8 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig_producers_change, sysio_wrap_tester ) tr
    }
 
    // Now two more block producers approve which would have been sufficient under the old schedule but not the new one.
-   approve( "carol"_n, "first"_n, "prod3"_n );
-   approve( "carol"_n, "first"_n, "prod4"_n );
+   approve( "carol"_n, "first"_n, "prod3"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod4"_n, wrap_trx );
 
    produce_block();
 
@@ -343,13 +345,13 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig_producers_change, sysio_wrap_tester ) tr
    );
 
    // Unfortunately the new producer cannot approve because they were not in the original requested approvals.
-   BOOST_REQUIRE_EXCEPTION( approve( "carol"_n, "first"_n, "newprod1"_n ),
+   BOOST_REQUIRE_EXCEPTION( approve( "carol"_n, "first"_n, "newprod1"_n, wrap_trx ),
                             sysio_assert_message_exception,
                             sysio_assert_message_is("approval is not on the list of requested approvals")
    );
 
    // But prod5 still can provide the fifth approval necessary to satisfy the 2/3+1 threshold of the new producer set
-   approve( "carol"_n, "first"_n, "prod5"_n );
+   approve( "carol"_n, "first"_n, "prod5"_n, wrap_trx );
 
    // Now the proposal should be ready to execute
    transaction_trace_ptr trace = push_action( "sysio.msig"_n, "exec"_n, "alice"_n, mvo()

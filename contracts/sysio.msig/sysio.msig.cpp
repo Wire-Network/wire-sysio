@@ -228,7 +228,7 @@ void multisig::propose( name proposer,
 }
 
 void multisig::approve( name proposer, name proposal_name, permission_level level,
-                        const sysio::binary_extension<sysio::checksum256>& proposal_hash )
+                        const sysio::checksum256& proposal_hash )
 {
    require_auth( level );
 
@@ -237,19 +237,14 @@ void multisig::approve( name proposer, name proposal_name, permission_level leve
    // Non-const so we can std::move into `assemble_packed_trx` below.
    auto prop = proptable.get( pk, "proposal not found" );
 
-   if( proposal_hash ) {
-      if (is_chunked(prop)) {
-         // Chunked proposals have an empty `packed_transaction` field — can't re-hash from
-         // it, so use the precomputed `trx_hash` stored at propose time. This avoids the
-         // cost of reassembling the chunks on every approve call.
-         check( prop.trx_hash.has_value() && *prop.trx_hash == *proposal_hash,
-                "hash provided does not match stored proposal trx_hash" );
-      } else {
-         // Inline proposals: hash the inline blob directly. Same path the contract took
-         // before chunked storage was introduced; `assert_sha256` is the chain intrinsic
-         // and is the historical hash semantic external tooling depends on.
-         assert_sha256( prop.packed_transaction.data(), prop.packed_transaction.size(), *proposal_hash );
-      }
+   // Every approval is checked against the contents it names. `cancel` erases the approvals row
+   // with the proposal and `propose` starts it empty, so no recorded approval outlives them.
+   if (is_chunked(prop)) {
+      // No inline blob to hash: compare with the `trx_hash` stored at propose time.
+      check( prop.trx_hash.has_value() && *prop.trx_hash == proposal_hash,
+             "hash provided does not match stored proposal trx_hash" );
+   } else {
+      assert_sha256( prop.packed_transaction.data(), prop.packed_transaction.size(), proposal_hash );
    }
 
    approvals apptable( get_self(), proposer.value );

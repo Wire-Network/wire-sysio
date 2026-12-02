@@ -246,10 +246,11 @@ def msigProposeReplaceSystem(proposer, proposalName):
         jsonArg(trxPermissions) + 'sysio setcode' + jsonArg(setcode) + ' -p ' + proposer)
 
 def msigApproveReplaceSystem(proposer, proposalName):
+    proposalHash = getJsonOutput(args.clio + 'multisig review ' + proposer + ' ' + proposalName)['transaction_id']
     for i in range(firstProducer, firstProducer + numProducers):
         run(args.clio + 'multisig approve ' + proposer + ' ' + proposalName +
             jsonArg({'actor': accounts[i]['name'], 'permission': 'active'}) +
-            '-p ' + accounts[i]['name'])
+            proposalHash + ' -p ' + accounts[i]['name'])
 
 def msigExecReplaceSystem(proposer, proposalName):
     retry(args.clio + 'multisig exec ' + proposer + ' ' + proposalName + ' -p ' + proposer)
