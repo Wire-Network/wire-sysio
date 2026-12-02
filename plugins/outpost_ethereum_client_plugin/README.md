@@ -548,23 +548,6 @@ CTest runs this binary through the build tree's `tests/bind_registry.py`, which 
 bind-registry lease alive for the test process and exposes the ports in `SYSIO_TEST_PORTS`. The wrapper uses
 Python's standard library. For direct filtered runs, use that wrapper before the binary and Boost arguments.
 
-A companion RPC tool is built alongside the plugin when `ENABLE_TESTS` is on:
-
-```bash
-ninja -C build/debug outpost_ethereum_client_tool
-./build/debug/bin/outpost_ethereum_client_tool --signature-provider ... --outpost-ethereum-client ... --ethereum-abi-file ...
-```
-
-It is a fixed demonstration against a local anvil chain, not a general RPC probe. It initializes
-`signature_provider_manager_plugin`, `outpost_client_plugin`, and this plugin, then drives the **first**
-configured client through a hard-coded script: it requires at least two `--ethereum-abi-file` entries and
-uses the second for an `OPPEnvelope` event read against a fixed contract address, then uses the first to read
-a counter contract at another fixed address and **sign and broadcast a `setNumber` transaction** that
-increments it. Both addresses are compiled in and match a local anvil deployment; it takes the same options
-this README documents, but there is no option that redirects those addresses. Do not point it at a real
-network: it will spend gas from the configured signer and write to whatever contract happens to sit at that
-counter address.
-
 ## Related plugins
 
 - [`outpost_client_plugin`](../outpost_client_plugin/README.md) — the SPI and the shared RPC policy this plugin implements.
