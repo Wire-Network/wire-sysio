@@ -6,6 +6,7 @@
 #include <sysio/chain/abi_serializer.hpp>
 #include <sysio/chain/authority.hpp>
 #include <sysio/chain/authorization_manager.hpp>
+#include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/resource_limits.hpp>
 #include <sysio/chain/permission_object.hpp>
 #include <sysio/chain/wast_to_wasm.hpp>
@@ -62,6 +63,19 @@ constexpr uint64_t CUSTODY_COVERING_ANY_SUPPLY = static_cast<uint64_t>(sysio::ch
 /// One attestation of an envelope under construction: its type and its encoded payload.
 using typed_attestation = std::pair<sysio::opp::types::AttestationType, std::string>;
 
+/// Epoch and message timestamp, in milliseconds, of every envelope these encoders build.
+constexpr uint64_t ENVELOPE_TIMESTAMP_MS = 1'775'612'516'983ULL;
+
+/// Message payload format of every active OPP emitter.
+constexpr uint32_t MESSAGE_PAYLOAD_VERSION = 1;
+
+/// Serialize `env` to the bytes `deliver` takes.
+std::vector<char> serialize_envelope(const sysio::opp::Envelope& env) {
+   std::vector<char> out(env.ByteSizeLong());
+   env.SerializeToArray(out.data(), static_cast<int>(out.size()));
+   return out;
+}
+
 /// Encode an Envelope wrapping `attestations` in order, each with its own type — the
 /// general form the single-type encoders below delegate to. Used to fit several
 /// attestations into a single delivery, since the depot deduplicates
@@ -78,12 +92,12 @@ std::vector<char> encode_envelope_with_mixed_attestations(
    sysio::opp::Envelope env;
    env.set_epoch_index(epoch_index);
    env.set_epoch_envelope_index(1);
-   env.set_epoch_timestamp(1'775'612'516'983ULL);
+   env.set_epoch_timestamp(ENVELOPE_TIMESTAMP_MS);
    env.set_previous_envelope_hash(previous_envelope_hash);
 
    auto* msg     = env.add_messages();
    auto* payload = msg->mutable_payload();
-   payload->set_version(1); // Match every active OPP emitter's payload format.
+   payload->set_version(MESSAGE_PAYLOAD_VERSION);
    // Open protobuf enums retain raw wire discriminants, including undeclared values.
    constexpr auto type_field = "type";
    for (const auto raw_type : unknown_types) {
@@ -99,11 +113,40 @@ std::vector<char> encode_envelope_with_mixed_attestations(
       att->set_data_size(static_cast<uint32_t>(att_data.size()));
    }
 
-   oracle::finalize_header(*env.mutable_messages(0), previous_message_id, 1'775'612'516'983ULL);
+   oracle::finalize_header(*env.mutable_messages(0), previous_message_id, ENVELOPE_TIMESTAMP_MS);
 
-   std::vector<char> out(env.ByteSizeLong());
-   env.SerializeToArray(out.data(), static_cast<int>(out.size()));
-   return out;
+   return serialize_envelope(env);
+}
+
+/// Encode an Envelope carrying each of `att_datas` as its own message of one `att_type` attestation, the
+/// messages chained in order from `previous_message_id`. This is the shape the Ethereum outpost sends:
+/// each `syndicate()` and each `commitNode()` is one message, and the envelope is a run of them.
+std::vector<char> encode_envelope_with_message_per_attestation(
+   uint32_t epoch_index,
+   sysio::opp::types::AttestationType att_type,
+   const std::vector<std::string>& att_datas,
+   const std::string& previous_envelope_hash = {},
+   const std::string& previous_message_id = {})
+{
+   sysio::opp::Envelope env;
+   env.set_epoch_index(epoch_index);
+   env.set_epoch_envelope_index(1);
+   env.set_epoch_timestamp(ENVELOPE_TIMESTAMP_MS);
+   env.set_previous_envelope_hash(previous_envelope_hash);
+
+   std::string previous = previous_message_id;
+   for (const auto& att_data : att_datas) {
+      auto* msg = env.add_messages();
+      auto* payload = msg->mutable_payload();
+      payload->set_version(MESSAGE_PAYLOAD_VERSION);
+      auto* att = payload->add_attestations();
+      att->set_type(att_type);
+      att->set_data(att_data);
+      att->set_data_size(static_cast<uint32_t>(att_data.size()));
+      oracle::finalize_header(*msg, previous, ENVELOPE_TIMESTAMP_MS);
+      previous = msg->header().message_id();
+   }
+   return serialize_envelope(env);
 }
 
 /// Encode an Envelope wrapping N attestations of the same type.
@@ -130,11 +173,22 @@ std::vector<char> encode_envelope_with_one_attestation(
    return encode_envelope_with_attestations(epoch_index, att_type, {att_data});
 }
 
-/// Mirrors the contract-internal `MAX_ENVELOPE_BYTES` protocol cap (32 KiB, shared with the
-/// Ethereum and Solana outpost implementations). The contract constant lives in the msgch
-/// translation unit — contract headers are not host-compilable — so tests keep this manual
-/// mirror, same as the outbound packing tests in sysio.msgch_tests.cpp.
-constexpr size_t MAX_ENVELOPE_BYTES = 32'768;
+using sysio_system::test_support::envelope_limits::MAX_ENVELOPE_ATTESTATIONS;
+using sysio_system::test_support::envelope_limits::MAX_ENVELOPE_BYTES;
+
+/// Letters a generated account name may use: `a` to `z`.
+constexpr size_t NAME_LETTERS = 26;
+
+/// The `index`-th of a run of distinct twelve-character account names, the longest a node-owner claim of
+/// tier 2 or 3 takes and BAR sends: a ten-character stem and two letters, so the run holds 26 x 26 names.
+name twelve_character_name(size_t index) {
+   constexpr std::string_view stem = "registrant";
+   BOOST_REQUIRE_LT(index, NAME_LETTERS * NAME_LETTERS);
+   std::string text{stem};
+   text += static_cast<char>('a' + index / NAME_LETTERS);
+   text += static_cast<char>('a' + index % NAME_LETTERS);
+   return name{text};
+}
 
 /// Encode a decodable envelope whose serialised size is EXACTLY `target_bytes`, padded with a
 /// single OPERATORS attestation (an outbound-only roster echo that dispatch drops with no
@@ -961,6 +1015,102 @@ BOOST_FIXTURE_TEST_CASE(deliver_envelope_at_size_cap_succeeds, sysio_dispatch_te
    BOOST_REQUIRE(!row.is_null());
    BOOST_REQUIRE_EQUAL(BATCHOP.to_string(), row["batch_op_name"].as_string());
    BOOST_REQUIRE_EQUAL(current_epoch(), row["epoch_index"].as<uint32_t>());
+} FC_LOG_AND_RETHROW() }
+
+// The Ethereum outpost sends at most MAX_ENVELOPE_ATTESTATIONS attestations an envelope, one message each.
+// An envelope of that many syndications is delivered, reaches consensus and dispatches in one transaction:
+// every syndication is held and minted, each against the custody it reports, and sysio.msgch closes the
+// envelope once. The node-owner case below repeats it with the widest message an outpost sends.
+BOOST_FIXTURE_TEST_CASE(dispatches_the_most_syndications_an_envelope_holds_in_one_delivery,
+                        sysio_dispatch_tester) { try {
+   bootstrap_for_dispatch();
+   setup_liq_for_dispatch();
+
+   const auto eth    = fc::slug_name{"ETH"}.value;
+   const auto liqeth = fc::slug_name{"LIQETH"}.value;
+   start_dispatch_chain();
+   const uint32_t epoch = current_epoch();
+
+   std::vector<std::string> syndications;
+   for (uint64_t sequence = 1; sequence <= MAX_ENVELOPE_ATTESTATIONS; ++sequence) {
+      const auto user = em_pubkey_bytes(
+         fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em).get_public_key());
+      // Each reports the outpost's custody after its own deposit, as SyndicationPool does.
+      syndications.push_back(encode_syndicate_liq(eth, ChainKind::CHAIN_KIND_EVM, user, liqeth, LIQ_UNIT,
+                                                  sequence, sequence * static_cast<uint64_t>(LIQ_UNIT)));
+   }
+   const auto envelope_bytes =
+      encode_envelope_with_message_per_attestation(epoch, ATTESTATION_TYPE_SYNDICATE_LIQ, syndications);
+   BOOST_REQUIRE_LE(envelope_bytes.size(), MAX_ENVELOPE_BYTES);
+
+   const auto trace = deliver_trace(/*proven=*/ eth, envelope_bytes);
+   BOOST_REQUIRE(trace != nullptr);
+   BOOST_REQUIRE(!trace->except);
+   BOOST_TEST_MESSAGE("deliver of " << MAX_ENVELOPE_ATTESTATIONS << " syndications (" << envelope_bytes.size()
+                      << " bytes) ran " << trace->elapsed.count() << " us; max_transaction_cpu_usage "
+                      << control->get_global_properties().configuration.max_transaction_cpu_usage << " us");
+
+   const auto total = static_cast<int64_t>(MAX_ENVELOPE_ATTESTATIONS) * LIQ_UNIT;
+   BOOST_CHECK_EQUAL(MAX_ENVELOPE_ATTESTATIONS, synd_items().size());
+   BOOST_CHECK_EQUAL(MAX_ENVELOPE_ATTESTATIONS, synd_action_data(trace, "logintake"_n).size());
+   BOOST_CHECK_EQUAL(total, liq_balance(SYND_ACCOUNT));
+   BOOST_CHECK_EQUAL(total, liq_supply());
+   BOOST_CHECK(synd_rows("mismatch"_n).empty());
+   const auto cursor = synd_cursor("ETH");
+   BOOST_REQUIRE(!cursor.is_null());
+   BOOST_CHECK_EQUAL(MAX_ENVELOPE_ATTESTATIONS, cursor["last_sequence"].as<uint64_t>());
+   const auto envelope = synd_envelope("ETH", "LIQETH", epoch);
+   BOOST_REQUIRE(!envelope.is_null());
+   BOOST_CHECK_EQUAL(MAX_ENVELOPE_ATTESTATIONS, envelope["item_count"].as<uint32_t>());
+   BOOST_CHECK_EQUAL(total, envelope["synd_total"].as<int64_t>());
+} FC_LOG_AND_RETHROW() }
+
+// The same ceiling with BAR's registration, the widest message an outpost contract sends: an envelope of
+// MAX_ENVELOPE_ATTESTATIONS node-owner claims under twelve-character names is delivered, reaches consensus and
+// dispatches in one transaction, and every claim creates its account and registers it.
+BOOST_FIXTURE_TEST_CASE(dispatches_the_most_node_owner_registrations_an_envelope_holds_in_one_delivery,
+                        sysio_dispatch_tester) { try {
+   namespace owners = sysio_system::test_support::nodeowners;
+   namespace audit = sysio_system::test_support::nodeownerreg;
+   // Tier 2 holds T2_MAX_NODE_OWNERS (84) owners, room for the whole envelope, and takes twelve-character names.
+   constexpr uint8_t CLAIM_TIER = 2;
+   bootstrap_for_dispatch("ETHEREUM");
+
+   const auto eth_code = fc::slug_name{"ETHEREUM"}.value;
+   start_dispatch_chain();
+
+   std::vector<name> owners_claimed;
+   std::vector<std::string> registrations;
+   for (size_t i = 0; i < MAX_ENVELOPE_ATTESTATIONS; ++i) {
+      const name owner = twelve_character_name(i);
+      const auto eth_pub = fc::crypto::private_key::generate(
+         fc::crypto::private_key::key_type::em).get_public_key();
+      registrations.push_back(encode_node_owner_registration(
+         owner.to_string(), CLAIM_TIER, sysio::opp::types::WIRE_KEY_TYPE_K1,
+         k1_pubkey_bytes(get_public_key(owner, "active")), em_uncompressed_pubkey_bytes(eth_pub),
+         fc::crypto::ethereum::address_to_bytes(eth_pub)));
+      owners_claimed.push_back(owner);
+   }
+   const auto envelope_bytes = encode_envelope_with_message_per_attestation(
+      current_epoch(), sysio::opp::types::ATTESTATION_TYPE_NODE_OWNER_REG, registrations);
+   BOOST_REQUIRE_LE(envelope_bytes.size(), MAX_ENVELOPE_BYTES);
+
+   const auto trace = deliver_trace(eth_code, envelope_bytes);
+   BOOST_REQUIRE(trace != nullptr);
+   BOOST_REQUIRE(!trace->except);
+   BOOST_TEST_MESSAGE("deliver of " << MAX_ENVELOPE_ATTESTATIONS << " node-owner registrations ("
+                      << envelope_bytes.size() << " bytes) ran " << trace->elapsed.count()
+                      << " us; max_transaction_cpu_usage "
+                      << control->get_global_properties().configuration.max_transaction_cpu_usage << " us");
+
+   for (const auto owner : owners_claimed) {
+      const auto registered = get_nodeowner(owner);
+      BOOST_REQUIRE(!registered.is_null());
+      BOOST_CHECK_EQUAL(registered["tier"].as<uint32_t>(), uint32_t{CLAIM_TIER});
+      BOOST_CHECK_EQUAL(get_nodeownerreg(owner)["status"].as<uint64_t>(), audit::status_confirmed);
+      BOOST_CHECK((control->db().find<account_object, by_name>(owner) != nullptr));
+   }
+   BOOST_CHECK_EQUAL(owners::count(*this, roa_abi, CLAIM_TIER), MAX_ENVELOPE_ATTESTATIONS);
 } FC_LOG_AND_RETHROW() }
 
 /// Full depot dispatch creates the account, registers it and sweeps pre-link DClaim rewards.
