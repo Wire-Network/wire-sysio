@@ -32,6 +32,7 @@
 #include <fc/network/http/http_client.hpp>
 #include <fc/network/json_rpc/json_rpc_client.hpp>
 #include <fc/string.hpp>
+#include <fc/task/deadline.hpp>
 #include <magic_enum/magic_enum.hpp>
 
 #include <sysio/chain/exceptions.hpp>
@@ -536,6 +537,15 @@ fc::variant landed_receipt(uint64_t block, std::string_view status = "0x1") {
       "logs", fc::variants{});
 }
 
+/// How the scripted node fails the `eth_getLogs` calls past `scripted_rpc::log_queries_before_outage`.
+enum class scripted_log_outage {
+   /// Refused at once, as a node that drops the request.
+   refused,
+   /// Held until the caller's deadline passes, then failed as the transport fails a request it ran out of time
+   /// for.
+   stalled,
+};
+
 /// The chain-level RPCs the relay issues outside the typed wrappers
 /// (`eth_blockNumber`, the fee pair, the head and finalized blocks, and what
 /// the journal settle reads and sends), answered from a script so the real
@@ -570,6 +580,8 @@ struct scripted_rpc {
    /// How many `eth_getLogs` calls the node answers before an outage leaves the rest unanswered; unset, it answers
    /// every one.
    std::optional<size_t> log_queries_before_outage;
+   /// How the outage fails the calls it leaves unanswered.
+   scripted_log_outage log_outage = scripted_log_outage::refused;
 
    /// Record that the transaction `hash` at `nonce` landed in `block`: its
    /// receipt appears and the signer's counts move past its nonce.
@@ -641,6 +653,13 @@ private:
          const auto& filter = params.get_array().front().get_object();
          _script->log_filters.push_back(filter);
          if (_script->log_queries_before_outage && _script->log_filters.size() > *_script->log_queries_before_outage) {
+            if (_script->log_outage == scripted_log_outage::stalled) {
+               // The real transport holds a request no longer than the caller's scoped deadline.
+               const auto deadline = fc::task::current_deadline();
+               FC_ASSERT(deadline.has_value(), "a stalled eth_getLogs needs the caller's deadline to run out");
+               std::this_thread::sleep_for(std::chrono::microseconds((*deadline - fc::time_point::now()).count()));
+               FC_THROW_EXCEPTION(fc::timeout_exception, "the scripted node held eth_getLogs past the deadline");
+            }
             FC_THROW_EXCEPTION(fc::timeout_exception, "the scripted node did not answer eth_getLogs");
          }
          const auto from    = parse_rpc_quantity(filter["fromBlock"], "fromBlock");
@@ -2042,6 +2061,32 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_an_empty_epoch_without_read
    BOOST_CHECK(fixture->stack.rpc->log_filters.empty());
 } FC_LOG_AND_RETHROW();
 
+/// A publication read from the logs reads only as far as the epoch's last message. Here the epoch's messages all
+/// lie in the first of three ranges to the head, and the node holds every later query past the deadline (or
+/// refuses it): the envelope is still published, from that one query.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_from_the_logs_only_as_far_as_the_epoch_reaches) try {
+   constexpr uint64_t stretch = 2'500;
+   for (const auto outage : magic_enum::enum_values<scripted_log_outage>()) {
+      BOOST_TEST_CONTEXT("outage " << magic_enum::enum_name(outage)) {
+         auto fixture = create_outbound_read_fixture();
+         fixture->settled_latest_published = test_stale_wire_epoch;
+         fixture->head_latest_published    = test_stale_wire_epoch;
+         script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
+         auto& rpc                     = *fixture->stack.rpc;
+         rpc.head_block                = fc::uint256{test_first_message_block + stretch};
+         rpc.log_queries_before_outage = 1;
+         rpc.log_outage                = outage;
+
+         BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+         BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+         BOOST_CHECK_EQUAL(fixture->publications.front().second.size(), 2u);
+         BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 1u);
+         BOOST_CHECK_EQUAL(rpc.log_filters.front()["fromBlock"].as_string(),
+                           pinned_block_hex(test_first_message_block));
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
 /// Nothing is paid for a publication that would revert or do nothing: messages missing from the logs, messages
 /// that do not chain to the finalized end, or an epoch another relay already published at the head.
 BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_would_refuse) try {
@@ -2367,29 +2412,36 @@ BOOST_AUTO_TEST_CASE(follow_outpost_reads_a_long_stretch_in_bounded_ranges) try 
    BOOST_CHECK_EQUAL(next, test_first_message_block + stretch + 1);
 } FC_LOG_AND_RETHROW();
 
-/// A catch-up that fails partway keeps every range it finished: each range is taken in and the cursor moved past
-/// it before the next is read, so the next follow resumes at the range that failed instead of starting over. A
-/// catch-up longer than one deadline therefore still gets through.
+/// A catch-up whose later range fails keeps every range it finished: each range is taken in and the cursor moved
+/// past it before the next is read, so the next follow resumes at the range that failed instead of starting over,
+/// whether the node refused that range or held it until the follow's deadline ran out. A catch-up longer than one
+/// deadline therefore still gets through.
 BOOST_AUTO_TEST_CASE(follow_outpost_keeps_the_ranges_a_failed_catch_up_finished) try {
    constexpr uint64_t stretch = 2'500;
-   auto fixture = create_outbound_read_fixture();
-   auto& rpc    = *fixture->stack.rpc;
-   fixture->open_first_block    = test_first_message_block;
-   rpc.head_block               = fc::uint256{test_first_message_block + stretch};
-   rpc.log_queries_before_outage = 1;
+   for (const auto outage : magic_enum::enum_values<scripted_log_outage>()) {
+      BOOST_TEST_CONTEXT("outage " << magic_enum::enum_name(outage)) {
+         auto  fixture = create_outbound_read_fixture();
+         auto& rpc     = *fixture->stack.rpc;
+         fixture->open_first_block     = test_first_message_block;
+         rpc.head_block                = fc::uint256{test_first_message_block + stretch};
+         rpc.log_queries_before_outage = 1;
+         rpc.log_outage                = outage;
 
-   BOOST_CHECK_THROW(fixture->follow(), fc::exception);
-   BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 2u);
-   const auto finished_to = parse_rpc_quantity(rpc.log_filters[0]["toBlock"], "toBlock").convert_to<uint64_t>();
+         BOOST_CHECK_THROW(fixture->follow(), fc::timeout_exception);
+         BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 2u);
+         const auto finished_to =
+            parse_rpc_quantity(rpc.log_filters[0]["toBlock"], "toBlock").convert_to<uint64_t>();
 
-   rpc.log_queries_before_outage.reset();
-   fixture->follow();
-   BOOST_REQUIRE_GT(rpc.log_filters.size(), 2u);
-   // The retry starts after the range the first call finished, and reads on to the head.
-   BOOST_CHECK_EQUAL(parse_rpc_quantity(rpc.log_filters[2]["fromBlock"], "fromBlock").convert_to<uint64_t>(),
-                     finished_to + 1);
-   BOOST_CHECK_EQUAL(parse_rpc_quantity(rpc.log_filters.back()["toBlock"], "toBlock").convert_to<uint64_t>(),
-                     test_first_message_block + stretch);
+         rpc.log_queries_before_outage.reset();
+         fixture->follow();
+         BOOST_REQUIRE_GT(rpc.log_filters.size(), 2u);
+         // The retry starts after the range the first call finished, and reads on to the head.
+         BOOST_CHECK_EQUAL(parse_rpc_quantity(rpc.log_filters[2]["fromBlock"], "fromBlock").convert_to<uint64_t>(),
+                           finished_to + 1);
+         BOOST_CHECK_EQUAL(parse_rpc_quantity(rpc.log_filters.back()["toBlock"], "toBlock").convert_to<uint64_t>(),
+                           test_first_message_block + stretch);
+      }
+   }
 } FC_LOG_AND_RETHROW();
 
 /// Following starts at the first envelope that holds a message: an early-closed envelope waiting for an epoch,

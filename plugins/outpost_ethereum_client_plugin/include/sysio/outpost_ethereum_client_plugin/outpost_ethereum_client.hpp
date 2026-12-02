@@ -743,11 +743,27 @@ private:
    uint64_t read_opp_uint(const ethereum_contract_call_fn<fc::variant>& view, const char* view_name,
                           const fc::network::ethereum::block_number_or_tag_t& block);
 
-   /// Every `OutboundMessage` log of blocks `from_block` through `to_block`, in stream order, read in ranges of
-   /// at most `MAX_LOG_SCAN_BLOCKS` blocks.
-   /// @throws fc::exception on transport failure or a log that does not decode.
-   std::vector<outpost_ethereum_client_detail::outbound_message> read_outbound_message_logs(uint64_t from_block,
-                                                                                         uint64_t to_block);
+   /// Whether `scan_outbound_message_logs` reads on after a range was handed over.
+   enum class log_scan_step {
+      /// Read the next range, if any is left.
+      next_range,
+      /// Read nothing more.
+      stop,
+   };
+
+   /// What `scan_outbound_message_logs` hands each range to: the range's messages, in stream order, and the last
+   /// block it covers.
+   using outbound_log_range_fn =
+      std::function<log_scan_step(std::vector<outpost_ethereum_client_detail::outbound_message>&& messages,
+                                  uint64_t last_block)>;
+
+   /// Read the `OutboundMessage` logs of blocks `from_block` through `to_block` in order, in ranges of at most
+   /// `MAX_LOG_SCAN_BLOCKS` blocks, handing each range to `take` before the next is read. A caller keeps each
+   /// range as it arrives, so a scan cut short by a failure or the deadline loses only the range in flight, and
+   /// stops the scan once it holds what it needs rather than reading on to `to_block`.
+   /// @throws fc::exception on transport failure or a log that does not decode; the ranges `take` already had stay
+   ///         with it.
+   void scan_outbound_message_logs(uint64_t from_block, uint64_t to_block, const outbound_log_range_fn& take);
 
    /// Where `follow_outpost` starts the followed-message cache: the published cursor, and the block of the first
    /// message after it.
@@ -766,8 +782,9 @@ private:
    bool follow_messages(const std::vector<outpost_ethereum_client_detail::outbound_message>& messages);
 
    /// The messages that chain from `start` to `end`: from the followed cache when it holds them, otherwise from
-   /// the `OutboundMessage` logs of blocks `first_message_block` through `to_block` (and the cache, which missed
-   /// them, is cleared to start again). `std::nullopt` when neither yields them.
+   /// the `OutboundMessage` logs from block `first_message_block` on, read only as far as the epoch's last message
+   /// and never past `to_block` (and the cache, which missed them, is cleared to start again). `std::nullopt` when
+   /// neither yields them.
    /// @throws fc::exception on transport failure.
    std::optional<std::vector<std::vector<char>>> epoch_messages(
       const outpost_ethereum_client_detail::outbound_chain_point& start,

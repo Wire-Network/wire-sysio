@@ -1880,19 +1880,19 @@ uint64_t outpost_ethereum_client::read_opp_uint(const ethereum_contract_call_fn<
    return *value;
 }
 
-std::vector<detail::outbound_message> outpost_ethereum_client::read_outbound_message_logs(uint64_t from_block,
-                                                                                       uint64_t to_block) {
-   std::vector<detail::outbound_message> messages;
-   const auto&                           abi = _opp_client->get_abi(opp_abi_name::event_outbound_message);
+void outpost_ethereum_client::scan_outbound_message_logs(uint64_t from_block, uint64_t to_block,
+                                                         const outbound_log_range_fn& take) {
+   const auto& abi = _opp_client->get_abi(opp_abi_name::event_outbound_message);
    for (uint64_t first = from_block; first <= to_block;) {
       const uint64_t last   = to_block - first < MAX_LOG_SCAN_BLOCKS ? to_block : first + MAX_LOG_SCAN_BLOCKS - 1;
       const auto     events = _entry->client->get_events(_opp_addr, {opp_abi_name::event_outbound_message}, {abi},
                                                          pinned(fc::uint256{first}), pinned(fc::uint256{last}));
+      std::vector<detail::outbound_message> messages;
+      messages.reserve(events.size());
       for (const auto& event : events) messages.push_back(outbound_message_from(event, to_string()));
-      if (last == to_block) break;
+      if (take(std::move(messages), last) == log_scan_step::stop || last == to_block) return;
       first = last + 1;
    }
-   return messages;
 }
 
 outpost_ethereum_client::follow_start outpost_ethereum_client::read_follow_start(uint64_t head) {
@@ -1978,15 +1978,16 @@ void outpost_ethereum_client::follow_outpost(fc::microseconds deadline) {
    if (next_block > head) return;
    // One range at a time, the cursor moved past each before the next is read: a catch-up that runs past the
    // deadline resumes after the last range it finished.
-   while (next_block <= head) {
-      const uint64_t last     = head - next_block < MAX_LOG_SCAN_BLOCKS ? head : next_block + MAX_LOG_SCAN_BLOCKS - 1;
-      const auto     messages = read_outbound_message_logs(next_block, last);
+   scan_outbound_message_logs(next_block, head, [&](std::vector<detail::outbound_message>&& messages,
+                                                    uint64_t last_block) {
       const std::lock_guard lock(_follow_mutex);
-      if (_followed.generation() != generation || _follow_next_block != next_block) return;
-      if (!follow_messages(messages)) return;
-      _follow_next_block = last + 1;
-      next_block         = last + 1;
-   }
+      if (_followed.generation() != generation || _follow_next_block != next_block) return log_scan_step::stop;
+      if (!follow_messages(messages)) return log_scan_step::stop;
+      _follow_next_block = last_block + 1;
+      next_block         = last_block + 1;
+      return log_scan_step::next_range;
+   });
+   if (next_block <= head) return;
    // Messages published, by this relay or any other, are not needed again.
    {
       const std::lock_guard lock(_follow_mutex);
@@ -2017,12 +2018,23 @@ outpost_ethereum_client::epoch_messages(const detail::outbound_chain_point& star
       return end.chain_hash == start.chain_hash ? std::optional{std::vector<std::vector<char>>{}} : std::nullopt;
    }
    if (first_message_block == 0) return std::nullopt;
+   // Read only as far as the epoch's last message: what lies past it (the next envelope's messages, and blocks
+   // with none) is not needed, and a long stretch of it must not cost this publication its deadline.
    detail::outbound_message_cache read;
    read.reset(start);
-   for (auto& message : read_outbound_message_logs(first_message_block, to_block)) {
-      if (message.index >= end.message_end) break;
-      if (read.follow(std::move(message)) == detail::follow_result::discontinuous) return std::nullopt;
-   }
+   bool chained = true;
+   scan_outbound_message_logs(first_message_block, to_block, [&](std::vector<detail::outbound_message>&& messages,
+                                                                 uint64_t) {
+      for (auto& message : messages) {
+         if (message.index >= end.message_end) return log_scan_step::stop;
+         if (read.follow(std::move(message)) == detail::follow_result::discontinuous) {
+            chained = false;
+            return log_scan_step::stop;
+         }
+      }
+      return read.end() >= end.message_end ? log_scan_step::stop : log_scan_step::next_range;
+   });
+   if (!chained) return std::nullopt;
    return read.between(start, end);
 }
 
