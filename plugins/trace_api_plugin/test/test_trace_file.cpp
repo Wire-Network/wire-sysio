@@ -1173,6 +1173,65 @@ BOOST_AUTO_TEST_SUITE(slice_tests)
       BOOST_CHECK(!sp.get_trx_block_number(missing_id));
    }
 
+   /// Find the newest exact live match and keep other blocks indexed through fork replacements.
+   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_resolves_shared_live_prefixes, test_fixture)
+   {
+      constexpr uint32_t slice_width = 10;
+      const auto oldest = block_trace1.number;
+      const auto middle = oldest + 1;
+      const auto newest = block_trace2.number;
+      const auto& first_id = transaction_trace.id;
+      const chain::transaction_id_type second_id =
+         "0000000000000000000000000000000000000000000000000000000000000002"_h;
+      const chain::transaction_id_type third_id =
+         "0000000000000000000000000000000000000000000000000000000000000003"_h;
+      fc::temp_directory tempdir;
+      test_store_provider sp(tempdir.path(), slice_width);
+
+      sp.append_trx_ids({ .ids = {third_id, first_id}, .block_num = newest });
+      sp.append_trx_ids({ .ids = {second_id, first_id, first_id}, .block_num = oldest });
+      sp.append_trx_ids({ .ids = {third_id}, .block_num = middle });
+      BOOST_CHECK(sp.get_trx_block_number(first_id) == newest);
+      BOOST_CHECK(sp.get_trx_block_number(second_id) == oldest);
+      BOOST_CHECK(sp.get_trx_block_number(third_id) == newest);
+
+      sp.append_trx_ids({ .ids = {}, .block_num = middle });
+      sp.append_trx_ids({ .ids = {}, .block_num = newest });
+      BOOST_CHECK(sp.get_trx_block_number(first_id) == oldest);
+      BOOST_CHECK(sp.get_trx_block_number(second_id) == oldest);
+      BOOST_CHECK(!sp.get_trx_block_number(third_id));
+
+      sp.append_trx_ids({ .ids = {third_id}, .block_num = oldest });
+      BOOST_CHECK(!sp.get_trx_block_number(first_id));
+      BOOST_CHECK(!sp.get_trx_block_number(second_id));
+      BOOST_CHECK(sp.get_trx_block_number(third_id) == oldest);
+      sp.append_trx_ids({ .ids = {}, .block_num = oldest });
+      BOOST_CHECK(!sp.get_trx_block_number(third_id));
+   }
+
+   /// Reject a block-offset slot that points at another height, then verify the ID against the archived log.
+   BOOST_FIXTURE_TEST_CASE(test_get_trx_block_number_checks_archived_trace_height, test_fixture)
+   {
+      constexpr uint32_t slice_width = 10;
+      const auto& first_id = transaction_trace.id;
+      const chain::transaction_id_type newer_id =
+         "0000000000000000000000000000000000000000000000000000000000000002"_h;
+      block_trace2.transactions.front().id = newer_id;
+      fc::temp_directory tempdir;
+      test_store_provider sp(tempdir.path(), slice_width);
+      sp.append(block_trace1);
+      sp.append(block_trace2);
+      sp.append_trx_ids({ .ids = {first_id}, .block_num = block_trace1.number });
+      sp.append_trx_ids({ .ids = {newer_id}, .block_num = block_trace2.number });
+      sp._slice_directory.build_trx_id_index(sp.slice_number(block_trace1.number), {});
+
+      const auto first_offset = sp._slice_directory.lookup_block_offset(block_trace1.number);
+      BOOST_REQUIRE(first_offset);
+      sp._slice_directory.write_block_offset(block_trace2.number, *first_offset);
+      BOOST_CHECK(sp.get_trx_block_number(first_id) == block_trace1.number);
+      BOOST_CHECK(sp.get_trx_block_number(newer_id) == block_trace2.number);
+   }
+
 // This test verifies the bug reported by https://github.com/AntelopeIO/spring/issues/942
 // is fixed. The bug was if the block containing a transaction forked out,
 // get_trx_block_number() always returned the latest block whose block number was

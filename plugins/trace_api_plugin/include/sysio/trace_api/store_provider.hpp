@@ -8,10 +8,7 @@
 #include <thread>
 #include <condition_variable>
 
-#include <boost/multi_index/composite_key.hpp>
-#include <boost/multi_index/member.hpp>
-#include <boost/multi_index/ordered_index.hpp>
-#include <boost/multi_index_container.hpp>
+#include <boost/unordered/unordered_flat_map.hpp>
 
 #include <fc/io/cfile.hpp>
 #include <fc/variant.hpp>
@@ -358,27 +355,36 @@ namespace sysio::trace_api {
       static trx_id_index_snapshot::const_iterator lower_bound_trx_id_index(const trx_id_index_snapshot& indexes,
                                                                             uint32_t slice);
 
-      /// Store each exact live transaction once, ordered by ID and independently by block for fork replacement.
-      struct live_trx_id {
-         chain::transaction_id_type id;
-         uint32_t block_num;
+      /// Keep exact IDs in sorted block vectors and index prefixes in a flat hash table.
+      class live_trx_id_index {
+      public:
+         /// Replace a block's full set of IDs. The caller supplies the IDs in sorted order.
+         void replace_block(block_trxs_entry block);
+
+         /// Return the highest block whose sorted vector contains the full transaction ID.
+         get_block_n lookup(const chain::transaction_id_type& trx_id) const;
+
+      private:
+         /// Erase a block's IDs and all of its prefix entries.
+         void erase_block(uint32_t block_num);
+
+         /// Insert a block under a prefix, retaining all distinct heights when it spans multiple blocks.
+         void insert_prefix(uint64_t prefix, uint32_t block_num);
+
+         /// Remove a block from a prefix and promote the next candidate when needed.
+         void erase_prefix(uint64_t prefix, uint32_t block_num);
+
+         boost::unordered_flat_map<uint32_t, std::vector<chain::transaction_id_type>> _ids_by_block;
+         boost::unordered_flat_map<uint64_t, uint32_t> _latest_block_by_prefix;
+         /// Store ascending block heights only for prefixes present in multiple blocks.
+         std::map<uint64_t, std::vector<uint32_t>> _blocks_by_shared_prefix;
       };
-      struct by_block;
-      using live_trx_id_index = boost::multi_index_container<live_trx_id, boost::multi_index::indexed_by<
-         boost::multi_index::ordered_unique<boost::multi_index::composite_key<live_trx_id,
-            boost::multi_index::member<live_trx_id, chain::transaction_id_type, &live_trx_id::id>,
-            boost::multi_index::member<live_trx_id, uint32_t, &live_trx_id::block_num>>>,
-         boost::multi_index::ordered_non_unique<boost::multi_index::tag<by_block>,
-            boost::multi_index::member<live_trx_id, uint32_t, &live_trx_id::block_num>>>>;
 
       /// Recreate lookup state before starting extraction, maintenance, or the HTTP route.
       void seed_trx_id_lookup();
 
       /// Publish a durable block's current IDs. The last accepted record owns that block's live entries.
-      void note_trx_ids(const block_trxs_entry& block);
-
-      /// Replace one block in the live index. The caller holds the lookup mutex or is constructing the store.
-      void replace_live_trx_ids(const block_trxs_entry& block);
+      void note_trx_ids(block_trxs_entry block);
 
       /// Return the newest exact live match and the corresponding mapped snapshot under one lock.
       std::pair<get_block_n, std::shared_ptr<const trx_id_index_snapshot>>
@@ -442,7 +448,7 @@ namespace sysio::trace_api {
       /// Protect live entries and publication together. Requests release the mutex before probing mapped readers.
       mutable std::mutex _trx_id_lookup_mtx;
       std::map<uint32_t, live_trx_id_index> _live_trx_ids;
-      std::shared_ptr<const trx_id_index_snapshot> _trx_id_indexes;
+      std::shared_ptr<const trx_id_index_snapshot> _trx_id_indexes = std::make_shared<const trx_id_index_snapshot>();
    };
 
    /**

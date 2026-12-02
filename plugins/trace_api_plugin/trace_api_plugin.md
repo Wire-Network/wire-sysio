@@ -830,10 +830,22 @@ logs the error and keeps the complete records it already read from that slice.
 New records update the live index when written, and a fork replacement at the
 same height replaces that block's IDs.
 
+The live index stores exact IDs in sorted vectors by block and uses a flat
+hash table to find candidate blocks by the 64-bit prefix. It retains every
+candidate when a prefix occurs in multiple blocks and confirms matches
+against the full ID.
+
 When maintenance builds a finalized index, it publishes the mapped reader and
 releases the slice's live entries together. Retention pruning removes lookup
 entries when it deletes a transaction ID log. A request can keep using its
 captured mapping while maintenance publishes the next snapshot.
+
+Each retained transaction ID index with a bucket array uses one memory mapping. With the default
+10,000-block slice stride and 500 ms blocks, that is about 6,300 mappings per
+year of retained history. Shorter strides use more mappings. On Linux,
+`vm.max_map_count` limits all mappings in the node process. Allow room for
+the node's other mappings and account for page-table memory as index pages
+are touched.
 
 #### Receiver bloom sidecar
 

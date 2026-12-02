@@ -6,9 +6,8 @@
 #include <fc/variant_object.hpp>
 #include <fc/log/logger_config.hpp>
 
-#include <boost/tuple/tuple.hpp>
-
 #include <algorithm>
+#include <initializer_list>
 #include <iterator>
 #include <new>
 
@@ -134,7 +133,7 @@ namespace sysio::trace_api {
       _slice_directory.find_or_create_trx_id_slice(slice_number, open_state::write, trx_id_file);
       auto entry = metadata_log_entry { std::move(tt) };
       append_store(entry, trx_id_file);
-      _slice_directory.note_trx_ids(std::get<block_trxs_entry>(entry));
+      _slice_directory.note_trx_ids(std::get<block_trxs_entry>(std::move(entry)));
    }
 
    bloom_reader store_provider::get_bloom(uint32_t slice_number) const {
@@ -212,7 +211,8 @@ namespace sysio::trace_api {
          if (const auto offset = _slice_directory.lookup_block_offset(block_num)) {
             if (const auto entry = read_data_log(block_num, *offset)) {
                return std::visit([&](const auto& block) {
-                  return std::ranges::find(block.transactions, trx_id, &transaction_trace_v0::id) !=
+                  return block.number == block_num &&
+                         std::ranges::find(block.transactions, trx_id, &transaction_trace_v0::id) !=
                          block.transactions.end();
                }, *entry);
             }
@@ -608,7 +608,7 @@ namespace sysio::trace_api {
             fc::cfile trx_id_file;
             trx_id_file.set_file_path(path);
             trx_id_file.open(fc::cfile::read_only_mode);
-            visit_trx_id_blocks(trx_id_file, [this](const block_trxs_entry& block) { replace_live_trx_ids(block); });
+            visit_trx_id_blocks(trx_id_file, [this](const block_trxs_entry& block) { note_trx_ids(block); });
          } catch (const std::bad_alloc&) {
             throw;
          } catch (const std::exception& e) {
@@ -619,12 +619,13 @@ namespace sysio::trace_api {
       _trx_id_indexes = std::move(indexes);
    }
 
-   void slice_directory::note_trx_ids(const block_trxs_entry& block) {
+   void slice_directory::note_trx_ids(block_trxs_entry block) {
       const auto slice = slice_number(block.block_num);
+      std::ranges::sort(block.ids);
       std::scoped_lock lock(_trx_id_lookup_mtx);
       const auto index = lower_bound_trx_id_index(*_trx_id_indexes, slice);
       if (index == _trx_id_indexes->end() || index->number != slice)
-         replace_live_trx_ids(block);
+         _live_trx_ids[slice].replace_block(std::move(block));
    }
 
    slice_directory::trx_id_index_snapshot::const_iterator
@@ -632,20 +633,90 @@ namespace sysio::trace_api {
       return std::ranges::lower_bound(indexes, slice, {}, &indexed_trx_id_slice::number);
    }
 
-   void slice_directory::replace_live_trx_ids(const block_trxs_entry& block) {
-      auto& transactions = _live_trx_ids[slice_number(block.block_num)];
-      transactions.get<by_block>().erase(block.block_num);
-      for (const auto& id : block.ids)
-         transactions.insert({id, block.block_num});
+   void slice_directory::live_trx_id_index::replace_block(block_trxs_entry block) {
+      erase_block(block.block_num);
+      if (block.ids.empty())
+         return;
+
+      const auto stored = _ids_by_block.try_emplace(block.block_num, std::move(block.ids)).first;
+      try {
+         for (const auto& id : stored->second)
+            insert_prefix(trx_id_prefix(id), block.block_num);
+      } catch (...) {
+         erase_block(block.block_num);
+         throw;
+      }
+   }
+
+   void slice_directory::live_trx_id_index::erase_block(uint32_t block_num) {
+      const auto existing = _ids_by_block.find(block_num);
+      if (existing == _ids_by_block.end())
+         return;
+      for (const auto& id : existing->second)
+         erase_prefix(trx_id_prefix(id), block_num);
+      _ids_by_block.erase(existing);
+   }
+
+   void slice_directory::live_trx_id_index::insert_prefix(uint64_t prefix, uint32_t block_num) {
+      const auto [latest, inserted] = _latest_block_by_prefix.try_emplace(prefix, block_num);
+      if (inserted || latest->second == block_num)
+         return;
+
+      auto [shared, newly_shared] = _blocks_by_shared_prefix.try_emplace(
+         prefix, std::initializer_list<uint32_t>{std::min(latest->second, block_num),
+                                                  std::max(latest->second, block_num)});
+      auto& heights = shared->second;
+      if (!newly_shared) {
+         const auto position = std::ranges::lower_bound(heights, block_num);
+         if (position == heights.end() || *position != block_num)
+            heights.insert(position, block_num);
+      }
+      latest->second = heights.back();
+   }
+
+   void slice_directory::live_trx_id_index::erase_prefix(uint64_t prefix, uint32_t block_num) {
+      const auto latest = _latest_block_by_prefix.find(prefix);
+      if (latest == _latest_block_by_prefix.end())
+         return;
+      if (const auto shared = _blocks_by_shared_prefix.find(prefix); shared != _blocks_by_shared_prefix.end()) {
+         auto& heights = shared->second;
+         std::erase(heights, block_num);
+         latest->second = heights.back();
+         if (heights.size() == 1)
+            _blocks_by_shared_prefix.erase(shared);
+      } else if (latest->second == block_num) {
+         _latest_block_by_prefix.erase(latest);
+      }
+   }
+
+   get_block_n slice_directory::live_trx_id_index::lookup(const chain::transaction_id_type& trx_id) const {
+      const auto prefix = trx_id_prefix(trx_id);
+      const auto latest = _latest_block_by_prefix.find(prefix);
+      if (latest == _latest_block_by_prefix.end())
+         return std::nullopt;
+
+      const auto contains_id = [&](uint32_t height) {
+         return std::ranges::binary_search(_ids_by_block.at(height), trx_id);
+      };
+      if (contains_id(latest->second))
+         return latest->second;
+
+      if (const auto shared = _blocks_by_shared_prefix.find(prefix); shared != _blocks_by_shared_prefix.end()) {
+         const auto& heights = shared->second;
+         for (auto it = std::next(heights.rbegin()); it != heights.rend(); ++it) {
+            if (contains_id(*it))
+               return *it;
+         }
+      }
+      return std::nullopt;
    }
 
    std::pair<get_block_n, std::shared_ptr<const slice_directory::trx_id_index_snapshot>>
    slice_directory::get_trx_id_lookup(const chain::transaction_id_type& trx_id) const {
       std::scoped_lock lock(_trx_id_lookup_mtx);
       for (auto it = _live_trx_ids.rbegin(); it != _live_trx_ids.rend(); ++it) {
-         const auto [first, last] = it->second.equal_range(boost::make_tuple(trx_id));
-         if (first != last)
-            return {std::prev(last)->block_num, _trx_id_indexes};
+         if (const auto block = it->second.lookup(trx_id))
+            return {block, _trx_id_indexes};
       }
       return {std::nullopt, _trx_id_indexes};
    }
