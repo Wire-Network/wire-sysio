@@ -91,11 +91,12 @@ reordered on its own.
 Your first registration also takes a **registration order** from a chain-wide counter, which breaks
 ties between equal scores. Registering again, or parking and returning, keeps it.
 
-It also moves 4,576 bytes of RAM from the system pool to your account. Permissions and their action
-links are billed to your own account, and a new account's RAM has room for none, so this is what pays
-for the keys producers usually add: a claim key for `claimpay` and `claimremit`, the snapshot key a
-provider node votes with, an operations key, extra `owner`/`active` keys. Producer rows are never
-erased, so the grant comes once per account; genesis producers, which keep a single key, receive none.
+It also moves 4,576 bytes of RAM from the system pool to your account. The keys producers usually add
+(a claim key for `claimpay` and `claimremit`, the snapshot key a provider node votes with, an operations
+key) are permissions and action links, which sysio sponsors for every account up to 10 of each. The
+grant pays for the rest: extra `owner`/`active` keys, the `regpeerkey` and `limitauthchg` rows, links
+past 10, and WebAuthn or BLS key bytes. Producer rows are never erased, so the grant comes once per
+account; genesis producers, which keep a single key, receive none.
 
 Creating a producer row, or reactivating one parked with `unregprod`, succeeds only after
 `sysio.opreg` reports your account as an `ACTIVE` producer that meets the live minimums. Calling
@@ -136,6 +137,199 @@ in finality.
 Start `nodeop` with your producer name and both keys available to it, the block-signing key and the
 finalizer key. The node must be peered into the network and caught up before its first slot
 arrives, or it will simply miss the round.
+
+## Taking the steps from the command line
+
+The Hub can take these steps for an account it created. Any account can also take them itself with
+`clio`. None of them needs CPU, NET or RAM beyond what account creation gave the account: the rows
+are billed to the system contracts, and the optional permissions at the end use the RAM
+`regproducer` grants. Start your node first (step 6) and let it catch up, because the schedule can
+pick you up within about a minute of your finalizer key landing.
+
+**Signing.** Every action is signed by your account's `active` permission. An account the Hub
+creates is controlled by the key of the Ethereum wallet that created it, which the wallet exports as
+64 hex characters, with or without `0x`. Import it into a kiod wallet at `clio wallet import`'s
+hidden prompt, which keeps it out of your shell history and off disk:
+
+```bash
+clio wallet import      # paste the 64 hex characters at the prompt
+```
+
+**Before you start**, read what the chain requires and what the account holds. At launch,
+`req_prod_collat` requires 0.2 `LIQETH` and 5 `LIQSOL`, both of them:
+
+```bash
+clio get table sysio.opreg opconfig -S sysio.opreg   # req_prod_collat: LIQETH 200000000 and LIQSOL 5000000000 at launch
+clio get currency balance sysio.liq myproducer1 LIQETH
+clio get currency balance sysio.liq myproducer1 LIQSOL
+```
+
+Stake syndicated before launch waits for the Ethereum and Solana keys that syndicated it, and the
+`createlink` of step 1 delivers it to the account, so until then these balances can read zero.
+
+**The actions**, in this order, each signed by `myproducer1@active`. Amounts are in atomic units;
+shadow LIQ has 9 decimals, so `200000000` is 0.2. Bonding a token's whole balance is common, since
+your bond multiplies your score.
+
+| # | Action | Data |
+|---|---|---|
+| 1 | `sysio.authex::createlink` | once per active outpost the account is not linked to yet (see below) |
+| 2 | `sysio.opreg::regoperator` | `{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}` |
+| 3 | `sysio.opreg::deposit` | one per required token: `{"account":"myproducer1","token_code":"LIQETH","amount":"200000000"}` |
+| 4 | `sysio::regproducer` | `{"producer":"myproducer1","producer_key":"PUB_K1_...","url":"","location":0}` |
+| 5 | `sysio::regfinkey` | `{"finalizer_name":"myproducer1","finalizer_key":"PUB_BLS_...","proof_of_possession":"SIG_BLS_..."}` |
+| 6 | `sysio::updateauth` + `sysio::linkauth` | optional: a `snapshot` permission holding your provider node's key, linked to `votesnaphash` |
+| 7 | `sysio::updateauth` + `sysio::linkauth` | optional: a permission holding a key that can only call `unregprod`, here `unreg` |
+
+The permissions in 6 and 7 come after `regproducer` because they are paid from its RAM grant. The
+`unreg` permission lets a monitor holding only that key park you with `unregprod` when your node
+stops producing, before missed rounds demote you.
+
+`clio system createlink` builds the `createlink` action with its proof signed by the Ethereum or
+Solana key you give it at its prompt. Give the Ethereum key as its 64 hex characters, with or
+without `0x`. Give the Solana key as `PVT_ED_` followed by the base58 encoding of the 64-byte
+Solana secret key, the form a Solana wallet exports: without the prefix, clio reads the key as an
+Ethereum one and refuses it. With `-s -d -u -j` it prints the action instead of sending it; the
+proof's nonce is the head block time, and the chain accepts it for ten minutes:
+
+```bash
+clio system createlink myproducer1 -s -d -u -j | jq '.actions[0]'
+```
+
+**All in one transaction.** The actions can go in one transaction, which applies all of them or
+none: a refused deposit leaves no half-registered producer behind, and a link delivers stake that a
+deposit later in the same transaction bonds. Put the actions in a file, `register.json`:
+
+```json
+{
+  "actions": [
+    "...each createlink action printed above...",
+    {"account": "sysio.opreg", "name": "regoperator",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "type": "OPERATOR_TYPE_PRODUCER", "is_bootstrapped": false}},
+    {"account": "sysio.opreg", "name": "deposit",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "token_code": "LIQETH", "amount": "200000000"}},
+    {"account": "sysio.opreg", "name": "deposit",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "token_code": "LIQSOL", "amount": "5000000000"}},
+    {"account": "sysio", "name": "regproducer",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"producer": "myproducer1", "producer_key": "PUB_K1_...", "url": "", "location": 0}},
+    {"account": "sysio", "name": "regfinkey",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"finalizer_name": "myproducer1", "finalizer_key": "PUB_BLS_...", "proof_of_possession": "SIG_BLS_..."}},
+    {"account": "sysio", "name": "updateauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "permission": "snapshot", "parent": "active",
+              "auth": {"threshold": 1, "keys": [{"key": "PUB_K1_...", "weight": 1}], "accounts": [], "waits": []}}},
+    {"account": "sysio", "name": "linkauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "code": "sysio", "type": "votesnaphash", "requirement": "snapshot"}},
+    {"account": "sysio", "name": "updateauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "permission": "unreg", "parent": "active",
+              "auth": {"threshold": 1, "keys": [{"key": "PUB_K1_...", "weight": 1}], "accounts": [], "waits": []}}},
+    {"account": "sysio", "name": "linkauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "code": "sysio", "type": "unregprod", "requirement": "unreg"}}
+  ]
+}
+```
+
+Replace the first entry with the `createlink` actions, leave out the actions you do not need, and
+run it once with `--dry-run` before sending it. The dry run executes every action against the
+current state and commits nothing, so a refusal shows before anything is sent. It does not check
+signatures.
+
+```bash
+clio push transaction register.json --dry-run
+clio push transaction register.json
+```
+
+**Or one action per transaction.** The same actions can be sent one at a time. Each needs the one
+before it to be in a block; waiting for it to become irreversible is the safest choice. Start with
+one `clio system createlink`, without `-s -d`, for each outpost the account is not linked to yet:
+`regoperator` refuses an account that lacks a link, with `missing authex link for outpost chain`.
+The permission keys are public keys, set in shell variables first: the provider node's snapshot key
+and the monitor's key.
+
+```bash
+clio system createlink myproducer1     # once per missing link, with that wallet's key at the prompt
+clio push action sysio.opreg regoperator \
+  '{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}' -p myproducer1@active
+clio push action sysio.opreg deposit \
+  '{"account":"myproducer1","token_code":"LIQETH","amount":"200000000"}' -p myproducer1@active
+clio push action sysio.opreg deposit \
+  '{"account":"myproducer1","token_code":"LIQSOL","amount":"5000000000"}' -p myproducer1@active
+clio push action sysio regproducer \
+  '{"producer":"myproducer1","producer_key":"PUB_K1_...","url":"","location":0}' -p myproducer1@active
+clio push action sysio regfinkey \
+  '{"finalizer_name":"myproducer1","finalizer_key":"PUB_BLS_...","proof_of_possession":"SIG_BLS_..."}' \
+  -p myproducer1@active
+PROVIDER_NODE_PUBLIC_KEY=PUB_K1_...
+MONITOR_PUBLIC_KEY=PUB_K1_...
+clio set account permission myproducer1 snapshot "$PROVIDER_NODE_PUBLIC_KEY" active -p myproducer1@active
+clio set action permission myproducer1 sysio votesnaphash snapshot -p myproducer1@active
+clio set account permission myproducer1 unreg "$MONITOR_PUBLIC_KEY" active -p myproducer1@active
+clio set action permission myproducer1 sysio unregprod unreg -p myproducer1@active
+```
+
+**Checking.** If you are unsure whether a transaction landed, read the chain before sending it
+again, because a second `deposit` bonds its amount twice. Read your own rows: these tables key on
+the account name as a 64-bit number, which `clio convert name` prints.
+
+```bash
+ID=$(clio convert name myproducer1 | awk '{print $NF}')
+clio get table sysio.authex links -S sysio.authex --index byname -L "{\"byname\":\"$ID\"}" -l 5   # your outpost links
+clio get table sysio.opreg operators -S sysio.opreg -f "{\"account\":\"$ID\"}"   # OPERATOR_STATUS_ACTIVE and balances
+clio get table sysio producers -S sysio -f "{\"owner\":\"$ID\"}"                 # producer row, block-signing key
+clio get table sysio finkeys -S sysio --index byfinname -L "{\"byfinname\":\"$ID\"}" -l 5   # your finalizer key
+clio get account myproducer1                                                     # the permissions and their links
+```
+
+`-f` returns exactly your row, or none. The `links` and `finkeys` reads start at your account, so
+your rows come first; a row whose `username` or `finalizer_name` is another account means you have
+no more. These reads also show which steps are done, so a sequence that stopped part way resumes at
+the first one that is not. Once you rank, `clio get schedule` lists you in the active schedule, and
+your node starts producing in its slot.
+
+Replacing the snapshot key later must also revoke the old one; see
+[snapshot attestation](snapshot-attestation.md).
+
+Replacing the monitor's key works the same way. Rotation alone does not revoke a compromised key:
+native authorization lets `unreg` manage itself, so it can create permissions under itself and,
+since it satisfies the current link, move the `unregprod` link onto one of them or onto `owner`. A
+delegate keeps the power to park you after the `unreg` key changes. Revoke the key in one
+transaction: replace the `unreg` key and remove the `unregprod` link, even when the link still
+names `unreg`, because it can move after you look. Sign with authority that satisfies the link's
+current requirement, which `clio get account myproducer1` shows: `active`, or `owner` if the link
+now names `owner`. If the link moved in the meantime, the transaction fails as a whole; look again
+and resend. Leave out the `unlinkauth` only when `clio get account myproducer1` shows no `unregprod`
+link, as when setup stopped before linking it: `unlinkauth` refuses a link that does not exist, and
+would take the key change down with it. Without a link, `unregprod` already needs `active`, and so
+does linking it, so the `updateauth` alone replaces the key.
+
+```bash
+clio push transaction '{"actions": [
+  {"account": "sysio", "name": "updateauth",
+   "authorization": [{"actor": "myproducer1", "permission": "active"}],
+   "data": {"account": "myproducer1", "permission": "unreg", "parent": "active",
+            "auth": {"threshold": 1, "keys": [{"key": "<new_monitor_public_key>", "weight": 1}], "accounts": []}}},
+  {"account": "sysio", "name": "unlinkauth",
+   "authorization": [{"actor": "myproducer1", "permission": "active"}],
+   "data": {"account": "myproducer1", "code": "sysio", "type": "unregprod"}}]}'
+```
+
+Once that transaction applies, `unregprod` needs `active`, so neither the old key nor its delegates
+can park you or link the action again. Then delete the delegates, deepest first, and restore the
+link:
+
+```bash
+DELEGATE=...   # a permission under unreg, as clio get account myproducer1 lists it
+clio set account permission myproducer1 "$DELEGATE" null -p myproducer1@active
+clio set action permission myproducer1 sysio unregprod unreg -p myproducer1@active
+```
 
 ## What happens next
 
@@ -228,9 +422,8 @@ of free points.
 
 Snapshot service is optional. While you hold one of the top 30 rank positions you can vote snapshot
 hashes, with no registration: give your provider node the key of a `snapshot` permission linked to
-`votesnaphash`, and it votes for you. Vote rows are billed to `sysio`; the permission and its link
-come out of the RAM your first registration granted (see
-[snapshot attestation](snapshot-attestation.md)). Only votes that reach quorum are
+`votesnaphash`, and it votes for you. Vote rows are billed to `sysio`, and sysio sponsors the
+permission and its link (see [snapshot attestation](snapshot-attestation.md)). Only votes that reach quorum are
 credited, so running a provider node alone earns nothing. The credit is a rating of the CURRENT pay period and
 is stamped with it, so it expires at the period boundary rather than being consumed when you leave:
 attestations you earned this period still count if you park and come back inside it, and none of
@@ -324,8 +517,8 @@ under it. It is not applied only to rounds missed from that point on.
   seniority and registration order earn after rechecking current admission; a minimum raised while you were
   parked requires a top-up first. Parked time adds no seniority.
 - **Withdraw** with `sysio.opreg::withdraw(account, token_code, amount)`. The request is queued
-  rather than immediate (`cancelwtdw` cancels it before it flushes); once it flushes at an epoch
-  advance, the funds are credited to a per-token claim that you pull with
+  rather than immediate (`cancelwtdw` cancels it before it flushes); once it flushes at an economic
+  epoch tick, the funds are credited to a per-token claim that you pull with
   `sysio.opreg::claimremit(account, token_code)`. Once your balance falls below the minimum for
   any required token you leave `ACTIVE` and the schedule drops you at the next rebuild.
 - **Collect shadow yield.** Bonded shadow LIQ keeps earning WIRE yield: each bonded unit earns

@@ -1,9 +1,9 @@
 /// Contract tests for the OPP envelope dispute vote (sysio.chalg dispute-vote flow).
 ///
 /// Covers the new chalg actions in isolation and against a minimally-bootstrapped OPP stack:
-///   * opendispute  -- auth (sysio.msgch), >=2 candidates, no duplicate (outpost,epoch), pauses
-///                     epoch, snapshots the Tier-1 electorate + quorum from sysio.roa::nodeowners
-///                     (rejecting an empty electorate)
+///   * opendispute  -- auth (sysio.msgch), >=2 candidates, no duplicate (outpost,epoch), pauses the
+///                     disputed chain's epoch, snapshots the Tier-1 electorate + quorum from
+///                     sysio.roa::nodeowners (rejecting an empty electorate)
 ///   * votedispute  -- electorate-snapshot eligibility (the Tier-1 set frozen at open; later
 ///                     registrations cannot join), candidate validation, one-vote,
 ///                     dispute-must-be-open, no ballot once the tally has a winner (late
@@ -13,17 +13,18 @@
 ///                     strict majority of cast votes), plus the non-resolving waits (sub-quorum
 ///                     before the deadline, tie after it). The fast-path and post-deadline
 ///                     resolves both exercise the winner dispatch (sysio.msgch::resolvedisp) +
-///                     epoch unpause, which waits for the LAST open dispute.
+///                     the disputed chain's epoch unpause.
 ///   * slash gate   -- the ACTIVE-only scheduling filter (shared by sysio.epoch::advance's
 ///                     window-slide and schbatchgps) drops a SLASHED batch op from the eligible
 ///                     pool, so it is never re-placed where advance could attempt a second
 ///                     (aborting) slash of it (the no-cross-epoch-double-slash invariant). Also
-///                     covers the widened slashop auth (callable by sysio.epoch) and opreg's
-///                     already-slashed guard.
+///                     covers opreg's already-slashed guard.
+///   * slashop      -- auth: sysio.msgch (which slashes non-canonical deliverers when it accepts an
+///                     epoch's winner) and sysio.chalg, never sysio.epoch or anyone else
 ///
-/// The full 3-way deliver -> auto-opendispute -> resolve -> slash path (and the slash economics) is
-/// exercised end-to-end by the TS flow `flow-batch-operator-slashing`; here disputes are opened
-/// directly as sysio.msgch so the chalg logic can be tested without standing up divergent deliveries.
+/// The deliver -> auto-opendispute -> resolve -> slash path is covered in sysio.msgch_chain_tests and
+/// end-to-end by the TS flow `flow-batch-operator-slashing`; here disputes are opened directly as
+/// sysio.msgch so the chalg logic can be tested without standing up divergent deliveries.
 
 #include <boost/test/unit_test.hpp>
 #include <sysio/testing/tester.hpp>
@@ -100,7 +101,13 @@ public:
    static constexpr auto OPREG_ACCOUNT  = "sysio.opreg"_n;
    static constexpr auto CHAINS_ACCOUNT = "sysio.chains"_n;
    static constexpr auto ROA_ACCOUNT    = "sysio.roa"_n;
+   static constexpr auto AUTHEX_ACCOUNT = "sysio.authex"_n;
+   static constexpr auto DCLAIM_ACCOUNT = "sysio.dclaim"_n;
    static constexpr auto BATCHOP        = "batchop.a"_n;
+   /// The bootstrapped batch operator seated in ETH's second group; sorts after the tests' own operators.
+   static constexpr auto BATCHOP_NEXT   = "batchop.next"_n;
+   /// Groups in the ETH schedule window, one operator each: `sysio.epoch`'s floor.
+   static constexpr uint32_t SCHEDULE_GROUPS = 2;
    static constexpr uint64_t ROA_NETWORK_GEN = 0;
 
    /// @param defer_emission_config When true, skip `setup_emission_config()` during construction
@@ -112,7 +119,7 @@ public:
 
       create_accounts({
          CHALG_ACCOUNT, EPOCH_ACCOUNT, MSGCH_ACCOUNT, OPREG_ACCOUNT,
-         CHAINS_ACCOUNT, BATCHOP, "sysio.token"_n
+         CHAINS_ACCOUNT, DCLAIM_ACCOUNT, BATCHOP, BATCHOP_NEXT, "sysio.token"_n
       });
       // Tier-1 voter accounts (node owners) and a Tier-2 account (ineligible voter). Created without
       // a roa policy.
@@ -126,6 +133,9 @@ public:
       deploy(MSGCH_ACCOUNT,  contracts::msgch_wasm(),  contracts::msgch_abi(),  msgch_abi);
       deploy(OPREG_ACCOUNT,  contracts::opreg_wasm(),  contracts::opreg_abi(),  opreg_abi);
       deploy(CHAINS_ACCOUNT, contracts::chains_wasm(), contracts::chains_abi(), chains_abi);
+      // A batch operator serves a chain only with its authex link for the chain's kind.
+      deploy(AUTHEX_ACCOUNT, contracts::authex_wasm(), contracts::authex_abi(), authex_abi);
+      deploy(DCLAIM_ACCOUNT, contracts::dclaim_wasm(), contracts::dclaim_abi(), dclaim_abi);
 
       // sysio.roa is a genesis system account already running this build's code; load its abi.
       load_abi(ROA_ACCOUNT, roa_abi);
@@ -142,11 +152,11 @@ public:
 
       // Inline-action delegation web (depot/governance analogue):
       //   epoch.active  trusts chalg@code   (epoch::pause/unpause called by chalg)
-      //   chalg.active  trusts msgch@code   (opendispute called by msgch) and epoch@code (slashop)
+      //   chalg.active  trusts msgch@code   (opendispute and slashop called by msgch)
       //   msgch.active  trusts chalg@code   (resolvedisp called by chalg)
       //   opreg.active  trusts chalg/epoch  (slash / recorddel / termcheck)
       grant_code_authors(EPOCH_ACCOUNT, {CHALG_ACCOUNT, MSGCH_ACCOUNT});
-      grant_code_authors(CHALG_ACCOUNT, {MSGCH_ACCOUNT, EPOCH_ACCOUNT});
+      grant_code_authors(CHALG_ACCOUNT, {MSGCH_ACCOUNT});
       grant_code_authors(MSGCH_ACCOUNT, {CHALG_ACCOUNT});
       grant_code_authors(OPREG_ACCOUNT, {CHALG_ACCOUNT, EPOCH_ACCOUNT, MSGCH_ACCOUNT});
       produce_blocks();
@@ -189,37 +199,73 @@ public:
          *this, contract, ser, signer, action_name, data);
    }
 
-   // ── OPP stack bootstrap: one batch op, one outpost, advance to epoch 1 ────
+   // ── OPP stack bootstrap: two one-operator groups, BATCHOP on duty, one outpost, started at its epoch 1 ──
 
    void bootstrap_opp_stack() {
       BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "setconfig"_n, mvo()
+         ("chain_code", ETH_CHAIN_CODE)
          ("epoch_duration_sec", 60)
+         ("traffic_wait_sec", 0)
+         ("late_window_sec", 0)
          ("operators_per_epoch", 1)
-         ("batch_operator_minimum_active", 1)
-         ("batch_op_groups", 1)
+         ("batch_operator_minimum_active", SCHEDULE_GROUPS)
+         ("batch_op_groups", SCHEDULE_GROUPS)
          ("epoch_retention_envelope_log_count", 200)));
+      BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "seteconomy"_n, mvo()
+         ("epoch_duration_sec", 60)("start_time", fc::time_point_sec(control->head().block_time()))));
 
       BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "setconfig"_n, mvo()
          ("terminate_prune_delay_ms", 600000)("terminate_max_consecutive_misses", 5)
-         ("terminate_max_pct_misses_24h", 5)("terminate_window_ms", uint64_t{24ULL*60*60*1000})
+         ("terminate_max_pct_misses_24h", 5)("terminate_min_pct_samples", 20)
+         ("terminate_window_ms", uint64_t{24ULL*60*60*1000})
          ("req_prod_collat", fc::variants{})("req_batchop_collat", fc::variants{})
          ("req_uw_collat", fc::variants{})));
 
-      BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "regoperator"_n, mvo()
-         ("account", BATCHOP.to_string())("type", OperatorType::OPERATOR_TYPE_BATCH)
-         ("is_bootstrapped", true)));
+      for (const name op : {BATCHOP, BATCHOP_NEXT}) {
+         BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "regoperator"_n, mvo()
+            ("account", op.to_string())("type", OperatorType::OPERATOR_TYPE_BATCH)
+            ("is_bootstrapped", true)));
+      }
 
       BOOST_REQUIRE_EQUAL(success(), push(CHAINS_ACCOUNT, chains_abi, CHAINS_ACCOUNT, "regchain"_n, mvo()
          ("kind", ChainKind::CHAIN_KIND_EVM)("code", "ETH")
          ("external_chain_id", 31337)("name", std::string("ethereum-test"))("description", std::string{})
          ("outpost", sysio_system::test_support::no_outpost_mvo())));
 
-      BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "schbatchgps"_n, mvo()));
-      BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "advance"_n, mvo()));
+      serve_eth({BATCHOP, BATCHOP_NEXT});
+      BOOST_REQUIRE_EQUAL(success(), schbatchgps());
+      BOOST_REQUIRE_EQUAL(success(), genesis_advance());
       produce_blocks();
    }
 
-   uint64_t eth_code() const { return fc::slug_name{"ETH"}.value; }
+   /// Run `chain`'s genesis advance under sysio.epoch's authority (standing in for sysio.msgch's
+   /// bootstrap / bootchain), opening its epoch 1, the first that accepts deliveries.
+   action_result genesis_advance(std::string_view chain = ETH_CHAIN_CODE) {
+      return push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "advance"_n, mvo()("chain_code", chain));
+   }
+
+   /// The outpost chain the stack registers and schedules.
+   static constexpr std::string_view ETH_CHAIN_CODE = "ETH";
+
+   /// Link each of `ops` to a fresh EVM key and join it to the ETH outpost.
+   void serve_eth(const std::vector<name>& ops) {
+      sysio_system::test_support::served_chains::serve(
+         *this, ops, {{ETH_CHAIN_CODE, ChainKind::CHAIN_KIND_EVM}});
+   }
+
+   uint64_t eth_code() const { return fc::slug_name{ETH_CHAIN_CODE}.value; }
+
+   /// Fill `chain`'s schedule window from the ACTIVE batch operators.
+   action_result schbatchgps(std::string_view chain = ETH_CHAIN_CODE) {
+      return push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "schbatchgps"_n, mvo()("chain_code", chain));
+   }
+
+   /// `chain_code`'s `epochstate` row; null variant before it has one.
+   fc::variant epoch_state(uint64_t chain_code) {
+      auto data = get_row_by_id(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "epochstate"_n, chain_code);
+      return data.empty() ? fc::variant() : epoch_abi.binary_to_variant("epoch_state", data,
+         fixture_abi_yield_function());
+   }
 
    // ── node-owner / nodecount setup ─────────────────────────────────────────
 
@@ -284,22 +330,12 @@ public:
          fixture_abi_yield_function());
    }
 
-   bool epoch_paused() {
-      auto data = get_row_by_account(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "epochstate"_n, "epochstate"_n);
-      if (data.empty()) return false;
-      auto v = epoch_abi.binary_to_variant("epoch_state", data,
-         fixture_abi_yield_function());
-      return v["is_paused"].as_bool();
+   /// Whether `chain_code`'s epoch advancement is paused.
+   bool epoch_paused(uint64_t chain_code) {
+      const auto v = epoch_state(chain_code);
+      return !v.is_null() && v["is_paused"].as_bool();
    }
-
-   /// `chalgstate.open_disputes` (0 when the singleton does not exist yet).
-   uint32_t open_disputes() {
-      auto data = get_row_by_account(CHALG_ACCOUNT, CHALG_ACCOUNT, "chalgstate"_n, "chalgstate"_n);
-      if (data.empty()) return 0;
-      auto v = chalg_abi.binary_to_variant("chalg_state", data,
-         fixture_abi_yield_function());
-      return v["open_disputes"].as<uint32_t>();
-   }
+   bool epoch_paused() { return epoch_paused(eth_code()); }
 
    /// The dispute's snapshotted electorate as a name vector.
    std::vector<name> dispute_electorate(uint64_t id) {
@@ -318,25 +354,32 @@ public:
          fixture_abi_yield_function());
    }
 
+   /// ETH's current consensus epoch index.
    uint32_t current_epoch() {
-      auto data = get_row_by_account(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "epochstate"_n, "epochstate"_n);
-      if (data.empty()) return 0;
-      auto v = epoch_abi.binary_to_variant("epoch_state", data,
-         fixture_abi_yield_function());
-      return v["current_epoch_index"].as<uint32_t>();
+      const auto v = epoch_state(eth_code());
+      return v.is_null() ? 0 : v["current_epoch_index"].as<uint32_t>();
    }
 
-   /// Members of the active batch-op group (epoch_state.batch_op_groups[current_batch_op_group]).
+   /// Members of ETH's active batch-op group (epoch_state.batch_op_groups[current_batch_op_group]).
    std::vector<name> current_group() {
       std::vector<name> members;
-      auto data = get_row_by_account(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "epochstate"_n, "epochstate"_n);
-      if (data.empty()) return members;
-      auto v = epoch_abi.binary_to_variant("epoch_state", data,
-         fixture_abi_yield_function());
+      const auto v = epoch_state(eth_code());
+      if (v.is_null()) return members;
       const uint64_t cur = v["current_batch_op_group"].as_uint64();
       const auto& groups = v["batch_op_groups"].get_array();
       if (cur >= groups.size()) return members;
       for (const auto& m : groups[cur].get_array()) members.push_back(m.as<name>());
+      return members;
+   }
+
+   /// Members of every group of ETH's schedule window.
+   std::vector<name> window_members() {
+      std::vector<name> members;
+      const auto v = epoch_state(eth_code());
+      if (v.is_null()) return members;
+      for (const auto& group : v["batch_op_groups"].get_array()) {
+         for (const auto& m : group.get_array()) members.push_back(m.as<name>());
+      }
       return members;
    }
 
@@ -353,9 +396,9 @@ public:
       return v["status"].as_string();
    }
 
-   /// Slash `op` through sysio.chalg::slashop, authorised as `signer` (default sysio.epoch, the
-   /// widened auth path). Lands in its own block like the other action helpers.
-   action_result slashop(name op, name signer = EPOCH_ACCOUNT) {
+   /// Slash `op` through sysio.chalg::slashop, authorised as `signer` (default sysio.msgch, the
+   /// account that slashes non-canonical deliverers). Lands in its own block like the other action helpers.
+   action_result slashop(name op, name signer = MSGCH_ACCOUNT) {
       return push(CHALG_ACCOUNT, chalg_abi, signer, "slashop"_n, mvo()
          ("operator_acct", op.to_string())("reason", std::string("test non-canonical delivery")));
    }
@@ -393,7 +436,7 @@ public:
 
    action_result flushwtdw(uint32_t up_to_epoch) {
       return push(OPREG_ACCOUNT, opreg_abi, EPOCH_ACCOUNT, "flushwtdw"_n, mvo()
-         ("current_epoch", up_to_epoch));
+         ("economic_epoch", up_to_epoch));
    }
 
    action_result terminate(name account) {
@@ -407,7 +450,7 @@ public:
          ("batch_op_name", op.to_string())("chain_code", chain_code)("data", data));
    }
 
-   abi_serializer chalg_abi, epoch_abi, msgch_abi, opreg_abi, chains_abi, roa_abi, system_abi;
+   abi_serializer chalg_abi, epoch_abi, msgch_abi, opreg_abi, chains_abi, roa_abi, system_abi, authex_abi, dclaim_abi;
 };
 
 /// The same OPP stack WITHOUT the emissions configuration: for tests that register node owners
@@ -541,7 +584,6 @@ BOOST_FIXTURE_TEST_CASE(opendispute_snapshots_electorate, sysio_dispute_tester) 
    for (auto v : {NODE_DADDY, "voter1"_n, "voter2"_n, "voter3"_n})
       BOOST_REQUIRE(std::find(members.begin(), members.end(), v) != members.end());
    BOOST_REQUIRE_EQUAL(3u, d["quorum"].as<uint32_t>());   // floor(4/2)+1
-   BOOST_REQUIRE_EQUAL(1u, open_disputes());
 } FC_LOG_AND_RETHROW() }
 
 // A dispute can never open against an empty Tier-1 electorate: it could never resolve, and
@@ -994,21 +1036,36 @@ BOOST_FIXTURE_TEST_CASE(votedispute_after_fast_path_winner_rejected, sysio_dispu
       votedispute(NODE_DADDY, 1, cs_y));
 } FC_LOG_AND_RETHROW() }
 
-// sysio.epoch::is_paused is one flag shared by every dispute: resolving the FIRST of two
-// concurrently open disputes (a second EVM outpost's envelopes can split in the same epoch) must
-// not resume epoch advancement while the second is still voting. The pause lifts only when the
-// last open dispute resolves.
-BOOST_FIXTURE_TEST_CASE(chkdispute_unpauses_only_after_last_open_dispute, sysio_dispute_tester) { try {
+// Each outpost chain has its own pause: two disputes open concurrently on two outposts (a second EVM
+// outpost's envelopes can split too) pause both chains, and resolving one releases only its chain while
+// the other keeps voting.
+BOOST_FIXTURE_TEST_CASE(chkdispute_unpauses_only_the_disputed_chain, sysio_dispute_tester) { try {
    register_node_owner("voter1"_n, 1);
    register_node_owner("voter2"_n, 1);   // with nodedaddy: N = 3, Q = 2
 
-   // A second EVM outpost (distinct external_chain_id) so a second (outpost, epoch) dispute can
-   // exist concurrently with the ETH one.
+   // A second EVM outpost (distinct external_chain_id) with its own epoch, so a second (outpost,
+   // epoch) dispute can exist concurrently with the ETH one. Registered after the network genesis, it
+   // is activated before it can be served and started.
+   constexpr std::string_view BASE_CHAIN_CODE = "BASE";
    BOOST_REQUIRE_EQUAL(success(), push(CHAINS_ACCOUNT, chains_abi, CHAINS_ACCOUNT, "regchain"_n, mvo()
-      ("kind", ChainKind::CHAIN_KIND_EVM)("code", "BASE")
+      ("kind", ChainKind::CHAIN_KIND_EVM)("code", BASE_CHAIN_CODE)
       ("external_chain_id", 8453)("name", std::string("base-test"))("description", std::string{})
       ("outpost", sysio_system::test_support::no_outpost_mvo())));
-   const uint64_t base_code = fc::slug_name{"BASE"}.value;
+   BOOST_REQUIRE_EQUAL(success(), push(CHAINS_ACCOUNT, chains_abi, CHAINS_ACCOUNT, "activchain"_n,
+                                       mvo()("code", BASE_CHAIN_CODE)));
+   BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "setconfig"_n, mvo()
+      ("chain_code", BASE_CHAIN_CODE)("epoch_duration_sec", 60)("traffic_wait_sec", 0)("late_window_sec", 0)
+      ("operators_per_epoch", 1)
+      ("batch_operator_minimum_active", SCHEDULE_GROUPS)("batch_op_groups", SCHEDULE_GROUPS)
+      ("epoch_retention_envelope_log_count", 200)));
+   // Both operators already hold the EVM link the ETH outpost needed.
+   for (const name op : {BATCHOP, BATCHOP_NEXT}) {
+      BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::served_chains::join(*this, op, BASE_CHAIN_CODE));
+   }
+   BOOST_REQUIRE_EQUAL(success(), schbatchgps(BASE_CHAIN_CODE));
+   BOOST_REQUIRE_EQUAL(success(), genesis_advance(BASE_CHAIN_CODE));
+   produce_blocks();
+   const uint64_t base_code = fc::slug_name{BASE_CHAIN_CODE}.value;
 
    const uint32_t epoch = current_epoch();
    auto winner_eth  = encode_envelope(epoch, "winner-eth");
@@ -1027,35 +1084,35 @@ BOOST_FIXTURE_TEST_CASE(chkdispute_unpauses_only_after_last_open_dispute, sysio_
    // resolvedisp), then deliver each outpost's winner.
    BOOST_REQUIRE_EQUAL(success(), opendispute(eth_code(),  epoch, cands_for(cs_eth)));
    BOOST_REQUIRE_EQUAL(success(), opendispute(base_code, epoch, cands_for(cs_base)));
-   BOOST_REQUIRE_EQUAL(2u, open_disputes());
-   BOOST_REQUIRE(epoch_paused());
+   BOOST_REQUIRE(epoch_paused(eth_code()));
+   BOOST_REQUIRE(epoch_paused(base_code));
    BOOST_REQUIRE_EQUAL(success(), deliver(eth_code(),  winner_eth));
    BOOST_REQUIRE_EQUAL(success(), deliver(base_code, winner_base));
 
-   // Resolve the ETH dispute: the BASE dispute is still open, so the epoch MUST stay paused.
+   // Resolve the ETH dispute: ETH resumes, BASE stays paused while its dispute is open.
    BOOST_REQUIRE_EQUAL(success(), votedispute("voter1"_n, 1, cs_eth));
    BOOST_REQUIRE_EQUAL(success(), votedispute("voter2"_n, 1, cs_eth));
    BOOST_REQUIRE_EQUAL(success(), chkdispute(1));
    BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_RESOLVED", get_dispute(1)["status"].as_string());
-   BOOST_REQUIRE_EQUAL(1u, open_disputes());
-   BOOST_REQUIRE(epoch_paused());
+   BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_OPEN", get_dispute(2)["status"].as_string());
+   BOOST_REQUIRE(!epoch_paused(eth_code()));
+   BOOST_REQUIRE(epoch_paused(base_code));
 
-   // Resolve the BASE dispute: last open dispute -> the pause lifts.
+   // Resolve the BASE dispute: its pause lifts.
    BOOST_REQUIRE_EQUAL(success(), votedispute("voter1"_n, 2, cs_base));
    BOOST_REQUIRE_EQUAL(success(), votedispute("voter2"_n, 2, cs_base));
    BOOST_REQUIRE_EQUAL(success(), chkdispute(2));
    BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_RESOLVED", get_dispute(2)["status"].as_string());
-   BOOST_REQUIRE_EQUAL(0u, open_disputes());
-   BOOST_REQUIRE(!epoch_paused());
+   BOOST_REQUIRE(!epoch_paused(eth_code()));
+   BOOST_REQUIRE(!epoch_paused(base_code));
 } FC_LOG_AND_RETHROW() }
 
 // No cross-epoch double slash: the ACTIVE-only scheduling filter -- shared verbatim by
 // sysio.epoch::advance's window-slide and schbatchgps -- drops a SLASHED batch op from the eligible
 // pool, so a slashed op is never re-placed into a future group where advance could attempt a second
 // slash of it. This exercises that filter directly via schbatchgps (advance's own slide is
-// additionally gated by emissions readiness, out of scope here), plus the widened slashop auth
-// (callable by sysio.epoch) and opreg's already-slashed guard. The full delivery-driven slash through
-// advance is covered end-to-end by the TS flow flow-batch-operator-slashing.
+// additionally gated by emissions readiness, out of scope here), plus opreg's already-slashed guard.
+// The delivery-driven slash at acceptance is covered in sysio.msgch_chain_tests.
 BOOST_FIXTURE_TEST_CASE(slashed_op_excluded_from_scheduling_no_double_slash, sysio_dispute_tester) { try {
    constexpr auto BATCHOP_B = "batchop.b"_n;
    constexpr auto BATCHOP_C = "batchop.c"_n;
@@ -1066,17 +1123,15 @@ BOOST_FIXTURE_TEST_CASE(slashed_op_excluded_from_scheduling_no_double_slash, sys
          ("account", op.to_string())("type", OperatorType::OPERATOR_TYPE_BATCH)("is_bootstrapped", true));
    };
    BOOST_REQUIRE_EQUAL(success(), regop(BATCHOP_B));
+   serve_eth({BATCHOP_B});
 
-   // Single 2-member group; with a and b the only ACTIVE batch ops, both are placed.
-   BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "setconfig"_n, mvo()
-      ("epoch_duration_sec", 60)("operators_per_epoch", 2)("batch_operator_minimum_active", 2)
-      ("batch_op_groups", 1)("epoch_retention_envelope_log_count", 200)));
-   BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "schbatchgps"_n, mvo()));
-   auto g0 = current_group();
-   BOOST_REQUIRE(group_contains(g0, BATCHOP));
-   BOOST_REQUIRE(group_contains(g0, BATCHOP_B));
+   // Two one-member groups, filled by account order: a and b are placed, BATCHOP_NEXT is not.
+   BOOST_REQUIRE_EQUAL(success(), schbatchgps());
+   const std::vector<name> w0 = window_members();
+   BOOST_REQUIRE(group_contains(w0, BATCHOP));
+   BOOST_REQUIRE(group_contains(w0, BATCHOP_B));
 
-   // Slash batchop.b as sysio.epoch (the widened auth path).
+   // Slash batchop.b as sysio.msgch.
    BOOST_REQUIRE_EQUAL(success(), slashop(BATCHOP_B));
    BOOST_REQUIRE_EQUAL("OPERATOR_STATUS_SLASHED", operator_status(BATCHOP_B));
 
@@ -1084,28 +1139,51 @@ BOOST_FIXTURE_TEST_CASE(slashed_op_excluded_from_scheduling_no_double_slash, sys
    BOOST_REQUIRE_EQUAL(success(), slashop(BATCHOP_B));
    BOOST_REQUIRE_EQUAL("OPERATOR_STATUS_SLASHED", operator_status(BATCHOP_B));
 
-   // Bring c online so two ACTIVE ops remain, then re-schedule: the filter keeps the live ops
-   // (a, c) and drops the slashed one (b).
+   // Bring c online, then re-schedule: the filter keeps the live ops (a, c) and drops the slashed
+   // one (b).
    BOOST_REQUIRE_EQUAL(success(), regop(BATCHOP_C));
-   BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "schbatchgps"_n, mvo()));
-   auto g1 = current_group();
-   BOOST_REQUIRE(!group_contains(g1, BATCHOP_B));   // slashed -> never re-enters a group
-   BOOST_REQUIRE(group_contains(g1, BATCHOP));
-   BOOST_REQUIRE(group_contains(g1, BATCHOP_C));
+   serve_eth({BATCHOP_C});
+   BOOST_REQUIRE_EQUAL(success(), schbatchgps());
+   const std::vector<name> w1 = window_members();
+   BOOST_REQUIRE(!group_contains(w1, BATCHOP_B));   // slashed -> never re-enters a group
+   BOOST_REQUIRE(group_contains(w1, BATCHOP));
+   BOOST_REQUIRE(group_contains(w1, BATCHOP_C));
+} FC_LOG_AND_RETHROW() }
+
+/// `slashop` takes sysio.msgch's authority (its acceptance of an epoch's winner slashes the non-canonical
+/// deliverers) or sysio.chalg's own; sysio.epoch, a batch operator and any other account are refused and
+/// leave the operator untouched.
+BOOST_FIXTURE_TEST_CASE(slashop_accepts_msgch_and_chalg_only, sysio_dispute_tester) { try {
+   constexpr auto        BATCHOP_B         = "batchop.b"_n;
+   constexpr const char* SLASHOP_AUTH_ERROR =
+      "assertion failure with message: slashop requires sysio.chalg or sysio.msgch authority";
+   create_account(BATCHOP_B, config::system_account_name, false, true, /*include_roa_policy=*/false);
+   BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "regoperator"_n, mvo()
+      ("account", BATCHOP_B.to_string())("type", OperatorType::OPERATOR_TYPE_BATCH)("is_bootstrapped", true)));
+
+   for (const name refused : {EPOCH_ACCOUNT, BATCHOP, "stranger"_n}) {
+      BOOST_REQUIRE_EQUAL(error(SLASHOP_AUTH_ERROR), slashop(BATCHOP, refused));
+      BOOST_REQUIRE_EQUAL("OPERATOR_STATUS_ACTIVE", operator_status(BATCHOP));
+   }
+
+   BOOST_REQUIRE_EQUAL(success(), slashop(BATCHOP, MSGCH_ACCOUNT));
+   BOOST_REQUIRE_EQUAL("OPERATOR_STATUS_SLASHED", operator_status(BATCHOP));
+   BOOST_REQUIRE_EQUAL(success(), slashop(BATCHOP_B, CHALG_ACCOUNT));
+   BOOST_REQUIRE_EQUAL("OPERATOR_STATUS_SLASHED", operator_status(BATCHOP_B));
 } FC_LOG_AND_RETHROW() }
 
 // Regression: after consensus, the winning delivery rows have raw_data cleared and the inbound
 // message row is erased, so the idempotency guard must key off the DURABLE outpcons row. A
 // post-quorum re-fire of evalcons (the path a late delivery takes through deliver) must be a benign
 // no-op, not an empty-envelope decode that aborts -- which would also revert the late delivery and
-// drop its envelope row, leaving epoch::advance nothing to classify/slash. Pre-fix this threw
+// drop its envelope row, leaving epoch::advance nothing to record. Pre-fix this threw
 // "failed to decode inbound OPP Envelope".
 BOOST_FIXTURE_TEST_CASE(post_consensus_evalcons_refire_is_benign_noop, sysio_dispute_tester) { try {
    const uint32_t epoch = current_epoch();
    auto env = encode_envelope(epoch, "canonical");
 
-   // 1-op group: the first deliver reaches all-delivered consensus, dispatches, clears raw_data,
-   // erases the inbound message row, and records outpcons for this epoch.
+   // 1-op group: the first deliver is a strict majority, dispatches, clears raw_data, erases the
+   // inbound message row, and records outpcons for this epoch.
    BOOST_REQUIRE_EQUAL(success(), deliver(eth_code(), env));
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>(epoch), outpcons_epoch(eth_code()));
 
@@ -1164,7 +1242,8 @@ BOOST_FIXTURE_TEST_CASE(deliver_rejects_decollateralized_unknown_group_member, s
    // Require an ETH bond so a non-bootstrapped op's status tracks its collateral.
    BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "setconfig"_n, mvo()
       ("terminate_prune_delay_ms", 600000)("terminate_max_consecutive_misses", 5)
-      ("terminate_max_pct_misses_24h", 5)("terminate_window_ms", uint64_t{24ULL * 60 * 60 * 1000})
+      ("terminate_max_pct_misses_24h", 5)("terminate_min_pct_samples", 20)
+      ("terminate_window_ms", uint64_t{24ULL * 60 * 60 * 1000})
       ("req_prod_collat", fc::variants{})
       ("req_batchop_collat", fc::variants{make_chain_min_bond("WIRE", "WIRE", MIN_BOND)})
       ("req_uw_collat", fc::variants{})));
@@ -1175,10 +1254,11 @@ BOOST_FIXTURE_TEST_CASE(deliver_rejects_decollateralized_unknown_group_member, s
       ("is_bootstrapped", false)));
    BOOST_REQUIRE_EQUAL(success(), fund_and_bond(BATCHOP_B, MIN_BOND));
    BOOST_REQUIRE_EQUAL("OPERATOR_STATUS_ACTIVE", operator_status(BATCHOP_B));
+   serve_eth({BATCHOP_B});
 
-   // Schedule it into the single-slot group (non-bootstrapped sorts ahead of the
-   // bootstrapped default op, so batchop.b takes the slot).
-   BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "schbatchgps"_n, mvo()));
+   // Schedule it into the group on duty (non-bootstrapped sorts ahead of the
+   // bootstrapped default ops, so batchop.b takes the front slot).
+   BOOST_REQUIRE_EQUAL(success(), schbatchgps());
    BOOST_REQUIRE(group_contains(current_group(), BATCHOP_B));
    const uint32_t epoch = current_epoch();
 

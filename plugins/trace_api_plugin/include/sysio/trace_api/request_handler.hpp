@@ -84,13 +84,17 @@ namespace sysio::trace_api {
     */
    inline constexpr uint32_t max_actions_per_response = 10'000;
 
+   /// Soft ceiling on matched raw action and return bytes for either range route.
+   /// A page includes all matching actions from the block that reaches this ceiling.
+   inline constexpr size_t max_action_bytes_per_response = 1024 * 1024;
+
    /**
     * Result returned by get_actions.
     */
    struct actions_result {
       fc::variants actions;
       /// Highest block number fully scanned by the request.  Equals the clamped block_num_end on a
-      /// complete scan; lower when max_actions_per_response stopped the scan early.  Clients resume
+      /// complete scan; lower when a response ceiling stopped the scan early.  Clients resume
       /// at last_block_num + 1.
       uint32_t     last_block_num = 0;
    };
@@ -261,7 +265,7 @@ namespace sysio::trace_api {
        *
        * Blocks are scanned in ascending order.  Within each block, actions are visited in ascending
        * global_sequence order.  Matching actions in the (caller-clamped) block range are returned up
-       * to max_actions_per_response; if that ceiling is reached the scan stops at the next block
+       * to the action-count or raw-byte ceiling; when either is reached the scan stops at the next block
        * boundary and actions_result::last_block_num reports the last block fully scanned, so the
        * client can resume at last_block_num + 1.  Capping the block window itself remains the
        * caller's responsibility (trace-max-block-range).
@@ -275,7 +279,7 @@ namespace sysio::trace_api {
 
       /// Slim response for get_token_transfers: transfer-relevant fields only.
       /// Omits execution-tree ordinals, receipt sequences, ram_deltas, and resource usage.
-      /// Subject to the same max_actions_per_response ceiling as get_actions.
+      /// Subject to the same action-count and raw-byte ceilings as get_actions.
       actions_result get_token_transfer_actions(const action_query& query) {
          return get_actions_impl(query, variant_shape::slim);
       }
@@ -283,6 +287,7 @@ namespace sysio::trace_api {
    private:
       actions_result get_actions_impl(const action_query& query, variant_shape shape) {
          actions_result result;
+         size_t action_bytes = 0;
 
          // Hoist filter state out of the hot loop: avoids re-loading the optional's discriminator and value on every
          // action comparison in the inner scan.
@@ -316,7 +321,7 @@ namespace sysio::trace_api {
          // back to 0 at ++block_num and spin forever.  bn stays in [start, end+1] and never wraps; the
          // HTTP-side clamp is then only a range bound, not the sole thing preventing an infinite loop.
 
-         // Default to reporting a complete scan; lowered below only if the action ceiling stops us
+         // Default to reporting a complete scan; lowered below only if a response ceiling stops us
          // early.  On natural completion this stays at the clamped end, so trailing blocks with no
          // recorded data are still counted as scanned and a client resumes past them, not before.
          result.last_block_num = query.block_num_end;
@@ -395,6 +400,7 @@ namespace sysio::trace_api {
 
                   for (const action_trace_v0* ap : matches) {
                      const auto& a = *ap;
+                     action_bytes += a.data.size() + a.return_value.size();
                      // Decode via the provider; build the variant via the shared helper so get_actions /
                      // get_token_transfers / get_block all agree on field shapes.
                      auto dec = data_handler_provider.decode(a);
@@ -414,11 +420,11 @@ namespace sysio::trace_api {
                }
             }, std::get<0>(*data));
 
-            // Stop at this block boundary once the response reaches the ceiling.  The current block
+            // Stop at this block boundary once the response reaches either ceiling.  The current block
             // was scanned in full above, so no partial block is ever returned and a client resuming
             // at last_block_num + 1 neither skips nor duplicates actions.  Worst-case overshoot is
             // one block's matching actions.
-            if (result.actions.size() >= max_actions_per_response) {
+            if (result.actions.size() >= max_actions_per_response || action_bytes >= max_action_bytes_per_response) {
                result.last_block_num = block_num;
                break;
             }

@@ -3,10 +3,6 @@
     "version": "sysio::abi/1.2",
     "types": [
         {
-            "new_type_name": "B_vector_name_E",
-            "type": "name[]"
-        },
-        {
             "new_type_name": "block_signing_authority",
             "type": "variant_block_signing_authority_v0"
         },
@@ -61,12 +57,12 @@
                     "type": "uint32"
                 },
                 {
-                    "name": "batch_group_index",
-                    "type": "uint8"
-                },
-                {
                     "name": "per_epoch_emission",
                     "type": "int64"
+                },
+                {
+                    "name": "closed_epoch_duration_sec",
+                    "type": "uint32"
                 }
             ]
         },
@@ -109,6 +105,52 @@
             ]
         },
         {
+            "name": "auth_sponsor_config",
+            "base": "",
+            "fields": [
+                {
+                    "name": "max_permissions",
+                    "type": "uint32"
+                },
+                {
+                    "name": "max_links",
+                    "type": "uint32"
+                },
+                {
+                    "name": "max_total_bytes",
+                    "type": "uint64?"
+                }
+            ]
+        },
+        {
+            "name": "auth_sponsor_state",
+            "base": "",
+            "fields": [
+                {
+                    "name": "total_bytes",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "auth_sponsorship",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "permissions",
+                    "type": "sponsored_permission[]"
+                },
+                {
+                    "name": "links",
+                    "type": "sponsored_link[]"
+                }
+            ]
+        },
+        {
             "name": "authority",
             "base": "",
             "fields": [
@@ -127,26 +169,48 @@
             ]
         },
         {
-            "name": "batch_epoch",
+            "name": "authspons_key",
             "base": "",
             "fields": [
                 {
-                    "name": "sysio_epoch_index",
-                    "type": "uint32"
-                },
-                {
-                    "name": "members",
-                    "type": "name[]"
+                    "name": "account",
+                    "type": "uint64"
                 }
             ]
         },
         {
-            "name": "batch_epoch_key",
+            "name": "batch_duty",
             "base": "",
             "fields": [
                 {
-                    "name": "sysio_epoch_index",
+                    "name": "account_name",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "period",
                     "type": "uint32"
+                },
+                {
+                    "name": "seat_seconds",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "batch_duty_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account_name",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
                 }
             ]
         },
@@ -185,24 +249,6 @@
                 {
                     "name": "new_producers",
                     "type": "producer_schedule?"
-                }
-            ]
-        },
-        {
-            "name": "block_info_record",
-            "base": "",
-            "fields": [
-                {
-                    "name": "version",
-                    "type": "uint8"
-                },
-                {
-                    "name": "block_height",
-                    "type": "uint32"
-                },
-                {
-                    "name": "block_timestamp",
-                    "type": "time_point"
                 }
             ]
         },
@@ -299,16 +345,6 @@
             ]
         },
         {
-            "name": "blockinfo_key",
-            "base": "",
-            "fields": [
-                {
-                    "name": "block_height",
-                    "type": "uint64"
-                }
-            ]
-        },
-        {
             "name": "claimnodedis",
             "base": "",
             "fields": [
@@ -389,6 +425,44 @@
                 {
                     "name": "finalizer_key",
                     "type": "string"
+                }
+            ]
+        },
+        {
+            "name": "duty_state",
+            "base": "",
+            "fields": [
+                {
+                    "name": "open_period",
+                    "type": "uint32"
+                },
+                {
+                    "name": "open_seat_seconds",
+                    "type": "uint64"
+                },
+                {
+                    "name": "settling_period",
+                    "type": "uint32"
+                },
+                {
+                    "name": "settling_pool",
+                    "type": "int64"
+                },
+                {
+                    "name": "settling_seat_seconds",
+                    "type": "uint64"
+                },
+                {
+                    "name": "settling_paid",
+                    "type": "int64"
+                },
+                {
+                    "name": "settling_epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "settle_cursor",
+                    "type": "uint64"
                 }
             ]
         },
@@ -539,7 +613,7 @@
             "base": "",
             "fields": [
                 {
-                    "name": "sysio_epoch_index",
+                    "name": "economic_epoch_index",
                     "type": "uint32"
                 },
                 {
@@ -567,12 +641,16 @@
                     "type": "int64"
                 },
                 {
-                    "name": "batch_history_complete",
-                    "type": "bool"
+                    "name": "batch_emission",
+                    "type": "int64"
                 },
                 {
                     "name": "batch_emission_retained",
                     "type": "int64"
+                },
+                {
+                    "name": "batch_settled",
+                    "type": "bool"
                 }
             ]
         },
@@ -581,7 +659,7 @@
             "base": "",
             "fields": [
                 {
-                    "name": "sysio_epoch_index",
+                    "name": "economic_epoch_index",
                     "type": "uint64"
                 }
             ]
@@ -693,6 +771,20 @@
             ]
         },
         {
+            "name": "forfeitduty",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                }
+            ]
+        },
+        {
             "name": "getsnaphash",
             "base": "",
             "fields": [
@@ -719,12 +811,7 @@
         {
             "name": "initt5",
             "base": "",
-            "fields": [
-                {
-                    "name": "start_time",
-                    "type": "time_point_sec"
-                }
-            ]
+            "fields": []
         },
         {
             "name": "key_weight",
@@ -951,12 +1038,12 @@
                     "type": "uint32"
                 },
                 {
-                    "name": "batch_op_groups",
-                    "type": "B_vector_name_E[]"
-                },
-                {
                     "name": "period_emission",
                     "type": "int64"
+                },
+                {
+                    "name": "spend",
+                    "type": "bool"
                 }
             ]
         },
@@ -1187,9 +1274,13 @@
             ]
         },
         {
-            "name": "rcrdbatch",
+            "name": "rcrdduty",
             "base": "",
             "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
                 {
                     "name": "epoch_index",
                     "type": "uint32"
@@ -1197,6 +1288,10 @@
                 {
                     "name": "members",
                     "type": "name[]"
+                },
+                {
+                    "name": "duty_seconds",
+                    "type": "uint32"
                 }
             ]
         },
@@ -1355,6 +1450,24 @@
             ]
         },
         {
+            "name": "setauthspon",
+            "base": "",
+            "fields": [
+                {
+                    "name": "max_permissions",
+                    "type": "uint32"
+                },
+                {
+                    "name": "max_links",
+                    "type": "uint32"
+                },
+                {
+                    "name": "max_total_bytes",
+                    "type": "uint64?"
+                }
+            ]
+        },
+        {
             "name": "setcode",
             "base": "",
             "fields": [
@@ -1479,6 +1592,11 @@
             ]
         },
         {
+            "name": "settleduty",
+            "base": "",
+            "fields": []
+        },
+        {
             "name": "snap_config",
             "base": "",
             "fields": [
@@ -1561,6 +1679,34 @@
             ]
         },
         {
+            "name": "sponsored_link",
+            "base": "",
+            "fields": [
+                {
+                    "name": "code",
+                    "type": "name"
+                },
+                {
+                    "name": "type",
+                    "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "sponsored_permission",
+            "base": "",
+            "fields": [
+                {
+                    "name": "permission",
+                    "type": "name"
+                },
+                {
+                    "name": "bytes",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
             "name": "sysio_global_state",
             "base": "blockchain_parameters",
             "fields": [
@@ -1599,6 +1745,10 @@
                     "type": "int64"
                 },
                 {
+                    "name": "last_epoch_duration_sec",
+                    "type": "uint32"
+                },
+                {
                     "name": "total_distributed",
                     "type": "int64"
                 },
@@ -1611,12 +1761,12 @@
                     "type": "uint32"
                 },
                 {
-                    "name": "batch_group_epochs",
-                    "type": "uint32[]"
-                },
-                {
                     "name": "pending_nominal_slots",
                     "type": "uint64"
+                },
+                {
+                    "name": "unsettled_batch_emission",
+                    "type": "int64"
                 }
             ]
         },
@@ -1723,6 +1873,34 @@
                 {
                     "name": "settings",
                     "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "block_info_record",
+            "base": "",
+            "fields": [
+                {
+                    "name": "version",
+                    "type": "uint8"
+                },
+                {
+                    "name": "block_height",
+                    "type": "uint32"
+                },
+                {
+                    "name": "block_timestamp",
+                    "type": "time_point"
+                }
+            ]
+        },
+        {
+            "name": "blockinfo_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "block_height",
+                    "type": "uint64"
                 }
             ]
         },
@@ -1996,6 +2174,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "forfeitduty",
+            "type": "forfeitduty",
+            "ricardian_contract": ""
+        },
+        {
             "name": "getsnaphash",
             "type": "getsnaphash",
             "ricardian_contract": ""
@@ -2036,8 +2219,8 @@
             "ricardian_contract": ""
         },
         {
-            "name": "rcrdbatch",
-            "type": "rcrdbatch",
+            "name": "rcrdduty",
+            "type": "rcrdduty",
             "ricardian_contract": ""
         },
         {
@@ -2083,6 +2266,11 @@
         {
             "name": "setalimits",
             "type": "setalimits",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "setauthspon",
+            "type": "setauthspon",
             "ricardian_contract": ""
         },
         {
@@ -2133,6 +2321,11 @@
         {
             "name": "setsnpcfg",
             "type": "setsnpcfg",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "settleduty",
+            "type": "settleduty",
             "ricardian_contract": ""
         },
         {
@@ -2221,20 +2414,43 @@
             "table_id": 49446
         },
         {
-            "name": "batchepochs",
-            "type": "batch_epoch",
+            "name": "authsponcfg",
+            "type": "auth_sponsor_config",
             "index_type": "i64",
-            "key_names": ["sysio_epoch_index"],
-            "key_types": ["uint32"],
-            "table_id": 22503
+            "key_names": ["name"],
+            "key_types": ["name"],
+            "table_id": 26028
         },
         {
-            "name": "blockinfo",
-            "type": "block_info_record",
+            "name": "authspons",
+            "type": "auth_sponsorship",
             "index_type": "i64",
-            "key_names": ["block_height"],
+            "key_names": ["account"],
             "key_types": ["uint64"],
-            "table_id": 21782
+            "table_id": 25042
+        },
+        {
+            "name": "authsponst",
+            "type": "auth_sponsor_state",
+            "index_type": "i64",
+            "key_names": ["name"],
+            "key_types": ["name"],
+            "table_id": 33688
+        },
+        {
+            "name": "batchduty",
+            "type": "batch_duty",
+            "index_type": "i64",
+            "key_names": ["account_name","chain_code"],
+            "key_types": ["name","slug_name"],
+            "table_id": 63846,
+            "secondary_indexes": [
+                {
+                    "name": "byperiod",
+                    "key_type": "uint128",
+                    "table_id": 52253
+                }
+            ]
         },
         {
             "name": "codehash",
@@ -2243,6 +2459,14 @@
             "key_names": ["owner"],
             "key_types": ["uint64"],
             "table_id": 16298
+        },
+        {
+            "name": "dutystate",
+            "type": "duty_state",
+            "index_type": "i64",
+            "key_names": ["name"],
+            "key_types": ["name"],
+            "table_id": 64223
         },
         {
             "name": "emissionmngr",
@@ -2264,7 +2488,7 @@
             "name": "epochlog",
             "type": "epoch_log",
             "index_type": "i64",
-            "key_names": ["sysio_epoch_index"],
+            "key_names": ["economic_epoch_index"],
             "key_types": ["uint64"],
             "table_id": 42042
         },
@@ -2429,6 +2653,14 @@
             "key_names": ["name"],
             "key_types": ["name"],
             "table_id": 22391
+        },
+        {
+            "name": "blockinfo",
+            "type": "block_info_record",
+            "index_type": "i64",
+            "key_names": ["block_height"],
+            "key_types": ["uint64"],
+            "table_id": 21782
         },
         {
             "name": "limitauthchg",

@@ -20,12 +20,21 @@ constexpr name ram_payer = "sysio"_n;
 
 namespace {
 
+/// Action identifiers owned by sysio.epoch and sent by dispute open and resolution.
+namespace epoch_actions {
+constexpr name PAUSE   = "pause"_n;
+constexpr name UNPAUSE = "unpause"_n;
+} // namespace epoch_actions
+
 /// Rejection text for a dispute without enough competing envelope versions to adjudicate.
 constexpr const char* DISPUTE_REQUIRES_TWO_CANDIDATES =
    "a dispute requires at least two candidate envelope versions";
 
 /// Rejection text for a ballot on a dispute whose tally already has a winner.
 constexpr const char* DISPUTE_ALREADY_HAS_WINNER = "dispute already has a winner";
+
+/// Rejection text for a `slashop` authorized by neither sysio.chalg nor sysio.msgch.
+constexpr const char* SLASHOP_REQUIRES_CHALG_OR_MSGCH = "slashop requires sysio.chalg or sysio.msgch authority";
 
 /// Snapshot the Tier-1 electorate: the Tier-1 rows of `sysio.roa::nodeowners` for `network_gen`,
 /// walked via the `bytier` index (bounded by the Tier-1 registration cap). Shared by
@@ -75,12 +84,10 @@ std::optional<checksum256> tally_winner(const chalg::dispute_entry& d, const cha
 //  slashop — execute a slash on an operator via sysio.opreg
 // ---------------------------------------------------------------------------
 void chalg::slashop(name operator_acct, std::string reason) {
-   // Authorised callers: sysio.chalg itself (dispute resolution) and sysio.epoch (the single-path
-   // slash of non-canonical OPP envelope deliverers at epoch close, per the dispute-vote design).
-   // Both are trusted system contracts; chalg is the single slashing chokepoint that holds
+   // Authorised callers: sysio.chalg itself and sysio.msgch, which slashes each non-canonical OPP envelope
+   // deliverer when it accepts the epoch's winner. chalg is the single slashing chokepoint that holds
    // opreg::slash authority.
-   check(has_auth(get_self()) || has_auth(EPOCH_ACCOUNT),
-         "slashop requires sysio.chalg or sysio.epoch authority");
+   check(has_auth(get_self()) || has_auth(MSGCH_ACCOUNT), SLASHOP_REQUIRES_CHALG_OR_MSGCH);
 
    // Slash via sysio.opreg — the canonical bond ledger. opreg removes every collateral balance the
    // operator holds, keeps the custody with the registry, marks the operator SLASHED, and records
@@ -144,19 +151,13 @@ void chalg::opendispute(uint64_t chain_code,
       .quorum           = quorum,
    });
 
-   chalgstate_t chalgstate(get_self());
-   auto st = chalgstate.get_or_default(chalg_state{});
-   ++st.open_disputes;
-   chalgstate.set(st, ram_payer);
-
-   // Pause epoch advancement until every open dispute resolves. chkdispute releases the pause when
-   // the last open dispute goes RESOLVED; re-sending pause for a second concurrent dispute is an
-   // idempotent flag set.
+   // Pause the disputed chain's epoch advancement until the dispute resolves; other chains keep
+   // advancing. chkdispute releases the pause.
    action(
       permission_level{get_self(), "active"_n},
       EPOCH_ACCOUNT,
-      "pause"_n,
-      std::make_tuple()
+      epoch_actions::PAUSE,
+      std::make_tuple(sysio::slug_name{chain_code})
    ).send();
 }
 
@@ -229,16 +230,9 @@ void chalg::chkdispute(uint64_t dispute_id) {
       r.winning_checksum = *winner;
    });
 
-   // This dispute leaves OPEN: drop the open-dispute count. The decrement is guarded so a row
-   // written before the counter existed cannot underflow it.
-   chalgstate_t chalgstate(get_self());
-   auto st = chalgstate.get_or_default(chalg_state{});
-   if (st.open_disputes > 0) --st.open_disputes;
-   chalgstate.set(st, ram_payer);
-
-   // Dispatch the winning envelope via sysio.msgch (it still holds the raw bytes). The next
-   // chkcons advances the epoch, where the single-path slash of every non-canonical deliverer
-   // runs in sysio.epoch::advance.
+   // Dispatch the winning envelope via sysio.msgch (it still holds the raw bytes). The winner's
+   // acceptance in `resolvedisp` slashes the losers: every operator whose delivery for the epoch differs
+   // from it, one delivered after the dispute opened included.
    action(
       permission_level{get_self(), "active"_n},
       MSGCH_ACCOUNT,
@@ -246,17 +240,14 @@ void chalg::chkdispute(uint64_t dispute_id) {
       std::make_tuple(d.chain_code, d.epoch_index, *winner)
    ).send();
 
-   // Release the epoch pause only when no other dispute remains open -- sysio.epoch::is_paused is
-   // a single flag shared by every dispute, so an earlier resolution must not resume advancement
-   // while another (outpost, epoch) dispute is still voting.
-   if (st.open_disputes == 0) {
-      action(
-         permission_level{get_self(), "active"_n},
-         EPOCH_ACCOUNT,
-         "unpause"_n,
-         std::make_tuple()
-      ).send();
-   }
+   // Release the chain's pause. A paused chain cannot open another dispute: its epoch cannot move,
+   // and an (outpost, epoch) holds at most one dispute, so this was its only open one.
+   action(
+      permission_level{get_self(), "active"_n},
+      EPOCH_ACCOUNT,
+      epoch_actions::UNPAUSE,
+      std::make_tuple(sysio::slug_name{d.chain_code})
+   ).send();
 }
 
 } // namespace sysio

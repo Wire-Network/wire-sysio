@@ -7,6 +7,7 @@
 #include <sysio/binary_extension.hpp>
 #include <sysio/crypto.hpp>
 #include <sysio/privileged.hpp>
+#include <sysio/slug_name.hpp>
 #include <sysio/producer_schedule.hpp>
 #include <sysio/system.hpp>
 #include <sysio/time.hpp>
@@ -82,9 +83,10 @@ namespace sysiosystem {
    /// next payout rather than being lost.
    static constexpr uint32_t max_rank_walk_rows     = 500;
    /// RAM moved from sysio's pool to a collateral-backed producer when `regproducer` first creates its row.
-   /// The chain bills an account's permissions and action links to the account, and `newaccount_ram` leaves
-   /// room for none; this covers the claim, snapshot and operations keys producers typically add. Granted once:
-   /// producer rows are never erased. A multiple of `newaccount_ram`, so it is exact at every sysio.roa byte price.
+   /// sysio sponsors a few permissions and links per account (auth_sponsor.hpp); this covers what producers add
+   /// beyond that: extra `owner`/`active` keys, the `regpeerkey` and `limitauthchg` rows, links past the cap and
+   /// WebAuthn or BLS key bytes. Granted once: producer rows are never erased. A multiple of `newaccount_ram`, so
+   /// it is exact at every sysio.roa byte price.
    static constexpr uint64_t regproducer_ram        = 4 * newaccount_ram;
 
    static constexpr uint32_t seconds_per_year      = 52 * 7 * 24 * 3600;
@@ -388,6 +390,7 @@ namespace sysiosystem {
          producer_state_singleton _prodstate;
 
       public:
+         static constexpr sysio::name owner_permission{"owner"_n};
          static constexpr sysio::name active_permission{"active"_n};
          static constexpr sysio::name token_account{"sysio.token"_n};
          static constexpr sysio::name null_account{"sysio.null"_n};
@@ -668,8 +671,7 @@ namespace sysiosystem {
           * If both allow_perms and disallow_perms are empty, then opts out of the restrictions. limitauthchg
           * aborts if both allow_perms and disallow_perms are non-empty.
           *
-          * The row is billed to `account`. When it grows, the account must be within its RAM quota right
-          * after the write, not only at the end of the transaction.
+          * The row is billed to `account`.
           *
           * @param account - account to change
           * @param allow_perms - permissions which may use the restricted actions
@@ -677,6 +679,20 @@ namespace sysiosystem {
           */
          [[sysio::action]]
          void limitauthchg( const name& account, const std::vector<name>& allow_perms, const std::vector<name>& disallow_perms );
+
+         /**
+          * Set how many permissions and action links sysio sponsors per account (auth_sponsor.hpp), and an optional
+          * ceiling on the bytes moved to accounts across all of them. A lower limit stops new sponsorship only: what
+          * is already sponsored stays until its permission or link is removed.
+          *
+          * @param max_permissions - sponsored permissions per account
+          * @param max_links - sponsored action links per account
+          * @param max_total_bytes - ceiling on the bytes moved to accounts, not counting sysio's own sponsorship rows;
+          *                          none when absent
+          */
+         [[sysio::action]]
+         void setauthspon( uint32_t max_permissions, uint32_t max_links,
+                           const std::optional<uint64_t>& max_total_bytes );
 
          /**
           * Rescore a producer whose collateral standing just changed on sysio.opreg.
@@ -736,9 +752,9 @@ namespace sysiosystem {
           * Drains the caller's `payclaims` row and transfers the whole balance out.
           *
           * payepoch credits rather than transfers because it runs inline from
-          * sysio.epoch::advance: `sysio.token::transfer` notifies the recipient, and a recipient
-          * whose notify handler aborts (or burns CPU) would abort advance and stall epoch
-          * advancement chain-wide. Moving the transfer here puts it under the claimant's own
+          * sysio.epoch::tickeconomy: `sysio.token::transfer` notifies the recipient, and a recipient
+          * whose notify handler aborts (or burns CPU) would abort the tick and stall the economic
+          * clock chain-wide. Moving the transfer here puts it under the claimant's own
           * authority, so a hostile recipient can only block its own payout.
           *
           * The T5 category buckets (`sysio.ops` capex, `sysio.gov` governance) are NOT credited
@@ -762,80 +778,92 @@ namespace sysiosystem {
          emissions::node_claim_result viewnodedist(const sysio::name& account_name);
 
          /**
-          * Initialize the T5 treasury emissions system.
+          * Initialize the T5 treasury emissions system. Its start time is the economic clock's
+          * (sysio.epoch::economycfg), which must be configured first.
           */
          [[sysio::action]]
-         void initt5(const sysio::time_point_sec& start_time);
+         void initt5();
 
          /**
-          * Pay emissions for the given sysio.epoch index. Called inline by
-          * sysio.epoch::advance on a pay-epoch (i.e., the period boundary
-          * defined by emit_cfg.pay_cadence_epochs). Auth: require_auth(
-          * "sysio.epoch").
+          * Pay the emissions accrued over the pay period ending at economic epoch `epoch_index`.
+          * Called inline by sysio.epoch::tickeconomy on a pay epoch (the period boundary defined by
+          * emit_cfg.pay_cadence_epochs, or the tick that reaches the economic grid, which closes the
+          * open period off cadence too) whose spendable balance covers the period and, once the economic
+          * clock has caught up to the grid, that no later boundary has passed, right after that epoch's
+          * accrueepoch: a late crank pays every overdue period in one payout, split over all the work
+          * counted since the last one. Auth: require_auth("sysio.epoch").
           *
-          * `period_emission` is the gate-computed sum of pending accrued
-          * emissions plus this epoch's per-epoch share. payepoch trusts that
-          * value (single-trx semantics make recomputation unnecessary) and
-          * distributes it across producer / batch / capex / gov
-          * pools as today, scaled to the period.
+          * `period_emission` is the gate-computed period total; payepoch asserts it equals the
+          * accrued `pending_emission_amount` and distributes it across producer / batch / capex /
+          * gov pools. The batch pool is not credited here in full: it opens a duty settlement that
+          * splits it pro rata to the period's seat-seconds (see rcrdduty), paid in bounded steps.
           *
-          * `batch_op_groups` is retained as an ABI-compatible reserved field;
-          * payout uses only the immutable `batchepochs` roster history written
-          * for every accrued epoch. t5state.batch_group_epochs supplies the
-          * ACTUAL accrued-epoch count, rather than configured
-          * pay_cadence_epochs, because a mid-period config change or shortened
-          * genesis period can make those differ. Incomplete history retains the
-          * batch-emission slice in treasury and is reset for the next period;
-          * neither it nor a complete but all-empty history may halt
-          * sysio.epoch::advance.
+          * While an earlier settlement is still open the payout waits: the step here advances that
+          * settlement and, if it is still not done, returns with the period still pending, so the
+          * next economic epoch's gate offers the payout again.
           *
-          * Runtime conditions (config missing, treasury exhausted, balance
-          * insufficient) are caught upstream by the gate, which records the
-          * block in sysio.epoch's blocklog and prevents advance from
-          * proceeding.
+          * `spend` is whether the economic clock had caught up to its grid before this payout's tick
+          * (sysio.epoch::economystate.caught_up as the tick found it). A payout with `spend` false,
+          * including the one on the tick that reaches the grid, spends nothing, and the gate never
+          * holds it for balance: it credits and pushes no category, clears no block count and leaves
+          * the duty period open, so the whole period stays in the treasury and the blocks and duty
+          * counted meanwhile carry to the first payout that spends, paid from that period's own pools.
           */
          [[sysio::action]]
-         void payepoch(uint32_t epoch_index,
-                       std::vector<std::vector<sysio::name>> batch_op_groups,
-                       int64_t period_emission);
+         void payepoch(uint32_t epoch_index, int64_t period_emission, bool spend);
 
          /**
-          * Accrue this epoch's per-epoch emission share onto t5state, without
-          * paying. Called inline by sysio.epoch::advance on EVERY successful
-          * epoch — including a pay epoch, where advance queues this action
-          * FIRST and payepoch after it, so FIFO inline ordering means payepoch
-          * observes the post-accrue state. Auth: require_auth("sysio.epoch").
+          * Accrue economic epoch `epoch_index`'s emission share onto t5state, without paying.
+          * Called inline by sysio.epoch::tickeconomy whenever the gate lets the epoch accrue --
+          * including a pay epoch, where it runs first so payepoch observes the post-accrue state.
+          * Auth: require_auth("sysio.epoch").
           *
-          * Increments t5state.pending_emission_amount by `per_epoch_emission`
-          * and bumps t5state.batch_group_epochs[batch_group_index] by 1, so
-          * the next payepoch sees the period total. `rcrdbatch` records the
-          * corresponding immutable roster separately.
+          * Adds `per_epoch_emission` to t5state.pending_emission_amount, and to pending_nominal_slots
+          * the block slots of `closed_epoch_duration_sec`: the economic epoch this tick closes, from
+          * the previous boundary to this epoch's (one epoch of the duration in force on the first
+          * tick). The share is sized on that length too; a positive one becomes `last_epoch_emission`
+          * (the decay base) with the length in `last_epoch_duration_sec`. A zero share is valid: the
+          * gate passes one to an open pay period with emission pending once the rest of the T5
+          * budget is committed or the curve is zero, and the decay base keeps the last positive share.
           *
-          * A zero share is valid: the gate passes one to an open pay period with emission pending once the rest of
-          * the T5 budget is committed or the curve is zero. The epoch still counts toward the period, and
-          * `last_epoch_emission` (the decay base) keeps the last positive share.
-          *
-          * Because it also runs on the pay epoch, the counter sum that
-          * `payepoch` normalizes by includes the epoch being paid. Reading this
-          * as "non-pay epochs only" understates that sum by one and is how the
-          * configured-cadence divisor came to look correct.
-          *
-          * No transfers happen here. Treasury / balance gating is the
-          * gate's responsibility upstream.
+          * No transfers happen here. Treasury / balance gating is the gate's responsibility upstream.
           */
          [[sysio::action]]
-         void accrueepoch(uint32_t epoch_index,
-                          uint8_t  batch_group_index,
-                          int64_t  per_epoch_emission);
+         void accrueepoch(uint32_t epoch_index, int64_t per_epoch_emission, uint32_t closed_epoch_duration_sec);
 
          /**
-          * Record the immutable batch-operator roster for an accrued epoch.
-          * Empty rosters are retained so their emission share stays in the
-          * treasury. Called inline by sysio.epoch::advance immediately after
-          * accrueepoch. Auth: require_auth("sysio.epoch").
+          * Credit `duty_seconds` seat-seconds to each of `members`, the batch-operator group that
+          * served consensus epoch `epoch_index` of outpost chain `chain_code`, on the member's row for
+          * that chain; `duty_seconds` is the chain's minimum duration as configured when the epoch's books
+          * close, however long the epoch ran. Every chain's duty accrues to the one pay period open when it
+          * is recorded. A member whose sysio.opreg membership of the chain is EVICTED is credited nothing. A
+          * member still holding seat-seconds of the settling period on the chain is settled first. A zero
+          * `duty_seconds` credits nothing. Called inline by sysio.epoch::advance when the epoch after
+          * `epoch_index` closes; never throws. Auth: require_auth("sysio.epoch").
           */
          [[sysio::action]]
-         void rcrdbatch(uint32_t epoch_index, std::vector<sysio::name> members);
+         void rcrdduty(sysio::slug_name chain_code, uint32_t epoch_index, std::vector<sysio::name> members,
+                       uint32_t duty_seconds);
+
+         /**
+          * Forfeit `account`'s unsettled duty on outpost chain `chain_code`: erase its `batchduty` row
+          * for the chain, whether it belongs to the open or the settling period. The period totals keep
+          * the seat-seconds, so no operator is credited the share and its settlement leaves it in the
+          * treasury. The operator's duty on its other chains is untouched. Called inline by
+          * sysio.opreg::termcheck when it evicts the operator from the chain, and by
+          * sysio.opreg::regoperator for each chain the account still holds duty on from an earlier
+          * registration; never throws. Auth: require_auth("sysio.opreg").
+          */
+         [[sysio::action]]
+         void forfeitduty(sysio::name account, sysio::slug_name chain_code);
+
+         /**
+          * Advance the open batch-duty settlement by one bounded step (MAX_DUTY_SETTLEMENT_ROWS
+          * rows); a no-op when none is open. Called inline by sysio.epoch::tickeconomy every
+          * economic epoch. Auth: require_auth("sysio.epoch").
+          */
+         [[sysio::action]]
+         void settleduty();
 
          /**
           * Read-only: current T5 treasury emission state.
