@@ -161,27 +161,30 @@ BOOST_FIXTURE_TEST_CASE(new_account_ram_tests, sysio_system::sysio_system_tester
     produce_blocks();
 
     //
-    // user should not have enough RAM to add additional permissions
+    // an additional permission is sponsored by sysio, so it leaves the account's free RAM unchanged
     //
     auto spending_priv_key = get_private_key(name("kevin"), "spending");
     auto spending_pub_key = spending_priv_key.get_public_key();
 
-    BOOST_CHECK_THROW( set_authority(name("kevin"), name("spending"), authority(spending_pub_key), name("active"),
-                                     { permission_level{name("kevin"), name("active")} }, { new_active_priv_key }),
-                       ram_usage_exceeded);
+    resource_manager.get_account_limits("kevin"_n, ram_bytes, net_limit, cpu_limit);
+    const int64_t free_before = ram_bytes - resource_manager.get_account_ram_usage("kevin"_n);
+    set_authority(name("kevin"), name("spending"), authority(spending_pub_key), name("active"),
+                  { permission_level{name("kevin"), name("active")} }, { new_active_priv_key });
+    resource_manager.get_account_limits("kevin"_n, ram_bytes, net_limit, cpu_limit);
+    BOOST_TEST( ram_bytes - resource_manager.get_account_ram_usage("kevin"_n) == free_before );
 
 } FC_LOG_AND_RETHROW() }
 
 // A freshly gifted account with fixed-size keys must be able to scope a permission to a contract,
-// and linkauth is the only way to do that. If the creation gift does not cover one
-// permission_link_object then such an account is born unable to link anything, so guard the
-// affordance against billing drift in either the gift or the link cost.
+// and linkauth is the only way to do that. sysio.system sponsors links, but the creation gift alone
+// must still cover one permission_link_object, so guard that against billing drift in either the
+// gift or the link cost.
 //
 // Scope: this holds for the fixed-size key types (K1, R1, EM, Ed25519), whose bytes live inside
 // the authority element. A WebAuthn authority additionally carries its RPID payload on the heap
 // and leaves less than a link's worth of the gift free at any RPID length -- see
-// webauthn_account_rpid_bounded_by_gift below. Such accounts need a ROA policy to link, like any
-// other account that outgrows the gift.
+// webauthn_account_rpid_bounded_by_gift below. Such accounts rely on sysio's sponsorship, or a ROA
+// policy, to link.
 BOOST_FIXTURE_TEST_CASE(gifted_account_affords_linkauth, sysio_system::sysio_system_tester) { try {
     produce_block();
 
@@ -305,8 +308,8 @@ BOOST_FIXTURE_TEST_CASE(webauthn_account_rpid_bounded_by_gift, sysio_system::sys
     BOOST_CHECK_THROW( create_webauthn_account( "wakeytoolong"_n, (size_t)max_rpid_len + 1 ),
                        ram_usage_exceeded );
 
-    // At every supported length a WebAuthn account has less than a link's worth of gift left, which
-    // is why gifted_account_affords_linkauth is scoped to the fixed-size key types.
+    // At every supported length a WebAuthn account has less than a link's worth of gift left of its
+    // own, which is why gifted_account_affords_linkauth is scoped to the fixed-size key types.
     int64_t ram_bytes, net_limit, cpu_limit;
     resource_manager.get_account_limits( "wakeyshort"_n, ram_bytes, net_limit, cpu_limit );
     BOOST_TEST( ram_bytes - at_len_one < (int64_t)config::billable_size_v<permission_link_object> );

@@ -8288,22 +8288,22 @@ BOOST_FIXTURE_TEST_CASE( regproducer_grants_ram_once_to_a_collateralized_produce
    BOOST_REQUIRE_EQUAL( pool_before - grant, ram_quota_of(config::system_account_name) );
 } FC_LOG_AND_RETHROW()
 
-// The grant exists because the seed account RAM cannot hold even one linked permission; with it, a producer
-// starting from exactly `newaccount_ram` can add a snapshot-vote key and a claim key.
-BOOST_FIXTURE_TEST_CASE( regproducer_grant_covers_snapshot_and_claim_permissions, producer_score_tester ) try {
+// sysio sponsors a producer's snapshot-vote and claim keys and their links, so a producer starting from exactly
+// `newaccount_ram` adds them without the grant. The grant pays for what sponsorship does not, such as more keys on
+// `active`.
+BOOST_FIXTURE_TEST_CASE( regproducer_grant_covers_what_sponsorship_does_not, producer_score_tester ) try {
    const account_name producer = producer_names(1).front();
    setup_collateralized_operator(producer);
    BOOST_REQUIRE_EQUAL( success(), push_system_action(config::system_account_name, "setacctram"_n, mvo()
       ("account", producer)("ram_bytes", static_cast<int64_t>(newaccount_ram))) );
 
+   auto free_ram = [&] {
+      return ram_quota_of(producer) - control->get_resource_limits_manager().get_account_ram_usage(producer);
+   };
+   const int64_t free_before = free_ram();
+
    const permission_name snapshot_permission = "snapshot"_n;
    const permission_name claim_permission    = "claim"_n;
-   BOOST_REQUIRE_EXCEPTION( set_authority(producer, snapshot_permission,
-                                          authority(get_public_key(producer, snapshot_permission.to_string())),
-                                          config::active_name),
-                            ram_usage_exceeded, [](const auto&) { return true; } );
-
-   BOOST_REQUIRE_EQUAL( success(), push_regproducer(producer) );
    set_authority(producer, snapshot_permission, authority(get_public_key(producer, snapshot_permission.to_string())),
                  config::active_name);
    link_authority(producer, config::system_account_name, snapshot_permission, "votesnaphash"_n);
@@ -8312,7 +8312,20 @@ BOOST_FIXTURE_TEST_CASE( regproducer_grant_covers_snapshot_and_claim_permissions
    link_authority(producer, config::system_account_name, claim_permission, "claimpay"_n);
    link_authority(producer, OPREG, claim_permission, "claimremit"_n);
    produce_blocks(1);
-   BOOST_REQUIRE_LE( control->get_resource_limits_manager().get_account_ram_usage(producer), ram_quota_of(producer) );
+   BOOST_REQUIRE_EQUAL( free_before, free_ram() );
+
+   authority wide_active;
+   wide_active.threshold = 1;
+   for (uint32_t i = 0; i < 5; ++i)
+      wide_active.keys.push_back(key_weight{get_public_key(producer, "active" + std::to_string(i)), 1});
+   wide_active.sort_fields();
+   BOOST_REQUIRE_EXCEPTION( set_authority(producer, config::active_name, wide_active, config::owner_name),
+                            ram_usage_exceeded, [](const auto&) { return true; } );
+
+   BOOST_REQUIRE_EQUAL( success(), push_regproducer(producer) );
+   set_authority(producer, config::active_name, wide_active, config::owner_name);
+   produce_blocks(1);
+   BOOST_REQUIRE_GE( free_ram(), 0 );
 } FC_LOG_AND_RETHROW()
 
 // Bootstrapped producers keep a single owner/active key, so their registration moves no RAM.
