@@ -143,14 +143,26 @@ namespace sysio::trace_api {
       return bloom_reader{path};
    }
 
+   std::optional<data_log_entry> store_provider::read_block_from_sidecar(uint32_t block_num) {
+      try {
+         if (const auto offset = _slice_directory.lookup_block_offset(block_num)) {
+            auto entry = read_data_log(block_num, *offset);
+            if (entry && std::visit([block_num](const auto& trace) { return trace.number == block_num; }, *entry)) {
+               return entry;
+            }
+         }
+      } catch (...) {
+         // The offset is advisory. Let the caller retry through its log.
+      }
+      return std::nullopt;
+   }
+
    get_block_t store_provider::get_block(uint32_t block_height, const yield_function& yield) {
       // Fast path: O(1) random-access lookup of the trace offset via the block-offset sidecar.
-      std::optional<uint64_t> trace_offset = _slice_directory.lookup_block_offset(block_height);
-
-      if (!trace_offset) {
-         // Fallback: scan the metadata log.  Covers slices without a sidecar (e.g. corruption,
-         // missing sidecar file) or the rare case where a block exists in the metadata log but
-         // the sidecar write was interrupted.
+      auto entry = read_block_from_sidecar(block_height);
+      if (!entry) {
+         // Keep the latest matching offset so fork rewrites win in the metadata log.
+         std::optional<uint64_t> trace_offset;
          scan_metadata_log_from(block_height, 0, [&block_height, &trace_offset](const metadata_log_entry& e) -> bool {
             if (std::holds_alternative<block_entry_v0>(e)) {
                const auto& block = std::get<block_entry_v0>(e);
@@ -160,19 +172,16 @@ namespace sysio::trace_api {
             }
             return true;
          }, yield);
+         if (trace_offset) {
+            entry = read_data_log(block_height, *trace_offset);
+         }
       }
 
-      if (!trace_offset) {
-         return get_block_t{};
-      }
-
-      const bool irreversible = block_height <= _slice_directory.best_known_lib();
-
-      std::optional<data_log_entry> entry = read_data_log(block_height, *trace_offset);
       if (!entry) {
          return get_block_t{};
       }
-      return std::make_tuple( entry.value(), irreversible );
+      const bool irreversible = block_height <= _slice_directory.best_known_lib();
+      return std::make_tuple(std::move(*entry), irreversible);
    }
 
    get_block_n store_provider::get_trx_block_number(const chain::transaction_id_type& trx_id, const yield_function& yield) {
@@ -207,20 +216,13 @@ namespace sysio::trace_api {
    }
 
    bool store_provider::confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id) {
-      try {
-         if (const auto offset = _slice_directory.lookup_block_offset(block_num)) {
-            if (const auto entry = read_data_log(block_num, *offset)) {
-               return std::visit([&](const auto& block) {
-                  return block.number == block_num &&
-                         std::ranges::find(block.transactions, trx_id, &transaction_trace_v0::id) !=
-                         block.transactions.end();
-               }, *entry);
-            }
-         }
-      } catch (...) {
-         // The transaction-ID log is authoritative when the trace is unreadable.
-      }
-      return false;
+      const auto entry = read_block_from_sidecar(block_num);
+      if (!entry)
+         return false;
+
+      return std::visit([&trx_id](const auto& block) {
+         return std::ranges::find(block.transactions, trx_id, &transaction_trace_v0::id) != block.transactions.end();
+      }, *entry);
    }
 
    slice_directory::slice_directory(const std::filesystem::path& slice_dir, uint32_t width, std::optional<uint32_t> minimum_irreversible_history_blocks, std::optional<uint32_t> minimum_uncompressed_irreversible_history_blocks, size_t compression_seek_point_stride)
