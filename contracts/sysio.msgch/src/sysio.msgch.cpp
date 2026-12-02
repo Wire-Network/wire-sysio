@@ -7,8 +7,10 @@
 #include <sysio.opreg/sysio.opreg.hpp>     // operator-status delivery gate (operators table)
 #include <sysio.roa.hpp>                    // authoritative Tier-1 electorate preflight
 #include <sysio/slug_name.hpp>
+#include <sysio.opp.common/contract_code.hpp>
 #include <sysio.opp.common/evm_address.hpp>
 #include <sysio.opp.common/secp256k1_point.hpp>
+#include <sysio.opp.common/spl_custody_wire.hpp>
 #include <sysio.opp.common/safe_ops.hpp>   // to_depot_amount — WSA-028 fail-closed TokenAmount gate
 #include <sysio.opp.common/name_ops.hpp>   // parse_wire_account_name — never-throw account-name parse
 #include <sysio.opp.common/opp_canonical_codec.hpp> // canonical envelope encoding + keccak epoch digest
@@ -734,6 +736,23 @@ void dispatch_node_owner_reg(const std::vector<char>& data, uint64_t chain_code)
           std::make_tuple(*owner, tier, eth_identity->key, *wire_pk, eth_identity->address)).send();
 }
 
+/// Forward a custody attestation and its authenticated envelope identity to the custody ledger.
+void dispatch_custody(name self, AttestationType type, const std::vector<char>& data,
+                      uint64_t chain_code, ChainKind source_kind, uint32_t epoch_index,
+                      const checksum256& envelope_digest) {
+   namespace custody = opp::spl_custody;
+   if (source_kind != custody::svm_kind) {
+      print("msgch: refused SPL custody attestation source");
+      return;
+   }
+   if (!opp::has_code(custody::account)) return;
+   // An oversized attestation is undecodable for custody. Convey the authenticated envelope identity
+   // without forwarding its bytes, so the contract can hold the chain within the inline size bound.
+   const auto payload = data.size() <= custody::maximum_event_bytes ? data : std::vector<char>{};
+   action(permission_level{self, custody::active_permission}, custody::account, custody::event_action,
+          std::make_tuple(chain_code, type, payload, epoch_index, envelope_digest)).send();
+}
+
 /// Per-attestation dispatch entry. Called from the inbound extraction loop
 /// in `evalcons` after a consensus envelope has been unpacked. Dispatch is
 /// best-effort — silently no-ops on unknown / out-of-scope types so the
@@ -747,6 +766,7 @@ void dispatch_node_owner_reg(const std::vector<char>& data, uint64_t chain_code)
                                         AttestationType type,
                                         const std::vector<char>& data,
                                         uint64_t chain_code,
+                                        ChainKind source_kind,
                                         uint32_t epoch_index,
                                         const checksum256& envelope_digest) {
    bool carried_syndication_value = false;
@@ -778,6 +798,19 @@ void dispatch_node_owner_reg(const std::vector<char>& data, uint64_t chain_code)
          // NFT node-owner claim: create the account + register + record the ETH link. Self-contained
          // (decodes NodeOwnerRegistration, inline-sends sysio.roa); soft-drops a malformed envelope.
          dispatch_node_owner_reg(data, chain_code);
+         break;
+
+      case AttestationType::ATTESTATION_TYPE_TOKEN_CONFIG_RESULT:
+      case AttestationType::ATTESTATION_TYPE_SYNDICATE_TOKEN:
+      case AttestationType::ATTESTATION_TYPE_DESYNDICATE_TOKEN_RESULT:
+      case AttestationType::ATTESTATION_TYPE_TOKEN_CUSTODY_INCIDENT:
+         dispatch_custody(self, type, data, chain_code, source_kind, epoch_index, envelope_digest);
+         break;
+
+      case AttestationType::ATTESTATION_TYPE_TOKEN_CONFIG:
+      case AttestationType::ATTESTATION_TYPE_DESYNDICATE_TOKEN:
+      case AttestationType::ATTESTATION_TYPE_DESYNDICATE_TOKEN_CANCEL:
+         print("msgch: refused depot-originating SPL custody attestation on inbound route");
          break;
 
       case AttestationType::ATTESTATION_TYPE_UNSPECIFIED:
@@ -963,7 +996,7 @@ void slash_non_canonical_deliverers(name self, uint64_t chain_code, uint32_t epo
             .ready_timestamp     = now_sec,
             .processed_timestamp = now_sec,
          });
-         if (dispatch_attestation(self, entry.type, entry.data, chain_code, epoch_index,
+         if (dispatch_attestation(self, entry.type, entry.data, chain_code, op_row.kind, epoch_index,
                                   envelope_digest)) {
             carried_syndication_value = true;
          }
@@ -1628,8 +1661,10 @@ void msgch::queueout(uint64_t chain_code,
    // the outpost authenticates by the group signature and executes. The authorized callers
    // (sysio.epoch / .opreg / .synd) each send under their own {self, active}
    // authority; get_self() permits msgch's own inline use and governance.
-   check(has_auth(EPOCH_ACCOUNT) || has_auth(OPREG_ACCOUNT) ||
-         has_auth(synd::account) || has_auth(get_self()),
+   namespace custody = opp::spl_custody;
+   const bool custody_type = custody::outbound(attest_type);
+   check(custody_type ? has_auth(custody::account) && get_sender() == custody::account :
+         (has_auth(EPOCH_ACCOUNT) || has_auth(OPREG_ACCOUNT) || has_auth(synd::account) || has_auth(get_self())),
          "queueout: caller not authorized to queue outbound attestations");
 
    // A row no envelope can carry would abort every later `buildenv`, and with it `sysio.epoch::advance`.
@@ -1658,8 +1693,16 @@ void msgch::queueout(uint64_t chain_code,
    // limit); the registration assert was scaffolding for it and fell out by
    // accident. Only the assert comes back.
    sysio::chains::chains_t chains_tbl(CHAINS_ACCOUNT);
-   chains_tbl.get(sysio::chains::chain_key{sysio::slug_name{chain_code}},
-                  "sysio.msgch::queueout: chain_code is not registered");
+   const auto route = chains_tbl.get(sysio::chains::chain_key{sysio::slug_name{chain_code}},
+                                     "sysio.msgch::queueout: chain_code is not registered");
+   check(!custody_type || (route.active && !route.is_depot && route.kind == custody::svm_kind),
+         "sysio.msgch::queueout: custody destination must be an active SVM outpost");
+   using enum AttestationType;
+   check(attest_type != ATTESTATION_TYPE_TOKEN_CONFIG_RESULT &&
+         attest_type != ATTESTATION_TYPE_SYNDICATE_TOKEN &&
+         attest_type != ATTESTATION_TYPE_DESYNDICATE_TOKEN_RESULT &&
+         attest_type != ATTESTATION_TYPE_TOKEN_CUSTODY_INCIDENT,
+         "sysio.msgch::queueout: custody attestation is inbound only");
 
    // Backpressure: past the cap, a general-lane row fails its producer's transaction (a `desyndicate`
    // reverts whole, burn included) instead of growing the queue. Schedule rows are exempt because
@@ -1901,13 +1944,24 @@ void msgch::buildenv(uint64_t chain_code) {
    // The shipped rows' bytes are in `packed` now: erase them, and count the general-lane ones out of the
    // outpost's queue. Rows the walk stopped before, or the trim loop popped, stay READY for the next
    // epoch's `buildenv` call.
-   uint32_t              general_shipped = 0;
+   namespace custody = opp::spl_custody;
+   uint32_t general_shipped = 0;
    std::vector<uint64_t> shipped_returns;
+   std::vector<custody::shipment> shipped_custody;
    for (size_t i = 0; i < included_ids.size(); ++i) {
       if (lane_of(entries[i].type) == queue_lane::general) ++general_shipped;
       if (entries[i].type == AttestationType::ATTESTATION_TYPE_DESYNDICATE_LIQ) {
          if (const auto request_id = desyndication_request_id(entries[i].data)) {
             shipped_returns.push_back(*request_id);
+         }
+      }
+      if (entries[i].type == AttestationType::ATTESTATION_TYPE_DESYNDICATE_TOKEN && opp::has_code(custody::account)) {
+         custody::DesyndicateToken desyndication;
+         const auto& payload = entries[i].data;
+         if (custody::decode(payload, desyndication) && desyndication.chain_code == chain_code && desyndication.desyndication_id != 0 &&
+             desyndication.net.token_code != 0) {
+            shipped_custody.push_back({desyndication.net.token_code, desyndication.desyndication_id,
+                                      sha256(payload.data(), payload.size())});
          }
       }
       atts.erase(id_key{included_ids[i]});
@@ -1929,6 +1983,11 @@ void msgch::buildenv(uint64_t chain_code) {
    if (!shipped_returns.empty()) {
       action(permission_level{get_self(), "active"_n}, synd::account, synd::action_retsent,
              std::make_tuple(sysio::slug_name{chain_code}, epoch, shipped_returns)).send();
+   }
+
+   if (!shipped_custody.empty()) {
+      action(permission_level{get_self(), custody::active_permission}, custody::account, custody::sent_action,
+             std::make_tuple(chain_code, epoch, shipped_custody)).send();
    }
 
    // This envelope's canonical epoch digest: keccak256 over the packed bytes, which equal the
