@@ -38,8 +38,8 @@ namespace webassembly {
          void set_resource_limits(account_name account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight);
 
          /**
-          * Get the resource limits of an account. They are all zero for a deleted account whose resources
-          * delete_account released.
+          * Get the resource limits of an account. They are all zero for a retired account whose resources
+          * retire_account released.
           *
           * @ingroup privileged
           *
@@ -246,7 +246,7 @@ namespace webassembly {
          void set_privileged(account_name account, bool is_priv);
 
          /**
-          * Delete an account, freeing as much of its state as the chain can.
+          * Retire an account, freeing as much of its state as the chain can.
           *
           * The account record stays, so the name stays taken and `newaccount` refuses it, and the account can never
           * sign again. The first call removes the `owner` and `active` permissions and the code/ABI record, credits
@@ -267,7 +267,7 @@ namespace webassembly {
           * @param payer - account billed for the account record on the first call; a later call does not use it.
           * @return the bytes still billed to the account; 0 once it is released.
          */
-         int64_t delete_account(account_name account, account_name payer);
+         int64_t retire_account(account_name account, account_name payer);
 
          // softfloat api
          float _sysio_f32_add(float, float) const;
@@ -617,8 +617,8 @@ namespace webassembly {
          * Get the ram usage of an account
          *
          * @param account - name of the account whose ram usage to get.
-         * @return number of bytes currently used by the account; 0 for a deleted account whose resources
-         *         delete_account released.
+         * @return number of bytes currently used by the account; 0 for a retired account whose resources
+         *         retire_account released.
         */
         int64_t get_ram_usage(account_name account) const;
 

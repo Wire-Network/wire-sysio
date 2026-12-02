@@ -290,7 +290,7 @@ namespace sysio::chain_apis {
       auto commit_block_prelock( const chain::signed_block_ptr& block ) const {
          permission_set_t updated;
          permission_set_t deleted;
-         // delete_account removes `owner` and `active` with no action naming them, but always lowers the account's RAM.
+         // retire_account removes `owner` and `active` with no action naming them, but always lowers the account's RAM.
          // commit_block checks these accounts against chain state.
          account_set_t    ram_lowered;
 
@@ -353,7 +353,7 @@ namespace sysio::chain_apis {
 
          std::tie(updated, deleted, ram_lowered, rollback_required) = commit_block_prelock(block);
 
-         // An account without `owner` was deleted by delete_account, which leaves it no permissions at all.
+         // An account without `owner` was retired by retire_account, which leaves it no permissions at all.
          const auto& permission_by_owner =
             controller.db().get_index<chain::permission_index>().indices().get<chain::by_owner>();
          for (const auto& account : ram_lowered) {

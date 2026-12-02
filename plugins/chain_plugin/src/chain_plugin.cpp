@@ -4232,11 +4232,11 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
    const auto* accnt_metadata_obj = db.find_account_metadata(params.account_name);
 
    result.privileged       = accnt_metadata_obj != nullptr && accnt_metadata_obj->is_privileged();
-   result.deleted          =
+   result.retired          =
       db.get_authorization_manager().find_permission({result.account_name, config::owner_name}) == nullptr;
    result.last_code_update = accnt_metadata_obj != nullptr ? accnt_metadata_obj->last_code_update : fc::time_point{};
 
-   // A deleted account whose resources were released has no limits or usage, which read as zero.
+   // A retired account whose resources were released has no limits or usage, which read as zero.
    if( rm.has_account_resources( result.account_name ) ) {
       rm.get_account_limits(result.account_name, result.ram_quota, result.net_weight, result.cpu_weight);
 

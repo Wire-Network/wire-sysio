@@ -83,7 +83,7 @@ namespace sysio { namespace chain {
          /// The RAM billed to an account for its resource rows, from initialize_account until remove_account.
          static int64_t account_resources_billable_size();
 
-         /// Whether `account` has a resource row. Every account has one, except a deleted account whose row
+         /// Whether `account` has a resource row. Every account has one, except a retired account whose row
          /// remove_account released.
          bool has_account_resources( const account_name& account ) const;
 

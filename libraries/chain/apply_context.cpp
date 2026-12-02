@@ -169,7 +169,7 @@ void apply_context::exec_one()
    // Note: It should not be possible for receiver_account to be invalidated because:
    //    * a pointer to an object in a chainbase index is not invalidated if other objects in that index are modified, removed, or added;
    //    * a pointer to an object in a chainbase index is not invalidated if the fields of that object are modified;
-   //    * and, the *receiver_account object itself cannot be removed, because delete_account keeps an account's record.
+   //    * and, the *receiver_account object itself cannot be removed, because retire_account keeps an account's record.
 
    action_trace& trace = trx_context.get_action_trace( action_ordinal );
    trace.return_value  = std::move(action_return_value);
@@ -368,21 +368,21 @@ void apply_context::require_recipient( account_name recipient ) {
    }
 }
 
-int64_t apply_context::delete_account( account_name account, account_name payer ) {
+int64_t apply_context::retire_account( account_name account, account_name payer ) {
    SYS_ASSERT( !trx_context.is_read_only(), action_validate_exception,
-               "delete_account not allowed in a read-only transaction" );
+               "retire_account not allowed in a read-only transaction" );
    SYS_ASSERT( is_account( account ), action_validate_exception, "Account {} does not exist", account );
-   SYS_ASSERT( payer != account, action_validate_exception, "Account {} cannot pay for its own deletion", account );
+   SYS_ASSERT( payer != account, action_validate_exception, "Account {} cannot pay for its own retirement", account );
    SYS_ASSERT( is_account( payer ), action_validate_exception, "Payer {} does not exist", payer );
    // exec_one holds pointers to the records of the action's account and of its receiver.
    SYS_ASSERT( account != act->account && account != receiver, action_validate_exception,
-               "Cannot delete {}, the account or receiver of the current action", account );
+               "Cannot retire {}, the account or receiver of the current action", account );
    // Signatures were checked when the transaction started, so a later action could otherwise act as the account. This
    // also covers paying for an action, which takes authorizing it as `sysio.payer`, or code.
    for( const auto& input : trx_context.packed_trx.get_transaction().actions ) {
       for( const auto& auth : input.authorization ) {
          SYS_ASSERT( auth.actor != account, action_validate_exception,
-                     "Cannot delete {}, which authorizes an action in this transaction", account );
+                     "Cannot retire {}, which authorizes an action in this transaction", account );
       }
    }
 
@@ -392,25 +392,25 @@ int64_t apply_context::delete_account( account_name account, account_name payer 
 
    if( const auto* owner = authorization.find_permission( {account, config::owner_name} ) ) {
       SYS_ASSERT( !config::is_system_account( account ), action_validate_exception,
-                  "Cannot delete system account {}", account );
+                  "Cannot retire system account {}", account );
       const auto* metadata = db.find<account_metadata_object, by_name>( account );
       SYS_ASSERT( metadata == nullptr || !metadata->is_privileged(), action_validate_exception,
-                  "Cannot delete privileged account {}", account );
+                  "Cannot retire privileged account {}", account );
       SYS_ASSERT( metadata == nullptr || metadata->code_hash == digest_type(), action_validate_exception,
-                  "Cannot delete {}, which has code", account );
+                  "Cannot retire {}, which has code", account );
       SYS_ASSERT( !has_table_state( kv, account ), action_validate_exception,
-                  "Cannot delete {}, which has rows in its own tables", account );
+                  "Cannot retire {}, which has rows in its own tables", account );
 
       const auto& links = db.get_index<permission_link_index, by_action_name>();
       const auto  link  = links.lower_bound( boost::make_tuple( account ) );
       SYS_ASSERT( link == links.end() || link->account != account, action_validate_exception,
-                  "Cannot delete {}, which links {}::{} to a permission", account, link->code, link->message_type );
+                  "Cannot retire {}, which links {}::{} to a permission", account, link->code, link->message_type );
 
       const auto& permissions = db.get_index<permission_index, by_owner>();
       for( auto p = permissions.lower_bound( boost::make_tuple( account ) );
            p != permissions.end() && p->owner == account; ++p ) {
          SYS_ASSERT( p->name == config::owner_name || p->name == config::active_name, action_validate_exception,
-                     "Cannot delete {}, which has permission {}", account, p->name );
+                     "Cannot retire {}, which has permission {}", account, p->name );
       }
 
       const auto& active = authorization.get_permission( {account, config::active_name} );
@@ -428,17 +428,17 @@ int64_t apply_context::delete_account( account_name account, account_name payer 
       // The account record stays, to keep the name taken, and payer takes over its RAM.
       constexpr int64_t record_ram = config::billable_size_v<account_object>;
       if( dm_logger ) {
-         dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "remove", "deleteaccount" );
+         dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "remove", "retireaccount" );
       }
       add_ram_usage( account, -(freed + record_ram) );
       if( dm_logger ) {
          dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "add",
-                                  "deleteaccount_payer" );
+                                  "retireaccount_payer" );
       }
       add_ram_usage( payer, record_ram );
    } else {
       SYS_ASSERT( rl.has_account_resources( account ), action_validate_exception,
-                  "Account {} was already deleted", account );
+                  "Account {} was already retired", account );
    }
 
    // Rows the account pays for in other contracts keep its resource row, so their contracts can still bill it.
@@ -448,7 +448,7 @@ int64_t apply_context::delete_account( account_name account, account_name payer 
 
    if( dm_logger ) {
       dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "remove",
-                               "deleteaccount_release" );
+                               "retireaccount_release" );
    }
    add_ram_usage( account, -remaining );
    rl.remove_account( account, trx_context.is_transient() );

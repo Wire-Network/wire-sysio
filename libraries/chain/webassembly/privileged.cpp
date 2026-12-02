@@ -288,8 +288,8 @@ namespace sysio { namespace chain { namespace webassembly {
       });
    }
 
-   int64_t interface::delete_account( account_name account, account_name payer ) {
-      return context.delete_account( account, payer );
+   int64_t interface::retire_account( account_name account, account_name payer ) {
+      return context.retire_account( account, payer );
    }
 }}} // ns sysio::chain::webassembly
 

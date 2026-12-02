@@ -21,11 +21,11 @@ using resource_index_set = index_set<
 static_assert( config::rate_limiting_precision > 0, "config::rate_limiting_precision must be positive" );
 
 namespace {
-   /// The resource row of `account`. Every account has one from newaccount until delete_account releases it.
+   /// The resource row of `account`. Every account has one from newaccount until retire_account releases it.
    const resource_object& get_account_resources( const chainbase::database& db, const account_name& account ) {
       const auto* usage = db.find<resource_object, by_owner>( account );
       SYS_ASSERT( usage != nullptr, account_query_exception,
-                  "Account {} has no resource limits; it does not exist or was deleted", account );
+                  "Account {} has no resource limits; it does not exist or was retired", account );
       return *usage;
    }
 

@@ -30,58 +30,6 @@
             ]
         },
         {
-            "name": "del",
-            "base": "",
-            "fields": [
-                {
-                    "name": "account",
-                    "type": "name"
-                },
-                {
-                    "name": "payer",
-                    "type": "name"
-                }
-            ]
-        },
-        {
-            "name": "delmany",
-            "base": "",
-            "fields": [
-                {
-                    "name": "accounts",
-                    "type": "name[]"
-                },
-                {
-                    "name": "payer",
-                    "type": "name"
-                }
-            ]
-        },
-        {
-            "name": "delself",
-            "base": "",
-            "fields": [
-                {
-                    "name": "payer",
-                    "type": "name"
-                }
-            ]
-        },
-        {
-            "name": "delthenlim",
-            "base": "",
-            "fields": [
-                {
-                    "name": "account",
-                    "type": "name"
-                },
-                {
-                    "name": "payer",
-                    "type": "name"
-                }
-            ]
-        },
-        {
             "name": "erase",
             "base": "",
             "fields": [
@@ -92,7 +40,7 @@
             ]
         },
         {
-            "name": "limthendel",
+            "name": "limthenret",
             "base": "",
             "fields": [
                 {
@@ -111,6 +59,58 @@
             "fields": [
                 {
                     "name": "account",
+                    "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "retire",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "payer",
+                    "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "retiremany",
+            "base": "",
+            "fields": [
+                {
+                    "name": "accounts",
+                    "type": "name[]"
+                },
+                {
+                    "name": "payer",
+                    "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "retireself",
+            "base": "",
+            "fields": [
+                {
+                    "name": "payer",
+                    "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "retthenlim",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "payer",
                     "type": "name"
                 }
             ]
@@ -179,38 +179,38 @@
             "ricardian_contract": ""
         },
         {
-            "name": "del",
-            "type": "del",
-            "ricardian_contract": ""
-        },
-        {
-            "name": "delmany",
-            "type": "delmany",
-            "ricardian_contract": ""
-        },
-        {
-            "name": "delself",
-            "type": "delself",
-            "ricardian_contract": ""
-        },
-        {
-            "name": "delthenlim",
-            "type": "delthenlim",
-            "ricardian_contract": ""
-        },
-        {
             "name": "erase",
             "type": "erase",
             "ricardian_contract": ""
         },
         {
-            "name": "limthendel",
-            "type": "limthendel",
+            "name": "limthenret",
+            "type": "limthenret",
             "ricardian_contract": ""
         },
         {
             "name": "ping",
             "type": "ping",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "retire",
+            "type": "retire",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "retiremany",
+            "type": "retiremany",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "retireself",
+            "type": "retireself",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "retthenlim",
+            "type": "retthenlim",
             "ricardian_contract": ""
         },
         {
@@ -243,15 +243,15 @@
     "variants": [],
     "action_results": [
         {
-            "name": "del",
+            "name": "limthenret",
             "result_type": "int64"
         },
         {
-            "name": "delmany",
+            "name": "retire",
             "result_type": "int64"
         },
         {
-            "name": "limthendel",
+            "name": "retiremany",
             "result_type": "int64"
         }
     ]

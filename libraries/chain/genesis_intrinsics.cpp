@@ -112,7 +112,7 @@ const std::vector<const char*> genesis_intrinsics = {
    "kv_idx_destroy",
    "kv_idx_find",
    "ed25519_verify",
-   "delete_account"
+   "retire_account"
 };
 
 } } // namespace sysio::chain

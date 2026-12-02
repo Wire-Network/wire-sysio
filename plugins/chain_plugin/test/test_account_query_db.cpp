@@ -68,12 +68,12 @@ BOOST_FIXTURE_TEST_CASE(newaccount_test, account_query_db_tester) { try {
 
 } FC_LOG_AND_RETHROW() }
 
-// delete_account runs inside a contract, so no action names the permissions it removes.
-BOOST_FIXTURE_TEST_CASE(delete_account_test, validating_tester) { try {
+// retire_account runs inside a contract, so no action names the permissions it removes.
+BOOST_FIXTURE_TEST_CASE(retire_account_test, validating_tester) { try {
    const auto contract = "sysio.dtest"_n;
    create_account(contract);
-   set_code(contract, test_contracts::delete_account_test_wasm());
-   set_abi(contract, test_contracts::delete_account_test_abi());
+   set_code(contract, test_contracts::retire_account_test_wasm());
+   set_abi(contract, test_contracts::retire_account_test_abi());
    set_privileged(contract);
    produce_block();
 
@@ -84,8 +84,8 @@ BOOST_FIXTURE_TEST_CASE(delete_account_test, validating_tester) { try {
       aq_db.commit_block( block );
    });
 
-   auto delete_account = [&](account_name account) {
-      aq_db.cache_transaction_trace(push_action(contract, "del"_n, contract,
+   auto retire_account = [&](account_name account) {
+      aq_db.cache_transaction_trace(push_action(contract, "retire"_n, contract,
                                                 fc::mutable_variant_object()("account", account)(
                                                    "payer", config::system_account_name)));
    };
@@ -101,16 +101,16 @@ BOOST_FIXTURE_TEST_CASE(delete_account_test, validating_tester) { try {
    produce_block();
    BOOST_TEST_REQUIRE(found(alice));
 
-   delete_account(alice);
+   retire_account(alice);
    produce_block();
    BOOST_TEST_REQUIRE(!found(alice));
 
-   // Created and deleted in one block, ahead of an account that stays: the block still commits.
+   // Created and retired in one block, ahead of an account that stays: the block still commits.
    const auto bob   = "bob"_n;
    const auto carol = "carol"_n;
    aq_db.cache_transaction_trace(create_account(bob));
    aq_db.cache_transaction_trace(create_account(carol));
-   delete_account(bob);
+   retire_account(bob);
    produce_block();
    BOOST_TEST_REQUIRE(!found(bob));
    BOOST_TEST_REQUIRE(found(carol));

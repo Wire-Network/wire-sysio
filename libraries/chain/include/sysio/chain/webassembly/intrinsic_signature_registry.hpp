@@ -82,7 +82,7 @@ SYS_PIN_INTRINSIC( is_privileged,
                    bool (interface::*)(account_name) const );
 SYS_PIN_INTRINSIC( set_privileged,
                    void (interface::*)(account_name, bool) );
-SYS_PIN_INTRINSIC( delete_account,
+SYS_PIN_INTRINSIC( retire_account,
                    int64_t (interface::*)(account_name, account_name) );
 
 // =============================================================================

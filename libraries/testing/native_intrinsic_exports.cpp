@@ -479,8 +479,8 @@ void set_privileged(uint64_t account, bool is_priv) {
 }
 
 INTRINSIC_EXPORT
-int64_t delete_account(uint64_t account, uint64_t payer) {
-   return native_context_stack::current()->delete_account(name{account}, name{payer});
+int64_t retire_account(uint64_t account, uint64_t payer) {
+   return native_context_stack::current()->retire_account(name{account}, name{payer});
 }
 
 INTRINSIC_EXPORT
