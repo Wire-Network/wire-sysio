@@ -15,12 +15,11 @@ namespace {
 /// authorization (see `action::payer()` on the host).
 constexpr name payer_permission = "sysio.payer"_n;
 
-/// Returns true if `levels` names some permission level more than once.
-bool has_repeated_level( const std::vector<permission_level>& levels ) {
-   for( auto itr = levels.begin(); itr != levels.end(); ++itr ) {
-      if( std::find( itr + 1, levels.end(), *itr ) != levels.end() ) return true;
-   }
-   return false;
+/// Returns true if `levels` names some permission level more than once. Sorts its own copy, so the check is
+/// O(n log n) and the caller's order is unchanged.
+bool has_repeated_level( std::vector<permission_level> levels ) {
+   std::sort( levels.begin(), levels.end() );
+   return std::adjacent_find( levels.begin(), levels.end() ) != levels.end();
 }
 
 /// True once the pending block time is past `expiration`, as the chain's own transaction expiration check decides.

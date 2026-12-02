@@ -631,6 +631,31 @@ BOOST_FIXTURE_TEST_CASE( propose_rejects_repeated_requested_level, sysio_msig_te
 } FC_LOG_AND_RETHROW()
 
 
+// The duplicate check sorts its own copy: `propose` stores `requested` in the order it was given.
+BOOST_FIXTURE_TEST_CASE( propose_keeps_requested_order, sysio_msig_tester ) try {
+   const vector<permission_level> requested = { { "carol"_n, config::active_name },
+                                                { "alice"_n, config::active_name },
+                                                { "bob"_n,   config::active_name } };
+   push_action( "alice"_n, "propose"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("trx",           reqauth( "alice"_n, { { "alice"_n, config::active_name } } ))
+                  ("requested",     requested)
+   );
+
+   const auto key = make_kv_scoped_key( "alice"_n, "first"_n.to_uint64_t() );
+   const auto row = control->kv().find_row( "sysio.msig"_n, compute_table_id( "approvals2"_n.to_uint64_t() ),
+                                            key.to_string_view() );
+   BOOST_REQUIRE( row );
+   const auto info = abi_ser.binary_to_variant( "approvals_info", bytes( row->value.data(), row->value.data() + row->value.size() ),
+                                                fixture_abi_yield_function() );
+   vector<permission_level> stored;
+   for( const auto& approval : info["requested_approvals"].get_array() )
+      stored.push_back( approval["level"].as<permission_level>() );
+   BOOST_REQUIRE( stored == requested );
+} FC_LOG_AND_RETHROW()
+
+
 // Two permissions of one actor are distinct levels: both may be requested, and each is approved on its own.
 BOOST_FIXTURE_TEST_CASE( propose_accepts_distinct_permissions_of_one_actor, sysio_msig_tester ) try {
    const permission_level alice_active{ "alice"_n, config::active_name };
