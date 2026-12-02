@@ -435,8 +435,10 @@ constexpr uint64_t ETH_OUTPOST_ID = "ETH"_s.value;
 
 constexpr auto EVM_TEST_ATTESTATION_TYPE       = opp::types::ATTESTATION_TYPE_OPERATORS;
 
+using sysio_system::test_support::envelope_limits::MAX_ENVELOPE_ATTESTATIONS;
+using sysio_system::test_support::envelope_limits::MAX_ENVELOPE_BYTES;
+
 /// Mirrors of the envelope sizing in `sysio.msgch.hpp` (contract headers are not host-compilable).
-constexpr size_t MAX_ENVELOPE_BYTES         = 32'768;
 constexpr size_t ENVELOPE_BASELINE_BYTES    = 512;
 constexpr size_t ATTESTATION_OVERHEAD_BYTES = 24;
 /// The largest attestation `data` `queueout` accepts: what an otherwise empty envelope carries.
@@ -444,7 +446,6 @@ constexpr size_t MAX_ATTESTATION_DATA_BYTES =
    MAX_ENVELOPE_BYTES - ENVELOPE_BASELINE_BYTES - ATTESTATION_OVERHEAD_BYTES;
 
 /// Mirrors of the outbound queue bounds in `sysio.msgch.hpp`.
-constexpr size_t   MAX_ENVELOPE_ATTESTATIONS = 64;
 constexpr uint32_t MAX_QUEUED_ATTESTATIONS   = 512;
 constexpr size_t   SCHEDULE_LANE_BYTES       = 24 * 1024;
 constexpr size_t   MAX_GENERAL_ATTESTATION_DATA_BYTES =
