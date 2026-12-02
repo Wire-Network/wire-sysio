@@ -46,6 +46,10 @@ struct contracts {
    static std::vector<char>    bond_abi() { return read_abi("${CMAKE_BINARY_DIR}/contracts/sysio.bond/sysio.bond.abi"); }
    static std::vector<uint8_t> synd_wasm() { return read_wasm("${CMAKE_BINARY_DIR}/contracts/sysio.synd/sysio.synd.wasm"); }
    static std::vector<char>    synd_abi() { return read_abi("${CMAKE_BINARY_DIR}/contracts/sysio.synd/sysio.synd.abi"); }
+   /// Plain SPL custody contract built from the lane's source.
+   static std::vector<uint8_t> cust_wasm() { return read_wasm("${CMAKE_BINARY_DIR}/contracts/sysio.cust/sysio.cust.wasm"); }
+   /// ABI for the pair ledger and its OPP actions.
+   static std::vector<char> cust_abi() { return read_abi("${CMAKE_BINARY_DIR}/contracts/sysio.cust/sysio.cust.abi"); }
    static std::vector<uint8_t> andon_wasm() { return read_wasm("${CMAKE_BINARY_DIR}/contracts/sysio.andon/sysio.andon.wasm"); }
    static std::vector<char>    andon_abi() { return read_abi("${CMAKE_BINARY_DIR}/contracts/sysio.andon/sysio.andon.abi"); }
    /// The checked-in bootstrap configs (`dex-config.*.json`) the launch-ingestion tests replay.

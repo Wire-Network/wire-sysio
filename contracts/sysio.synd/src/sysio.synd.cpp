@@ -1,4 +1,5 @@
 #include <sysio.opp.common/contract_code.hpp>
+#include <sysio.opp.common/custody_math.hpp>
 #include <sysio.synd/sysio.synd.hpp>
 #include <sysio.andon/sysio.andon.hpp>
 
@@ -252,12 +253,7 @@ bool envelope_accepts(name self, sysio::slug_name chain_code, sysio::slug_name t
    return !row || (row->state == synd::envelope_state::OPEN && row->digest == digest);
 }
 
-/// `total` rounded up to a multiple of `increment`, or `std::nullopt` past the asset range.
-std::optional<uint64_t> round_up_to(uint128_t total, uint64_t increment) {
-   const uint128_t rounded = (total + increment - 1) / increment * increment;
-   if (rounded > max_asset_amount) return std::nullopt;
-   return static_cast<uint64_t>(rounded);
-}
+using opp::custody::round_up_to;
 
 /// True iff the envelope row of `(chain_code, token_code, epoch_index)` can take one more item of
 /// `synd_amount` syndicated and `yield_amount` yield base units of the shadow `st` and stay underwritable:
@@ -341,21 +337,12 @@ synd::parked_key parked_key_of(sysio::slug_name token_code, ChainKind chain_kind
 
 /// The account `pubkey` has linked on `chain_kind`, or an empty name. Never throws.
 name linked_account(ChainKind chain_kind, const std::vector<char>& pubkey) {
-   const auto pk = public_key_from_op_address(chain_kind, pubkey);
-   if (!pk) return name{};   // no link could hold these bytes
-   sysio::authex::links_t links(synd::AUTHEX_ACCOUNT);
-   auto                   by_pubkey = links.get_index<"bypubkey"_n>();
-   const auto             it        = by_pubkey.find(pubkey_to_checksum256(*pk));
-   return it == by_pubkey.end() ? name{} : it->username;
+   return authex::linked_account(synd::AUTHEX_ACCOUNT, chain_kind, pubkey);
 }
 
 /// The pubkey `account` has linked on `chain_kind`, or `std::nullopt`. Never throws.
 std::optional<std::vector<char>> linked_pubkey(name account, ChainKind chain_kind) {
-   sysio::authex::links_t links(synd::AUTHEX_ACCOUNT);
-   auto                   by_namechain = links.get_index<"bynamechain"_n>();
-   const auto             it           = by_namechain.find(to_namechain_key(account, chain_kind));
-   if (it == by_namechain.end()) return std::nullopt;
-   return pubkey_to_bytes(it->pub_key);
+   return authex::linked_pubkey(synd::AUTHEX_ACCOUNT, account, chain_kind);
 }
 
 /// The first epoch an outbound envelope is built for; `sent_epoch` 0 marks a return not yet sent.
@@ -517,8 +504,7 @@ synd::bucket_row tick_bucket(name self, sysio::slug_name chain_code, sysio::slug
                              });
    if (now > row.last_refill) {
       const uint64_t elapsed  = now.sec_since_epoch() - row.last_refill.sec_since_epoch();
-      const uint128_t refilled = static_cast<uint128_t>(row.level) + static_cast<uint128_t>(refill) * elapsed;
-      row.level       = refilled < burst ? static_cast<uint64_t>(refilled) : burst;
+      row.level       = opp::custody::refill_bucket(row.level, burst, refill, elapsed);
       row.last_refill = now;
    }
    row.level       = std::min(row.level, burst);

@@ -20,6 +20,7 @@
 #include <fc/crypto/hex.hpp>
 #include <fc/crypto/keccak256.hpp>
 #include <fc/crypto/elliptic_em.hpp>
+#include <fc/crypto/elliptic_ed.hpp>
 #include <fc/crypto/private_key.hpp>
 #include <fc/crypto/public_key.hpp>
 #include <fc/crypto/signature.hpp>
@@ -452,24 +453,20 @@ public:
       return create_eth_authex_link(account, fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em));
    }
 
+   /// Link a wallet through its actual AuthEx signature and the fixture chain's current time.
+   void link_wallet(name account, const fc::crypto::private_key& signer, ChainKind family) {
+      constexpr uint64_t microseconds_per_millisecond = 1000;
+      const uint64_t nonce = control->head().block_time().time_since_epoch().count() / microseconds_per_millisecond;
+      const auto signature = sign_createlink(signer, account.to_string(), family, nonce);
+      BOOST_REQUIRE_EQUAL(success(), push(AUTHEX_ACCOUNT, authex_abi, account, "createlink"_n, mvo()
+         ("chain_kind", family)("account", account)("sig", signature)("pub_key", signer.get_public_key())
+         ("nonce", nonce)));
+   }
+
    /// Link `account` to the EM key behind `priv` through a user-created `createlink`.
    std::vector<char> create_eth_authex_link(name account, const fc::crypto::private_key& priv) {
-      using namespace fc::crypto;
-      using namespace sysio::opp::types;
-
-      auto pub  = priv.get_public_key();
-      const uint64_t nonce = control->head().block_time().time_since_epoch().count() / 1000;
-      auto sig = sign_createlink(priv, account.to_string(), ChainKind::CHAIN_KIND_EVM, nonce);
-
-      BOOST_REQUIRE_EQUAL(success(), push(AUTHEX_ACCOUNT, authex_abi, account,
-         "createlink"_n, mvo()
-            ("chain_kind", ChainKind::CHAIN_KIND_EVM)
-            ("account",    account.to_string())
-            ("sig",        sig)
-            ("pub_key",    pub)
-            ("nonce",      nonce)));
-
-      return em_pubkey_bytes(pub);
+      link_wallet(account, priv, ChainKind::CHAIN_KIND_EVM);
+      return em_pubkey_bytes(priv.get_public_key());
    }
 
    void create_uwrit_op_eth_authex_link() {
@@ -2781,4 +2778,1134 @@ BOOST_FIXTURE_TEST_CASE(funded_import_claims_link_and_settle, sysio_dispatch_tes
    BOOST_REQUIRE_EQUAL(Imported, balance(CLAIM_ACCOUNT));
    BOOST_REQUIRE_EQUAL(0, balance(DCLAIM_ACCOUNT));
 }
+BOOST_AUTO_TEST_SUITE_END()
+
+namespace {
+
+using namespace sysio::opp::attestations;
+
+constexpr auto cust_account = "sysio.cust"_n;
+constexpr auto custody_bond = "sysio.bond"_n;
+constexpr auto custody_andon = "sysio.andon"_n;
+constexpr auto custody_holder = "splholder"_n;
+constexpr auto custody_receiver = "splreceiver"_n;
+constexpr auto custody_governance = "sysio"_n;
+constexpr auto custody_chain = "SOLANA";
+constexpr auto custody_token = "SPLONE";
+constexpr auto second_custody_token = "SPLTWO";
+constexpr auto spl_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+constexpr size_t solana_key_size = 32;
+constexpr char first_mint_byte = 'm';
+constexpr char second_mint_byte = 'n';
+constexpr char admitted_vault_byte = 'v';
+constexpr uint32_t example_decimals = 0;
+constexpr uint64_t example_deposit = 1000;
+constexpr uint64_t example_minimum = 100;
+constexpr uint32_t window_seconds = 60;
+constexpr uint64_t deposit_valuation = 10'001;
+constexpr uint32_t underwriting_timeout = 24 * window_seconds;
+constexpr uint64_t default_maximum_deposit = 10'000;
+constexpr uint64_t default_position_cap = 100'000;
+constexpr uint32_t default_capacity = 4096;
+constexpr uint64_t rounded_coverage = 20'000'000;
+
+/// Stamp a custody message's typed mint: an SVM address of `byte` repeated over a Solana key.
+template<typename Message>
+void set_svm_mint(Message& message, char byte) {
+   message.mutable_mint()->set_kind(CHAIN_KIND_SVM);
+   message.mutable_mint()->set_address(std::string(solana_key_size, byte));
+}
+constexpr uint64_t partial_coverage = rounded_coverage / 2;
+constexpr uint64_t shadow_seed = 100'000'000;
+constexpr uint64_t percentage_fee_on_deposit = 1;
+constexpr uint64_t withdrawal_gross = 500;
+constexpr uint64_t withdrawal_fee = 4;
+constexpr uint64_t withdrawal_net = withdrawal_gross - withdrawal_fee;
+constexpr auto custody_mode = TOKEN_ADMISSION_ENABLED;
+
+/// Exercise the real depot route while simulating only Solana's finalized protobuf stream.
+class spl_custody_tester : public sysio_dispatch_tester {
+public:
+   spl_custody_tester() {
+      bootstrap_for_dispatch(custody_chain, CHAIN_KIND_SVM);
+      BOOST_REQUIRE_EQUAL(success(), push(CHAINS_ACCOUNT, chains_abi, CHAINS_ACCOUNT, "setoutpost"_n,
+         mvo()("code", codename_mvo(custody_chain))("outpost", sysio_system::test_support::svm_outpost_mvo(spl_program))));
+      setup_liq_for_dispatch(custody_chain, "LIQSOL", CHAIN_KIND_SVM);
+      create_accounts({cust_account, custody_bond, custody_andon, custody_holder, custody_receiver});
+      deploy(cust_account, contracts::cust_wasm(), contracts::cust_abi(), cust_abi);
+      deploy(custody_bond, contracts::bond_wasm(), contracts::bond_abi(), bond_abi);
+      deploy(custody_andon, contracts::andon_wasm(), contracts::andon_abi(), andon_abi);
+      register_mint(custody_token, first_mint_byte);
+      register_mint(second_custody_token, second_mint_byte);
+      // A sysio-issued bond uses the full system contract's CPU exemption action.
+      setup_wire_token();
+      enable_epoch_advancement();
+      BOOST_REQUIRE_EQUAL(success(), push(LIQ_ACCOUNT, liq_abi, SYND_ACCOUNT, "mint"_n, mvo()
+         ("to", custody_receiver)("token_code", codename_mvo("LIQSOL"))("amount", shadow_seed)));
+   }
+
+   /// Register one plain mint before genesis activates normal governance.
+   void register_mint(std::string_view token, char byte) {
+      const std::vector<char> mint(solana_key_size, byte);
+      BOOST_REQUIRE_EQUAL(success(), push(TOKENS_ACCOUNT, tokens_abi, TOKENS_ACCOUNT, "regtoken"_n, mvo()
+         ("kind", TOKEN_KIND_SPL)("code", codename_mvo(token))("symbol_name", std::string(token))
+         ("description", std::string{})("precision", example_decimals)
+         ("address", mvo()("kind", CHAIN_KIND_SVM)("address", mint))));
+      BOOST_REQUIRE_EQUAL(success(), push(TOKENS_ACCOUNT, tokens_abi, TOKENS_ACCOUNT, "regctok"_n, mvo()
+         ("chain_code", codename_mvo(custody_chain))("token_code", codename_mvo(token))
+         ("contract_addr", mint)("is_native", false)));
+   }
+
+   /// Set whole-token limits and a valuation which requires rounding to a bond increment.
+   action_result configure(std::string_view token = custody_token, TokenAdmission mode = custody_mode,
+                           uint64_t minimum = example_minimum, uint64_t clear_sequence = 0,
+                           uint64_t position_cap = default_position_cap, uint64_t maximum = default_maximum_deposit,
+                           uint64_t refill = 1, uint64_t valuation = deposit_valuation) {
+      return call(custody_governance, "setconfig"_n, pair(token)
+         ("settings", mvo()("mode", mode)("min_deposit", minimum)("max_deposit", maximum)("position_cap", position_cap)
+            ("intake_burst", maximum)("intake_refill", refill)("withdrawal_burst", 600)("withdrawal_refill", 1)
+            ("min_withdrawal", example_minimum)("deposit_fee_bps", 10)("withdrawal_fee_bps", 20)
+            ("withdrawal_flat_fee", 3)("liqsol_per_token", valuation)("challenge_window_sec", window_seconds)
+            ("underwriting_timeout_sec", underwriting_timeout)("challenge_extra", 1))
+         ("clear_incident_sequence", clear_sequence));
+   }
+
+   /// Shared pair parameters for every signed action.
+   static mvo pair(std::string_view token = custody_token) {
+      return mvo()("chain_code", codename_mvo(custody_chain))("token_code", codename_mvo(token));
+   }
+
+   /// Read a custody table row by raw composite key.
+   fc::variant custody_row(name table, const char* type, std::string_view token = custody_token,
+                           std::optional<uint64_t> sequence = std::nullopt) {
+      const auto data = sequence ? get_kv_row(table, token, *sequence)
+                                 : get_row_by_id(cust_account, name{dispatch_chain}, table, code(token));
+      return data.empty() ? fc::variant{} : cust_abi.binary_to_variant(type, data, fixture_abi_yield_function());
+   }
+
+   /// Read a table whose primary key is (chain, token, sequence).
+   std::vector<char> get_kv_row(name table, std::string_view token, uint64_t sequence) {
+      const auto table_id = compute_table_id(table.to_uint64_t());
+      auto cursor = control->kv().open_row_cursor();
+      chain::kv_row row;
+      for (bool more = cursor->seek_lower({cust_account, table_id}, row);
+           more && row.code == cust_account && row.table_id == table_id; more = cursor->next(row)) {
+         const auto target = std::array{boost::endian::native_to_big(dispatch_chain),
+                                       boost::endian::native_to_big(code(token)), boost::endian::native_to_big(sequence)};
+         if (row.key.size() == sizeof(target) && std::memcmp(row.key.data(), target.data(), sizeof(target)) == 0)
+            return {row.value.begin(), row.value.end()};
+      }
+      return {};
+   }
+
+   /// Convert mnemonic codes to the packed protobuf identity.
+   static uint64_t code(std::string_view token) { return fc::slug_name{token}.value; }
+
+   /// Decode the actual depot cord set by the custody callback.
+   bool cord_pulled() {
+      const auto cord = get_row_by_account(custody_andon, custody_andon, "cord"_n, "cord"_n);
+      return !cord.empty() &&
+         andon_abi.binary_to_variant("cord_state", cord, fixture_abi_yield_function())["pulled"].as_bool();
+   }
+
+   /// Read the pair's aggregate position.
+   fc::variant totals(std::string_view token = custody_token) { return custody_row("stat"_n, "stat_row", token); }
+
+   /// Decode one desyndication and its sent/result provenance.
+   fc::variant desyndication(uint64_t id) { return custody_row("returns"_n, "return_row", custody_token, id); }
+
+   /// Decode one held or otherwise accounted deposit.
+   fc::variant deposit_receipt(uint64_t id) { return custody_row("deposits"_n, "deposit_row", custody_token, id); }
+
+   /// Sign a WIRE action using the custody ABI.
+   action_result call(name signer, name action, const fc::variant_object& fields) {
+      return push(cust_account, cust_abi, signer, action, fields);
+   }
+
+   /// Configure deterministic receipt pressure and a short audit window for pruning tests.
+   void audit_budget(uint32_t capacity, uint32_t seconds) {
+      BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "setaudit"_n,
+         pair()("receipt_limit", capacity)("audit_seconds", seconds)));
+   }
+
+   /// Prune an inclusive first page using an ordinary account's authority.
+   void prune_receipts(uint32_t limit = 8) {
+      BOOST_REQUIRE_EQUAL(success(), call(custody_holder, "prune"_n,
+         pair()("event_from", 1)("deposit_from", 1)("desyndication_from", 1)("limit", limit)));
+      produce_blocks();
+   }
+
+   /// Build a revision result from the digest of the actual queued config.
+   external::attestation config_result(uint64_t sequence, std::string_view token = custody_token,
+                                       bool applied = true, uint64_t liability = 0) {
+      const auto config = custody_row("config"_n, "config_row", token);
+      TokenConfigResult message;
+      message.set_chain_code(dispatch_chain);
+      message.set_token_code(code(token));
+      set_svm_mint(message, token == custody_token ? first_mint_byte : second_mint_byte);
+      message.set_event_sequence(sequence);
+      message.set_revision(config["pending_revision"].as_uint64());
+      const auto digest = config["pending_digest"].as<fc::sha256>();
+      message.set_config_digest(digest.data(), digest.data_size());
+      message.set_status(applied ? TOKEN_CONFIG_STATUS_APPLIED : TOKEN_CONFIG_STATUS_REFUSED);
+      message.set_refusal(applied ? TOKEN_CONFIG_REFUSAL_NONE : TOKEN_CONFIG_REFUSAL_OUTPOST_NOT_LAUNCHED);
+      if (applied) message.set_vault(std::string(solana_key_size, admitted_vault_byte));
+      message.set_liability(liability);
+      message.set_vault_balance(liability);
+      return {ATTESTATION_TYPE_TOKEN_CONFIG_RESULT, message.SerializeAsString()};
+   }
+
+   /// Build a deposit carrying the signer's actual key, original fee cap and running vault totals.
+   SyndicateToken source_deposit(uint64_t sequence, uint64_t liability = example_deposit, uint64_t gross = example_deposit,
+                                    uint64_t revision = 1, uint64_t cap = percentage_fee_on_deposit) {
+      const auto raw = wallet.get_public_key().get<fc::crypto::ed::public_key_shim>().serialize();
+      SyndicateToken message;
+      message.set_chain_code(dispatch_chain);
+      set_svm_mint(message, first_mint_byte);
+      message.set_event_sequence(sequence);
+      message.set_revision(revision);
+      message.set_decimals(example_decimals);
+      message.mutable_depositor()->set_kind(CHAIN_KIND_SVM);
+      message.mutable_depositor()->set_address(raw.data(), raw.size());
+      message.mutable_gross()->set_amount(gross);
+      message.mutable_gross()->set_token_code(code(custody_token));
+      message.set_max_fee(cap);
+      message.set_liability(liability);
+      message.set_vault_balance(liability);
+      return message;
+   }
+
+   /// Wrap a deposit into its typed attestation.
+   static external::attestation deposit_event(const SyndicateToken& msg) {
+      return {ATTESTATION_TYPE_SYNDICATE_TOKEN, msg.SerializeAsString()};
+   }
+
+   /// Build a sequenced freeze for the pair's admitted classic SPL vault.
+   TokenCustodyIncident vault_freeze(uint64_t sequence, uint64_t liability = 0, uint64_t balance = 0) {
+      TokenCustodyIncident freeze;
+      freeze.set_chain_code(dispatch_chain);
+      freeze.set_token_code(code(custody_token));
+      set_svm_mint(freeze, first_mint_byte);
+      freeze.set_vault(std::string(solana_key_size, admitted_vault_byte));
+      freeze.set_event_sequence(sequence);
+      freeze.set_kind(TOKEN_CUSTODY_INCIDENT_KIND_VAULT_FROZEN);
+      freeze.set_vault_balance_observed(true);
+      freeze.set_liability(liability);
+      freeze.set_vault_balance(balance);
+      return freeze;
+   }
+
+   /// Wrap a freeze with the protocol's inbound discriminant.
+   static external::attestation vault_event(const TokenCustodyIncident& freeze) {
+      return {ATTESTATION_TYPE_TOKEN_CUSTODY_INCIDENT, freeze.SerializeAsString()};
+   }
+
+   /// Build a terminal result bound to the exact queued desyndication bytes.
+   external::attestation outcome(uint64_t sequence, uint64_t id, DesyndicateTokenStatus status,
+                                  uint64_t liability) {
+      const auto request = desyndication(id);
+      DesyndicateTokenResult result;
+      result.set_chain_code(dispatch_chain);
+      result.set_token_code(code(custody_token));
+      set_svm_mint(result, first_mint_byte);
+      result.set_event_sequence(sequence);
+      result.set_desyndication_id(id);
+      const auto digest = request["digest"].as<fc::sha256>();
+      result.set_desyndication_digest(digest.data(), digest.data_size());
+      result.set_status(status);
+      result.set_paid(status == DESYNDICATE_TOKEN_STATUS_PAID ? request["net"].as_uint64() : 0);
+      result.set_liability(liability);
+      result.set_vault_balance(liability);
+      return {ATTESTATION_TYPE_DESYNDICATE_TOKEN_RESULT, result.SerializeAsString()};
+   }
+
+   /// Deliver a custody contradiction and verify that the same envelope records a LIQ intake.
+   void receive_with_liq(const external::attestation& contradiction) {
+      const auto address = wallet.get_public_key().get<fc::crypto::ed::public_key_shim>().serialize();
+      const auto previous = synd_items().size();
+      const auto sequence = previous + 1;
+      const auto liq = encode_syndicate_liq(dispatch_chain, CHAIN_KIND_SVM,
+         std::vector<char>(address.begin(), address.end()), code("LIQSOL"), LIQ_UNIT, sequence);
+      receive({contradiction, {ATTESTATION_TYPE_SYNDICATE_LIQ, liq}});
+      BOOST_REQUIRE_EQUAL(synd_items().size(), previous + 1);
+   }
+
+   /// Read the first-seen evidence for a source sequence.
+   fc::variant event_receipt(uint64_t sequence) {
+      return custody_row("inbox"_n, "inbox_row", custody_token, sequence);
+   }
+
+   /// Read the current incident episode.
+   fc::variant incident_report() { return custody_row("incidents"_n, "incident_row"); }
+
+   /// Decode one durable underwriting request.
+   fc::variant bond_request(uint64_t id) {
+      const auto data = get_row_by_id(custody_bond, custody_bond, "requests"_n, id);
+      return data.empty() ? fc::variant{} :
+         bond_abi.binary_to_variant("request_row", data, fixture_abi_yield_function());
+   }
+
+   /// Advance after each canonical delivery so the next envelope continues both authenticated chains.
+   void receive(const std::vector<external::attestation>& events) {
+      const auto epoch = current_epoch();
+      BOOST_REQUIRE_EQUAL(success(), deliver(dispatch_chain, source.envelope(epoch, events)));
+      produce_blocks();
+   }
+
+   /// Context for packing outbound desyndications and opening the next accepted source epoch.
+   void advance_source_epoch() {
+      const auto epoch = current_epoch();
+      // Land pending depot actions before jumping beyond their transaction expiry.
+      produce_blocks();
+      produce_block(fc::seconds(2 * window_seconds));
+      produce_blocks();
+      BOOST_REQUIRE_EQUAL(success(), chkcons());
+      produce_blocks();
+      BOOST_REQUIRE_EQUAL(current_epoch(), epoch + 1);
+   }
+
+   /// Run the bounded underwriting/refund worker.
+   void crank(std::string_view token = custody_token) {
+      BOOST_REQUIRE_EQUAL(success(), call(custody_holder, "crank"_n, pair(token)("limit", 8)));
+      produce_blocks();
+   }
+
+   /// Assert the exact recorded bond coverage and fund the request through LIQSOL.
+   void accept_bond(uint64_t id = 1, uint64_t stake = rounded_coverage) {
+      const auto data = get_row_by_id(custody_bond, custody_bond, "requests"_n, id);
+      BOOST_REQUIRE(!data.empty());
+      const auto row = bond_abi.binary_to_variant("request_row", data, fixture_abi_yield_function());
+      BOOST_CHECK_EQUAL(row["covered"].as_uint64(), rounded_coverage);
+      BOOST_CHECK_EQUAL(row["token_code"].as_string(), "LIQSOL");
+      BOOST_REQUIRE_EQUAL(success(), push(custody_bond, bond_abi, custody_receiver, "accept"_n,
+         mvo()("underwriter", custody_receiver)("request_id", id)("amount", stake)));
+   }
+
+   /// Fill the real general lane without adding any custody obligations.
+   void fill_outbound_queue() {
+      constexpr uint32_t general_lane_capacity = 512;
+      for (uint32_t sequence = 0; sequence < general_lane_capacity; ++sequence) {
+         const auto data = fc::raw::pack(sequence);
+         BOOST_REQUIRE_EQUAL(success(), push(MSGCH_ACCOUNT, msgch_abi, MSGCH_ACCOUNT, "queueout"_n,
+            mvo()("chain_code", dispatch_chain)("attest_type", ATTESTATION_TYPE_OPERATOR_ACTION)("data", data)));
+         if ((sequence + 1) % 32 == 0) produce_blocks();
+      }
+   }
+
+   /// Capture the exact bytes sent to msgch by a withdrawal.
+   DesyndicateToken queue_withdrawal(name holder, uint64_t gross = withdrawal_gross,
+                                     uint64_t max_fee = withdrawal_fee) {
+      const auto trace = push_trace(cust_account, cust_abi, holder, "withdraw"_n,
+         pair()("holder", holder)("gross", gross)("max_fee", max_fee));
+      for (const auto& action : trace->action_traces) {
+         if (action.receiver != MSGCH_ACCOUNT || action.act.name != "queueout"_n) continue;
+         const auto arguments = msgch_abi.binary_to_variant("queueout", action.act.data, fixture_abi_yield_function());
+         const auto bytes = arguments["data"].as<std::vector<char>>();
+         DesyndicateToken result;
+         BOOST_REQUIRE(result.ParseFromArray(bytes.data(), bytes.size()));
+         BOOST_CHECK(desyndication(result.desyndication_id())["digest"].as<fc::sha256>() == fc::sha256::hash(bytes.data(), bytes.size()));
+         return result;
+      }
+      BOOST_FAIL("withdrawal did not queue its desyndication");
+      return {};
+   }
+
+   abi_serializer cust_abi, bond_abi, andon_abi;
+   external::chain source{{custody_chain, custody_token, CHAIN_KIND_SVM, 31337}};
+   fc::crypto::private_key wallet = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::ed);
+};
+
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(sysio_custody_tests)
+
+/// An inbound custody event names its mint by kind and bytes: the pinned bytes under another kind are refused.
+BOOST_FIXTURE_TEST_CASE(custody_refuses_a_mint_of_another_chain_kind, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   auto foreign = source_deposit(2);
+   foreign.mutable_mint()->set_kind(CHAIN_KIND_EVM);
+   receive({config_result(1), deposit_event(foreign)});
+   BOOST_CHECK(event_receipt(2).is_null());
+   BOOST_CHECK(totals()["held"].as_uint128() == 0);
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 1);
+   advance_source_epoch();
+   receive({deposit_event(source_deposit(2))});
+   BOOST_CHECK(totals()["held"].as_uint128() == example_deposit);
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 2);
+} FC_LOG_AND_RETHROW()
+
+/// Revisions, bond approval, parked credit, transfers, fees, cancellation and desyndication closure.
+BOOST_FIXTURE_TEST_CASE(custody_settles_only_through_bound_terminal_receipts, spl_custody_tester) try {
+   BOOST_CHECK_NE(success(), configure(custody_token, custody_mode, 0));
+   BOOST_CHECK_NE(success(), configure("LIQSOL"));
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   produce_blocks();
+   BOOST_CHECK_EQUAL(wasm_assert_msg("custody config revision unavailable"), configure());
+   BOOST_REQUIRE_EQUAL(success(), configure(second_custody_token));
+   start_dispatch_chain();
+   const auto first = source_deposit(2);
+   receive({config_result(1), config_result(1, second_custody_token, false), deposit_event(first)});
+   BOOST_CHECK(totals()["held"].as_uint128() == example_deposit);
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(totals(second_custody_token)["event_sequence"].as_uint64(), 1);
+   BOOST_CHECK(totals(second_custody_token)["held"].as_uint128() == 0);
+
+   crank();
+   accept_bond();
+   crank();
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), 0);
+   advance_source_epoch();
+   crank();
+   BOOST_CHECK_EQUAL(bond_request(1)["state"].as_string(), "APPROVED");
+   crank();
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), example_deposit);
+   BOOST_CHECK(totals()["held"].as_uint128() == 0);
+   BOOST_CHECK_EQUAL(custody_row("feepot"_n, "fee_row")["amount"].as_uint64(), percentage_fee_on_deposit);
+   BOOST_CHECK_NE(success(), call(custody_holder, "sweep"_n, pair()("holder", custody_holder)));
+   link_wallet(custody_holder, wallet, CHAIN_KIND_SVM);
+   BOOST_REQUIRE_EQUAL(success(), call(custody_receiver, "sweep"_n, pair()("holder", custody_holder)));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), call(custody_receiver, "sweep"_n, pair()("holder", custody_holder)));
+   BOOST_REQUIRE_EQUAL(success(), call(custody_holder, "transfer"_n, pair()
+      ("from", custody_holder)("to", custody_receiver)("amount", 1)("memo", "")));
+   BOOST_CHECK_NE(success(), call(custody_holder, "withdraw"_n, pair()
+      ("holder", custody_holder)("gross", example_minimum - 1)("max_fee", withdrawal_fee)));
+   BOOST_CHECK_NE(success(), call(custody_holder, "withdraw"_n, pair()
+      ("holder", custody_holder)("gross", withdrawal_gross)("max_fee", withdrawal_fee - 1)));
+   fill_outbound_queue();
+   BOOST_CHECK_EQUAL(wasm_assert_msg("sysio.msgch::queueout: outbound queue is full for this outpost"),
+      call(custody_holder, "withdraw"_n, pair()
+         ("holder", custody_holder)("gross", withdrawal_gross)("max_fee", withdrawal_fee)));
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), example_deposit);
+   BOOST_CHECK_EQUAL(totals()["desyndication_id"].as_uint64(), 0);
+   BOOST_CHECK(desyndication(1).is_null());
+   receive({{ATTESTATION_TYPE_OPERATORS, {}}});
+   advance_source_epoch();
+   const auto withdrawal = queue_withdrawal(custody_holder);
+   BOOST_CHECK_EQUAL(withdrawal.net().amount(), withdrawal_net);
+   BOOST_CHECK_EQUAL(withdrawal.recipient().address(), first.depositor().address());
+   BOOST_CHECK_EQUAL(desyndication(1)["sent_epoch"].as_uint64(), 0);
+   BOOST_CHECK_NE(success(), call(custody_holder, "withdraw"_n, pair()
+      ("holder", custody_holder)("gross", withdrawal_gross)("max_fee", withdrawal_fee)));
+
+   receive({deposit_event(first)}); // An already consumed source sequence is inert.
+   advance_source_epoch();
+   BOOST_CHECK_EQUAL(desyndication(1)["sent_epoch"].as_uint64(), 0);
+   BOOST_CHECK_NE(success(), call(custody_governance, "canceldesynd"_n, pair()("desyndication_id", 1)));
+   // A full queue spans several envelopes. Only the epoch that actually contains the desyndication may stamp it.
+   constexpr uint32_t maximum_drain_epochs = 12;
+   for (uint32_t count = 0; count < maximum_drain_epochs && desyndication(1)["sent_epoch"].as_uint64() == 0; ++count) {
+      receive({{ATTESTATION_TYPE_OPERATORS, {}}});
+      advance_source_epoch();
+   }
+   BOOST_REQUIRE_EQUAL(desyndication(1)["sent_epoch"].as_uint64(), current_epoch());
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "canceldesynd"_n, pair()("desyndication_id", 1)));
+   receive({{ATTESTATION_TYPE_OPERATORS, {}}});
+   advance_source_epoch();
+   constexpr uint64_t freeze_sequence = 3;
+   constexpr uint64_t cancellation_sequence = freeze_sequence + 1;
+   const auto freeze = vault_freeze(freeze_sequence, example_deposit, example_deposit - 1);
+   auto cancelled = outcome(cancellation_sequence, 1, DESYNDICATE_TOKEN_STATUS_CANCELLED, example_deposit);
+   DesyndicateTokenResult shortfall;
+   BOOST_REQUIRE(shortfall.ParseFromString(cancelled.second));
+   shortfall.set_vault_balance(example_deposit - 1);
+   cancelled.second = shortfall.SerializeAsString();
+   receive({vault_event(freeze), cancelled, cancelled});
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), cancellation_sequence);
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), example_deposit - withdrawal_net);
+   BOOST_CHECK_EQUAL(totals()["unpaid_withdrawals"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(totals()["withheld_cancellations"].as_uint64(), withdrawal_net);
+   BOOST_CHECK_EQUAL(desyndication(1)["status"].as_string(), "DESYNDICATE_TOKEN_STATUS_CANCELLED");
+   BOOST_CHECK(desyndication(1)["credit_pending"].as_bool());
+   BOOST_CHECK_GT(desyndication(1)["result_epoch"].as_uint64(), 0);
+   BOOST_CHECK(cord_pulled());
+   BOOST_CHECK_NE(success(), call(custody_holder, "recredit"_n, pair()("desyndication_id", 1)));
+
+   BOOST_CHECK_NE(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_REQUIRE_EQUAL(success(), configure(custody_token, TOKEN_ADMISSION_DRAIN, example_minimum,
+                                          freeze_sequence));
+   advance_source_epoch();
+   receive({config_result(cancellation_sequence + 1, custody_token, true, example_deposit), cancelled});
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), cancellation_sequence + 1);
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_REQUIRE_EQUAL(success(), push(custody_andon, andon_abi, custody_andon, "clear"_n, mvo()("note", "Reconciled")));
+   BOOST_REQUIRE_EQUAL(success(), call(custody_receiver, "recredit"_n, pair()("desyndication_id", 1)));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), call(custody_receiver, "recredit"_n, pair()("desyndication_id", 1)));
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), example_deposit);
+   BOOST_CHECK_EQUAL(totals()["withheld_cancellations"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(custody_row("feepot"_n, "fee_row")["amount"].as_uint64(), percentage_fee_on_deposit + withdrawal_fee);
+
+   BOOST_CHECK(!cord_pulled());
+   const auto exit = queue_withdrawal(custody_holder, 1, 0);
+   BOOST_CHECK_EQUAL(exit.desyndication_id(), 2);
+   BOOST_CHECK_EQUAL(exit.net().amount(), 1);
+   advance_source_epoch();
+   const auto paid = outcome(6, 2, DESYNDICATE_TOKEN_STATUS_PAID, example_deposit - 1);
+   receive({paid});
+   BOOST_CHECK_EQUAL(totals()["liability"].as_uint64(), example_deposit - 1);
+   BOOST_CHECK_EQUAL(totals()["unpaid_withdrawals"].as_uint64(), 0);
+
+   advance_source_epoch();
+   receive({cancelled});
+   BOOST_CHECK(!cord_pulled()); // Same event bytes in a new canonical envelope are inert.
+   advance_source_epoch();
+   const auto conflict = outcome(cancellation_sequence, 1, DESYNDICATE_TOKEN_STATUS_PAID,
+                                 example_deposit - withdrawal_net - 1);
+   receive({conflict});
+   BOOST_CHECK(cord_pulled());
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 6);
+   BOOST_CHECK_EQUAL(desyndication(1)["status"].as_string(), "DESYNDICATE_TOKEN_STATUS_CANCELLED");
+} FC_LOG_AND_RETHROW()
+
+/// Compare a retained sequence before applying its first-seen payload.
+BOOST_FIXTURE_TEST_CASE(custody_applies_first_retained_bytes_after_a_conflict, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   const auto suffix = source_deposit(3, 2 * example_deposit);
+   receive({config_result(1), deposit_event(suffix)});
+   BOOST_CHECK_EQUAL(event_receipt(3)["status"].as_string(), "RETAINED");
+   const auto first_digest = event_receipt(3)["content_digest"].as<fc::sha256>();
+   advance_source_epoch();
+   auto conflict = suffix;
+   conflict.set_max_fee(0);
+   receive_with_liq(deposit_event(conflict));
+   BOOST_CHECK_EQUAL(event_receipt(3)["content_digest"].as<fc::sha256>(), first_digest);
+   const auto causes = incident_report()["causes"].get_array();
+   BOOST_REQUIRE_EQUAL(causes.size(), 2);
+   BOOST_CHECK_EQUAL(causes[0]["cause"].as_string(), "SEQUENCE_GAP");
+   BOOST_CHECK_EQUAL(causes[1]["cause"].as_string(), "CONTRADICTION");
+   BOOST_CHECK_EQUAL(causes[1]["first_content_digest"].as<fc::sha256>(), first_digest);
+   BOOST_CHECK_NE(success(), call(custody_governance, "clear"_n, pair()));
+   advance_source_epoch();
+   receive({deposit_event(source_deposit(2))});
+   BOOST_CHECK_EQUAL(event_receipt(3)["status"].as_string(), "APPLIED");
+   BOOST_CHECK_EQUAL(deposit_receipt(3)["state"].as_string(), "HELD");
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 3);
+   BOOST_CHECK(totals()["held"].as_uint128() == 2 * example_deposit);
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_CHECK(cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// Bad content consumes its sequence and does not roll back LIQ intake in the same envelope.
+BOOST_FIXTURE_TEST_CASE(custody_consumes_config_deposit_desyndication_and_incident_contradictions, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   BOOST_REQUIRE_EQUAL(success(), configure(second_custody_token));
+   start_dispatch_chain();
+
+   const auto bad_config = [&](uint64_t sequence, auto mutate) {
+      auto event = config_result(sequence);
+      TokenConfigResult result;
+      BOOST_REQUIRE(result.ParseFromString(event.second));
+      mutate(result);
+      event.second = result.SerializeAsString();
+      receive_with_liq(event);
+      BOOST_CHECK_EQUAL(event_receipt(sequence)["status"].as_string(), "CONTRADICTED");
+      const auto settings = custody_row("config"_n, "config_row");
+      BOOST_CHECK_EQUAL(settings["revision"].as_uint64(), 0);
+      BOOST_CHECK_EQUAL(settings["pending_revision"].as_uint64(), 1);
+      BOOST_CHECK(totals()["held"].as_uint128() == 0);
+      advance_source_epoch();
+   };
+   bad_config(1, [](auto& result) { result.set_revision(result.revision() + 1); });
+   bad_config(2, [](auto& result) { result.set_config_digest(std::string(solana_key_size, second_mint_byte)); });
+   receive({config_result(3), config_result(1, second_custody_token)});
+   advance_source_epoch();
+
+   const auto bad_deposit = [&](uint64_t sequence, uint64_t accounted, auto mutate) {
+      auto deposit = source_deposit(sequence, accounted);
+      mutate(deposit);
+      receive_with_liq(deposit_event(deposit));
+      BOOST_CHECK_EQUAL(event_receipt(sequence)["status"].as_string(), "CONTRADICTED");
+      BOOST_CHECK_EQUAL(deposit_receipt(sequence)["state"].as_string(), "QUARANTINED");
+      BOOST_CHECK(totals()["held"].as_uint128() == accounted);
+      BOOST_CHECK_EQUAL(totals()["liability"].as_uint64(), deposit.liability());
+      BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), 0);
+      advance_source_epoch();
+   };
+   bad_deposit(4, example_deposit, [](auto& deposit) { deposit.set_revision(deposit.revision() + 1); });
+   bad_deposit(5, 2 * example_deposit, [](auto& deposit) { deposit.set_decimals(example_decimals + 1); });
+   bad_deposit(6, 3 * example_deposit, [](auto& deposit) { deposit.mutable_depositor()->set_kind(CHAIN_KIND_EVM); });
+   BOOST_CHECK_EQUAL(wasm_assert_msg("custody receipt has no valid refund recipient or amount"),
+                     call(custody_governance, "refund"_n, pair()("holder", custody_holder)("sequence", 6)));
+   BOOST_CHECK(desyndication(1).is_null());
+   bad_deposit(7, 4 * example_deposit, [](auto& deposit) { deposit.set_liability(deposit.liability() + 1); });
+
+   constexpr auto accounted = 4 * example_deposit;
+   DesyndicateTokenResult unknown;
+   unknown.set_chain_code(dispatch_chain);
+   unknown.set_token_code(code(custody_token));
+   set_svm_mint(unknown, first_mint_byte);
+   unknown.set_event_sequence(8);
+   unknown.set_desyndication_id(1);
+   unknown.set_desyndication_digest(std::string(solana_key_size, admitted_vault_byte));
+   unknown.set_status(DESYNDICATE_TOKEN_STATUS_PAID);
+   unknown.set_paid(withdrawal_net);
+   unknown.set_vault_balance(accounted);
+   unknown.set_liability(accounted);
+   receive_with_liq({ATTESTATION_TYPE_DESYNDICATE_TOKEN_RESULT, unknown.SerializeAsString()});
+   BOOST_CHECK_EQUAL(event_receipt(8)["status"].as_string(), "CONTRADICTED");
+   BOOST_CHECK(totals()["held"].as_uint128() == accounted);
+   BOOST_CHECK(desyndication(1).is_null());
+   advance_source_epoch();
+
+   auto wrong_vault = vault_freeze(9, accounted, accounted);
+   wrong_vault.set_vault(std::string(solana_key_size, second_mint_byte));
+   receive_with_liq(vault_event(wrong_vault));
+   BOOST_CHECK_EQUAL(event_receipt(9)["status"].as_string(), "CONTRADICTED");
+   BOOST_CHECK_EQUAL(incident_report()["outpost_incident_sequence"].as_uint64(), 9);
+   BOOST_CHECK(totals()["held"].as_uint128() == accounted);
+   BOOST_CHECK_EQUAL(totals()["liability"].as_uint64(), accounted);
+   advance_source_epoch();
+
+   // A separate pair has no prior incident, so a duplicate-report rule cannot mask the unknown desyndication check.
+   auto unknown_incident_desyndication = vault_freeze(2);
+   set_svm_mint(unknown_incident_desyndication, second_mint_byte);
+   unknown_incident_desyndication.set_token_code(code(second_custody_token));
+   unknown_incident_desyndication.set_kind(TOKEN_CUSTODY_INCIDENT_KIND_CONTRADICTION);
+   unknown_incident_desyndication.set_desyndication_id(1);
+   receive_with_liq(vault_event(unknown_incident_desyndication));
+   BOOST_CHECK_EQUAL(custody_row("inbox"_n, "inbox_row", second_custody_token, 2)["status"].as_string(),
+                     "CONTRADICTED");
+   BOOST_CHECK_EQUAL(custody_row("incidents"_n, "incident_row", second_custody_token)
+                     ["outpost_incident_sequence"].as_uint64(), 2);
+   BOOST_CHECK(totals(second_custody_token)["held"].as_uint128() == 0);
+   BOOST_CHECK_EQUAL(totals(second_custody_token)["liability"].as_uint64(), 0);
+} FC_LOG_AND_RETHROW()
+
+/// A refused result cannot prove solvency with a positive balance and no vault.
+BOOST_FIXTURE_TEST_CASE(custody_refuses_snapshot_balance_without_a_vault, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   receive({config_result(1)});
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   advance_source_epoch();
+
+   auto malformed = config_result(2, custody_token, false);
+   TokenConfigResult result;
+   BOOST_REQUIRE(result.ParseFromString(malformed.second));
+   BOOST_CHECK(result.vault().empty());
+   result.set_vault_balance(example_deposit);
+   malformed.second = result.SerializeAsString();
+   receive_with_liq(malformed);
+   const auto settings = custody_row("config"_n, "config_row");
+   BOOST_CHECK_EQUAL(settings["pending_revision"].as_uint64(), 2);
+   BOOST_CHECK_EQUAL(settings["revision"].as_uint64(), 1);
+   BOOST_CHECK_EQUAL(totals()["solvency_sequence"].as_uint64(), 1);
+   BOOST_CHECK_EQUAL(totals()["vault_balance"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 2);
+   BOOST_CHECK_EQUAL(event_receipt(2)["status"].as_string(), "CONTRADICTED");
+   BOOST_CHECK(totals()["incident"].as_bool());
+} FC_LOG_AND_RETHROW()
+
+/// Both absence of a balance observation and an observed solvent balance contradict a SHORTFALL report.
+BOOST_FIXTURE_TEST_CASE(custody_refuses_inconsistent_shortfall_snapshots, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   BOOST_REQUIRE_EQUAL(success(), configure(second_custody_token));
+   start_dispatch_chain();
+   receive({config_result(1), config_result(1, second_custody_token), deposit_event(source_deposit(2))});
+   advance_source_epoch();
+
+   auto unobserved = vault_freeze(3, example_deposit);
+   unobserved.set_kind(TOKEN_CUSTODY_INCIDENT_KIND_SHORTFALL);
+   unobserved.set_vault_balance_observed(false);
+   receive_with_liq(vault_event(unobserved));
+   BOOST_CHECK_EQUAL(event_receipt(3)["status"].as_string(), "CONTRADICTED");
+   BOOST_CHECK_EQUAL(totals()["solvency_sequence"].as_uint64(), 2);
+   BOOST_CHECK_EQUAL(totals()["vault_balance"].as_uint64(), example_deposit);
+   advance_source_epoch();
+
+   auto solvent = vault_freeze(2);
+   solvent.set_kind(TOKEN_CUSTODY_INCIDENT_KIND_SHORTFALL);
+   set_svm_mint(solvent, second_mint_byte);
+   solvent.set_token_code(code(second_custody_token));
+   receive_with_liq(vault_event(solvent));
+   BOOST_CHECK_EQUAL(custody_row("inbox"_n, "inbox_row", second_custody_token, 2)["status"].as_string(),
+                     "CONTRADICTED");
+   BOOST_CHECK_EQUAL(totals(second_custody_token)["solvency_sequence"].as_uint64(), 1);
+   BOOST_CHECK(totals(second_custody_token)["incident"].as_bool());
+} FC_LOG_AND_RETHROW()
+
+/// An APPLIED clear carrying a short vault must leave the pending revision and incident untouched.
+BOOST_FIXTURE_TEST_CASE(custody_refuses_an_applied_incident_clear_with_a_short_vault, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   receive({config_result(1), deposit_event(source_deposit(2)),
+            vault_event(vault_freeze(3, example_deposit, example_deposit))});
+   BOOST_REQUIRE_EQUAL(success(), configure(custody_token, custody_mode, example_minimum, 3));
+   advance_source_epoch();
+
+   auto malformed = config_result(4, custody_token, true, example_deposit);
+   TokenConfigResult result;
+   BOOST_REQUIRE(result.ParseFromString(malformed.second));
+   result.set_vault_balance(example_deposit - 1);
+   malformed.second = result.SerializeAsString();
+   receive_with_liq(malformed);
+   BOOST_CHECK_EQUAL(event_receipt(4)["status"].as_string(), "CONTRADICTED");
+   const auto settings = custody_row("config"_n, "config_row");
+   BOOST_CHECK_EQUAL(settings["revision"].as_uint64(), 1);
+   BOOST_CHECK_EQUAL(settings["pending_revision"].as_uint64(), 2);
+   BOOST_CHECK_EQUAL(settings["clear_incident_sequence"].as_uint64(), 3);
+   BOOST_CHECK(!incident_report()["outpost_clear_applied"].as_bool());
+   BOOST_CHECK_EQUAL(totals()["solvency_sequence"].as_uint64(), 3);
+} FC_LOG_AND_RETHROW()
+
+/// An unknown incident kind still requires the outpost to acknowledge its report sequence.
+BOOST_FIXTURE_TEST_CASE(custody_requires_an_outpost_clear_for_an_unspecified_incident, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   receive({config_result(1)});
+   advance_source_epoch();
+
+   auto unspecified = vault_freeze(2);
+   unspecified.clear_kind();
+   receive_with_liq(vault_event(unspecified));
+   BOOST_CHECK_EQUAL(event_receipt(2)["status"].as_string(), "CONTRADICTED");
+   BOOST_CHECK_EQUAL(incident_report()["outpost_incident_sequence"].as_uint64(), 2);
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   advance_source_epoch();
+   receive({config_result(3)});
+   BOOST_CHECK_EQUAL(totals()["solvency_sequence"].as_uint64(), 3);
+   BOOST_CHECK_NE(success(), call(custody_governance, "clear"_n, pair()));
+
+   BOOST_REQUIRE_EQUAL(success(), configure(custody_token, custody_mode, example_minimum, 2));
+   advance_source_epoch();
+   receive({config_result(4)});
+   BOOST_CHECK(incident_report()["outpost_clear_applied"].as_bool());
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "clear"_n, pair()));
+} FC_LOG_AND_RETHROW()
+
+/// Far-future arrivals retain a fixed amount of evidence and keep the reported high watermark.
+BOOST_FIXTURE_TEST_CASE(custody_bounds_digest_only_gap_evidence, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   receive({config_result(1)});
+   advance_source_epoch();
+   constexpr uint64_t first_far_sequence = 1026;
+   constexpr uint64_t retained_limit = 16;
+   constexpr uint64_t overflow = 3;
+   std::vector<external::attestation> events;
+   for (uint64_t offset = 0; offset < retained_limit + overflow; ++offset)
+      events.push_back(deposit_event(source_deposit(first_far_sequence + offset)));
+   receive(events);
+   const auto incident = incident_report();
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 1);
+   BOOST_CHECK_EQUAL(totals()["receipt_count"].as_uint64(), retained_limit + 1);
+   BOOST_CHECK_EQUAL(incident["retained_digests"].as_uint64(), retained_limit);
+   BOOST_CHECK_EQUAL(incident["overflow_arrivals"].as_uint64(), overflow);
+   BOOST_CHECK_EQUAL(incident["retained_high"].as_uint64(), first_far_sequence + retained_limit + overflow - 1);
+   BOOST_CHECK_EQUAL(event_receipt(first_far_sequence + retained_limit - 1)["status"].as_string(), "RETAINED");
+   BOOST_CHECK(event_receipt(first_far_sequence + retained_limit).is_null());
+   BOOST_CHECK_NE(success(), call(custody_governance, "clear"_n, pair()));
+} FC_LOG_AND_RETHROW()
+
+/// An undecodable event holds every custody pair on its source chain while LIQ and result intake continue.
+BOOST_FIXTURE_TEST_CASE(custody_holds_source_chain_until_governance_clears, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   BOOST_REQUIRE_EQUAL(success(), configure(second_custody_token));
+   start_dispatch_chain();
+   link_wallet(custody_holder, wallet, CHAIN_KIND_SVM);
+   const auto second_deposit = [&](uint64_t sequence, uint64_t liability) {
+      auto deposit = source_deposit(sequence, liability);
+      set_svm_mint(deposit, second_mint_byte);
+      deposit.mutable_gross()->set_token_code(code(second_custody_token));
+      return deposit;
+   };
+   receive({config_result(1), config_result(1, second_custody_token), deposit_event(source_deposit(2)),
+            deposit_event(second_deposit(2, example_deposit))});
+   crank();
+   crank(second_custody_token);
+   accept_bond(1);
+   accept_bond(2);
+   advance_source_epoch();
+   crank();
+   crank();
+   crank(second_custody_token);
+   BOOST_CHECK_EQUAL(bond_request(2)["state"].as_string(), "APPROVED");
+   const auto withdrawal = queue_withdrawal(custody_holder);
+
+   auto malformed = deposit_event(second_deposit(3, 2 * example_deposit));
+   constexpr char unterminated_varint = '\x80';
+   malformed.second.push_back(unterminated_varint);
+   const auto held_epoch = current_epoch();
+   receive_with_liq(malformed);
+   const auto hold_data = get_row_by_id(cust_account, cust_account, "chainholds"_n, dispatch_chain);
+   BOOST_REQUIRE(!hold_data.empty());
+   const auto hold = cust_abi.binary_to_variant("chain_hold_row", hold_data, fixture_abi_yield_function());
+   BOOST_CHECK_EQUAL(hold["epoch"].as_uint64(), held_epoch);
+   BOOST_CHECK_EQUAL(hold["envelope_digest"].as<fc::sha256>(), accepted_envelope_digest(dispatch_chain));
+   BOOST_CHECK_EQUAL(hold["type"].as_string(), "ATTESTATION_TYPE_SYNDICATE_TOKEN");
+   BOOST_CHECK(!cord_pulled());
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 2);
+   BOOST_CHECK_EQUAL(totals(second_custody_token)["event_sequence"].as_uint64(), 2);
+   BOOST_CHECK(totals(second_custody_token)["held"].as_uint128() == example_deposit);
+   BOOST_CHECK(custody_row("inbox"_n, "inbox_row", second_custody_token, 3).is_null());
+   BOOST_CHECK_EQUAL(wasm_assert_msg("custody source chain is held"),
+                     call(custody_holder, "withdraw"_n,
+                          pair()("holder", custody_holder)("gross", withdrawal_gross)("max_fee", withdrawal_fee)));
+   crank(second_custody_token);
+   BOOST_CHECK_EQUAL(totals(second_custody_token)["issued"].as_uint64(), 0);
+   advance_source_epoch();
+
+   constexpr uint64_t after_payment = example_deposit - withdrawal_net;
+   receive({outcome(3, withdrawal.desyndication_id(), DESYNDICATE_TOKEN_STATUS_PAID, after_payment),
+            deposit_event(source_deposit(4, after_payment + example_deposit, example_deposit, 1, 0))});
+   BOOST_CHECK_EQUAL(desyndication(withdrawal.desyndication_id())["status"].as_string(), "DESYNDICATE_TOKEN_STATUS_PAID");
+   BOOST_CHECK_EQUAL(deposit_receipt(4)["state"].as_string(), "REFUND_DUE");
+   crank();
+   BOOST_CHECK(desyndication(2).is_null());
+   advance_source_epoch();
+
+   receive_with_liq(deposit_event(second_deposit(4, 3 * example_deposit)));
+   BOOST_CHECK(totals(second_custody_token)["incident"].as_bool());
+   BOOST_CHECK(!totals()["incident"].as_bool());
+   BOOST_CHECK_EQUAL(totals(second_custody_token)["event_sequence"].as_uint64(), 2);
+   const auto causes = custody_row("incidents"_n, "incident_row", second_custody_token)["causes"].get_array();
+   BOOST_REQUIRE_EQUAL(causes.size(), 1);
+   BOOST_CHECK_EQUAL(causes.front()["cause"].as_string(), "SEQUENCE_GAP");
+   const auto source_chain = mvo()("chain_code", codename_mvo(custody_chain));
+   BOOST_CHECK_NE(success(), call(custody_holder, "clearchain"_n, source_chain));
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "clearchain"_n, source_chain));
+   BOOST_CHECK(get_row_by_id(cust_account, cust_account, "chainholds"_n, dispatch_chain).empty());
+   BOOST_CHECK_NE(success(), call(custody_governance, "clear"_n, pair(second_custody_token)));
+   BOOST_REQUIRE_EQUAL(success(), push(custody_andon, andon_abi, custody_andon, "clear"_n, mvo()("note", "test")));
+   crank(second_custody_token);
+   BOOST_CHECK_EQUAL(totals(second_custody_token)["issued"].as_uint64(), 0);
+   crank();
+   BOOST_CHECK_EQUAL(desyndication(2)["purpose"].as_string(), "DESYNDICATE_TOKEN_PURPOSE_REFUND");
+} FC_LOG_AND_RETHROW()
+
+/// Unsent, forged, unsolicited and second terminal outcomes leave the desyndication ledger untouched.
+BOOST_FIXTURE_TEST_CASE(custody_consumes_desyndication_contradictions_without_settling, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   link_wallet(custody_holder, wallet, CHAIN_KIND_SVM);
+   receive({config_result(1), deposit_event(source_deposit(2))});
+   crank();
+   accept_bond();
+   advance_source_epoch();
+   crank();
+   crank();
+   const auto withdrawal = queue_withdrawal(custody_holder);
+   const auto id = withdrawal.desyndication_id();
+   const auto contradict = [&](const external::attestation& event, uint64_t sequence, uint64_t liability,
+                              uint64_t unpaid) {
+      receive_with_liq(event);
+      BOOST_CHECK_EQUAL(event_receipt(sequence)["status"].as_string(), "CONTRADICTED");
+      BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), sequence);
+      BOOST_CHECK_EQUAL(totals()["unpaid_withdrawals"].as_uint64(), unpaid);
+      BOOST_CHECK_EQUAL(totals()["issued"].as_uint64() + unpaid, liability);
+      advance_source_epoch();
+   };
+   const auto make_paid = [&](uint64_t sequence, uint64_t liability) {
+      return outcome(sequence, id, DESYNDICATE_TOKEN_STATUS_PAID, liability);
+   };
+   contradict(make_paid(3, example_deposit), 3, example_deposit, withdrawal_net);
+   BOOST_CHECK_EQUAL(desyndication(id)["contradiction_sequence"].as_uint64(), 3);
+   BOOST_REQUIRE_GT(desyndication(id)["sent_epoch"].as_uint64(), 0);
+
+   auto forged = make_paid(4, example_deposit);
+   DesyndicateTokenResult wrong_digest;
+   BOOST_REQUIRE(wrong_digest.ParseFromString(forged.second));
+   wrong_digest.set_desyndication_digest(std::string(solana_key_size, second_mint_byte));
+   forged.second = wrong_digest.SerializeAsString();
+   contradict(forged, 4, example_deposit, withdrawal_net);
+
+   auto short_payment = make_paid(5, example_deposit);
+   DesyndicateTokenResult wrong_amount;
+   BOOST_REQUIRE(wrong_amount.ParseFromString(short_payment.second));
+   wrong_amount.set_paid(withdrawal_net - 1);
+   short_payment.second = wrong_amount.SerializeAsString();
+   contradict(short_payment, 5, example_deposit, withdrawal_net);
+   contradict(outcome(6, id, DESYNDICATE_TOKEN_STATUS_CANCELLED, example_deposit),
+              6, example_deposit, withdrawal_net);
+
+   constexpr uint64_t settled_liability = example_deposit - withdrawal_net;
+   receive({make_paid(7, settled_liability)});
+   BOOST_CHECK_EQUAL(totals()["unpaid_withdrawals"].as_uint64(), 0);
+   advance_source_epoch();
+   contradict(make_paid(8, settled_liability), 8, settled_liability, 0);
+   BOOST_CHECK_EQUAL(desyndication(id)["result_sequence"].as_uint64(), 7);
+} FC_LOG_AND_RETHROW()
+
+/// Old but open deposit evidence survives prune and requires a new snapshot to clear a conflict.
+BOOST_FIXTURE_TEST_CASE(custody_keeps_open_evidence_and_requires_a_fresh_config_probe, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   constexpr uint32_t week_seconds = 7 * 24 * 60 * 60;
+   start_dispatch_chain();
+   const auto first = source_deposit(2);
+   receive({config_result(1), deposit_event(first)});
+   produce_block(fc::seconds(week_seconds + 1));
+   advance_source_epoch();
+   prune_receipts();
+   BOOST_CHECK_EQUAL(event_receipt(2)["audit_until"].as_uint64(), 0);
+   auto unrelated = first;
+   set_svm_mint(unrelated, second_mint_byte);
+   unrelated.set_max_fee(0);
+   receive({deposit_event(unrelated), deposit_event(first)});
+   BOOST_CHECK(!cord_pulled());
+   advance_source_epoch();
+   auto conflict = first;
+   conflict.set_max_fee(0);
+   receive_with_liq(deposit_event(conflict));
+   BOOST_CHECK_EQUAL(totals()["solvency_sequence"].as_uint64(), 2);
+   BOOST_CHECK_NE(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   advance_source_epoch();
+   receive({config_result(3, custody_token, true, example_deposit)});
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_CHECK(cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// An INVALID ruling quarantines the hold and collects the exact forfeit before pulling Andon.
+BOOST_FIXTURE_TEST_CASE(custody_invalid_underwriting_quarantines_and_forfeits, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   receive({config_result(1), deposit_event(source_deposit(2))});
+   crank();
+   accept_bond();
+   const auto challenge = [&] {
+      return call(custody_receiver, "challenge"_n, pair()("challenger", custody_receiver)("sequence", 2));
+   };
+   set_code(LIQ_ACCOUNT, std::vector<uint8_t>{});
+   produce_blocks();
+   BOOST_CHECK_EQUAL(wasm_assert_msg("depot token contract has no code"), challenge());
+   BOOST_CHECK_EQUAL(bond_request(1)["state"].as_string(), "BONDED");
+   set_code(LIQ_ACCOUNT, contracts::liq_wasm());
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), challenge());
+   BOOST_REQUIRE_EQUAL(success(), push(custody_bond, bond_abi, custody_bond, "rslvinvalid"_n,
+      mvo()("request_id", 1)));
+   set_code(LIQ_ACCOUNT, std::vector<uint8_t>{});
+   produce_blocks();
+   crank();
+   BOOST_CHECK(!deposit_receipt(2)["bond_settled"].as_bool());
+   BOOST_CHECK_EQUAL(bond_request(1)["forfeit_pending"].as_uint64(), rounded_coverage);
+   BOOST_CHECK(custody_row("forfeits"_n, "forfeit_row", custody_token, 2).is_null());
+   BOOST_REQUIRE_EQUAL(success(), push(custody_andon, andon_abi, custody_andon, "clear"_n, mvo()("note", "test")));
+   const auto claim = [&] { return call(custody_holder, "claimforfeit"_n, pair()("sequence", 2)); };
+   BOOST_CHECK_EQUAL(wasm_assert_msg("depot token contract has no code"), claim());
+   set_code(LIQ_ACCOUNT, contracts::liq_wasm());
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), claim());
+   BOOST_REQUIRE_EQUAL(success(), push(custody_andon, andon_abi, custody_andon, "pull"_n, mvo()("reason", "test")));
+   BOOST_CHECK(totals()["held"].as_uint128() == example_deposit);
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(deposit_receipt(2)["state"].as_string(), "QUARANTINED");
+   BOOST_CHECK_EQUAL(custody_row("forfeits"_n, "forfeit_row", custody_token, 2)["amount"].as_uint64(), rounded_coverage);
+   BOOST_CHECK(totals()["incident"].as_bool());
+   BOOST_CHECK(cord_pulled());
+   BOOST_CHECK_NE(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "refund"_n,
+      pair()("holder", custody_holder)("sequence", 2)));
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_CHECK(cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// A transient bond deployment failure leaves the deposit waiting for the next crank.
+BOOST_FIXTURE_TEST_CASE(custody_retries_underwriting_when_bond_code_is_restored, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   link_wallet(custody_holder, wallet, CHAIN_KIND_SVM);
+   receive({config_result(1), deposit_event(source_deposit(2))});
+   set_code(custody_bond, std::vector<uint8_t>{});
+   produce_blocks();
+   crank();
+   BOOST_CHECK_EQUAL(deposit_receipt(2)["state"].as_string(), "HELD");
+   BOOST_CHECK(!deposit_receipt(2)["requested"].as_bool());
+   BOOST_CHECK(desyndication(1).is_null());
+   set_code(custody_bond, contracts::bond_wasm());
+   produce_blocks();
+   crank();
+   BOOST_CHECK_EQUAL(deposit_receipt(2)["state"].as_string(), "HELD");
+   BOOST_CHECK(deposit_receipt(2)["requested"].as_bool());
+   BOOST_CHECK_EQUAL(bond_request(1)["state"].as_string(), "OPEN");
+
+   accept_bond(1, partial_coverage);
+   set_code(custody_bond, std::vector<uint8_t>{});
+   produce_blocks();
+   const auto refund = [&] {
+      return call(custody_holder, "refund"_n, pair()("holder", custody_holder)("sequence", 2));
+   };
+   BOOST_CHECK_EQUAL(wasm_assert_msg("custody underwriting contract has no code"), refund());
+   produce_block(fc::seconds(underwriting_timeout + 1));
+   crank();
+   BOOST_CHECK_EQUAL(deposit_receipt(2)["state"].as_string(), "HELD");
+   BOOST_CHECK(!deposit_receipt(2)["bond_settled"].as_bool());
+   BOOST_CHECK(desyndication(1).is_null());
+   BOOST_CHECK_EQUAL(bond_request(1)["state"].as_string(), "OPEN");
+   BOOST_CHECK_EQUAL(bond_request(1)["bonded"].as_uint64(), partial_coverage);
+   BOOST_CHECK(!bond_request(1)["outcome_acknowledged"].as_bool());
+
+   set_code(custody_bond, contracts::bond_wasm());
+   produce_blocks();
+   crank();
+   BOOST_CHECK_EQUAL(deposit_receipt(2)["state"].as_string(), "REFUND_DUE");
+   BOOST_CHECK_EQUAL(bond_request(1)["state"].as_string(), "WITHDRAWN");
+   BOOST_CHECK(bond_request(1)["outcome_acknowledged"].as_bool());
+   crank();
+   BOOST_CHECK_EQUAL(desyndication(1)["net"].as_uint64(), example_deposit);
+} FC_LOG_AND_RETHROW()
+
+/// An out-of-range valuation moves the hold to a full refund without issuing an unusable bond request.
+BOOST_FIXTURE_TEST_CASE(custody_refunds_when_pinned_coverage_exceeds_asset_range, spl_custody_tester) try {
+   constexpr auto excessive_valuation = std::numeric_limits<uint64_t>::max();
+   BOOST_REQUIRE_EQUAL(success(), configure(custody_token, custody_mode, example_minimum, 0,
+                                            default_position_cap, default_maximum_deposit, 1, excessive_valuation));
+   start_dispatch_chain();
+   receive({config_result(1), deposit_event(source_deposit(2))});
+   crank();
+   BOOST_CHECK(bond_request(1).is_null());
+   BOOST_CHECK_EQUAL(deposit_receipt(2)["state"].as_string(), "REFUND_QUEUED");
+   BOOST_CHECK_EQUAL(desyndication(1)["net"].as_uint64(), example_deposit);
+   BOOST_CHECK_EQUAL(totals()["unpaid_refunds"].as_uint64(), example_deposit);
+} FC_LOG_AND_RETHROW()
+
+/// OPEN expiry, depositor withdrawal and underfunded VALID leave no live bond behind.
+BOOST_FIXTURE_TEST_CASE(custody_moves_unfunded_requests_to_refunds_while_halted, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   link_wallet(custody_holder, wallet, CHAIN_KIND_SVM);
+   receive({config_result(1), deposit_event(source_deposit(2)),
+            deposit_event(source_deposit(3, 2 * example_deposit)),
+            deposit_event(source_deposit(4, 3 * example_deposit))});
+   BOOST_REQUIRE_EQUAL(success(), push(custody_andon, andon_abi, custody_andon, "pull"_n, mvo()("reason", "test")));
+   crank();
+   for (uint64_t id = 1; id <= 3; ++id) BOOST_CHECK_EQUAL(bond_request(id)["state"].as_string(), "OPEN");
+   accept_bond(2, partial_coverage);
+   BOOST_REQUIRE_EQUAL(success(), call(custody_holder, "refund"_n, pair()("holder", custody_holder)("sequence", 3)));
+   accept_bond(3, partial_coverage);
+   BOOST_REQUIRE_EQUAL(success(), push(custody_bond, bond_abi, custody_bond, "rslvvalid"_n,
+      mvo()("request_id", 3)));
+   crank();
+   BOOST_CHECK_EQUAL(deposit_receipt(2)["state"].as_string(), "HELD");
+   BOOST_CHECK_EQUAL(deposit_receipt(3)["state"].as_string(), "REFUND_DUE");
+   BOOST_CHECK_EQUAL(deposit_receipt(4)["state"].as_string(), "REFUND_DUE");
+   produce_block(fc::seconds(underwriting_timeout + 1));
+   crank();
+   BOOST_CHECK_EQUAL(deposit_receipt(2)["state"].as_string(), "REFUND_DUE");
+   BOOST_CHECK_EQUAL(bond_request(1)["state"].as_string(), "WITHDRAWN");
+   BOOST_CHECK_EQUAL(bond_request(2)["state"].as_string(), "WITHDRAWN");
+   BOOST_CHECK_EQUAL(bond_request(3)["state"].as_string(), "VALID");
+   for (uint64_t id = 1; id <= 3; ++id) BOOST_CHECK(bond_request(id)["outcome_acknowledged"].as_bool());
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), 0);
+   BOOST_CHECK(totals()["held"].as_uint128() == 3 * example_deposit);
+   BOOST_REQUIRE_EQUAL(success(), push(custody_andon, andon_abi, custody_andon, "clear"_n, mvo()("note", "test")));
+   crank();
+   BOOST_CHECK_EQUAL(totals()["unpaid_refunds"].as_uint64(), example_deposit);
+} FC_LOG_AND_RETHROW()
+
+/// A provable but policy-ineligible deposit is payable in full to its original signer.
+BOOST_FIXTURE_TEST_CASE(custody_refunds_rejected_proven_deposits, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   constexpr uint32_t audit_seconds = 5;
+   audit_budget(default_capacity, audit_seconds);
+   start_dispatch_chain();
+   const auto eligible = source_deposit(2);
+   const auto rejected = source_deposit(3, 2 * example_deposit, example_deposit, 1, 0);
+   receive({config_result(1), deposit_event(eligible), deposit_event(rejected)});
+   crank();
+   BOOST_CHECK(totals()["held"].as_uint128() == example_deposit);
+   BOOST_CHECK_EQUAL(totals()["unpaid_refunds"].as_uint64(), example_deposit);
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(desyndication(1)["net"].as_uint64(), example_deposit);
+   BOOST_CHECK_EQUAL(desyndication(1)["deposit_sequence"].as_uint64(), rejected.event_sequence());
+   advance_source_epoch();
+   BOOST_REQUIRE_GT(desyndication(1)["sent_epoch"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(wasm_assert_msg("custody desyndication is not eligible for cancellation"),
+                     call(custody_governance, "canceldesynd"_n, pair()("desyndication_id", 1)));
+   const auto paid = outcome(4, 1, DESYNDICATE_TOKEN_STATUS_PAID, example_deposit);
+   receive({paid});
+   BOOST_CHECK_EQUAL(totals()["liability"].as_uint64(), example_deposit);
+   BOOST_CHECK_EQUAL(totals()["unpaid_refunds"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(deposit_receipt(eligible.event_sequence())["state"].as_string(), "HELD");
+   BOOST_CHECK_EQUAL(deposit_receipt(rejected.event_sequence())["state"].as_string(), "REFUNDED");
+   prune_receipts(); // Desyndication and refunded deposit are still within the window.
+   BOOST_CHECK(!desyndication(1).is_null());
+   advance_source_epoch();
+   prune_receipts();
+   BOOST_CHECK(desyndication(1).is_null());
+   BOOST_CHECK(deposit_receipt(rejected.event_sequence()).is_null());
+   BOOST_CHECK(!deposit_receipt(eligible.event_sequence()).is_null());
+   receive({paid}); // Historical bytes after expiry cannot mutate the watermark or cord.
+   BOOST_CHECK(!cord_pulled());
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 4);
+   BOOST_CHECK_EQUAL(custody_row("replaydiag"_n, "replay_diagnostic")["sequence"].as_uint64(), 4);
+} FC_LOG_AND_RETHROW()
+
+/// An inbound hold crosses the high-water mark without stalling intake or underwriting.
+BOOST_FIXTURE_TEST_CASE(custody_intake_and_underwriting_continue_at_capacity, spl_custody_tester) try {
+   constexpr uint32_t small_capacity = 12;
+   constexpr uint64_t position_cap = 3 * example_deposit;
+   BOOST_CHECK_NE(success(), configure(custody_token, custody_mode, 1));
+   BOOST_CHECK_NE(success(), configure(custody_token, custody_mode, example_minimum, 0,
+                                      default_position_cap, default_maximum_deposit, 0));
+   BOOST_REQUIRE_EQUAL(success(), configure(custody_token, custody_mode, example_deposit, 0,
+                                            position_cap, example_deposit));
+   audit_budget(small_capacity, 5);
+   start_dispatch_chain();
+   receive({config_result(1), deposit_event(source_deposit(2)),
+            deposit_event(source_deposit(3, 2 * example_deposit)),
+            deposit_event(source_deposit(4, 3 * example_deposit))});
+   BOOST_CHECK_EQUAL(totals()["event_sequence"].as_uint64(), 4);
+   BOOST_CHECK_EQUAL(totals()["receipt_count"].as_uint64(), small_capacity + 1);
+   BOOST_CHECK(totals()["held"].as_uint128() == position_cap);
+   BOOST_CHECK(!cord_pulled());
+   crank();
+   for (uint64_t id = 1; id <= 3; ++id) accept_bond(id);
+   BOOST_REQUIRE_EQUAL(success(), push(custody_andon, andon_abi, custody_andon, "pull"_n, mvo()("reason", "test")));
+   advance_source_epoch();
+   crank();
+   for (uint64_t id = 1; id <= 3; ++id) BOOST_CHECK_EQUAL(bond_request(id)["state"].as_string(), "APPROVED");
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), 0);
+   prune_receipts();
+   BOOST_CHECK_EQUAL(totals()["receipt_count"].as_uint64(), small_capacity);
+   BOOST_REQUIRE_EQUAL(success(), push(custody_andon, andon_abi, custody_andon, "clear"_n, mvo()("note", "test")));
+   crank();
+   BOOST_CHECK_EQUAL(totals()["issued"].as_uint64(), example_deposit);
+   BOOST_CHECK_LT(totals()["receipt_count"].as_uint64(), small_capacity);
+} FC_LOG_AND_RETHROW()
+
+/// A revision-zero incident and pre-launch refusal both consume their ordered sequence.
+BOOST_FIXTURE_TEST_CASE(custody_requires_the_outpost_clear_revision_for_an_early_incident, spl_custody_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), configure());
+   start_dispatch_chain();
+   constexpr uint64_t freeze_sequence = 1;
+   auto first = vault_freeze(freeze_sequence);
+   first.set_vault_balance_observed(false);
+   receive({vault_event(first), config_result(2, custody_token, false)});
+   BOOST_CHECK_EQUAL(incident_report()["outpost_incident_sequence"].as_uint64(), freeze_sequence);
+   auto config = custody_row("config"_n, "config_row");
+   BOOST_CHECK_EQUAL(config["last_refusal"].as_string(), "TOKEN_CONFIG_REFUSAL_OUTPOST_NOT_LAUNCHED");
+   BOOST_CHECK_EQUAL(config["revision"].as_uint64(), 0);
+   BOOST_CHECK_EQUAL(config["pending_revision"].as_uint64(), 0);
+   BOOST_CHECK(cord_pulled());
+   BOOST_CHECK_NE(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_CHECK_NE(success(), configure(custody_token, custody_mode, example_minimum, freeze_sequence + 1));
+   BOOST_REQUIRE_EQUAL(success(), configure(custody_token, custody_mode, example_minimum, freeze_sequence));
+   advance_source_epoch();
+   receive({config_result(3)});
+   BOOST_CHECK(incident_report()["outpost_clear_applied"].as_bool());
+   BOOST_REQUIRE_EQUAL(success(), call(custody_governance, "clear"_n, pair()));
+   BOOST_CHECK(!totals()["incident"].as_bool());
+   BOOST_CHECK(cord_pulled());
+} FC_LOG_AND_RETHROW()
+
+/// Even correctly formed custody protobufs are refused when their authenticated source is EVM.
+BOOST_FIXTURE_TEST_CASE(custody_ignores_non_svm_source, sysio_dispatch_tester) try {
+   bootstrap_for_dispatch();
+   start_dispatch_chain();
+   TokenCustodyIncident report;
+   report.set_chain_code(dispatch_chain);
+   report.set_token_code(fc::slug_name{custody_token}.value);
+   set_svm_mint(report, first_mint_byte);
+   report.set_vault(std::string(solana_key_size, second_mint_byte));
+   report.set_event_sequence(1);
+   const auto envelope = encode_envelope_with_one_attestation(
+      current_epoch(), ATTESTATION_TYPE_TOKEN_CUSTODY_INCIDENT, report.SerializeAsString());
+   const auto trace = deliver_trace(dispatch_chain, envelope);
+   BOOST_CHECK_NE(all_console(trace).find("refused SPL custody attestation source"), std::string::npos);
+} FC_LOG_AND_RETHROW()
+
 BOOST_AUTO_TEST_SUITE_END()

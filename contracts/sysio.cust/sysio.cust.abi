@@ -1,0 +1,1771 @@
+{
+    "____comment": "This file was generated with sysio-abigen. DO NOT EDIT ",
+    "version": "sysio::abi/1.2",
+    "types": [],
+    "structs": [
+        {
+            "name": "account_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "pair",
+                    "type": "pair_key"
+                },
+                {
+                    "name": "holder",
+                    "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "account_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "amount",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "bucket",
+            "base": "",
+            "fields": [
+                {
+                    "name": "level",
+                    "type": "uint64"
+                },
+                {
+                    "name": "last_refill",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "bucket_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "intake",
+                    "type": "bucket"
+                },
+                {
+                    "name": "withdrawal",
+                    "type": "bucket"
+                }
+            ]
+        },
+        {
+            "name": "canceldesynd",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "desyndication_id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "chain_hold_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "chain_hold_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "envelope_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "type",
+                    "type": "attestation_type"
+                }
+            ]
+        },
+        {
+            "name": "challenge",
+            "base": "",
+            "fields": [
+                {
+                    "name": "challenger",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "sequence",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "claimforfeit",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "sequence",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "clear",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                }
+            ]
+        },
+        {
+            "name": "clearchain",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                }
+            ]
+        },
+        {
+            "name": "config_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "pair",
+                    "type": "pair_key"
+                },
+                {
+                    "name": "mint",
+                    "type": "bytes"
+                },
+                {
+                    "name": "vault",
+                    "type": "bytes"
+                },
+                {
+                    "name": "outpost",
+                    "type": "string"
+                },
+                {
+                    "name": "decimals",
+                    "type": "uint32"
+                },
+                {
+                    "name": "revision",
+                    "type": "uint64"
+                },
+                {
+                    "name": "current",
+                    "type": "policy"
+                },
+                {
+                    "name": "pending_revision",
+                    "type": "uint64"
+                },
+                {
+                    "name": "pending",
+                    "type": "policy"
+                },
+                {
+                    "name": "pending_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "clear_incident_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "minimum_deposit",
+                    "type": "uint64"
+                },
+                {
+                    "name": "minimum_withdrawal",
+                    "type": "uint64"
+                },
+                {
+                    "name": "receipt_limit",
+                    "type": "uint32"
+                },
+                {
+                    "name": "audit_seconds",
+                    "type": "uint32"
+                },
+                {
+                    "name": "last_status",
+                    "type": "config_status"
+                },
+                {
+                    "name": "last_refusal",
+                    "type": "config_refusal"
+                }
+            ]
+        },
+        {
+            "name": "confirmbond",
+            "base": "",
+            "fields": [
+                {
+                    "name": "deposit_key",
+                    "type": "receipt_key"
+                },
+                {
+                    "name": "effect",
+                    "type": "bond_effect"
+                }
+            ]
+        },
+        {
+            "name": "crank",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "limit",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
+            "name": "deposit_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "key",
+                    "type": "receipt_key"
+                },
+                {
+                    "name": "depositor",
+                    "type": "bytes"
+                },
+                {
+                    "name": "gross",
+                    "type": "uint64"
+                },
+                {
+                    "name": "max_fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "revision",
+                    "type": "uint64"
+                },
+                {
+                    "name": "intake_burst",
+                    "type": "uint64"
+                },
+                {
+                    "name": "intake_refill",
+                    "type": "uint64"
+                },
+                {
+                    "name": "liqsol_per_token",
+                    "type": "uint64"
+                },
+                {
+                    "name": "challenge_window_sec",
+                    "type": "uint32"
+                },
+                {
+                    "name": "underwriting_timeout_sec",
+                    "type": "uint32"
+                },
+                {
+                    "name": "challenge_extra",
+                    "type": "uint64"
+                },
+                {
+                    "name": "epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "envelope_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "request_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "requested",
+                    "type": "bool"
+                },
+                {
+                    "name": "bond_settled",
+                    "type": "bool"
+                },
+                {
+                    "name": "invalid_underwriting",
+                    "type": "bool"
+                },
+                {
+                    "name": "audit_until",
+                    "type": "uint64"
+                },
+                {
+                    "name": "state",
+                    "type": "deposit_state"
+                }
+            ]
+        },
+        {
+            "name": "fee_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "amount",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "forfeit_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "request_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "amount",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "inbox_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "key",
+                    "type": "receipt_key"
+                },
+                {
+                    "name": "type",
+                    "type": "attestation_type"
+                },
+                {
+                    "name": "content_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "envelope_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "status",
+                    "type": "event_state"
+                },
+                {
+                    "name": "data",
+                    "type": "bytes"
+                },
+                {
+                    "name": "audit_until",
+                    "type": "uint64"
+                },
+                {
+                    "name": "incident_group",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "incident_audit_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "audit_until",
+                    "type": "uint64"
+                },
+                {
+                    "name": "remaining",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "incident_evidence",
+            "base": "",
+            "fields": [
+                {
+                    "name": "cause",
+                    "type": "incident_cause"
+                },
+                {
+                    "name": "expected_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "seen_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "accounted",
+                    "type": "uint128"
+                },
+                {
+                    "name": "liability",
+                    "type": "uint64"
+                },
+                {
+                    "name": "vault_balance",
+                    "type": "uint64"
+                },
+                {
+                    "name": "vault_balance_observed",
+                    "type": "bool"
+                },
+                {
+                    "name": "epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "envelope_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "content_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "first_content_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "vault",
+                    "type": "bytes"
+                },
+                {
+                    "name": "desyndication_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "desyndication_known",
+                    "type": "bool"
+                },
+                {
+                    "name": "observed_desyndication_status",
+                    "type": "desyndication_status"
+                },
+                {
+                    "name": "desyndication_sent_epoch",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
+            "name": "incident_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "opened_at",
+                    "type": "uint64"
+                },
+                {
+                    "name": "retained_high",
+                    "type": "uint64"
+                },
+                {
+                    "name": "retained_digests",
+                    "type": "uint32"
+                },
+                {
+                    "name": "overflow_arrivals",
+                    "type": "uint64"
+                },
+                {
+                    "name": "proof_required_after",
+                    "type": "uint64"
+                },
+                {
+                    "name": "requires_solvency_proof",
+                    "type": "bool"
+                },
+                {
+                    "name": "outpost_incident_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "audit_group",
+                    "type": "uint64"
+                },
+                {
+                    "name": "audit_count",
+                    "type": "uint64"
+                },
+                {
+                    "name": "invalid_underwriting_count",
+                    "type": "uint64"
+                },
+                {
+                    "name": "outpost_clear_applied",
+                    "type": "bool"
+                },
+                {
+                    "name": "causes",
+                    "type": "incident_evidence[]"
+                }
+            ]
+        },
+        {
+            "name": "onevent",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "type",
+                    "type": "attestation_type"
+                },
+                {
+                    "name": "data",
+                    "type": "bytes"
+                },
+                {
+                    "name": "epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "digest",
+                    "type": "checksum256"
+                }
+            ]
+        },
+        {
+            "name": "pair_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "token_code",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "parked_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "pair",
+                    "type": "pair_key"
+                },
+                {
+                    "name": "depositor",
+                    "type": "checksum256"
+                }
+            ]
+        },
+        {
+            "name": "parked_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "amount",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "policy",
+            "base": "",
+            "fields": [
+                {
+                    "name": "mode",
+                    "type": "admission"
+                },
+                {
+                    "name": "min_deposit",
+                    "type": "uint64"
+                },
+                {
+                    "name": "max_deposit",
+                    "type": "uint64"
+                },
+                {
+                    "name": "position_cap",
+                    "type": "uint64"
+                },
+                {
+                    "name": "intake_burst",
+                    "type": "uint64"
+                },
+                {
+                    "name": "intake_refill",
+                    "type": "uint64"
+                },
+                {
+                    "name": "withdrawal_burst",
+                    "type": "uint64"
+                },
+                {
+                    "name": "withdrawal_refill",
+                    "type": "uint64"
+                },
+                {
+                    "name": "min_withdrawal",
+                    "type": "uint64"
+                },
+                {
+                    "name": "deposit_fee_bps",
+                    "type": "uint32"
+                },
+                {
+                    "name": "withdrawal_fee_bps",
+                    "type": "uint32"
+                },
+                {
+                    "name": "withdrawal_flat_fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "liqsol_per_token",
+                    "type": "uint64"
+                },
+                {
+                    "name": "challenge_window_sec",
+                    "type": "uint32"
+                },
+                {
+                    "name": "underwriting_timeout_sec",
+                    "type": "uint32"
+                },
+                {
+                    "name": "challenge_extra",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "prune",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "event_from",
+                    "type": "uint64"
+                },
+                {
+                    "name": "deposit_from",
+                    "type": "uint64"
+                },
+                {
+                    "name": "desyndication_from",
+                    "type": "uint64"
+                },
+                {
+                    "name": "limit",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
+            "name": "quote",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "gross",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "receipt_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "token_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "recredit",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "desyndication_id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "refund",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "sequence",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "refund_work_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "key",
+                    "type": "receipt_key"
+                }
+            ]
+        },
+        {
+            "name": "replay",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "limit",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
+            "name": "replay_diagnostic",
+            "base": "",
+            "fields": [
+                {
+                    "name": "sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "type",
+                    "type": "attestation_type"
+                },
+                {
+                    "name": "epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "envelope_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "event_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "first_event_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "conflicting",
+                    "type": "bool"
+                }
+            ]
+        },
+        {
+            "name": "retsent",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "shipped",
+                    "type": "shipment[]"
+                }
+            ]
+        },
+        {
+            "name": "return_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "key",
+                    "type": "receipt_key"
+                },
+                {
+                    "name": "purpose",
+                    "type": "desyndication_purpose"
+                },
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "recipient",
+                    "type": "bytes"
+                },
+                {
+                    "name": "revision",
+                    "type": "uint64"
+                },
+                {
+                    "name": "deposit_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "gross",
+                    "type": "uint64"
+                },
+                {
+                    "name": "fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "net",
+                    "type": "uint64"
+                },
+                {
+                    "name": "created_epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "sent_epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "cancellation_requested",
+                    "type": "bool"
+                },
+                {
+                    "name": "status",
+                    "type": "desyndication_status"
+                },
+                {
+                    "name": "result_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "result_epoch",
+                    "type": "uint32"
+                },
+                {
+                    "name": "result_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "contradiction_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "contradiction_digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "audit_until",
+                    "type": "uint64"
+                },
+                {
+                    "name": "credit_pending",
+                    "type": "bool"
+                }
+            ]
+        },
+        {
+            "name": "setaudit",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "receipt_limit",
+                    "type": "uint32"
+                },
+                {
+                    "name": "audit_seconds",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
+            "name": "setconfig",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "settings",
+                    "type": "policy"
+                },
+                {
+                    "name": "clear_incident_sequence",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "shipment",
+            "base": "",
+            "fields": [
+                {
+                    "name": "token_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "desyndication_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "digest",
+                    "type": "checksum256"
+                }
+            ]
+        },
+        {
+            "name": "stat_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "issued",
+                    "type": "uint64"
+                },
+                {
+                    "name": "held",
+                    "type": "uint128"
+                },
+                {
+                    "name": "unpaid_withdrawals",
+                    "type": "uint64"
+                },
+                {
+                    "name": "unpaid_refunds",
+                    "type": "uint64"
+                },
+                {
+                    "name": "withheld_cancellations",
+                    "type": "uint64"
+                },
+                {
+                    "name": "forfeited_liqsol",
+                    "type": "uint64"
+                },
+                {
+                    "name": "receipt_count",
+                    "type": "uint64"
+                },
+                {
+                    "name": "event_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "desyndication_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "vault_balance",
+                    "type": "uint64"
+                },
+                {
+                    "name": "liability",
+                    "type": "uint64"
+                },
+                {
+                    "name": "solvency_sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "vault_balance_observed",
+                    "type": "bool"
+                },
+                {
+                    "name": "incident",
+                    "type": "bool"
+                }
+            ]
+        },
+        {
+            "name": "sweep",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                }
+            ]
+        },
+        {
+            "name": "transfer",
+            "base": "",
+            "fields": [
+                {
+                    "name": "from",
+                    "type": "name"
+                },
+                {
+                    "name": "to",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "amount",
+                    "type": "uint64"
+                },
+                {
+                    "name": "memo",
+                    "type": "string"
+                }
+            ]
+        },
+        {
+            "name": "withdraw",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "gross",
+                    "type": "uint64"
+                },
+                {
+                    "name": "max_fee",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "withdrawal_quote",
+            "base": "",
+            "fields": [
+                {
+                    "name": "fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "net",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "work_cursor_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "sequence",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "work_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "key",
+                    "type": "receipt_key"
+                }
+            ]
+        }
+    ],
+    "actions": [
+        {
+            "name": "canceldesynd",
+            "type": "canceldesynd",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "challenge",
+            "type": "challenge",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "claimforfeit",
+            "type": "claimforfeit",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "clear",
+            "type": "clear",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "clearchain",
+            "type": "clearchain",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "confirmbond",
+            "type": "confirmbond",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "crank",
+            "type": "crank",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "onevent",
+            "type": "onevent",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "prune",
+            "type": "prune",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "quote",
+            "type": "quote",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "recredit",
+            "type": "recredit",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "refund",
+            "type": "refund",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "replay",
+            "type": "replay",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "retsent",
+            "type": "retsent",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "setaudit",
+            "type": "setaudit",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "setconfig",
+            "type": "setconfig",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "sweep",
+            "type": "sweep",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "transfer",
+            "type": "transfer",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "withdraw",
+            "type": "withdraw",
+            "ricardian_contract": ""
+        }
+    ],
+    "tables": [
+        {
+            "name": "accounts",
+            "type": "account_row",
+            "index_type": "i64",
+            "key_names": ["pair","holder"],
+            "key_types": ["pair_key","name"],
+            "table_id": 25660
+        },
+        {
+            "name": "buckets",
+            "type": "bucket_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code"],
+            "key_types": ["uint64","uint64"],
+            "table_id": 59616
+        },
+        {
+            "name": "chainholds",
+            "type": "chain_hold_row",
+            "index_type": "i64",
+            "key_names": ["chain_code"],
+            "key_types": ["uint64"],
+            "table_id": 16178
+        },
+        {
+            "name": "closures",
+            "type": "incident_audit_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code","id"],
+            "key_types": ["uint64","uint64","uint64"],
+            "table_id": 18900
+        },
+        {
+            "name": "config",
+            "type": "config_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code"],
+            "key_types": ["uint64","uint64"],
+            "table_id": 21143,
+            "secondary_indexes": [
+                {
+                    "name": "bymint",
+                    "key_type": "checksum256",
+                    "table_id": 5639
+                }
+            ]
+        },
+        {
+            "name": "deposits",
+            "type": "deposit_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code","id"],
+            "key_types": ["uint64","uint64","uint64"],
+            "table_id": 53945
+        },
+        {
+            "name": "feepot",
+            "type": "fee_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code"],
+            "key_types": ["uint64","uint64"],
+            "table_id": 22642
+        },
+        {
+            "name": "forfeits",
+            "type": "forfeit_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code","id"],
+            "key_types": ["uint64","uint64","uint64"],
+            "table_id": 40760
+        },
+        {
+            "name": "inbox",
+            "type": "inbox_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code","id"],
+            "key_types": ["uint64","uint64","uint64"],
+            "table_id": 33174
+        },
+        {
+            "name": "incidents",
+            "type": "incident_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code"],
+            "key_types": ["uint64","uint64"],
+            "table_id": 7280
+        },
+        {
+            "name": "parked",
+            "type": "parked_row",
+            "index_type": "i64",
+            "key_names": ["pair","depositor"],
+            "key_types": ["pair_key","checksum256"],
+            "table_id": 38854
+        },
+        {
+            "name": "refundwork",
+            "type": "refund_work_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code","id"],
+            "key_types": ["uint64","uint64","uint64"],
+            "table_id": 57750
+        },
+        {
+            "name": "replaydiag",
+            "type": "replay_diagnostic",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code"],
+            "key_types": ["uint64","uint64"],
+            "table_id": 13751
+        },
+        {
+            "name": "returns",
+            "type": "return_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code","id"],
+            "key_types": ["uint64","uint64","uint64"],
+            "table_id": 25676
+        },
+        {
+            "name": "stat",
+            "type": "stat_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code"],
+            "key_types": ["uint64","uint64"],
+            "table_id": 4264
+        },
+        {
+            "name": "work",
+            "type": "work_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code","id"],
+            "key_types": ["uint64","uint64","uint64"],
+            "table_id": 57017
+        },
+        {
+            "name": "workcursor",
+            "type": "work_cursor_row",
+            "index_type": "i64",
+            "key_names": ["chain_code","token_code"],
+            "key_types": ["uint64","uint64"],
+            "table_id": 31556
+        }
+    ],
+    "ricardian_clauses": [],
+    "variants": [],
+    "action_results": [
+        {
+            "name": "quote",
+            "result_type": "withdrawal_quote"
+        }
+    ],
+    "enums": [
+        {
+            "name": "admission",
+            "type": "int32",
+            "values": [
+                {
+                    "name": "TOKEN_ADMISSION_UNSPECIFIED",
+                    "value": 0
+                },
+                {
+                    "name": "TOKEN_ADMISSION_ENABLED",
+                    "value": 1
+                },
+                {
+                    "name": "TOKEN_ADMISSION_DRAIN",
+                    "value": 2
+                }
+            ]
+        },
+        {
+            "name": "attestation_type",
+            "type": "int32",
+            "values": [
+                {
+                    "name": "ATTESTATION_TYPE_UNSPECIFIED",
+                    "value": 0
+                },
+                {
+                    "name": "ATTESTATION_TYPE_OPERATOR_ACTION",
+                    "value": 2001
+                },
+                {
+                    "name": "ATTESTATION_TYPE_OPERATORS",
+                    "value": 60947
+                },
+                {
+                    "name": "ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS",
+                    "value": 60943
+                },
+                {
+                    "name": "ATTESTATION_TYPE_NODE_OWNER_REG",
+                    "value": 60949
+                },
+                {
+                    "name": "ATTESTATION_TYPE_SYNDICATE_LIQ",
+                    "value": 60963
+                },
+                {
+                    "name": "ATTESTATION_TYPE_LIQ_YIELD",
+                    "value": 60964
+                },
+                {
+                    "name": "ATTESTATION_TYPE_DESYNDICATE_LIQ",
+                    "value": 60965
+                },
+                {
+                    "name": "ATTESTATION_TYPE_TOKEN_CONFIG",
+                    "value": 60966
+                },
+                {
+                    "name": "ATTESTATION_TYPE_TOKEN_CONFIG_RESULT",
+                    "value": 60967
+                },
+                {
+                    "name": "ATTESTATION_TYPE_SYNDICATE_TOKEN",
+                    "value": 60968
+                },
+                {
+                    "name": "ATTESTATION_TYPE_DESYNDICATE_TOKEN",
+                    "value": 60969
+                },
+                {
+                    "name": "ATTESTATION_TYPE_DESYNDICATE_TOKEN_CANCEL",
+                    "value": 60970
+                },
+                {
+                    "name": "ATTESTATION_TYPE_DESYNDICATE_TOKEN_RESULT",
+                    "value": 60971
+                },
+                {
+                    "name": "ATTESTATION_TYPE_TOKEN_CUSTODY_INCIDENT",
+                    "value": 60972
+                }
+            ]
+        },
+        {
+            "name": "bond_effect",
+            "type": "uint8",
+            "values": [
+                {
+                    "name": "REQUESTED",
+                    "value": 0
+                },
+                {
+                    "name": "CHALLENGED",
+                    "value": 1
+                },
+                {
+                    "name": "ACKNOWLEDGED",
+                    "value": 2
+                },
+                {
+                    "name": "FORFEIT_CLAIMED",
+                    "value": 3
+                },
+                {
+                    "name": "REFUND_READY",
+                    "value": 4
+                },
+                {
+                    "name": "WITHDRAWAL_CONFIRMED",
+                    "value": 5
+                }
+            ]
+        },
+        {
+            "name": "config_refusal",
+            "type": "int32",
+            "values": [
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_NONE",
+                    "value": 0
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_REVISION_NOT_NEXT",
+                    "value": 1
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_UNSUPPORTED_TOKEN_PROGRAM",
+                    "value": 2
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_INVALID_MINT",
+                    "value": 3
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_MINT_AUTHORITY_PRESENT",
+                    "value": 4
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_FREEZE_AUTHORITY_PRESENT",
+                    "value": 5
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_DECIMALS_MISMATCH",
+                    "value": 6
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_EXCLUDED_MINT",
+                    "value": 7
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_IDENTITY_CHANGED",
+                    "value": 8
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_INVALID_VAULT",
+                    "value": 9
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_INVALID_LIMITS",
+                    "value": 10
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_INCIDENT_NOT_CLEARABLE",
+                    "value": 11
+                },
+                {
+                    "name": "TOKEN_CONFIG_REFUSAL_OUTPOST_NOT_LAUNCHED",
+                    "value": 12
+                }
+            ]
+        },
+        {
+            "name": "config_status",
+            "type": "int32",
+            "values": [
+                {
+                    "name": "TOKEN_CONFIG_STATUS_UNSPECIFIED",
+                    "value": 0
+                },
+                {
+                    "name": "TOKEN_CONFIG_STATUS_APPLIED",
+                    "value": 1
+                },
+                {
+                    "name": "TOKEN_CONFIG_STATUS_REFUSED",
+                    "value": 2
+                }
+            ]
+        },
+        {
+            "name": "deposit_state",
+            "type": "uint8",
+            "values": [
+                {
+                    "name": "HELD",
+                    "value": 0
+                },
+                {
+                    "name": "CREDITED",
+                    "value": 1
+                },
+                {
+                    "name": "REFUND_DUE",
+                    "value": 2
+                },
+                {
+                    "name": "REFUND_QUEUED",
+                    "value": 3
+                },
+                {
+                    "name": "REFUNDED",
+                    "value": 4
+                },
+                {
+                    "name": "QUARANTINED",
+                    "value": 5
+                }
+            ]
+        },
+        {
+            "name": "desyndication_purpose",
+            "type": "int32",
+            "values": [
+                {
+                    "name": "DESYNDICATE_TOKEN_PURPOSE_UNSPECIFIED",
+                    "value": 0
+                },
+                {
+                    "name": "DESYNDICATE_TOKEN_PURPOSE_WITHDRAWAL",
+                    "value": 1
+                },
+                {
+                    "name": "DESYNDICATE_TOKEN_PURPOSE_REFUND",
+                    "value": 2
+                }
+            ]
+        },
+        {
+            "name": "desyndication_status",
+            "type": "int32",
+            "values": [
+                {
+                    "name": "DESYNDICATE_TOKEN_STATUS_UNSPECIFIED",
+                    "value": 0
+                },
+                {
+                    "name": "DESYNDICATE_TOKEN_STATUS_PAID",
+                    "value": 1
+                },
+                {
+                    "name": "DESYNDICATE_TOKEN_STATUS_CANCELLED",
+                    "value": 2
+                }
+            ]
+        },
+        {
+            "name": "event_state",
+            "type": "uint8",
+            "values": [
+                {
+                    "name": "RETAINED",
+                    "value": 0
+                },
+                {
+                    "name": "APPLIED",
+                    "value": 1
+                },
+                {
+                    "name": "CONTRADICTED",
+                    "value": 2
+                }
+            ]
+        },
+        {
+            "name": "incident_cause",
+            "type": "uint8",
+            "values": [
+                {
+                    "name": "SEQUENCE_GAP",
+                    "value": 0
+                },
+                {
+                    "name": "CONTRADICTION",
+                    "value": 1
+                },
+                {
+                    "name": "LIABILITY_MISMATCH",
+                    "value": 2
+                },
+                {
+                    "name": "SHORTFALL",
+                    "value": 3
+                },
+                {
+                    "name": "VAULT_FROZEN_REPORTED",
+                    "value": 4
+                },
+                {
+                    "name": "SHORTFALL_REPORTED",
+                    "value": 5
+                },
+                {
+                    "name": "CONTRADICTION_REPORTED",
+                    "value": 6
+                },
+                {
+                    "name": "INVALID_UNDERWRITING",
+                    "value": 7
+                }
+            ]
+        }
+    ]
+}

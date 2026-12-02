@@ -349,6 +349,26 @@ namespace sysio {
         kv::index<"bychain"_n, const_mem_fun<links_s, uint64_t, &links_s::by_chain>>
     >;
 
+    /// Resolve a linked external signing key without requiring the holder to authorize a lookup.
+    static name linked_account(name code, opp::types::ChainKind chain, const bytes& address) {
+       const auto key = public_key_from_op_address(chain, address);
+       if (!key) return {};
+       links_t links(code);
+       const auto index = links.get_index<"bypubkey"_n>();
+       const auto found = index.find(pubkey_to_checksum256(*key));
+       return found == index.end() ? name{} : found->username;
+    }
+
+    /// Resolve the external key a holder has linked for this chain family.
+    static std::optional<bytes> linked_pubkey(name code, name account, opp::types::ChainKind chain) {
+       links_t links(code);
+       const auto index = links.get_index<"bynamechain"_n>();
+       const auto found = index.find(to_namechain_key(account, chain));
+       if (found == index.end()) return std::nullopt;
+       return pubkey_to_bytes(found->pub_key);
+    }
+
+
     private:
     // ----- Helper methods -----
 
