@@ -744,6 +744,34 @@
                 {
                     "name": "ATTESTATION_TYPE_DESYNDICATE_LIQ",
                     "value": 60965
+                },
+                {
+                    "name": "ATTESTATION_TYPE_TOKEN_CONFIG",
+                    "value": 60966
+                },
+                {
+                    "name": "ATTESTATION_TYPE_TOKEN_CONFIG_RESULT",
+                    "value": 60967
+                },
+                {
+                    "name": "ATTESTATION_TYPE_SYNDICATE_TOKEN",
+                    "value": 60968
+                },
+                {
+                    "name": "ATTESTATION_TYPE_DESYNDICATE_TOKEN",
+                    "value": 60969
+                },
+                {
+                    "name": "ATTESTATION_TYPE_DESYNDICATE_TOKEN_CANCEL",
+                    "value": 60970
+                },
+                {
+                    "name": "ATTESTATION_TYPE_DESYNDICATE_TOKEN_RESULT",
+                    "value": 60971
+                },
+                {
+                    "name": "ATTESTATION_TYPE_TOKEN_CUSTODY_INCIDENT",
+                    "value": 60972
                 }
             ]
         },

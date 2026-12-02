@@ -237,3 +237,186 @@ message DesyndicateLIQ {
   // after this payout is at least this total.
   uint64                       total_syndicated = 5;
 }
+
+// ---------------------------------------------------------------------------
+//  Token custody (SYNDICATE_TOKEN / DESYNDICATE_TOKEN / TOKEN_CONFIG)
+//
+//  A governance-whitelisted token is held 1:1 in the outpost's per-mint vault.
+//  On Solana that is a classic SPL Token mint (never Token-2022, wrapped SOL or
+//  a LIQ mint; no mint or freeze authority; 0-9 decimals equal to the registry
+//  precision). The depot contract `sysio.cust` owns the ledger: a syndicated
+//  deposit becomes a held obligation, then spendable units after underwriting;
+//  a withdrawal burns the holder's units and queues a desyndication of the
+//  same mint.
+//
+//  Every message names its pair `(chain_code, token_code)` explicitly and the
+//  mint as a typed `ChainAddress` (kind + address bytes; SVM: the 32-byte mint
+//  pubkey), so a receiver checks the pair, the address kind and the bytes
+//  against its config. Amounts are base units of the mint (the registry
+//  precision equals the native decimals, so there is no scaling).
+//  `event_sequence` is the outpost's contiguous per-pair counter shared by
+//  TOKEN_CONFIG_RESULT, SYNDICATE_TOKEN, DESYNDICATE_TOKEN_RESULT and
+//  TOKEN_CUSTODY_INCIDENT: the depot applies each pair's events strictly in
+//  order. `desyndication_id` is the depot's contiguous per-pair counter of
+//  DESYNDICATE_TOKEN requests. A desyndication digest is sha256 of the
+//  DesyndicateToken attestation's serialized bytes exactly as the depot queued
+//  them.
+// ---------------------------------------------------------------------------
+
+// Whether a pair accepts new deposits.
+enum TokenAdmission {
+  TOKEN_ADMISSION_UNSPECIFIED = 0;
+  // Deposits accepted under this revision's limits and fees.
+  TOKEN_ADMISSION_ENABLED     = 1;
+  // De-whitelisted: no new deposits; existing obligations still settle.
+  TOKEN_ADMISSION_DRAIN       = 2;
+}
+
+// Outcome of a config revision at the outpost.
+enum TokenConfigStatus {
+  TOKEN_CONFIG_STATUS_UNSPECIFIED = 0;
+  TOKEN_CONFIG_STATUS_APPLIED     = 1;
+  TOKEN_CONFIG_STATUS_REFUSED     = 2;
+}
+
+// Why the outpost refused a config revision.
+enum TokenConfigRefusal {
+  TOKEN_CONFIG_REFUSAL_NONE                      = 0;
+  TOKEN_CONFIG_REFUSAL_REVISION_NOT_NEXT         = 1;
+  TOKEN_CONFIG_REFUSAL_UNSUPPORTED_TOKEN_PROGRAM = 2;
+  TOKEN_CONFIG_REFUSAL_INVALID_MINT              = 3;
+  TOKEN_CONFIG_REFUSAL_MINT_AUTHORITY_PRESENT    = 4;
+  TOKEN_CONFIG_REFUSAL_FREEZE_AUTHORITY_PRESENT  = 5;
+  TOKEN_CONFIG_REFUSAL_DECIMALS_MISMATCH         = 6;
+  TOKEN_CONFIG_REFUSAL_EXCLUDED_MINT             = 7;  // wrapped SOL or a LIQ mint
+  TOKEN_CONFIG_REFUSAL_IDENTITY_CHANGED          = 8;  // mint/decimals differ from the pinned pair
+  TOKEN_CONFIG_REFUSAL_INVALID_VAULT             = 9;
+  TOKEN_CONFIG_REFUSAL_INVALID_LIMITS            = 10;
+  TOKEN_CONFIG_REFUSAL_INCIDENT_NOT_CLEARABLE    = 11; // vault still frozen or short
+  TOKEN_CONFIG_REFUSAL_OUTPOST_NOT_LAUNCHED      = 12; // outpost not yet PostLaunch
+}
+
+// What a desyndication settles.
+enum DesyndicateTokenPurpose {
+  DESYNDICATE_TOKEN_PURPOSE_UNSPECIFIED = 0;
+  DESYNDICATE_TOKEN_PURPOSE_WITHDRAWAL  = 1;
+  DESYNDICATE_TOKEN_PURPOSE_REFUND      = 2; // returns a refused or forfeited deposit
+}
+
+// Terminal outcome of a desyndication at the outpost.
+enum DesyndicateTokenStatus {
+  DESYNDICATE_TOKEN_STATUS_UNSPECIFIED = 0;
+  DESYNDICATE_TOKEN_STATUS_PAID        = 1;
+  DESYNDICATE_TOKEN_STATUS_CANCELLED   = 2;
+}
+
+// Depot -> Outpost. Install (or refuse) revision `revision` of a pair's config.
+message TokenConfig {
+  uint64                         chain_code      = 1;
+  uint64                         token_code      = 2;
+  sysio.opp.types.ChainAddress   mint            = 3;  // SVM: the 32-byte mint pubkey
+  bytes                          token_program   = 4;  // 32 bytes; must be the classic SPL Token program
+  uint32                         decimals        = 5;  // 0..9, equal to the registry precision
+  uint64                         revision        = 6;  // previous applied revision + 1
+  TokenAdmission                 admission       = 7;
+  uint64                         min_deposit     = 8;  // base units, > 0
+  uint64                         max_deposit     = 9;  // base units, >= min_deposit
+  uint64                         position_cap    = 10; // max vault liability after a deposit
+  uint32                         deposit_fee_bps = 11; // fee the depot charges at release; deposit max_fee is checked against it
+  // Non-zero: an authorized clear of the incident reported at this
+  // event_sequence. Applied only if the vault is thawed and V >= L at dispatch.
+  uint64                         clear_incident_sequence = 12;
+}
+
+// Outpost -> Depot. Result of applying a TokenConfig.
+message TokenConfigResult {
+  uint64                         chain_code     = 1;
+  uint64                         token_code     = 2;
+  sysio.opp.types.ChainAddress   mint           = 3;
+  uint64                         event_sequence = 4;
+  uint64                         revision       = 5;
+  bytes                          config_digest  = 6;  // sha256 of the TokenConfig bytes received
+  TokenConfigStatus              status         = 7;
+  TokenConfigRefusal             refusal        = 8;
+  bytes                          vault          = 9;  // the pair's canonical vault ATA (APPLIED: the one the depot pins)
+  uint64                         vault_balance  = 10; // V when the result was produced (0 if no vault yet)
+  uint64                         liability      = 11; // L when the result was produced
+}
+
+// Outpost -> Depot. A wallet deposited `gross` into the pair's vault.
+message SyndicateToken {
+  uint64                         chain_code     = 1;
+  sysio.opp.types.ChainAddress   mint           = 2;
+  uint32                         decimals       = 3;
+  uint64                         revision       = 4;  // config revision the deposit was admitted under
+  uint64                         event_sequence = 5;
+  sysio.opp.types.ChainAddress   depositor      = 6;  // SVM: the signer's 32-byte Ed25519 pubkey
+  sysio.opp.types.TokenAmount    gross          = 7;  // token_code names the pair's token
+  uint64                         max_fee        = 8;  // the signer's cap on the deposit fee
+  uint64                         vault_balance  = 9;  // V after the transfer
+  uint64                         liability      = 10; // L after the deposit
+}
+
+// Depot -> Outpost. Pay `net` of the mint to `recipient`.
+message DesyndicateToken {
+  uint64                         chain_code       = 1;
+  sysio.opp.types.ChainAddress   mint             = 2;
+  uint32                         decimals         = 3;
+  uint64                         desyndication_id = 4;
+  uint64                         revision         = 5;  // depot config revision at issue, for audit
+  DesyndicateTokenPurpose        purpose          = 6;
+  sysio.opp.types.ChainAddress   recipient        = 7;  // SVM wallet pubkey; the outpost pays its canonical ATA
+  sysio.opp.types.TokenAmount    net              = 8;
+  uint64                         deposit_sequence = 9;  // REFUND: the refunded deposit's SYNDICATE_TOKEN event_sequence
+  uint64                         issued_supply    = 10; // depot issued supply after this request, for audit
+}
+
+// Depot -> Outpost. Cancel the pending (unpaid) desyndication `desyndication_id`.
+message DesyndicateTokenCancel {
+  uint64                         chain_code           = 1;
+  uint64                         token_code           = 2;
+  sysio.opp.types.ChainAddress   mint                 = 3;
+  uint64                         desyndication_id     = 4;
+  bytes                          desyndication_digest = 5;
+}
+
+// Outpost -> Depot. Terminal outcome of desyndication `desyndication_id`.
+message DesyndicateTokenResult {
+  uint64                         chain_code           = 1;
+  uint64                         token_code           = 2;
+  sysio.opp.types.ChainAddress   mint                 = 3;
+  uint64                         event_sequence       = 4;
+  uint64                         desyndication_id     = 5;
+  bytes                          desyndication_digest = 6;
+  DesyndicateTokenStatus         status               = 7;
+  uint64                         paid                 = 8;  // base units paid; 0 when cancelled
+  uint64                         vault_balance        = 9;  // V after the transition
+  uint64                         liability            = 10; // L after the transition
+}
+
+// What an incident report observed. Each is impossible in correct operation
+// under strict admission; the report is defence in depth.
+enum TokenCustodyIncidentKind {
+  TOKEN_CUSTODY_INCIDENT_KIND_UNSPECIFIED   = 0;
+  TOKEN_CUSTODY_INCIDENT_KIND_VAULT_FROZEN  = 1; // the vault token account is frozen
+  TOKEN_CUSTODY_INCIDENT_KIND_SHORTFALL     = 2; // vault balance V < accounted liability L
+  TOKEN_CUSTODY_INCIDENT_KIND_CONTRADICTION = 3; // a depot request contradicts outpost state (e.g. desyndication_id gap)
+}
+
+// Outpost -> Depot. The outpost froze custody for the pair on an incident.
+// Reported ahead of every other custody event of the pair.
+message TokenCustodyIncident {
+  uint64                         chain_code       = 1;
+  uint64                         token_code       = 2;
+  sysio.opp.types.ChainAddress   mint             = 3;
+  bytes                          vault            = 4;
+  uint64                         event_sequence   = 5;
+  TokenCustodyIncidentKind       kind             = 6;
+  uint64                         vault_balance    = 7;
+  uint64                         liability        = 8;
+  uint64                         desyndication_id = 9;  // CONTRADICTION: the offending request, else 0
+  // False when the vault account could not be read as a valid classic token
+  // account of the mint (e.g. it was closed or reassigned): vault_balance is
+  // then 0 and carries no information. `vault` is still the canonical address.
+  bool                           vault_balance_observed = 10;
+}
