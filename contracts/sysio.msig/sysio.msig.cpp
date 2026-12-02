@@ -6,12 +6,22 @@
 
 #include <sysio.system/canonical_transaction.hpp>
 
+#include <algorithm>
+
 namespace sysio {
 
 namespace {
 /// Marks its actor as the payer of an action's CPU and NET when it is the action's first
 /// authorization (see `action::payer()` on the host).
 constexpr name payer_permission = "sysio.payer"_n;
+
+/// Returns true if `levels` names some permission level more than once.
+bool has_repeated_level( const std::vector<permission_level>& levels ) {
+   for( auto itr = levels.begin(); itr != levels.end(); ++itr ) {
+      if( std::find( itr + 1, levels.end(), *itr ) != levels.end() ) return true;
+   }
+   return false;
+}
 }
 
 transaction_header get_trx_header(const char* ptr, size_t sz);
@@ -145,6 +155,9 @@ void multisig::propose( name proposer,
    proposals proptable( get_self(), proposer.value );
    auto pk = proposal_key{proposal_name.value};
    check( !proptable.contains(pk), "proposal with the same name exists" );
+
+   // `approve` and `unapprove` move one entry at a time, so a level listed once here is never held twice.
+   check( !has_repeated_level(requested), "requested approvals must not repeat a permission level" );
 
    auto packed_requested = pack(requested);
    auto res =  check_transaction_authorization(
