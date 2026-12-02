@@ -1517,12 +1517,12 @@ fc::variant solana_client::get_block_production(std::optional<uint64_t> first_sl
 //=============================================================================
 
 transaction solana_client::create_transaction(const std::vector<instruction>& instructions,
-                                              const solana_public_key& fee_payer) {
+                                              const solana_public_key& fee_payer,
+                                              const std::optional<solana_public_key>& recent_blockhash) {
    transaction tx;
 
-   // Get a fresh blockhash
-   auto bh_info = get_latest_blockhash();
-   tx.msg.recent_blockhash = solana_public_key::from_base58_string(bh_info.blockhash);
+   tx.msg.recent_blockhash = recent_blockhash ? *recent_blockhash :
+      solana_public_key::from_base58_string(get_latest_blockhash().blockhash);
 
    // Collect all unique accounts
    std::vector<account_meta> all_accounts;

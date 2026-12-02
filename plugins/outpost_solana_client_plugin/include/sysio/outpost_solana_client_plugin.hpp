@@ -118,6 +118,9 @@ std::vector<fc::network::solana::idl::program> filter_outpost_program_idls(
 /// `wire-solana/programs/liqsol-core/` (`src/instructions/opp/`; generated IDL
 /// at `wire-solana/target/idl/liqsol_core.json`).
 struct opp_solana_outpost_client : fc::network::solana::solana_program_client {
+   /// Build the IDL instruction for the relay's unsigned dispatch fee quote and submission.
+   using solana_program_client::build_instruction;
+
    // Pre-computed static PDAs (deterministic from program_id).
    fc::network::solana::solana_public_key config_pda;
    fc::network::solana::solana_public_key operator_registry_pda;

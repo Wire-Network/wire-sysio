@@ -21,6 +21,7 @@
 #include <sysio/signature_provider_manager_plugin/signature_provider_manager_plugin.hpp>
 
 #include <sysio/opp/opp.pb.h>
+#include <sysio/opp/opp.hpp>
 #include <sysio/opp/attestations/attestations.pb.h>
 #include <sysio/opp/types/types.pb.h>
 
@@ -713,13 +714,18 @@ BOOST_AUTO_TEST_CASE(dispatch_attestations_full_manifest_fits_packet_limit) try 
          account_meta::writable(measurement_pubkey(static_cast<uint32_t>(900 + i)), false));
    }
 
+   constexpr auto max_u32 = std::numeric_limits<uint32_t>::max();
+   constexpr sysio::outpost_solana_client_detail::dispatch_window window{max_u32, max_u32, max_u32};
    std::vector<uint8_t> data;
    data.insert(data.end(), dispatch->discriminator.begin(), dispatch->discriminator.end());
-   write_u32_le(data, 1);                                                    // epoch_index
-   write_u32_le(data, static_cast<uint32_t>(sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS)); // dispatch_limit
+   write_u32_le(data, window.epoch);
+   write_u32_le(data, window.limit);
 
-   auto instructions = sysio::outpost_solana_client_detail::relay_compute_budget_pre_instructions();
-   check_compute_budget_preamble(instructions, sysio::SOLANA_RELAY_HEAP_FRAME_BYTES,
+   auto instructions = sysio::outpost_solana_client_detail::dispatch_pre_instructions(window);
+   BOOST_REQUIRE_EQUAL(instructions.size(), 3u);
+   BOOST_CHECK(instructions.back().program_id == system::program_ids::MEMO_PROGRAM);
+   BOOST_CHECK(instructions.back().accounts.empty());
+   check_compute_budget_preamble({instructions.begin(), instructions.end() - 1}, sysio::SOLANA_RELAY_HEAP_FRAME_BYTES,
                                  sysio::SOLANA_RELAY_COMPUTE_UNIT_LIMIT);
    instructions.push_back(instruction{measurement_pubkey(3), accounts, data});
 
@@ -839,8 +845,14 @@ sysio::opp::types::ChainAddress make_eth_addr_32(const std::array<uint8_t, 32>& 
 /// Pack a single `AttestationEntry` (type + data) into a freshly-built
 /// `Envelope` and return its serialized bytes.
 std::vector<char> envelope_with_entries(
-   const std::vector<sysio::opp::AttestationEntry>& entries) {
+   const std::vector<sysio::opp::AttestationEntry>& entries,
+   sysio::opp::types::ChainKind source = sysio::opp::types::CHAIN_KIND_WIRE,
+   sysio::opp::types::ChainKind destination = sysio::opp::types::CHAIN_KIND_SVM,
+   uint32_t epoch = 0) {
    sysio::opp::Envelope env;
+   env.set_epoch_index(epoch);
+   env.mutable_endpoints()->mutable_start()->set_kind(source);
+   env.mutable_endpoints()->mutable_end()->set_kind(destination);
    auto*                msg = env.add_messages();
    for (const auto& e : entries) {
       auto* out = msg->mutable_payload()->add_attestations();
@@ -1160,9 +1172,12 @@ struct manifest_build_harness {
       const std::vector<manifest_detail::inbound_effect>& effects,
       uint32_t                                            total_attestations,
       const std::function<void()>&                        deadline_probe = [] {}) {
-      return manifest_detail::build_dispatch_manifests(
+      auto manifests = manifest_detail::build_dispatch_manifests(
          program_id, effects, total_attestations, deadline_probe,
          hook_reader(), liq_pool_reader(), "test-relay");
+      std::vector<std::vector<account_meta>> accounts;
+      for (auto& manifest : manifests) accounts.push_back(std::move(manifest.accounts));
+      return accounts;
    }
 };
 
@@ -1695,6 +1710,26 @@ namespace {
 
 namespace drive_detail = sysio::outpost_solana_client_detail;
 
+/// Build a deterministic budget with a fixture's per-entry and closing costs.
+drive_detail::dispatch_rent_budget fixture_rent_budget(uint64_t balance, uint64_t config, uint64_t desyndication,
+                                                      uint64_t liq, uint64_t emit, uint64_t fee = 0) {
+   constexpr size_t classic_vault_size = 165;
+   constexpr size_t pending_payout_size = 231;
+   constexpr size_t liq_pending_size = 114;
+   constexpr size_t envelope_log_size = 453;
+   BOOST_REQUIRE_GT(config, 0u); // CONFIG's classic vault always needs at least one lamport.
+   return drive_detail::fund_dispatch_rent(
+      [=](size_t size) -> uint64_t {
+         switch (size) {
+            case classic_vault_size: return config;
+            case pending_payout_size: return desyndication;
+            case liq_pending_size: return liq;
+            case envelope_log_size: return emit;
+            default: return 0;
+         }
+      }, balance, fee, 0, 0);
+}
+
 /// Scripted stand-in for the on-chain `EpochDeliveries` + dispatch send.
 /// `send` records each batch and, like the program, advances the cursor by
 /// `limit` (clamped to the total) unless `advance_on_send` is cleared to model
@@ -1718,6 +1753,7 @@ struct dispatch_drive_harness {
    drive_detail::epoch_dispatch_progress chain;
    bool                                  advance_on_send = true;
    std::vector<sent_batch>               sends;
+   drive_detail::dispatch_retry_limits   retry_limits;
 
    std::function<void()> no_deadline() {
       return [] {};
@@ -1725,8 +1761,9 @@ struct dispatch_drive_harness {
    std::function<drive_detail::epoch_dispatch_progress()> read() {
       return [this] { return chain; };
    }
-   std::function<std::string(uint32_t, std::vector<account_meta>)> send() {
-      return [this](uint32_t limit, std::vector<account_meta> accounts) {
+   std::function<std::string(const drive_detail::dispatch_window&, std::vector<account_meta>)> send() {
+      return [this](const drive_detail::dispatch_window& window, std::vector<account_meta> accounts) {
+         const auto limit = window.limit;
          sends.push_back(sent_batch{limit, std::move(accounts)});
          if (advance_on_send) {
             chain.dispatched_count = std::min(chain.dispatched_count + limit, total);
@@ -1737,8 +1774,10 @@ struct dispatch_drive_harness {
 
    std::string drive(const std::vector<std::vector<account_meta>>& per_attestation,
                      const std::function<void()>&                  deadline_probe) {
+      std::vector<drive_detail::dispatch_manifest> manifests;
+      for (const auto& accounts : per_attestation) manifests.push_back({accounts, std::nullopt});
       return drive_detail::drive_dispatch_rounds(
-         7, per_attestation, deadline_probe, read(), send(), "test-relay");
+         7, retry_limits, manifests, deadline_probe, read(), send(), "test-relay");
    }
    std::string drive(const std::vector<std::vector<account_meta>>& per_attestation) {
       return drive(per_attestation, no_deadline());
@@ -1902,6 +1941,1166 @@ BOOST_AUTO_TEST_CASE(drive_dispatch_deadline_expiry_throws) try {
       });
    BOOST_REQUIRE_EQUAL(harness.sends.size(), 1u);
 } FC_LOG_AND_RETHROW();
+namespace {
+
+using namespace sysio::opp::attestations;
+using namespace sysio::opp::types;
+constexpr uint64_t custody_chain = 0x8877665544332211;
+constexpr uint64_t custody_token = 0x1020304050607080;
+constexpr uint64_t custody_request = 0xf1e2d3c4b5a69788;
+constexpr auto unknown_attestation = 0xeffe;
+constexpr std::string_view malformed_custody = "\x80";
+constexpr std::array custody_outbound_types = {
+   ATTESTATION_TYPE_TOKEN_CONFIG_RESULT, ATTESTATION_TYPE_SYNDICATE_TOKEN,
+   ATTESTATION_TYPE_DESYNDICATE_TOKEN_RESULT, ATTESTATION_TYPE_TOKEN_CUSTODY_INCIDENT,
+};
+
+/// Construct an entry with the payload bytes the Rust handler hashes.
+sysio::opp::AttestationEntry custody_entry(AttestationType type, std::string body) {
+   sysio::opp::AttestationEntry entry;
+   entry.set_type(type);
+   entry.set_data(std::move(body));
+   return entry;
+}
+
+/// TOKEN_CONFIG for the test pair and proposed mint.
+sysio::opp::AttestationEntry custody_config(const solana_public_key& mint) {
+   TokenConfig config;
+   config.set_chain_code(custody_chain);
+   config.set_token_code(custody_token);
+   config.mutable_mint()->set_kind(sysio::opp::types::CHAIN_KIND_SVM);
+   config.mutable_mint()->set_address(mint._data.data(), mint._data.size());
+   return custody_entry(ATTESTATION_TYPE_TOKEN_CONFIG, config.SerializeAsString());
+}
+
+/// DESYNDICATE_TOKEN for the test pair, preserving the entire unsigned desyndication ID.
+sysio::opp::AttestationEntry custody_desyndication(const solana_public_key& mint,
+                                          const ChainAddress& recipient, uint64_t request) {
+   DesyndicateToken desyndication;
+   desyndication.set_chain_code(custody_chain);
+   desyndication.mutable_mint()->set_kind(sysio::opp::types::CHAIN_KIND_SVM);
+   desyndication.mutable_mint()->set_address(mint._data.data(), mint._data.size());
+   desyndication.set_desyndication_id(request);
+   *desyndication.mutable_recipient() = recipient;
+   desyndication.mutable_net()->set_token_code(custody_token);
+   desyndication.mutable_net()->set_amount(1);
+   desyndication.set_purpose(DESYNDICATE_TOKEN_PURPOSE_WITHDRAWAL);
+   desyndication.set_revision(1);
+   return custody_entry(ATTESTATION_TYPE_DESYNDICATE_TOKEN, desyndication.SerializeAsString());
+}
+
+/// DESYNDICATE_TOKEN_CANCEL correlated to the exact test desyndication bytes.
+sysio::opp::AttestationEntry custody_cancel(const solana_public_key& mint, const std::string& desyndication_bytes) {
+   DesyndicateTokenCancel cancel;
+   cancel.set_chain_code(custody_chain);
+   cancel.set_token_code(custody_token);
+   cancel.mutable_mint()->set_kind(sysio::opp::types::CHAIN_KIND_SVM);
+   cancel.mutable_mint()->set_address(mint._data.data(), mint._data.size());
+   cancel.set_desyndication_id(custody_request);
+   const auto digest = fc::sha256::hash(desyndication_bytes).to_uint8_array();
+   cancel.set_desyndication_digest(digest.data(), digest.size());
+   return custody_entry(ATTESTATION_TYPE_DESYNDICATE_TOKEN_CANCEL, cancel.SerializeAsString());
+}
+
+/// Get a deterministic test wallet that passes Rust's on-curve check.
+solana_public_key custody_wallet(uint32_t seed) {
+   auto key = measurement_pubkey(seed);
+   while (!fc::crypto::ed::is_on_curve(key)) key = measurement_pubkey(++seed);
+   return key;
+}
+
+/// Convert seed bytes with their original order and full length.
+template <typename Bytes>
+std::vector<uint8_t> custody_seed(const Bytes& bytes) {
+   return {bytes.begin(), bytes.end()};
+}
+
+/// Encode unsigned account seeds independently through the Borsh writer.
+std::vector<uint8_t> custody_le8(uint64_t value) {
+   borsh::encoder encoder;
+   encoder.write_u64(value);
+   return encoder.data();
+}
+
+/// Compare every remaining account and its two permission bits in order.
+void check_custody_accounts(const std::vector<account_meta>& actual,
+                            const std::vector<std::pair<solana_public_key, bool>>& expected) {
+   BOOST_REQUIRE_EQUAL(actual.size(), expected.size());
+   for (size_t i = 0; i < expected.size(); ++i) {
+      BOOST_TEST_CONTEXT("manifest position " << i) {
+         BOOST_CHECK(actual[i].key == expected[i].first);
+         BOOST_CHECK_EQUAL(actual[i].is_writable, expected[i].second);
+         BOOST_CHECK(!actual[i].is_signer);
+      }
+   }
+}
+
+/// Run the production extractor and builder with only classic SPL inputs.
+std::vector<drive_detail::dispatch_manifest> custody_manifests(const solana_public_key& program,
+                                                             const std::vector<char>& bytes) {
+   manifest_build_harness rpc;
+   std::vector<drive_detail::dispatch_work_kind> work_kinds;
+   const auto effects = drive_detail::extract_inbound_effects(bytes, custody_chain, &work_kinds);
+   auto manifests = drive_detail::build_dispatch_manifests(
+      program, effects, work_kinds.size(), [] {}, rpc.hook_reader(), rpc.liq_pool_reader(), "test-custody", work_kinds);
+   BOOST_CHECK_EQUAL(rpc.hook_reads, 0u);
+   BOOST_CHECK_EQUAL(rpc.liq_pool_reads, 0u);
+   return manifests;
+}
+
+/// Rust's Borsh variants for the pending row and its cancellation-relevant fields.
+enum class fixture_desyndication_state : uint8_t {
+   payable, refused, cancelling, cancelled, awaiting_predecessor, cancelled_awaiting_predecessor
+};
+enum class fixture_purpose : uint8_t { withdrawal, refund };
+enum class fixture_refusal : uint8_t { invalid_recipient, excess_liability = 5 };
+enum class fixture_phase : uint8_t { pre_launch, post_launch, refund, launching };
+
+/// Independently derive the remaining keys and encode the state seen at the dispatch cursor.
+struct custody_manifest_fixture {
+   using expected_accounts = std::vector<std::pair<solana_public_key, bool>>;
+   const solana_public_key program;
+   const solana_public_key mint;
+   const uint64_t token_code;
+   const solana_public_key wallet = custody_wallet(44);
+   const solana_public_key classic = system::program_ids::TOKEN_PROGRAM;
+   const solana_public_key associated = system::program_ids::ASSOCIATED_TOKEN_PROGRAM;
+   const solana_public_key pair =
+      pda({custody_seed("spl_custody_pair"sv), custody_le8(custody_chain), custody_le8(token_code)});
+   const solana_public_key authority = mint_authority(mint);
+   const solana_public_key custody = mint_custody(mint);
+   const solana_public_key vault = ata(authority, mint);
+   const solana_public_key global = pda({custody_seed("outpost_global_state"sv)});
+   const solana_public_key distribution = pda({custody_seed("distribution_state"sv)});
+   std::map<solana_public_key, account_info> accounts;
+
+   custody_manifest_fixture(solana_public_key program = measurement_pubkey(42),
+                            solana_public_key mint = measurement_pubkey(43), uint64_t token = custody_token)
+      : program(program), mint(mint), token_code(token) {}
+
+   /// Independently derive the keys from the literal seeds and little-endian identifiers.
+   solana_public_key pda(const std::vector<std::vector<uint8_t>>& seeds) const {
+      return system::find_program_address(seeds, program).first;
+   }
+   solana_public_key ata(const solana_public_key& owner, const solana_public_key& asset) const {
+      return system::find_program_address({custody_seed(owner._data), custody_seed(classic._data),
+                                           custody_seed(asset._data)}, associated).first;
+   }
+   solana_public_key mint_authority(const solana_public_key& asset) const {
+      return pda({custody_seed("spl_custody_authority"sv), custody_seed(asset._data)});
+   }
+   solana_public_key mint_custody(const solana_public_key& asset) const {
+      return pda({custody_seed("spl_custody"sv), custody_seed(asset._data)});
+   }
+   solana_public_key record(const std::string& raw) const {
+      return pda({custody_seed("spl_custody_config"sv), custody_seed(pair._data),
+                  custody_seed(fc::sha256::hash(raw).to_uint8_array())});
+   }
+   solana_public_key pending(uint64_t id) const {
+      return pda({custody_seed("spl_custody_desyndication"sv), custody_seed(mint._data), custody_le8(id)});
+   }
+   solana_public_key gap(const std::string& raw) const {
+      return pda({custody_seed("spl_custody_contradiction"sv), custody_seed(pair._data),
+                  custody_seed(fc::sha256::hash(raw).to_uint8_array())});
+   }
+
+   /// Encode the current GlobalState marker and launch phase at their deployed offsets.
+   void phase(fixture_phase value, bool paused = false, bool frozen = false) {
+      borsh::encoder bytes;
+      bytes.write_fixed_bytes(custody_seed(idl::compute_account_discriminator("GlobalState")));
+      bytes.write_u64(0x8000'0000'0000'0002);
+      auto data = bytes.data();
+      constexpr size_t global_size = 123;
+      constexpr size_t paused_offset = 24;
+      constexpr size_t frozen_offset = 97;
+      constexpr size_t phase_offset = 121;
+      data.resize(global_size);
+      data[paused_offset] = paused;
+      data[frozen_offset] = frozen;
+      data[phase_offset] = magic_enum::enum_integer(value);
+      accounts[global] = {.owner = program, .data = std::move(data)};
+   }
+
+   /// Encode a pair pin and two unobserved incident slots.
+   void pin(const std::optional<solana_public_key>& asset) {
+      borsh::encoder bytes;
+      bytes.write_fixed_bytes(custody_seed(idl::compute_account_discriminator("SplCustodyPair")));
+      bytes.write_option(asset);
+      bytes.write_fixed_bytes(std::vector<uint8_t>(5 * sizeof(uint64_t) + 2));
+      bytes.write_bool(false);
+      bytes.write_u64(0);
+      accounts[pair] = {.owner = program, .data = bytes.data()};
+   }
+
+   /// Encode the current custody policy, identity, liability and all three watermarks.
+   void position(const solana_public_key& asset, uint64_t admitted, uint64_t received, uint64_t maximum,
+                 uint64_t liability = 1, uint8_t decimals = 0, uint64_t revision = 1,
+                 std::optional<solana_public_key> token_program = std::nullopt) {
+      borsh::encoder bytes;
+      bytes.write_fixed_bytes(custody_seed(idl::compute_account_discriminator("SplCustody")));
+      bytes.write_u64(custody_chain);
+      bytes.write_u64(token_code);
+      bytes.write_pubkey(asset);
+      bytes.write_pubkey(token_program.value_or(classic));
+      bytes.write_u8(decimals);
+      bytes.write_u64(revision);
+      bytes.write_u8(1); // enabled admission
+      bytes.write_u64(1); // min_deposit
+      bytes.write_u64(liability); // max_deposit
+      bytes.write_u64(liability); // position_cap
+      bytes.write_u32(0); // deposit_fee_bps
+      bytes.write_u64(liability);
+      bytes.write_u64(admitted);
+      bytes.write_u64(received);
+      bytes.write_u64(maximum);
+      bytes.write_u8(0); // bump
+      accounts[mint_custody(asset)] = {.owner = program, .data = bytes.data()};
+   }
+
+   /// Encode pending rows with various state widths and an optional saved contradiction.
+   void row(uint64_t id, const std::string& raw, fixture_desyndication_state state, uint64_t start, uint64_t end,
+            fixture_purpose purpose = fixture_purpose::withdrawal,
+            std::optional<fixture_refusal> refusal = std::nullopt, bool with_observation = false,
+            uint64_t row_token = custody_token) {
+      borsh::encoder bytes;
+      bytes.write_fixed_bytes(custody_seed(idl::compute_account_discriminator("PendingSplCustodyDesyndication")));
+      bytes.write_u64(custody_chain);
+      bytes.write_u64(row_token);
+      bytes.write_pubkey(mint);
+      bytes.write_u8(0); // decimals
+      bytes.write_u64(id);
+      bytes.write_u64(1); // revision
+      bytes.write_u8(magic_enum::enum_integer(purpose));
+      bytes.write_pubkey(wallet);
+      bytes.write_u64(1); // amount
+      bytes.write_u64(0); // deposit_sequence
+      bytes.write_u64(0); // issued_supply
+      bytes.write_fixed_bytes(custody_seed(fc::sha256::hash(raw).to_uint8_array()));
+      bytes.write_pubkey(wallet); // rent_payer
+      bytes.write_u8(magic_enum::enum_integer(state));
+      if (state == fixture_desyndication_state::payable) bytes.write_u8(9); // result capacity
+      if (state == fixture_desyndication_state::awaiting_predecessor) bytes.write_bool(refusal.has_value());
+      if (refusal) bytes.write_u8(magic_enum::enum_integer(*refusal));
+      bytes.write_bool(with_observation);
+      if (with_observation) {
+         bytes.write_option(std::optional<uint64_t>(2));
+         bytes.write_u64(1); // observed liability
+      }
+      bytes.write_u64(start);
+      bytes.write_u64(end);
+      accounts[pending(id)] = {.owner = program, .data = bytes.data()};
+   }
+
+   /// Resolve an effect from this fixture's snapshot through the production reader interface.
+   std::vector<account_meta> resolve(const drive_detail::inbound_effect& effect) const {
+      return drive_detail::build_spl_custody_manifest(program, effect, [&](const auto& key) {
+         const auto found = accounts.find(key);
+         return found == accounts.end() ? std::nullopt : std::optional(found->second);
+      });
+   }
+
+   /// Compare a command's full manifest after generated-protobuf extraction.
+   void check(const sysio::opp::AttestationEntry& command, const expected_accounts& expected) const {
+      const auto manifests = custody_manifests(program, envelope_with_entries({command}));
+      BOOST_REQUIRE_EQUAL(manifests.size(), 1u);
+      check_custody_accounts(manifests[0].custody ? resolve(*manifests[0].custody) : manifests[0].accounts, expected);
+   }
+
+   /// Documented position and payment key order, with independent PDA and ATA derivations.
+   expected_accounts desyndication_accounts(uint64_t id, bool is_cancel = false) const {
+      return {{pending(id), true}, {pair, true}, {custody, true}, {vault, !is_cancel}, {global, true}};
+   }
+   expected_accounts payment_accounts(uint64_t id) const {
+      auto expected = desyndication_accounts(id);
+      expected.insert(expected.end(), {{mint, false}, {authority, false}, {wallet, false}, {ata(wallet, mint), true},
+                                       {classic, false}, {associated, false}});
+      return expected;
+   }
+};
+
+} // namespace
+
+/// TOKEN_CONFIG uses an allocated record alone and otherwise resolves both requested and pinned positions.
+BOOST_AUTO_TEST_CASE(spl_custody_config_manifest_variants) try {
+   custody_manifest_fixture f;
+   const auto other_mint = measurement_pubkey(45);
+   auto config = custody_config(f.mint);
+   TokenConfig decoded;
+   BOOST_REQUIRE(decoded.ParseFromString(config.data()));
+   decoded.set_token_program(f.associated._data.data(), f.associated._data.size());
+   config.set_data(decoded.SerializeAsString());
+   const auto record = f.record(config.data());
+   custody_manifest_fixture::expected_accounts expected{
+      {record, true}, {f.pair, true}, {f.custody, true}, {f.mint, false}, {f.authority, false}, {f.vault, true},
+      {f.classic, false}, {f.associated, false}, {f.distribution, false}, {f.global, false}};
+   f.check(config, expected); // Absent global and unpinned pair.
+   f.accounts[record] = {.lamports = 1, .owner = system::program_ids::SYSTEM_PROGRAM, .data = {}};
+   f.phase(fixture_phase::post_launch);
+   f.pin(std::nullopt);
+   f.check(config, expected); // First configuration with prefunded record and no mint pin.
+   f.pin(f.mint);
+   f.position(f.mint, 0, 0, 0, 1, 0, 0);
+   f.check(config, expected); // An allocated custody record without an applied policy.
+   f.position(f.mint, 0, 0, 0, 1, 0, 1, f.associated);
+   f.check(config, expected); // Nonclassic custody does not make the global writable.
+   f.position(f.mint, 0, 0, 0);
+   expected.back().second = true;
+   f.check(config, expected);
+   for (const auto phase : {fixture_phase::pre_launch, fixture_phase::refund, fixture_phase::launching}) {
+      f.phase(phase);
+      expected.back().second = false;
+      f.check(config, expected);
+   }
+
+   f.phase(fixture_phase::post_launch);
+   f.pin(other_mint);
+   expected.insert(expected.end(), {{f.mint_custody(other_mint), false},
+                                    {f.ata(f.mint_authority(other_mint), other_mint), false}});
+   f.check(config, expected); // Include both pinned keys even before the position is managed.
+   f.position(other_mint, 0, 0, 0);
+   expected[9].second = true;
+   f.check(config, expected);
+   for (const uint64_t ticket : {7, 0}) {
+      borsh::encoder receipt;
+      receipt.write_fixed_bytes(custody_seed(idl::compute_account_discriminator("DeferredSplCustodyConfig")));
+      receipt.write_pubkey(f.wallet);
+      receipt.write_u64(ticket);
+      f.accounts[record] = {.owner = f.program, .data = receipt.data()};
+      f.check(config, {{record, true}}); // Deferred and applied receipts both dedupe by allocation.
+   }
+} FC_LOG_AND_RETHROW();
+
+/// Replay, phase and payment eligibility select exactly the documented DESYNDICATE_TOKEN accounts.
+BOOST_AUTO_TEST_CASE(spl_custody_desyndication_manifest_variants) try {
+   custody_manifest_fixture f;
+   const auto id = custody_request;
+   const auto desyndication = custody_desyndication(f.mint, make_sol_addr(f.wallet._data), id);
+   const auto pending = f.pending(id);
+   f.accounts[pending] = {.owner = f.program, .data = {1}};
+   f.check(desyndication, {{pending, true}}); // Unreadable allocated slot.
+   f.row(id, desyndication.data(), fixture_desyndication_state::payable, id, id, fixture_purpose::withdrawal,
+         std::nullopt, false, custody_token + 1);
+   f.check(desyndication, {{pending, true}}); // Allocated row for the wrong identity.
+   f.accounts[pending] = {.lamports = 1, .owner = system::program_ids::SYSTEM_PROGRAM, .data = {}};
+   f.check(desyndication, f.desyndication_accounts(id)); // Absent global.
+   f.pin(f.mint);
+   f.position(f.mint, id - 1, id - 1, id - 1);
+   for (const auto phase : {fixture_phase::pre_launch, fixture_phase::refund, fixture_phase::launching}) {
+      f.phase(phase);
+      f.check(desyndication, f.desyndication_accounts(id));
+   }
+   f.phase(fixture_phase::post_launch);
+   f.pin(std::nullopt);
+   f.check(desyndication, f.desyndication_accounts(id));
+   f.pin(f.mint);
+   f.position(f.mint, id - 1, id - 1, id - 1, 1, 0, 0);
+   f.check(desyndication, f.desyndication_accounts(id)); // Unmanaged.
+   f.position(f.mint, id, id, id);
+   f.check(desyndication, f.desyndication_accounts(id)); // At the watermark with no retained row.
+   f.position(f.mint, id - 1, id - 1, id - 1);
+   f.check(desyndication, f.payment_accounts(id)); // Exact liability and an unallocated recipient ATA.
+   f.phase(fixture_phase::post_launch, true, true);
+   f.check(desyndication, f.payment_accounts(id)); // Live settlement will defer while paused or frozen.
+   f.phase(fixture_phase::post_launch);
+   f.position(f.mint, id - 1, id - 1, id - 1, 0);
+   f.check(desyndication, f.desyndication_accounts(id)); // Excess liability.
+   f.position(f.mint, id - 1, id - 1, id - 1, 1, 9);
+   f.check(desyndication, f.desyndication_accounts(id)); // Decimals mismatch.
+   f.position(f.mint, id - 1, id - 1, id - 1);
+   auto check_fields = [&](auto mutate, bool payable = false) {
+      DesyndicateToken decoded;
+      BOOST_REQUIRE(decoded.ParseFromString(desyndication.data()));
+      mutate(decoded);
+      f.check(custody_entry(desyndication.type(), decoded.SerializeAsString()),
+              payable ? f.payment_accounts(id) : f.desyndication_accounts(id));
+   };
+   check_fields([&](auto& data) { *data.mutable_recipient() = make_eth_addr_32(f.wallet._data); });
+   check_fields([](auto& data) { data.mutable_recipient()->mutable_address()->pop_back(); });
+   check_fields([&](auto& data) { *data.mutable_recipient() = make_sol_addr(f.vault._data); });
+   for (const int64_t amount : {int64_t{-1}, int64_t{0}, int64_t{1} << 62}) {
+      check_fields([&](auto& data) { data.mutable_net()->set_amount(amount); });
+   }
+   // Dalek accepts y = p + 1 as the identity point, including in the SVM syscall.
+   auto noncanonical = f.wallet._data;
+   noncanonical.fill(0xff);
+   noncanonical.front() = 0xee;
+   noncanonical.back() = 0x7f;
+   const solana_public_key noncanonical_wallet(noncanonical);
+   DesyndicateToken noncanonical_desyndication;
+   BOOST_REQUIRE(noncanonical_desyndication.ParseFromString(desyndication.data()));
+   *noncanonical_desyndication.mutable_recipient() = make_sol_addr(noncanonical);
+   auto noncanonical_accounts = f.payment_accounts(id);
+   noncanonical_accounts[7].first = noncanonical_wallet;
+   noncanonical_accounts[8].first = f.ata(noncanonical_wallet, f.mint);
+   f.check(custody_entry(desyndication.type(), noncanonical_desyndication.SerializeAsString()), noncanonical_accounts);
+   check_fields([](auto& data) { data.set_revision(0); });
+   check_fields([](auto& data) { data.set_decimals(10); });
+   check_fields([](auto& data) { data.set_purpose(DESYNDICATE_TOKEN_PURPOSE_UNSPECIFIED); });
+   check_fields([](auto& data) { data.set_deposit_sequence(1); });
+   check_fields([](auto& data) { data.set_purpose(DESYNDICATE_TOKEN_PURPOSE_REFUND); });
+   check_fields([](auto& data) {
+      data.set_purpose(DESYNDICATE_TOKEN_PURPOSE_REFUND);
+      data.set_deposit_sequence(1);
+   }, true);
+} FC_LOG_AND_RETHROW();
+
+/// Hole repair reads adjacent rows, promotes overlapping endpoints and retains gap evidence by digest.
+BOOST_AUTO_TEST_CASE(spl_custody_desyndication_manifest_receipt_runs) try {
+   custody_manifest_fixture f;
+   constexpr uint64_t id = 4;
+   const auto desyndication = custody_desyndication(f.mint, make_sol_addr(f.wallet._data), id);
+   f.pin(f.mint);
+   f.phase(fixture_phase::post_launch);
+
+   auto gap = f.desyndication_accounts(id);
+   gap.emplace_back(f.gap(desyndication.data()), true);
+   f.position(f.mint, 0, 0, 0);
+   f.check(desyndication, gap); // New gap past the furthest receipt, with no neighbor.
+   f.position(f.mint, 0, 0, 6);
+   auto unallocated = gap;
+   unallocated.insert(unallocated.end(), {{f.pending(5), false}, {f.pending(3), false}});
+   f.check(desyndication, unallocated);
+   f.row(3, desyndication.data(), fixture_desyndication_state::awaiting_predecessor, 2, 3, fixture_purpose::withdrawal,
+         fixture_refusal::invalid_recipient, true);
+   f.row(5, desyndication.data(), fixture_desyndication_state::cancelled_awaiting_predecessor, 5, 6);
+   auto merge = unallocated;
+   merge.insert(merge.end(), {{f.pending(2), true}, {f.pending(6), true}});
+   f.check(desyndication, merge);
+   DesyndicateToken invalid;
+   BOOST_REQUIRE(invalid.ParseFromString(desyndication.data()));
+   invalid.mutable_net()->set_amount(0);
+   const auto refused = custody_entry(desyndication.type(), invalid.SerializeAsString());
+   merge[5].first = f.gap(refused.data());
+   f.check(refused, merge); // A refusal still joins both runs.
+   f.row(3, desyndication.data(), fixture_desyndication_state::awaiting_predecessor, 3, 3);
+   f.row(5, desyndication.data(), fixture_desyndication_state::awaiting_predecessor, 5, 5);
+   auto singleton = gap;
+   singleton.insert(singleton.end(), {{f.pending(5), true}, {f.pending(3), true}});
+   f.check(desyndication, singleton); // Each neighbor is also an endpoint, with strongest privilege.
+
+   f.position(f.mint, 3, 3, 6);
+   auto prefix = f.payment_accounts(id);
+   prefix.insert(prefix.begin() + 5, {f.pending(5), false});
+   f.check(desyndication, prefix); // Contiguous repair reads right without writing an endpoint.
+   f.position(f.mint, 1, 3, 6);
+   prefix.resize(6);
+   f.check(desyndication, prefix); // Contiguous receipt still awaits admission.
+
+   f.row(id, desyndication.data(), fixture_desyndication_state::awaiting_predecessor, 2, 6);
+   f.check(desyndication, gap); // Exact retained replay, even after the contiguous prefix reached the ID.
+   auto conflict = f.desyndication_accounts(id);
+   conflict.emplace_back(f.gap(refused.data()), true);
+   f.check(refused, conflict); // Distinct retained digest gets its own evidence PDA.
+   f.position(f.mint, id, 6, 6);
+   f.check(desyndication, f.desyndication_accounts(id)); // Allocated replay at the admission watermark.
+} FC_LOG_AND_RETHROW();
+
+/// DESYNDICATE_TOKEN_CANCEL resolves only the pending row until identity, digest and cancellability match.
+BOOST_AUTO_TEST_CASE(spl_custody_cancel_manifest_variants) try {
+   custody_manifest_fixture f;
+   const auto id = custody_request;
+   const auto desyndication = custody_desyndication(f.mint, make_sol_addr(f.wallet._data), id);
+   const auto cancel = custody_cancel(f.mint, desyndication.data());
+   const custody_manifest_fixture::expected_accounts row_only{{f.pending(id), true}};
+   f.check(cancel, row_only);
+   f.row(id, desyndication.data(), fixture_desyndication_state::payable, id, id, fixture_purpose::withdrawal,
+         std::nullopt, false, custody_token + 1);
+   f.check(cancel, row_only); // Identity mismatch.
+   f.row(id, "another payload", fixture_desyndication_state::payable, id, id);
+   f.check(cancel, row_only); // Digest mismatch.
+   for (const auto state : {fixture_desyndication_state::cancelling, fixture_desyndication_state::cancelled,
+                            fixture_desyndication_state::cancelled_awaiting_predecessor}) {
+      f.row(id, desyndication.data(), state, id, id);
+      f.check(cancel, row_only);
+   }
+
+   for (const auto state : {fixture_desyndication_state::payable, fixture_desyndication_state::awaiting_predecessor}) {
+      f.row(id, desyndication.data(), state, id, id, fixture_purpose::refund);
+      f.check(cancel, row_only);
+      f.row(id, desyndication.data(), state, id, id);
+      f.check(cancel, f.desyndication_accounts(id, true));
+   }
+   f.row(id, desyndication.data(), fixture_desyndication_state::refused, id, id, fixture_purpose::refund,
+         fixture_refusal::excess_liability);
+   f.check(cancel, row_only);
+   for (const auto state : {fixture_desyndication_state::refused, fixture_desyndication_state::awaiting_predecessor}) {
+      f.row(id, desyndication.data(), state, id, id, fixture_purpose::refund, fixture_refusal::invalid_recipient);
+      f.check(cancel, f.desyndication_accounts(id, true)); // Includes the read-only vault, even before launch.
+   }
+} FC_LOG_AND_RETHROW();
+
+/// Pack independent effects at the account boundary while keeping malformed entries in the cursor.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_packs_whole_items_at_window_boundary) try {
+   custody_manifest_fixture first;
+   custody_manifest_fixture second(first.program, measurement_pubkey(50), custody_token + 1);
+   custody_manifest_fixture third(first.program, measurement_pubkey(51), custody_token + 2);
+   first.pin(first.mint);
+   first.phase(fixture_phase::post_launch);
+   first.position(first.mint, custody_request - 1, custody_request - 1, custody_request - 1);
+   second.pin(second.mint);
+   second.phase(fixture_phase::post_launch);
+   second.position(second.mint, 0, 0, 0);
+   auto second_desyndication = custody_desyndication(second.mint, make_sol_addr(second.wallet._data), custody_request);
+   DesyndicateToken decoded;
+   BOOST_REQUIRE(decoded.ParseFromString(second_desyndication.data()));
+   decoded.mutable_net()->set_token_code(second.token_code);
+   second_desyndication.set_data(decoded.SerializeAsString());
+
+   auto third_desyndication = custody_desyndication(third.mint, make_sol_addr(third.wallet._data), custody_request);
+   BOOST_REQUIRE(decoded.ParseFromString(third_desyndication.data()));
+   decoded.mutable_net()->set_token_code(third.token_code);
+   third_desyndication.set_data(decoded.SerializeAsString());
+   const auto manifests = custody_manifests(first.program, envelope_with_entries({
+      custody_desyndication(first.mint, make_sol_addr(first.wallet._data), custody_request),
+      custody_entry(ATTESTATION_TYPE_TOKEN_CONFIG, std::string(malformed_custody)), second_desyndication, third_desyndication,
+   }));
+   BOOST_REQUIRE_EQUAL(manifests.size(), 4u);
+   BOOST_CHECK(!manifests[1].custody);
+   dispatch_drive_harness harness(manifests.size(), true);
+   drive_detail::drive_dispatch_rounds(
+      7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(), harness.send(), "test-custody",
+      [&](const auto& effect) {
+         if (effect.custody->mint == first.mint) return first.resolve(effect);
+         if (effect.custody->mint == second.mint) return second.resolve(effect);
+         return third.resolve(effect);
+      });
+   BOOST_REQUIRE_EQUAL(harness.sends.size(), 2u);
+   BOOST_CHECK_EQUAL(harness.sends[0].limit, 3u);
+   BOOST_CHECK_EQUAL(harness.sends[0].accounts.size(), sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS);
+   BOOST_CHECK_EQUAL(harness.sends[1].limit, 1u);
+} FC_LOG_AND_RETHROW();
+
+/// Re-read an overlapping TOKEN_CONFIG and DESYNDICATE_TOKEN only after dispatch has exposed earlier changes.
+BOOST_AUTO_TEST_CASE(spl_custody_reads_overlapping_positions_at_dispatch_cursor) try {
+   custody_manifest_fixture f;
+   const auto other_mint = measurement_pubkey(45);
+   const auto desyndication = custody_desyndication(f.mint, make_sol_addr(f.wallet._data), custody_request);
+   const auto manifests = custody_manifests(f.program, envelope_with_entries({
+      custody_config(f.mint), custody_config(other_mint), desyndication, custody_cancel(f.mint, desyndication.data()),
+   }));
+   f.phase(fixture_phase::post_launch);
+   dispatch_drive_harness harness(manifests.size(), true);
+   drive_detail::drive_dispatch_rounds(
+      7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(), harness.send(), "test-custody",
+      [&](const auto& effect) {
+         if (harness.chain.dispatched_count == 1) {
+            f.pin(f.mint);
+            f.position(f.mint, custody_request - 1, custody_request - 1, custody_request - 1);
+         }
+         if (harness.chain.dispatched_count == 3) {
+            f.row(custody_request, desyndication.data(), fixture_desyndication_state::payable, custody_request, custody_request);
+         }
+         return f.resolve(effect);
+      });
+   BOOST_REQUIRE_EQUAL(harness.sends.size(), 4u);
+   for (const auto& send : harness.sends) BOOST_CHECK_EQUAL(send.limit, 1u);
+   BOOST_CHECK_EQUAL(harness.sends[0].accounts.size(), 10u);
+   BOOST_REQUIRE_EQUAL(harness.sends[1].accounts.size(), 12u);
+   BOOST_CHECK(harness.sends[1].accounts[10].key == f.custody);
+   BOOST_CHECK(harness.sends[1].accounts[11].key == f.vault);
+   check_custody_accounts(harness.sends[2].accounts, f.payment_accounts(custody_request));
+   check_custody_accounts(harness.sends[3].accounts, f.desyndication_accounts(custody_request, true));
+} FC_LOG_AND_RETHROW();
+
+/// Ignore unknown and wrong-direction entries while preserving live commands' flat positions.
+BOOST_AUTO_TEST_CASE(spl_custody_extraction_screens_direction_and_malformed_payloads) try {
+   const auto mint = measurement_pubkey(43);
+   const auto config = custody_config(mint);
+   const auto desyndication = custody_desyndication(mint, make_sol_addr(custody_wallet(44)._data), custody_request);
+   const auto cancel = custody_cancel(mint, desyndication.data());
+   std::vector entries{config, desyndication, cancel};
+   for (const auto source : {CHAIN_KIND_SVM, CHAIN_KIND_EVM}) {
+      const auto wrong_source = envelope_with_entries(entries, source);
+      BOOST_CHECK(drive_detail::extract_inbound_effects(wrong_source, custody_chain).empty());
+   }
+   BOOST_CHECK(drive_detail::extract_inbound_effects(
+      envelope_with_entries(entries, CHAIN_KIND_WIRE, CHAIN_KIND_EVM), custody_chain).empty());
+   BOOST_CHECK(drive_detail::extract_inbound_effects(envelope_with_entries(entries), custody_chain - 1).empty());
+   entries.clear();
+   for (const auto type : custody_outbound_types) entries.push_back(custody_entry(type, {}));
+   sysio::opp::AttestationEntry unknown;
+   unknown.GetReflection()->SetEnumValue(&unknown, unknown.GetDescriptor()->FindFieldByName("type"), unknown_attestation);
+   entries.push_back(unknown);
+   for (const auto type : {config.type(), desyndication.type(), cancel.type()}) {
+      entries.push_back(custody_entry(type, std::string(malformed_custody)));
+   }
+   auto bad_cancel = cancel;
+   DesyndicateTokenCancel bad_cancel_body;
+   BOOST_REQUIRE(bad_cancel_body.ParseFromString(cancel.data()));
+   bad_cancel_body.clear_desyndication_digest();
+   bad_cancel.set_data(bad_cancel_body.SerializeAsString());
+   entries.push_back(bad_cancel);
+   // The pinned mint bytes under another chain kind are not a Solana mint.
+   const auto foreign_mint = [](const sysio::opp::AttestationEntry& entry, auto body) {
+      BOOST_REQUIRE(body.ParseFromString(entry.data()));
+      body.mutable_mint()->set_kind(CHAIN_KIND_EVM);
+      auto foreign = entry;
+      foreign.set_data(body.SerializeAsString());
+      return foreign;
+   };
+   entries.push_back(foreign_mint(config, TokenConfig{}));
+   entries.push_back(foreign_mint(desyndication, DesyndicateToken{}));
+   entries.push_back(foreign_mint(cancel, DesyndicateTokenCancel{}));
+
+   const auto expected_index = entries.size();
+   entries.push_back(config);
+   const auto bytes = envelope_with_entries(entries);
+   const auto effects = drive_detail::extract_inbound_effects(bytes, custody_chain);
+   BOOST_REQUIRE_EQUAL(effects.size(), 1u);
+   BOOST_CHECK_EQUAL(effects[0].attestation_index, expected_index);
+   BOOST_CHECK_EQUAL(drive_detail::count_inbound_attestations(bytes), entries.size());
+} FC_LOG_AND_RETHROW();
+
+/// Wire vectors shared by the generated C++ and Rust custody models.
+BOOST_AUTO_TEST_CASE(spl_custody_generated_codec_vectors) try {
+   const auto mint = measurement_pubkey(43);
+   const auto config = custody_config(mint);
+   const auto desyndication = custody_desyndication(mint, make_sol_addr(custody_wallet(44)._data), custody_request);
+   const auto cancel = custody_cancel(mint, desyndication.data());
+   constexpr std::string_view unknown_fixed32_zero{"\x7d\x00\x00\x00\x00", 5};
+   constexpr std::string_view malformed_recipient{"\x3a\x01\x80", 3};
+   constexpr std::string_view malformed_net{"\x42\x01\x80", 3};
+   std::vector<sysio::opp::AttestationEntry> entries;
+   for (const auto& command : {config, desyndication, cancel}) {
+      entries.push_back(custody_entry(command.type(), command.data() + std::string(unknown_fixed32_zero)));
+      entries.push_back(custody_entry(command.type(), command.data() + std::string(malformed_custody)));
+   }
+   entries.push_back(custody_entry(desyndication.type(), desyndication.data() + std::string(malformed_recipient)));
+   entries.push_back(custody_entry(desyndication.type(), desyndication.data() + std::string(malformed_net)));
+   const auto effects = drive_detail::extract_inbound_effects(envelope_with_entries(entries), custody_chain);
+   BOOST_REQUIRE_EQUAL(effects.size(), 3u);
+   for (size_t i = 0; i < effects.size(); ++i) BOOST_CHECK_EQUAL(effects[i].attestation_index, i * 2);
+} FC_LOG_AND_RETHROW();
+
+/// A fixed32 value with illegal field number zero faults for all three commands.
+BOOST_AUTO_TEST_CASE(spl_custody_generated_host_codec_rejects_field_zero) try {
+   const auto program = measurement_pubkey(42);
+   const auto mint = measurement_pubkey(43);
+   const auto config = custody_config(mint);
+   const auto desyndication = custody_desyndication(mint, make_sol_addr(custody_wallet(44)._data), custody_request);
+   const auto cancel = custody_cancel(mint, desyndication.data());
+
+   // The generated wire-opp-solana-models Rust decoder currently skips this
+   // illegal field as an unknown fixed32. The host uses protobuf's field
+   // numbering rules and leaves the malformed command's manifest empty.
+   constexpr std::string_view field_zero_fixed32{"\x05\x00\x00\x00\x00", 5};
+   std::vector<sysio::opp::AttestationEntry> entries;
+   for (const auto& command : {config, desyndication, cancel}) {
+      entries.push_back(custody_entry(command.type(), command.data() + std::string(field_zero_fixed32)));
+   }
+   entries.push_back(config);
+   const auto manifests = custody_manifests(program, envelope_with_entries(entries));
+   BOOST_REQUIRE_EQUAL(manifests.size(), entries.size());
+   for (size_t i = 0; i + 1 < manifests.size(); ++i) BOOST_CHECK(!manifests[i].custody);
+   BOOST_CHECK(manifests.back().custody);
+} FC_LOG_AND_RETHROW();
+
+/// Generated protobuf merges a repeated empty DESYNDICATE_TOKEN net into the first net.
+BOOST_AUTO_TEST_CASE(spl_custody_generated_host_codec_merges_repeated_desyndication_net) try {
+   const auto program = measurement_pubkey(42);
+   const auto mint = measurement_pubkey(43);
+   const auto desyndication = custody_desyndication(mint, make_sol_addr(custody_wallet(44)._data), custody_request);
+   DesyndicateToken repeated;
+   repeated.mutable_net();
+   // The wire-opp-solana-models generator replaces the first net submessage,
+   // clearing its token code. C++ preserves the code and supplies the manifest.
+   const auto bytes = envelope_with_entries({
+      desyndication, custody_entry(desyndication.type(), desyndication.data() + repeated.SerializeAsString()),
+   });
+   const auto effects = drive_detail::extract_inbound_effects(bytes, custody_chain);
+   BOOST_REQUIRE_EQUAL(effects.size(), 2u);
+   BOOST_REQUIRE(effects[1].custody);
+   BOOST_CHECK_EQUAL(effects[1].custody->token_code, custody_token);
+   const auto manifests = custody_manifests(program, bytes);
+   BOOST_REQUIRE(manifests[0].custody);
+   BOOST_REQUIRE(manifests[1].custody);
+   const custody_manifest_fixture fixture(program, mint);
+   const auto first = fixture.resolve(*manifests[0].custody);
+   const auto repeated_net = fixture.resolve(*manifests[1].custody);
+   BOOST_REQUIRE(!first.empty());
+   BOOST_REQUIRE_EQUAL(repeated_net.size(), first.size());
+   BOOST_CHECK(repeated_net.front().key == first.front().key);
+} FC_LOG_AND_RETHROW();
+
+/// Generated protobuf merges a repeated empty DESYNDICATE_TOKEN recipient as well.
+BOOST_AUTO_TEST_CASE(spl_custody_generated_host_codec_merges_repeated_desyndication_recipient) try {
+   const auto program = measurement_pubkey(42);
+   const auto mint = measurement_pubkey(43);
+   const auto wallet = custody_wallet(44);
+   const auto desyndication = custody_desyndication(mint, make_sol_addr(wallet._data), custody_request);
+   DesyndicateToken repeated;
+   repeated.mutable_recipient();
+   // The wire-opp-solana-models generator replaces the recipient submessage,
+   // clearing the wallet. C++ preserves the wallet and supplies its ATA.
+   const auto bytes = envelope_with_entries({
+      custody_entry(desyndication.type(), desyndication.data() + repeated.SerializeAsString()),
+   });
+   const auto effects = drive_detail::extract_inbound_effects(bytes, custody_chain);
+   BOOST_REQUIRE_EQUAL(effects.size(), 1u);
+   BOOST_CHECK(effects[0].recipient == wallet);
+   custody_manifest_fixture fixture(program, mint);
+   fixture.phase(fixture_phase::post_launch);
+   fixture.pin(mint);
+   fixture.position(mint, custody_request - 1, custody_request - 1, custody_request - 1);
+   check_custody_accounts(fixture.resolve(effects[0]), fixture.payment_accounts(custody_request));
+} FC_LOG_AND_RETHROW();
+
+/// Packet and rent budgets alone cannot bound repeated commands sharing one manifest.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_compute_limits_shared_account_windows) try {
+   const auto program = measurement_pubkey(42);
+   const auto mint = measurement_pubkey(43);
+   const auto desyndication = custody_desyndication(mint, make_sol_addr(custody_wallet(44)._data), custody_request);
+   constexpr uint32_t repeated_cancel_count = 280;
+   constexpr uint32_t repeated_funded_count = 16;
+   const auto check_windows = [&](const sysio::opp::AttestationEntry& command, uint32_t count, uint32_t max_window) {
+      const auto bytes = envelope_with_entries(std::vector(count, command));
+      BOOST_REQUIRE_LE(bytes.size(), sysio::SOLANA_MAX_ENVELOPE_BYTES);
+      auto manifests = custody_manifests(program, bytes);
+      BOOST_REQUIRE_EQUAL(manifests.size(), count);
+      // Freeze the metas to isolate the compute budget from the live-state packing rule.
+      const custody_manifest_fixture fixture(program, mint);
+      for (auto& manifest : manifests) {
+         BOOST_REQUIRE(manifest.custody);
+         manifest.accounts = fixture.resolve(*manifest.custody);
+         manifest.custody.reset();
+      }
+      const auto account_count = manifests.front().accounts.size();
+      BOOST_REQUIRE_GT(account_count, 0u);
+      dispatch_drive_harness harness(count, true);
+      drive_detail::drive_dispatch_rounds(
+         7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(), harness.send(), "compute-test",
+         [](const auto&) { return std::vector<account_meta>{}; },
+         [] { return fixture_rent_budget(100, 1, 1, 0, 0); });
+      BOOST_CHECK_EQUAL(harness.chain.dispatched_count, count);
+      BOOST_REQUIRE_GT(harness.sends.size(), 1u);
+      BOOST_CHECK_EQUAL(harness.sends.front().limit, max_window);
+      for (const auto& send : harness.sends) {
+         BOOST_CHECK_LE(send.limit, max_window);
+         BOOST_CHECK_EQUAL(send.accounts.size(), account_count);
+      }
+   };
+   check_windows(custody_config(mint), repeated_funded_count, 3);
+   check_windows(desyndication, repeated_funded_count, 3);
+   check_windows(custody_cancel(mint, desyndication.data()), repeated_cancel_count, 7);
+} FC_LOG_AND_RETHROW();
+
+/// Serialize the dispatch message using the IDL's account order and the relay's preamble.
+transaction measure_dispatch_window(const idl::instruction& dispatch, const solana_public_key& program,
+                                    const solana_public_key& payer, const drive_detail::dispatch_window& window,
+                                    const std::vector<account_meta>& extras) {
+   auto accounts = production_static_accounts(dispatch, payer);
+   accounts.insert(accounts.end(), extras.begin(), extras.end());
+   std::vector<uint8_t> data(dispatch.discriminator.begin(), dispatch.discriminator.end());
+   write_u32_le(data, window.epoch);
+   write_u32_le(data, window.limit);
+   auto instructions = drive_detail::dispatch_pre_instructions(window);
+   instructions.emplace_back(program, std::move(accounts), std::move(data));
+   return build_measured_legacy_transaction(instructions, payer);
+}
+
+/// A cursor observed through RPC changes the signed message when its accounts and limit repeat.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_shared_windows_have_distinct_transaction_identity) try {
+   const auto program = measurement_pubkey(42);
+   const auto mint = measurement_pubkey(43);
+   const auto desyndication = custody_desyndication(mint, make_sol_addr(custody_wallet(44)._data), custody_request);
+   const auto cancel = custody_cancel(mint, desyndication.data());
+   // Seven cancellations fit within the compute budget. The next seven have
+   // the same accounts, limit, epoch and recent blockhash.
+   constexpr uint32_t window_size = 7;
+   constexpr uint32_t total = 2 * window_size;
+   auto manifests = custody_manifests(program, envelope_with_entries(std::vector(total, cancel)));
+   const custody_manifest_fixture fixture(program, mint);
+   // Fix the metas to exercise repeated transaction identity at the compute limit.
+   for (auto& manifest : manifests) {
+      BOOST_REQUIRE(manifest.custody);
+      manifest.accounts = fixture.resolve(*manifest.custody);
+      manifest.custody.reset();
+   }
+   const auto prog = load_idl_fixture(opp_outpost_idl_fixture);
+   const auto* dispatch = prog.find_instruction("dispatch_attestations");
+   BOOST_REQUIRE(dispatch);
+   const auto payer = measurement_pubkey(1);
+   dispatch_drive_harness harness(total);
+   harness.advance_on_send = false;
+   std::vector<transaction> transactions;
+   std::vector<drive_detail::dispatch_window> windows;
+   auto send = [&](const drive_detail::dispatch_window& window, std::vector<account_meta> extras) {
+      windows.push_back(window);
+      transactions.push_back(measure_dispatch_window(*dispatch, program, payer, window, extras));
+      return harness.send()(window, std::move(extras));
+   };
+   auto drain = [&] {
+      drive_detail::drive_dispatch_rounds(7, harness.retry_limits, manifests, harness.no_deadline(),
+                                          harness.read(), send, "memo-test");
+   };
+   drain();
+   BOOST_CHECK_EQUAL(harness.chain.dispatched_count, 0u);
+   harness.chain.dispatched_count = window_size; // Progress becomes visible on the next drain's RPC read.
+   drain();
+
+   BOOST_REQUIRE_EQUAL(transactions.size(), 2u);
+   BOOST_CHECK_EQUAL(windows[0].cursor, 0u);
+   BOOST_CHECK_EQUAL(windows[1].cursor, window_size);
+   BOOST_CHECK_EQUAL(windows[0].limit, window_size);
+   BOOST_CHECK_EQUAL(windows[1].limit, window_size);
+   const auto& first = transactions[0].msg;
+   const auto& second = transactions[1].msg;
+   BOOST_CHECK(first.recent_blockhash == second.recent_blockhash);
+   BOOST_CHECK(first.account_keys == second.account_keys);
+   BOOST_CHECK(first.serialize() != second.serialize());
+} FC_LOG_AND_RETHROW();
+
+/// Use the same account allocation sizes as the Solana dispatch preflight.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_rent_matches_program_allocations) try {
+   // Return the input as the minimum so each contribution is visible in the result.
+   using enum drive_detail::dispatch_work_kind;
+   constexpr size_t log_size = 453;
+   constexpr size_t latest_size = 49 + sysio::SOLANA_MAX_ENVELOPE_BYTES;
+   const auto minima = [](size_t size) { return size; };
+   const auto fund = drive_detail::fund_dispatch_rent(minima, 20, 3, 5, 13);
+   BOOST_CHECK_EQUAL(fund.entry_rent(token_config), 126 + 213 + 165 + 159);
+   BOOST_CHECK_EQUAL(fund.entry_rent(desyndicate_token), 231 + 98);
+   BOOST_CHECK_EQUAL(fund.entry_rent(desyndicate_liq), 114u);
+   BOOST_CHECK_EQUAL(fund.entry_rent(desyndicate_token_cancel), 0u);
+   BOOST_CHECK_EQUAL(fund.post_fee_balance, 17u);
+   BOOST_CHECK_EQUAL(fund.emit_rent(), (log_size - 5) + (latest_size - 13));
+   const auto fully_funded_emit = drive_detail::fund_dispatch_rent(minima, 20, 3, log_size, latest_size);
+   BOOST_CHECK_EQUAL(fully_funded_emit.emit_rent(), 0u);
+   const auto zero_rent = drive_detail::fund_dispatch_rent([](size_t) { return 0u; }, 0, 0, 0, 0);
+   BOOST_CHECK_EQUAL(zero_rent.entry_rent(token_config), 1u); // Classic vault allocation needs one lamport.
+} FC_LOG_AND_RETHROW();
+
+/// A DESYNDICATE_TOKEN_CANCEL-only close fetches only closing sizes and reuses completed reads after a deadline.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_resumes_partial_rent_reads_on_next_drain) try {
+   constexpr size_t log_size = 453;
+   constexpr size_t latest_size = 49 + sysio::SOLANA_MAX_ENVELOPE_BYTES;
+   constexpr uint64_t balance = 20;
+   constexpr uint64_t fee = 2;
+   const std::vector<drive_detail::dispatch_manifest> manifests{
+      {{}, {}, drive_detail::dispatch_work_kind::desyndicate_token_cancel},
+   };
+   dispatch_drive_harness harness(manifests.size());
+   drive_detail::dispatch_rent_minima cache;
+   std::vector<size_t> reads;
+   auto read = [&](size_t size) -> uint64_t {
+      return drive_detail::cached_dispatch_rent_minimum(cache, size, [&](size_t missing) -> uint64_t {
+         reads.push_back(missing);
+         if (reads.size() == 2) FC_THROW_EXCEPTION(fc::timeout_exception, "rent RPC deadline");
+         return 5;
+      });
+   };
+   auto drain = [&] {
+      drive_detail::drive_dispatch_rounds(
+         7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(), harness.send(), "rent-test", {},
+         [&] { return drive_detail::fund_dispatch_rent(read, balance, fee, 0, 0); });
+   };
+   BOOST_CHECK_THROW(drain(), fc::timeout_exception);
+   BOOST_CHECK(harness.sends.empty());
+   BOOST_REQUIRE_EQUAL(cache.size(), 1u);
+   BOOST_CHECK(cache.contains(log_size));
+
+   drain();
+   BOOST_REQUIRE_EQUAL(harness.sends.size(), 1u);
+   const std::vector<size_t> expected{log_size, latest_size, latest_size, 0};
+   BOOST_CHECK_EQUAL_COLLECTIONS(reads.begin(), reads.end(), expected.begin(), expected.end());
+} FC_LOG_AND_RETHROW();
+
+/// The quoted fee can push an otherwise affordable combined window over its rent budget.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_splits_using_post_fee_balance) try {
+   constexpr uint64_t desyndication_rent = 7;
+   constexpr uint64_t balance = 15;
+   constexpr uint64_t fee = 2;
+   const std::vector<drive_detail::dispatch_manifest> manifests(
+      2, {{}, {}, drive_detail::dispatch_work_kind::desyndicate_token});
+   dispatch_drive_harness harness(manifests.size());
+   drive_detail::drive_dispatch_rounds(
+      7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(), harness.send(), "fee-test", {},
+      [] { return fixture_rent_budget(balance, 1, desyndication_rent, 0, 0, fee); });
+   BOOST_REQUIRE_EQUAL(harness.sends.size(), 2u);
+   BOOST_CHECK_EQUAL(harness.sends[0].limit, 1u);
+   BOOST_CHECK_EQUAL(harness.sends[1].limit, 1u);
+} FC_LOG_AND_RETHROW();
+
+/// Empty and unclassified envelopes both reserve the final emit and payer floor before sending.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_reserves_emit_without_classified_work) try {
+   constexpr size_t log_size = 453;
+   constexpr uint64_t fee = 3;
+   constexpr uint64_t emit = 7;
+   constexpr uint64_t floor = 1;
+   for (const uint32_t total : {0u, 1u}) {
+      const std::vector<drive_detail::dispatch_manifest> manifests(total);
+      dispatch_drive_harness harness(total);
+      uint64_t payer = fee + emit;
+      auto drain = [&] {
+         drive_detail::drive_dispatch_rounds(
+            7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(), harness.send(), "emit-test", {},
+            [&] {
+               return drive_detail::fund_dispatch_rent(
+                  [](size_t size) { return size == log_size ? emit : size == 0 ? floor : uint64_t{0}; },
+                  payer, fee, 0, 0);
+            });
+      };
+      BOOST_CHECK_THROW(drain(), fc::exception);
+      BOOST_CHECK(harness.sends.empty());
+
+      payer += floor;
+      drain();
+      BOOST_REQUIRE_EQUAL(harness.sends.size(), 1u);
+      BOOST_CHECK_EQUAL(harness.sends[0].limit, 1u);
+   }
+} FC_LOG_AND_RETHROW();
+
+/// Charge raw TOKEN_CONFIG, DESYNDICATE_TOKEN and LIQ tags even when decoding yields no manifest.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_rent_counts_malformed_entries_and_emit) try {
+   const auto command = [](AttestationType type) { return custody_entry(type, std::string(malformed_custody)); };
+   const auto manifests = custody_manifests(measurement_pubkey(42), envelope_with_entries({
+      command(ATTESTATION_TYPE_TOKEN_CONFIG), command(ATTESTATION_TYPE_DESYNDICATE_TOKEN),
+      command(ATTESTATION_TYPE_DESYNDICATE_LIQ), operators_mirror_entry(),
+   }));
+   BOOST_REQUIRE_EQUAL(manifests.size(), 4u);
+   for (const auto& manifest : manifests) BOOST_CHECK(manifest.accounts.empty());
+
+   // Per-entry rent fits until LIQ. Once TOKEN_CONFIG and DESYNDICATE_TOKEN have been dispatched,
+   // the final window can include LIQ at the exact remaining limit.
+   dispatch_drive_harness first(manifests.size(), true);
+   drive_detail::drive_dispatch_rounds(7, first.retry_limits, manifests, first.no_deadline(), first.read(), first.send(),
+                                      "rent-test", {}, [] {
+      return fixture_rent_budget(13, 7, 5, 3, 10);
+   });
+   BOOST_REQUIRE_EQUAL(first.sends.size(), 2u);
+   BOOST_CHECK_EQUAL(first.sends[0].limit, 2u);
+   BOOST_CHECK_EQUAL(first.sends[1].limit, 2u);
+
+   // The three entries alone fit. The last cursor position needs an emit reserve.
+   dispatch_drive_harness second(manifests.size(), true);
+   drive_detail::drive_dispatch_rounds(7, second.retry_limits, manifests, second.no_deadline(), second.read(), second.send(),
+                                      "rent-test", {}, [] {
+      return fixture_rent_budget(20, 7, 5, 3, 10);
+   });
+   BOOST_REQUIRE_EQUAL(second.sends.size(), 2u);
+   BOOST_CHECK_EQUAL(second.sends[0].limit, 3u);
+   BOOST_CHECK_EQUAL(second.sends[1].limit, 1u);
+
+   const auto wrong_source = custody_manifests(measurement_pubkey(42), envelope_with_entries({
+      command(ATTESTATION_TYPE_TOKEN_CONFIG), command(ATTESTATION_TYPE_DESYNDICATE_TOKEN),
+   }, CHAIN_KIND_EVM));
+   for (const auto& manifest : wrong_source) {
+      BOOST_CHECK(manifest.work_kind == drive_detail::dispatch_work_kind::none);
+   }
+} FC_LOG_AND_RETHROW();
+
+/// DESYNDICATE_TOKEN_CANCEL activates rent budgeting by tag alongside LIQ and the final emit.
+BOOST_AUTO_TEST_CASE(spl_custody_cancel_and_liq_budget_rent_without_custody_idl_metadata) try {
+   const auto prog = load_idl_fixture(opp_outpost_idl_fixture);
+   const auto* dispatch = prog.find_instruction("dispatch_attestations");
+   BOOST_REQUIRE(dispatch);
+   BOOST_CHECK(!prog.find_account("SplCustodyPair"));
+   manifest_build_harness rpc;
+   const auto mint = measurement_pubkey(43);
+   const auto recipient = make_sol_addr(custody_wallet(44)._data);
+   const auto desyndication = custody_desyndication(mint, recipient, custody_request);
+   const auto bytes = envelope_with_entries({
+      desyndicate_liq_entry(custody_token, recipient), custody_cancel(mint, desyndication.data()),
+   });
+   std::vector<drive_detail::dispatch_work_kind> kinds;
+   const auto effects = drive_detail::extract_inbound_effects(bytes, custody_chain, &kinds);
+   const auto manifests = drive_detail::build_dispatch_manifests(
+      rpc.program_id, effects, kinds.size(), [] {}, rpc.hook_reader(), rpc.liq_pool_reader(), "rent-test", kinds);
+   BOOST_REQUIRE_EQUAL(manifests.size(), 2u);
+   BOOST_CHECK(manifests[0].work_kind == drive_detail::dispatch_work_kind::desyndicate_liq);
+   BOOST_CHECK(manifests[1].work_kind == drive_detail::dispatch_work_kind::desyndicate_token_cancel);
+   dispatch_drive_harness harness(manifests.size());
+   constexpr uint64_t liq_reserve = 6;
+   constexpr uint64_t emit_reserve = 7;
+   constexpr uint64_t payer_rent = 10;
+   // Settle LIQ first so the final DESYNDICATE_TOKEN_CANCEL needs only the emit rent.
+   uint32_t budget_reads = 0;
+   auto budget = [&] {
+      ++budget_reads;
+      return fixture_rent_budget(payer_rent, 1, 0, liq_reserve, emit_reserve);
+   };
+   const auto payer = measurement_pubkey(1);
+   const custody_manifest_fixture fixture(rpc.program_id, mint);
+   const auto resolve = [&](const auto& effect) { return fixture.resolve(effect); };
+   drive_detail::drive_dispatch_rounds(7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(),
+      [&](const drive_detail::dispatch_window& window, std::vector<account_meta> extras) {
+         const auto tx = measure_dispatch_window(*dispatch, rpc.program_id, payer, window, extras);
+         BOOST_CHECK_LE(tx.serialize().size(), limits::PACKET_DATA_SIZE);
+         return harness.send()(window, std::move(extras));
+      }, "rent-test", resolve, budget);
+   BOOST_CHECK_EQUAL(budget_reads, 2u);
+   BOOST_REQUIRE_EQUAL(harness.sends.size(), 2u);
+   BOOST_CHECK_EQUAL(harness.sends[0].limit, 1u);
+   BOOST_CHECK_EQUAL(harness.sends[1].limit, 1u);
+
+   dispatch_drive_harness cancel_only(1);
+   budget_reads = 0;
+   drive_detail::drive_dispatch_rounds(7, cancel_only.retry_limits, {manifests[1]}, cancel_only.no_deadline(),
+                                       cancel_only.read(), cancel_only.send(), "rent-test", resolve, budget);
+   BOOST_CHECK_EQUAL(budget_reads, 1u);
+} FC_LOG_AND_RETHROW();
+
+namespace {
+
+/// Structured sendTransaction preflight response from the dispatch instruction.
+fc::network::json_rpc::json_rpc_error dispatch_preflight_refusal(const char* payload, int code = -32002) {
+   return {code, "Transaction simulation failed", fc::json::from_string(payload)};
+}
+
+constexpr auto rent_refusal = R"({"err":{"InstructionError":[3,{"Custom":7905}]}})";
+constexpr auto compute_refusal = R"({"err":{"InstructionError":[3,"ComputationalBudgetExceeded"]}})";
+constexpr auto wrapped_compute_refusal =
+   R"({"err":{"InstructionError":[3,"ProgramFailedToComplete"]},"logs":[)"
+   R"("Program 11111111111111111111111111111111 failed: exceeded CUs meter at BPF instruction"]})";
+constexpr auto program_trap = R"({"err":{"InstructionError":[3,"ProgramFailedToComplete"]}})";
+constexpr auto preamble_error = R"({"err":{"InstructionError":[1,"ComputationalBudgetExceeded"]}})";
+
+} // namespace
+
+/// A peer's cursor advance discards a limit learned at the previous cursor.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_preflight_refusal_retries_smaller_from_fresh_cursor) try {
+   constexpr uint32_t total = 4;
+   std::vector<drive_detail::dispatch_manifest> manifests;
+   for (auto& accounts : distinct_manifests(total, 1)) {
+      manifests.push_back({std::move(accounts), {}, drive_detail::dispatch_work_kind::desyndicate_token_cancel});
+   }
+   for (const auto refusal : {rent_refusal, compute_refusal, wrapped_compute_refusal}) {
+      dispatch_drive_harness harness(total, true);
+      std::vector<std::pair<uint32_t, uint32_t>> attempts;
+      size_t snapshots = 0;
+      drive_detail::drive_dispatch_rounds(
+         7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(),
+         [&](const drive_detail::dispatch_window& window, std::vector<account_meta> accounts) {
+            attempts.emplace_back(window.cursor, window.limit);
+            if (attempts.size() == 1) {
+               ++harness.chain.dispatched_count; // A concurrent caller advanced after the first read.
+               throw dispatch_preflight_refusal(refusal);
+            }
+            return harness.send()(window, std::move(accounts));
+         }, "preflight-test", {}, [&] {
+            ++snapshots;
+            return drive_detail::dispatch_rent_budget{};
+         });
+      BOOST_REQUIRE_EQUAL(attempts.size(), 2u);
+      BOOST_CHECK_EQUAL(attempts[0].first, 0u);
+      BOOST_CHECK_EQUAL(attempts[0].second, total);
+      BOOST_CHECK_EQUAL(attempts[1].first, 1u);
+      BOOST_CHECK_EQUAL(attempts[1].second, 3u);
+      BOOST_CHECK_EQUAL(snapshots, attempts.size());
+      BOOST_REQUIRE_EQUAL(harness.sends.size(), 1u);
+      BOOST_REQUIRE_EQUAL(harness.sends[0].accounts.size(), 3u);
+      BOOST_CHECK(harness.sends[0].accounts[0].key == manifests[1].accounts[0].key);
+      BOOST_CHECK(harness.sends[0].accounts[1].key == manifests[2].accounts[0].key);
+      BOOST_CHECK(harness.retry_limits.empty());
+   }
+} FC_LOG_AND_RETHROW();
+
+/// A deadline immediately after preflight leaves the smaller limit for the next drain.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_retains_rent_limit_across_deadline) try {
+   constexpr uint32_t epoch = 7;
+   constexpr uint32_t total = 4;
+   const std::vector<drive_detail::dispatch_manifest> manifests(total);
+   dispatch_drive_harness harness(total);
+   uint32_t refused = 0;
+   BOOST_CHECK_THROW(drive_detail::drive_dispatch_rounds(
+      epoch, harness.retry_limits, manifests, [&] {
+         if (refused) FC_THROW_EXCEPTION(fc::timeout_exception, "dispatch deadline");
+      }, harness.read(), [&](const drive_detail::dispatch_window& window, std::vector<account_meta>) -> std::string {
+         BOOST_CHECK_EQUAL(window.cursor, 0u);
+         BOOST_CHECK_EQUAL(window.limit, total);
+         ++refused;
+         throw dispatch_preflight_refusal(rent_refusal);
+      }, "deadline-test"), fc::timeout_exception);
+   BOOST_CHECK_EQUAL(refused, 1u);
+   BOOST_CHECK_EQUAL(harness.chain.dispatched_count, 0u);
+   BOOST_REQUIRE_EQUAL(harness.retry_limits.size(), 1u);
+   BOOST_CHECK_EQUAL(harness.retry_limits.at(epoch).limit, total / 2);
+
+   // The observed cursor stalls once more after the smaller submission.
+   // Keep the cap until a subsequent read actually observes progress.
+   harness.advance_on_send = false;
+   drive_detail::drive_dispatch_rounds(epoch, harness.retry_limits, manifests, harness.no_deadline(),
+                                       harness.read(), harness.send(), "deadline-test");
+   BOOST_REQUIRE_EQUAL(harness.sends.size(), 1u);
+   BOOST_CHECK_EQUAL(harness.sends.front().limit, total / 2);
+   BOOST_CHECK_EQUAL(harness.retry_limits.at(epoch).limit, total / 2);
+
+   harness.advance_on_send = true;
+   drive_detail::drive_dispatch_rounds(epoch, harness.retry_limits, manifests, harness.no_deadline(),
+                                       harness.read(), harness.send(), "deadline-test");
+   BOOST_REQUIRE_EQUAL(harness.sends.size(), 3u);
+   BOOST_CHECK_EQUAL(harness.sends[1].limit, total / 2);
+   BOOST_CHECK_EQUAL(harness.chain.dispatched_count, total);
+   BOOST_CHECK(harness.retry_limits.empty());
+} FC_LOG_AND_RETHROW();
+
+/// A refusal in the last allowed round leaves its compute limit for the next drain.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_retains_compute_limit_across_round_exhaustion) try {
+   constexpr uint32_t epoch = 7;
+   constexpr uint32_t prefix = sysio::MAX_DISPATCH_ROUNDS - 1;
+   constexpr uint32_t tail = 4;
+   constexpr uint32_t total = prefix + tail;
+   std::vector<drive_detail::dispatch_manifest> manifests;
+   for (auto& accounts : distinct_manifests(prefix, sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS)) {
+      manifests.push_back({std::move(accounts), {}});
+   }
+   // A separate key prevents the first tail item from fitting in the prefix's last packet.
+   const auto tail_key = measurement_pubkey(prefix * sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS + 1);
+   manifests.resize(total, {{account_meta::readonly(tail_key)}, {}, drive_detail::dispatch_work_kind::desyndicate_token_cancel});
+   dispatch_drive_harness harness(total);
+   uint32_t refused = 0;
+   drive_detail::drive_dispatch_rounds(
+      epoch, harness.retry_limits, manifests, harness.no_deadline(), harness.read(),
+      [&](const drive_detail::dispatch_window& window, std::vector<account_meta> accounts) {
+         if (window.cursor == prefix) {
+            BOOST_CHECK_EQUAL(window.limit, tail);
+            ++refused;
+            throw dispatch_preflight_refusal(compute_refusal);
+         }
+         return harness.send()(window, std::move(accounts));
+      }, "round-test");
+   BOOST_CHECK_EQUAL(harness.sends.size(), prefix);
+   BOOST_CHECK_EQUAL(refused, 1u);
+   BOOST_CHECK_EQUAL(harness.chain.dispatched_count, prefix);
+   BOOST_REQUIRE_EQUAL(harness.retry_limits.size(), 1u);
+   BOOST_CHECK_EQUAL(harness.retry_limits.at(epoch).limit, tail / 2);
+
+   drive_detail::drive_dispatch_rounds(epoch, harness.retry_limits, manifests, harness.no_deadline(),
+                                       harness.read(), harness.send(), "round-test");
+   BOOST_REQUIRE_EQUAL(harness.sends.size(), prefix + 2);
+   BOOST_CHECK_EQUAL(harness.sends[prefix].limit, tail / 2);
+   BOOST_CHECK_EQUAL(harness.chain.dispatched_count, total);
+   BOOST_CHECK(harness.retry_limits.empty());
+} FC_LOG_AND_RETHROW();
+
+/// Propagate irreducible, unclassified and unrelated failures without resubmission.
+BOOST_AUTO_TEST_CASE(spl_custody_dispatch_does_not_retry_irreducible_or_other_rpc_failures) try {
+   constexpr int preflight_error = -32002;
+   constexpr int service_error = -32001;
+   struct test_failure {
+      const char* payload;
+      int code;
+      uint32_t total;
+   };
+   constexpr std::array failures{
+      test_failure{rent_refusal, preflight_error, 1}, test_failure{compute_refusal, preflight_error, 1},
+      test_failure{compute_refusal, service_error, 2}, test_failure{program_trap, preflight_error, 2},
+      test_failure{preamble_error, preflight_error, 2},
+   };
+   for (const auto& [payload, code, total] : failures) {
+      const std::vector<drive_detail::dispatch_manifest> manifests(total);
+      dispatch_drive_harness harness(total, true);
+      size_t attempts = 0;
+      BOOST_CHECK_THROW(drive_detail::drive_dispatch_rounds(
+         7, harness.retry_limits, manifests, harness.no_deadline(), harness.read(),
+         [&](const drive_detail::dispatch_window&, std::vector<account_meta>) -> std::string {
+            ++attempts;
+            throw dispatch_preflight_refusal(payload, code);
+         }, "preflight-test"), fc::network::json_rpc::json_rpc_error);
+      BOOST_CHECK_EQUAL(attempts, 1u);
+   }
+} FC_LOG_AND_RETHROW();
+
 // ── LatestOutboundEnvelope inbound-read path. The epoch=511 RCA was
 //    hardcoded STANDALONE offsets (epoch@8) silently misreading the
 //    INTEGRATED account (`bump`=0xFF at byte 8, `epoch_index`=1 at byte 9 ⇒
@@ -2720,6 +3919,25 @@ BOOST_AUTO_TEST_CASE(decode_latest_envelope_reads_both_known_layouts) try {
       integrated_latest_fields(), integrated_latest_account(epoch, payload, checksum), epoch);
    BOOST_CHECK(bytes_equal(integrated, payload));
 } FC_LOG_AND_RETHROW();
+
+/// Preserve custody receipts and their original payloads in the authenticated outbound envelope.
+BOOST_AUTO_TEST_CASE(decode_latest_envelope_preserves_spl_custody_receipts) try {
+   constexpr uint32_t epoch = 7;
+   std::vector<sysio::opp::AttestationEntry> receipts;
+   for (const auto type : custody_outbound_types) {
+      using reflector = fc::reflector<AttestationType>;
+      const auto& type_name = AttestationType_Name(type);
+      BOOST_CHECK_EQUAL(reflector::to_string(type), type_name);
+      // Payload validation belongs to the depot. Keep even a malformed
+      // receipt byte-for-byte so the depot can handle it in sequence.
+      receipts.push_back(custody_entry(type, std::string(malformed_custody)));
+   }
+   const auto envelope = envelope_with_entries(receipts, CHAIN_KIND_SVM, CHAIN_KIND_WIRE, epoch);
+   const std::vector<uint8_t> payload(envelope.begin(), envelope.end());
+   const auto account = integrated_latest_account(epoch, payload, keccak_checksum(payload));
+   BOOST_CHECK(bytes_equal(decode_with_layout(integrated_latest_fields(), account, epoch), payload));
+} FC_LOG_AND_RETHROW();
+
 BOOST_AUTO_TEST_CASE(decode_latest_envelope_catches_field_order_drift) try {
    // The epoch=511 RCA input: an INTEGRATED account (bump=0xFF first) read
    // by a client whose loaded IDL declares the STANDALONE field order. The

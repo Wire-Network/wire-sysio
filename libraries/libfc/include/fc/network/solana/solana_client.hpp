@@ -896,9 +896,11 @@ public:
     *
     * @param instructions Instructions to include
     * @param fee_payer Fee payer account
+    * @param recent_blockhash Optional blockhash shared with a previously quoted message.
     * @return Unsigned transaction
     */
-   transaction create_transaction(const std::vector<instruction>& instructions, const solana_public_key& fee_payer);
+   transaction create_transaction(const std::vector<instruction>& instructions, const solana_public_key& fee_payer,
+                                  const std::optional<solana_public_key>& recent_blockhash = std::nullopt);
 
    /**
     * @brief Sign a transaction
