@@ -499,7 +499,7 @@ BOOST_FIXTURE_TEST_CASE( random_edits_propose, sysio_msig_canonical_tester ) try
          } catch( const fc::exception& ) {}
       } else if( canonical ) {
          const auto trx = fc::raw::unpack<transaction>( packed );
-         bool expect_accept = trx.expiration >= time_point_sec( control->pending_block_time() )
+         bool expect_accept = trx.expiration.to_time_point() >= control->pending_block_time()
                               && trx.context_free_actions.empty() && trx.transaction_extensions.empty()
                               && trx.delay_sec.value == 0;
          for( const auto& act : trx.actions )

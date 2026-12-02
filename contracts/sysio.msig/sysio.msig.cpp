@@ -12,6 +12,13 @@ namespace {
 /// Marks its actor as the payer of an action's CPU and NET when it is the action's first
 /// authorization (see `action::payer()` on the host).
 constexpr name payer_permission = "sysio.payer"_n;
+
+/// True once the pending block time is past `expiration`, as the chain's own transaction expiration check decides.
+/// The expiration is promoted to a microsecond `time_point`: `expiration < current_time_point()` would instead
+/// convert the current time to whole seconds.
+bool has_expired(time_point_sec expiration) {
+   return time_point(expiration) < current_time_point();
+}
 }
 
 transaction_header get_trx_header(const char* ptr, size_t sz);
@@ -137,7 +144,7 @@ void multisig::propose( name proposer,
    check_action_data_consumed( ds );
    const size_t size = static_cast<size_t>( ds.pos() - trx_pos );
 
-   check( proposed_trx.expiration >= sysio::time_point_sec(current_time_point()), "transaction expired" );
+   check( !has_expired(proposed_trx.expiration), "transaction expired" );
    check( proposed_trx.context_free_actions.empty(), "not allowed to `propose` a transaction with context-free actions" );
    check( proposed_trx.transaction_extensions.empty(),
           "not allowed to `propose` a transaction with transaction extensions" );
@@ -381,8 +388,7 @@ void multisig::cancel( name proposer, name proposal_name, name canceler ) {
    if( canceler != proposer ) {
       // Header parse is chunk-aware: pulls from the inline blob if present, otherwise
       // from chunk 0.
-      check( read_trx_header(prop, get_self(), proposer).expiration < sysio::time_point_sec(current_time_point()),
-             "cannot cancel until expiration" );
+      check( has_expired(read_trx_header(prop, get_self(), proposer).expiration), "cannot cancel until expiration" );
    }
 
    // Snapshot chunk_count before erasing the parent row so chunk cleanup below has the
@@ -427,7 +433,7 @@ void multisig::exec( name proposer, name proposal_name, name executer ) {
 
    // Validated here, not only at propose, so rows stored by an earlier contract version are covered.
    const transaction trx = sysiosystem::unpack_canonical_transaction( packed.data(), packed.size() );
-   check( trx.expiration >= sysio::time_point_sec(current_time_point()), "transaction expired" );
+   check( !has_expired(trx.expiration), "transaction expired" );
    check( trx.context_free_actions.empty(), "not allowed to `exec` a transaction with context-free actions" );
    check( trx.transaction_extensions.empty(), "not allowed to `exec` a transaction with transaction extensions" );
 
