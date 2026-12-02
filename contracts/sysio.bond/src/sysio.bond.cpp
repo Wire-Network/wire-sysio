@@ -219,10 +219,10 @@ bool is_increment_multiple(uint64_t amount, uint64_t increment) {
    return amount > 0 && amount % increment == 0;
 }
 
-/// True iff `state` is APPROVED, VALID or INVALID: no action moves a request out of it.
+/// True iff `state` is APPROVED, VALID, INVALID or WITHDRAWN: no action moves a request out of it.
 bool is_terminal(bond::request_state state) {
    return state == bond::request_state::APPROVED || state == bond::request_state::VALID ||
-          state == bond::request_state::INVALID;
+          state == bond::request_state::INVALID || state == bond::request_state::WITHDRAWN;
 }
 
 /// True iff a sub-holder balance of `token_code` earns shadow yield: any bond token but WIRE. The
@@ -324,9 +324,9 @@ bond::pool_row pool_of(name self, sysio::slug_name token_code) {
 }
 
 /// True iff no bond of terminal request `req` is still owed a share of its escrows: an INVALID
-/// request pays the underwriters no share, and on an APPROVED or VALID one every bond row is paid.
+/// or WITHDRAWN request pays the underwriters no share, and on APPROVED or VALID all bonds are paid.
 bool shares_settled(name self, const bond::request_row& req) {
-   if (req.state == bond::request_state::INVALID) return true;
+   if (req.state == bond::request_state::INVALID || req.state == bond::request_state::WITHDRAWN) return true;
    bond::bonds_t bonds(self);
    for (auto it = bonds.lower_bound(bond::bond_key{.request_id = req.id, .underwriter = name{}});
         it != bonds.end() && it->request_id == req.id; ++it) {
@@ -337,13 +337,14 @@ bool shares_settled(name self, const bond::request_row& req) {
 
 /// True iff nothing is left to claim on terminal request `req`, `live_index` being the token's live
 /// yield index. The forfeit must be claimed, and every bond row settled: a returned bond (APPROVED,
-/// VALID) is owed its principal until claimed, a forfeited bond only the WIRE it earned up to
+/// VALID or WITHDRAWN) is owed its principal until claimed, a forfeited bond only the WIRE it earned up to
 /// `resolved_index`. An escrow must have its payout claimed; after that it holds at most the division
 /// remainder, and it is done once paid or owed nothing now. What that remainder earns after the prune
 /// is slack.
 bool fully_paid(name self, const bond::request_row& req, u128 live_index) {
    if (req.forfeit_pending > 0) return false;
-   const bool    returns_bonds = req.state != bond::request_state::INVALID;
+   using enum bond::request_state;
+   const bool returns_bonds = req.state == APPROVED || req.state == VALID || req.state == WITHDRAWN;
    bond::bonds_t bonds(self);
    for (auto it = bonds.lower_bound(bond::bond_key{.request_id = req.id, .underwriter = name{}});
         it != bonds.end() && it->request_id == req.id; ++it) {
@@ -479,6 +480,21 @@ void bond::ack(uint64_t request_id) {
    require_auth(row->issuer);
    check(is_terminal(row->state), request_is_not_resolved_msg);
    requests.modify(same_payer, request_key{request_id}, [](request_row& r) { r.outcome_acknowledged = true; });
+}
+
+void bond::withdraw(uint64_t request_id) {
+   constexpr auto open_request_required = "only an open request can be withdrawn";
+   requests_t requests(get_self());
+   const request_key key{request_id};
+   const auto row = requests.try_get(key);
+   check(row.has_value(), request_missing_msg);
+   require_auth(row->issuer);
+   check(row->state == request_state::OPEN, open_request_required);
+   requests.modify(same_payer, key, [](request_row& request) {
+      request.state = request_state::WITHDRAWN;
+      request.resolved_at = current_time_point();
+   });
+   award_escrow(get_self(), request_id, escrow_kind::BOUNTY, row->issuer, row->bounty);
 }
 
 void bond::addbounty(uint64_t request_id, uint64_t amount) {
@@ -705,6 +721,7 @@ void bond::claim(uint64_t request_id, name account) {
    check(is_terminal(req->state), nothing_msg);
    const auto custody_token = resolve_bond_token(req->token_code);
    check(custody_token.has_value(), unsupported_token_msg);
+   opp::require_token_code(custody_token->contract);
 
    const bool        shadow  = earns_shadow_yield(req->token_code);
    const bool        forfeit = req->state == request_state::INVALID;
@@ -741,7 +758,8 @@ void bond::claim(uint64_t request_id, name account) {
          else wire_out = earned;
          paid = earned > 0;
       } else if (!forfeit) {
-         const uint64_t bounty_share    = bond::share_of(row->amount, req->bounty, req->covered);
+         const uint64_t bounty_share = req->state == request_state::WITHDRAWN
+            ? 0 : bond::share_of(row->amount, req->bounty, req->covered);
          const uint64_t hold_bond_share = bond::share_of(row->amount, req->hold_bond, req->covered);
          add_to_transfer(token_out, row->amount);
          add_to_transfer(token_out, bounty_share);
@@ -820,6 +838,7 @@ void bond::claimwire(name account, name issuer) {
    const wire_key key{.account = account, .issuer = issuer};
    auto           balance = claims.try_get(key);
    check(balance && balance->amount > 0, nothing_msg);
+   opp::require_token_code(TOKEN_ACCOUNT);
    const uint64_t amount = balance->amount;
    // A row a live request or bond still reserves stays, at 0, for that row's later claims; one nothing
    // reserves any more is erased, returning its RAM to its payer.

@@ -17,6 +17,7 @@
 #include <sysio.liq/sysio.liq.hpp>
 #include <sysio.opp.common/require_privileged.hpp>
 #include <sysio.opp.common/wire_asset.hpp>
+#include <sysio.opp.common/contract_code.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -72,6 +73,7 @@ namespace detail {
 /// Queue `token`'s inline `transfer` of `amount` base units from `from` to `to` under `authority`.
 inline void send_transfer(const permission_level& authority, name from, name to, const depot_native_token& token,
                           uint64_t amount, std::string_view memo) {
+   require_token_code(token.contract);
    action(authority, token.contract, TRANSFER_ACTION,
           std::make_tuple(from, to, asset(static_cast<int64_t>(amount), token.sym), std::string(memo)))
       .send();

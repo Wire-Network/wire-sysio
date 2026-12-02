@@ -5,6 +5,7 @@
 #include <sysio.system/treasury.hpp>
 #include <sysio.tokens/sysio.tokens.hpp>
 #include <sysio.opp.common/require_privileged.hpp>
+#include <sysio.opp.common/contract_code.hpp>
 #include <sysio.opp.common/safe_ops.hpp>
 #include <sysio/print.hpp>
 
@@ -273,6 +274,7 @@ void liq::claim(name holder, symbol_code sym) {
    check(row.has_value(), "no balance object found");
    const u128     index = current_index(sym);
    const uint64_t owed  = opp::shadow::owed(*row, index);
+   if (owed > 0) opp::require_token_code(TOKEN_ACCOUNT);
    holdings.modify(ram_payer, key, [&](opp::shadow::account& a) {
       a.index_checkpoint = index;
       a.owed_wire        = 0;
@@ -296,6 +298,7 @@ void liq::addyield(name from, asset quantity, symbol_code target) {
    const currency_stats st = stat_of(target);
    check(st.supply.amount > 0, "no holders to distribute to");
 
+   opp::require_token_code(TOKEN_ACCOUNT);
    distribute(target, static_cast<uint64_t>(quantity.amount));
    action(from_authority, TOKEN_ACCOUNT, "transfer"_n,
           std::make_tuple(from, get_self(), quantity, std::string{ YIELD_MEMO })).send();

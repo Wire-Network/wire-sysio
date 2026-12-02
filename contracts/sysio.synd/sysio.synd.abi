@@ -973,6 +973,24 @@
             ]
         },
         {
+            "name": "returnbounty",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                }
+            ]
+        },
+        {
             "name": "setconfig",
             "base": "",
             "fields": [
@@ -1341,6 +1359,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "returnbounty",
+            "type": "returnbounty",
+            "ricardian_contract": ""
+        },
+        {
             "name": "setconfig",
             "type": "setconfig",
             "ricardian_contract": ""
@@ -1609,6 +1632,10 @@
                 {
                     "name": "INVALID",
                     "value": 3
+                },
+                {
+                    "name": "WITHDRAWAL_PENDING",
+                    "value": 4
                 }
             ]
         }

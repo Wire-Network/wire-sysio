@@ -139,14 +139,15 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
          return static_cast<uint64_t>(static_cast<uint128_t>(covered) * hold_bps / BPS_DENOMINATOR);
       }
 
-      /// Lifecycle of a request. APPROVED, VALID and INVALID are terminal.
+      /// Lifecycle of a request. APPROVED, VALID, INVALID and WITHDRAWN are terminal.
       enum class request_state : uint8_t {
          OPEN,       ///< created; bonded below covered
          BONDED,     ///< bonded equals covered; the challenge window runs from `bonded_at`
          APPROVED,   ///< the window passed with no hold
          HELD,       ///< the issuer posted a hold bond; awaiting a ruling
          VALID,      ///< a judge ruled the statement true
-         INVALID     ///< a judge ruled the statement false
+         INVALID,    ///< a judge ruled the statement false
+         WITHDRAWN   ///< the issuer withdrew an OPEN request
       };
 
       /// What an escrow row holds for a request.
@@ -185,6 +186,10 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
 
       /// Acknowledge a terminal outcome after durably consuming it. Auth=issuer; idempotent.
       [[sysio::action]] void ack(uint64_t request_id);
+
+      /// Withdraw an OPEN request. Stakes remain claimable and all bounty returns to its issuer.
+      /// Auth=issuer. BONDED and HELD requests continue through their existing lifecycle.
+      [[sysio::action]] void withdraw(uint64_t request_id);
 
       /// Raise the bounty of request `request_id`, not yet terminal, by `amount`, pulled from the
       /// issuer. Auth=`issuer@active`.
@@ -234,7 +239,7 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
       ///   - to the issuer of an INVALID request, the forfeit: the whole bonded amount in ONE
       ///     LIQ settlement (a `transfer` with memo `sysio.bond::forfeit` for WIRE);
       ///   - for its bond on an APPROVED or VALID request, the bond plus its stake's share of the
-      ///     bounty and the hold bond, and the WIRE the bond earned; for its bond on an INVALID
+      ///     bounty and the hold bond, and the WIRE the bond earned; on WITHDRAWN it gets principal and yield only; for its bond on an INVALID
       ///     request, nothing -- the WIRE the forfeited bond earned is paid into `sysio.liq` as bonus
       ///     yield of the token, or kept by the contract while the token has no supply;
       ///   - what a ruling awarded it out of an escrow (`escrow_row::payout`);
