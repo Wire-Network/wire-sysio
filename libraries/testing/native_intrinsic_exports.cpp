@@ -479,6 +479,11 @@ void set_privileged(uint64_t account, bool is_priv) {
 }
 
 INTRINSIC_EXPORT
+int64_t delete_account(uint64_t account, uint64_t payer) {
+   return native_context_stack::current()->delete_account(name{account}, name{payer});
+}
+
+INTRINSIC_EXPORT
 void preactivate_feature(const void* feature_digest) {
    native_context_stack::current()->preactivate_feature(aligned_ptr<const digest_type>{(void*)feature_digest});
 }

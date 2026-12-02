@@ -81,6 +81,9 @@ void get_resource_limits( uint64_t account, void* ram_bytes,
 __attribute__((sysio_wasm_import))
 void set_resource_limits( uint64_t account, int64_t ram_bytes,
                           int64_t net_weight, int64_t cpu_weight );
+//  delete_account: priv-gated, plain scalar args; the body validates both names
+__attribute__((sysio_wasm_import))
+int64_t delete_account( uint64_t account, uint64_t payer );
 
 __attribute__((sysio_wasm_import))
 int32_t check_transaction_authorization( const char* trx_data,  uint32_t trx_len,
@@ -1099,6 +1102,22 @@ public:
       set_resource_limits( get_self().value, -1, -1, -1 );
       check( false, "set_resource_limits from non-priv account must throw "
                     "unaccessible_api" );
+   }
+
+   // delete_account from a non-privileged account -> privileged_check
+   // SYS_ASSERT fires with unaccessible_api BEFORE the host body runs.
+   [[sysio::action]]
+   void delacctnp() {
+      delete_account( get_self().value, get_self().value );
+      check( false, "delete_account from non-priv account must throw unaccessible_api" );
+   }
+
+   // delete_account with raw names the caller picks, including values no account can have. The host refuses each one
+   // before changing anything.
+   [[sysio::action]]
+   void delacctraw( uint64_t account, uint64_t payer ) {
+      delete_account( account, payer );
+      check( false, "delete_account with a refused name must throw" );
    }
 
    // get_active_producers with a buffer sized for at least one producer.

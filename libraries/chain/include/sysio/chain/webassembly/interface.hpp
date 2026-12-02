@@ -38,7 +38,8 @@ namespace webassembly {
          void set_resource_limits(account_name account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight);
 
          /**
-          * Get the resource limits of an account
+          * Get the resource limits of an account. They are all zero for a deleted account whose resources
+          * delete_account released.
           *
           * @ingroup privileged
           *
@@ -243,6 +244,30 @@ namespace webassembly {
           * @param is_priv - privileged status: 1 or 0. Any other value aborts.
          */
          void set_privileged(account_name account, bool is_priv);
+
+         /**
+          * Delete an account, freeing as much of its state as the chain can.
+          *
+          * The account record stays, so the name stays taken and `newaccount` refuses it, and the account can never
+          * sign again. The first call removes the `owner` and `active` permissions and the code/ABI record, credits
+          * their RAM to the account, and moves the RAM of the account record to `payer`. Every call then releases the
+          * account's resource row if only that row's own RAM is still billed to the account: it drops any limit change
+          * waiting for the end of the block, takes the account's RAM, NET and CPU out of the chain-wide totals, and
+          * removes the row. Otherwise the account still pays for rows in other contracts, and keeps the row so those
+          * rows keep working; calling again once they are gone releases it.
+          *
+          * Fails, changing nothing, in a read-only transaction; when the account or `payer` does not exist, or
+          * `payer` is the account; when the account is the current action's account or receiver; when it authorizes
+          * or pays for any action in the transaction; and when it was already released. The first call also fails
+          * when the account is privileged, is `sysio` or a `sysio.*` account, has code, has rows or index entries in
+          * its own tables, has a link, or has a permission besides `owner` and `active`.
+          *
+          * @ingroup privileged
+          * @param account - name of the account to delete.
+          * @param payer - account billed for the account record on the first call; a later call does not use it.
+          * @return the bytes still billed to the account; 0 once it is released.
+         */
+         int64_t delete_account(account_name account, account_name payer);
 
          // softfloat api
          float _sysio_f32_add(float, float) const;
@@ -592,7 +617,8 @@ namespace webassembly {
          * Get the ram usage of an account
          *
          * @param account - name of the account whose ram usage to get.
-         * @return number of bytes currently used by the account.
+         * @return number of bytes currently used by the account; 0 for a deleted account whose resources
+         *         delete_account released.
         */
         int64_t get_ram_usage(account_name account) const;
 

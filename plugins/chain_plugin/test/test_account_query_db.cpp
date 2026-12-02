@@ -4,6 +4,8 @@
 #include <sysio/chain/types.hpp>
 #include <sysio/chain_plugin/account_query_db.hpp>
 #include <fc/thread_utils.hpp>
+#include <fc/variant_object.hpp>
+#include <test_contracts.hpp>
 
 using namespace sysio;
 using namespace sysio::chain;
@@ -63,6 +65,55 @@ BOOST_FIXTURE_TEST_CASE(newaccount_test, account_query_db_tester) { try {
    const auto results = aq_db.get_accounts_by_authorizers(pars);
 
    BOOST_TEST_REQUIRE(find_account_name(results, tester_account) == true);
+
+} FC_LOG_AND_RETHROW() }
+
+// delete_account runs inside a contract, so no action names the permissions it removes.
+BOOST_FIXTURE_TEST_CASE(delete_account_test, validating_tester) { try {
+   const auto contract = "sysio.dtest"_n;
+   create_account(contract);
+   set_code(contract, test_contracts::delete_account_test_wasm());
+   set_abi(contract, test_contracts::delete_account_test_abi());
+   set_privileged(contract);
+   produce_block();
+
+   // Built after the setup, from the chain's current permissions.
+   auto aq_db = account_query_db(*control);
+   auto c = control->accepted_block().connect([&](const block_signal_params& t) {
+      const auto& [ block, id ] = t;
+      aq_db.commit_block( block );
+   });
+
+   auto delete_account = [&](account_name account) {
+      aq_db.cache_transaction_trace(push_action(contract, "del"_n, contract,
+                                                fc::mutable_variant_object()("account", account)(
+                                                   "payer", config::system_account_name)));
+   };
+   auto found = [&](account_name account) {
+      params pars;
+      pars.keys.emplace_back(get_public_key(account, "owner"));
+      pars.keys.emplace_back(get_public_key(account, "active"));
+      return find_account_name(aq_db.get_accounts_by_authorizers(pars), account);
+   };
+
+   const auto alice = "alice"_n;
+   aq_db.cache_transaction_trace(create_account(alice));
+   produce_block();
+   BOOST_TEST_REQUIRE(found(alice));
+
+   delete_account(alice);
+   produce_block();
+   BOOST_TEST_REQUIRE(!found(alice));
+
+   // Created and deleted in one block, ahead of an account that stays: the block still commits.
+   const auto bob   = "bob"_n;
+   const auto carol = "carol"_n;
+   aq_db.cache_transaction_trace(create_account(bob));
+   aq_db.cache_transaction_trace(create_account(carol));
+   delete_account(bob);
+   produce_block();
+   BOOST_TEST_REQUIRE(!found(bob));
+   BOOST_TEST_REQUIRE(found(carol));
 
 } FC_LOG_AND_RETHROW() }
 

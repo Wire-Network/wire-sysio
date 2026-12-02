@@ -281,6 +281,7 @@ namespace sysio::chain_apis {
       }
 
       using permission_set_t = std::set<chain::permission_level>;
+      using account_set_t    = std::set<chain::name>;
       /**
        * Pre-Commit step with const qualifier to guarantee it does not mutate
        * the thread-safe data set
@@ -289,6 +290,9 @@ namespace sysio::chain_apis {
       auto commit_block_prelock( const chain::signed_block_ptr& block ) const {
          permission_set_t updated;
          permission_set_t deleted;
+         // delete_account removes `owner` and `active` with no action naming them, but always lowers the account's RAM.
+         // commit_block checks these accounts against chain state.
+         account_set_t    ram_lowered;
 
          /**
           * process traces to find `updateauth` and `deleteauth` calls maintaining a final set of
@@ -296,6 +300,11 @@ namespace sysio::chain_apis {
           */
          auto process_trace = [&](const chain::transaction_trace_ptr& trace) {
             for( const auto& at : trace->action_traces ) {
+               for (const auto& delta : at.account_ram_deltas) {
+                  if (delta.delta < 0)
+                     ram_lowered.insert(delta.account);
+               }
+
                if (std::tie(at.receiver, at.act.account) != std::tie(chain::config::system_account_name,chain::config::system_account_name)) {
                   continue;
                }
@@ -327,7 +336,8 @@ namespace sysio::chain_apis {
             }
          }
 
-         return std::make_tuple(std::move(updated), std::move(deleted), is_rollback_required(block));
+         return std::make_tuple(std::move(updated), std::move(deleted), std::move(ram_lowered),
+                                is_rollback_required(block));
       }
 
       /**
@@ -338,9 +348,24 @@ namespace sysio::chain_apis {
       void commit_block(const chain::signed_block_ptr& block) {
          permission_set_t updated;
          permission_set_t deleted;
+         account_set_t    ram_lowered;
          bool rollback_required = false;
 
-         std::tie(updated, deleted, rollback_required) = commit_block_prelock(block);
+         std::tie(updated, deleted, ram_lowered, rollback_required) = commit_block_prelock(block);
+
+         // An account without `owner` was deleted by delete_account, which leaves it no permissions at all.
+         const auto& permission_by_owner =
+            controller.db().get_index<chain::permission_index>().indices().get<chain::by_owner>();
+         for (const auto& account : ram_lowered) {
+            const auto owner_key = std::make_tuple(account, chain::config::owner_name);
+            if (permission_by_owner.find(owner_key) != permission_by_owner.end())
+               continue;
+            for (const auto& permission : {chain::config::owner_name, chain::config::active_name}) {
+               const chain::permission_level level{account, permission};
+               updated.erase(level);
+               deleted.insert(level);
+            }
+         }
 
          // optimistic skip of locking section if there is nothing to do
          if (!updated.empty() || !deleted.empty() || rollback_required) {
@@ -354,7 +379,6 @@ namespace sysio::chain_apis {
 
             const auto bnum = block_num;
             auto& index = permission_info_index.get<by_owner_name>();
-            const auto& permission_by_owner = controller.db().get_index<chain::permission_index>().indices().get<chain::by_owner>();
 
             // for each updated permission, find the new values and update the account query db
             for (const auto& up: updated) {

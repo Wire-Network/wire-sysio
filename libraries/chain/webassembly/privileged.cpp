@@ -32,7 +32,14 @@ namespace sysio { namespace chain { namespace webassembly {
    }
 
    void interface::get_resource_limits( account_name account, aligned_ptr<int64_t> ram_bytes, aligned_ptr<int64_t> net_weight, aligned_ptr<int64_t> cpu_weight ) const {
-      context.control.get_resource_limits_manager().get_account_limits( account, *ram_bytes, *net_weight, *cpu_weight);
+      if( context.is_released_account( account ) ) {
+         *ram_bytes  = 0;
+         *net_weight = 0;
+         *cpu_weight = 0;
+      } else {
+         context.control.get_resource_limits_manager().get_account_limits( account, *ram_bytes, *net_weight,
+                                                                           *cpu_weight );
+      }
       (void)aligned_ptr<int64_t>(std::move(ram_bytes));
       (void)aligned_ptr<int64_t>(std::move(net_weight));
       (void)aligned_ptr<int64_t>(std::move(cpu_weight));
@@ -279,6 +286,10 @@ namespace sysio { namespace chain { namespace webassembly {
       context.db.modify( *account_metadata, [&]( auto& ma ){
          ma.set_privileged( is_priv );
       });
+   }
+
+   int64_t interface::delete_account( account_name account, account_name payer ) {
+      return context.delete_account( account, payer );
    }
 }}} // ns sysio::chain::webassembly
 

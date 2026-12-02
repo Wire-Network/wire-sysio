@@ -98,9 +98,7 @@ void apply_sysio_newaccount(apply_context& context) {
       const auto& active_permission = authorization.create_permission( create.name, sysio::chain::config::active_name, owner_permission.id,
                                                                        std::move(create.active), context.trx_context.is_transient() );
 
-      ram_delta += 2 * config::billable_size_v<permission_object>;
-      ram_delta += owner_permission.auth.get_billable_size();
-      ram_delta += active_permission.auth.get_billable_size();
+      ram_delta += billable_ram_size(owner_permission) + billable_ram_size(active_permission);
 
       ram_delta += context.control.get_mutable_resource_limits_manager().initialize_account(create.name, context.trx_context.is_transient());
 
@@ -299,11 +297,11 @@ void apply_sysio_updateauth(apply_context& context) {
                  "Changing parent authority is not currently supported");
 
 
-      int64_t old_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+      int64_t old_size = billable_ram_size(*permission);
 
       authorization.modify_permission( *permission, update.auth, context.trx_context.is_transient() );
 
-      int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+      int64_t new_size = billable_ram_size(*permission);
 
       if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
          dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", permission->id)), "auth", "update", "updateauth_update");
@@ -313,7 +311,7 @@ void apply_sysio_updateauth(apply_context& context) {
    } else {
       const auto& p = authorization.create_permission( update.account, update.permission, parent_id, update.auth, context.trx_context.is_transient() );
 
-      int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + p.auth.get_billable_size());
+      int64_t new_size = billable_ram_size(p);
 
       if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
          dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", p.id)), "auth", "add", "updateauth_create");
@@ -346,7 +344,7 @@ void apply_sysio_deleteauth(apply_context& context) {
    }
 
    const auto& permission = authorization.get_permission({remove.account, remove.permission});
-   int64_t old_size = config::billable_size_v<permission_object> + permission.auth.get_billable_size();
+   int64_t old_size = billable_ram_size(permission);
 
    if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
       dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", permission.id)), "auth", "remove", "deleteauth");

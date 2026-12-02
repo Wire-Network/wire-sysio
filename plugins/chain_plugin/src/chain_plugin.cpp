@@ -4231,17 +4231,22 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
    SYS_ASSERT(accnt_obj != nullptr, account_query_exception, "Account {} not found", params.account_name);
    const auto* accnt_metadata_obj = db.find_account_metadata(params.account_name);
 
-   // Get baseline resource limits from the resource manager
-   rm.get_account_limits(result.account_name, result.ram_quota, result.net_weight, result.cpu_weight);
-
    result.privileged       = accnt_metadata_obj != nullptr && accnt_metadata_obj->is_privileged();
+   result.deleted          =
+      db.get_authorization_manager().find_permission({result.account_name, config::owner_name}) == nullptr;
    result.last_code_update = accnt_metadata_obj != nullptr ? accnt_metadata_obj->last_code_update : fc::time_point{};
 
-   uint32_t greylist_limit = db.is_resource_greylisted(result.account_name) ? 1 : config::maximum_elastic_resource_multiplier;
-   const block_timestamp_type current_usage_time (db.head().block_time());
-   result.net_limit.set( rm.get_account_net_limit_ex( result.account_name, greylist_limit, current_usage_time).first );
-   result.cpu_limit.set( rm.get_account_cpu_limit_ex( result.account_name, greylist_limit, current_usage_time).first );
-   result.ram_usage = rm.get_account_ram_usage( result.account_name );
+   // A deleted account whose resources were released has no limits or usage, which read as zero.
+   if( rm.has_account_resources( result.account_name ) ) {
+      rm.get_account_limits(result.account_name, result.ram_quota, result.net_weight, result.cpu_weight);
+
+      uint32_t greylist_limit =
+         db.is_resource_greylisted(result.account_name) ? 1 : config::maximum_elastic_resource_multiplier;
+      const block_timestamp_type current_usage_time (db.head().block_time());
+      result.net_limit.set(rm.get_account_net_limit_ex(result.account_name, greylist_limit, current_usage_time).first);
+      result.cpu_limit.set(rm.get_account_cpu_limit_ex(result.account_name, greylist_limit, current_usage_time).first);
+      result.ram_usage = rm.get_account_ram_usage( result.account_name );
+   }
 
    const auto& sub_bill = db.get_subjective_billing();
    const auto  bill     = sub_bill.get_subjective_bill( result.account_name, fc::time_point::now() );

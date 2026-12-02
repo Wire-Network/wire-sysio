@@ -20,6 +20,26 @@ using resource_index_set = index_set<
 
 static_assert( config::rate_limiting_precision > 0, "config::rate_limiting_precision must be positive" );
 
+namespace {
+   /// The resource row of `account`. Every account has one from newaccount until delete_account releases it.
+   const resource_object& get_account_resources( const chainbase::database& db, const account_name& account ) {
+      const auto* usage = db.find<resource_object, by_owner>( account );
+      SYS_ASSERT( usage != nullptr, account_query_exception,
+                  "Account {} has no resource limits; it does not exist or was deleted", account );
+      return *usage;
+   }
+
+   /// Takes an account's committed `value` out of the chain-wide `total`. A negative value is unlimited and is not
+   /// counted in the total.
+   void remove_from_total( uint64_t& total, int64_t value, std::string_view which ) {
+      if( value > 0 ) {
+         SYS_ASSERT( total >= static_cast<uint64_t>(value), rate_limiting_state_inconsistent,
+                     "underflow when reverting old value to {}", which );
+         total -= value;
+      }
+   }
+}
+
 static uint64_t update_elastic_limit(uint64_t current_limit, uint64_t average_usage, const elastic_limit_parameters& params) {
    uint64_t result = current_limit;
    if (average_usage > params.target ) {
@@ -147,7 +167,38 @@ int64_t resource_limits_manager::initialize_account(const account_name& account,
       dm_logger->on_newaccount_resource_limits(usage);
    }
 
+   return account_resources_billable_size();
+}
+
+int64_t resource_limits_manager::account_resources_billable_size() {
    return config::billable_size_v<resource_object> + config::billable_size_v<resource_pending_object>;
+}
+
+bool resource_limits_manager::has_account_resources( const account_name& account ) const {
+   return _db.find<resource_object, by_owner>( account ) != nullptr;
+}
+
+void resource_limits_manager::remove_account( const account_name& account, bool is_trx_transient ) {
+   const auto& usage = get_account_resources( _db, account );
+   SYS_ASSERT( usage.ram_usage == 0, rate_limiting_state_inconsistent,
+               "Account {} still uses {} bytes of RAM", account, usage.ram_usage );
+
+   // A limit change waiting for the end of the block is dropped with the row it would have changed.
+   if( const auto* pending = _db.find<resource_pending_object, by_owner>( account ) ) {
+      _db.remove( *pending );
+   }
+
+   const auto& state = _db.get<resource_limits_state_object>();
+   _db.modify( state, [&]( resource_limits_state_object& rso ) {
+      remove_from_total( rso.total_ram_bytes,  usage.ram_bytes,  "ram_bytes" );
+      remove_from_total( rso.total_cpu_weight, usage.cpu_weight, "cpu_weight" );
+      remove_from_total( rso.total_net_weight, usage.net_weight, "net_weight" );
+   });
+   if( auto dm_logger = _get_deep_mind_logger( is_trx_transient ) ) {
+      dm_logger->on_update_resource_limits_state( state );
+   }
+
+   _db.remove( usage );
 }
 
 void resource_limits_manager::set_block_parameters(const elastic_limit_parameters& cpu_limit_parameters, const elastic_limit_parameters& net_limit_parameters ) {
@@ -171,7 +222,7 @@ void resource_limits_manager::set_block_parameters(const elastic_limit_parameter
 void resource_limits_manager::update_account_usage(const accounts_billing_t& accounts, uint32_t time_slot ) {
    const auto& config = _db.get<resource_limits_config_object>();
    for(const auto& a: accounts | std::views::keys) {
-      const auto& usage = _db.get<resource_object,by_owner>( a );
+      const auto& usage = get_account_resources(_db, a);
       _db.modify( usage, [&]( auto& bu ){
           bu.net_usage.add( 0, time_slot, config.account_net_usage_average_window );
           bu.cpu_usage.add( 0, time_slot, config.account_cpu_usage_average_window );
@@ -185,7 +236,7 @@ void resource_limits_manager::add_transaction_usage(const accounts_billing_t& ac
 
    for( const auto& [a, billing] : accounts ) {
 
-      const auto& usage = _db.get<resource_object,by_owner>( a );
+      const auto& usage = get_account_resources(_db, a);
 
       // Inline the net/cpu weight lookup to avoid the redundant resource_object fetch
       // that get_account_limits() would perform (it re-fetches the same object we already have).
@@ -266,7 +317,7 @@ void resource_limits_manager::add_pending_ram_usage( const account_name account,
       return;
    }
 
-   const auto& usage  = _db.get<resource_object,by_owner>( account );
+   const auto& usage  = get_account_resources(_db, account);
 
    SYS_ASSERT( ram_delta <= 0 || UINT64_MAX - usage.ram_usage >= (uint64_t)ram_delta, transaction_exception,
               "Ram usage delta would overflow UINT64_MAX");
@@ -285,7 +336,7 @@ void resource_limits_manager::add_pending_ram_usage( const account_name account,
 void resource_limits_manager::verify_account_ram_usage( const account_name account )const {
    int64_t ram_bytes; int64_t net_weight; int64_t cpu_weight;
    get_account_limits( account, ram_bytes, net_weight, cpu_weight );
-   const auto& usage  = _db.get<resource_object,by_owner>( account );
+   const auto& usage  = get_account_resources(_db, account);
 
    if( ram_bytes >= 0 ) {
       SYS_ASSERT( usage.ram_usage <= static_cast<uint64_t>(ram_bytes), ram_usage_exceeded,
@@ -295,7 +346,7 @@ void resource_limits_manager::verify_account_ram_usage( const account_name accou
 }
 
 int64_t resource_limits_manager::get_account_ram_usage( const account_name& name )const {
-   return _db.get<resource_object,by_owner>( name ).ram_usage;
+   return get_account_resources(_db, name).ram_usage;
 }
 
 bool resource_limits_manager::set_account_limits( const account_name& account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight, bool is_trx_transient) {
@@ -307,7 +358,7 @@ bool resource_limits_manager::set_account_limits( const account_name& account, i
    auto find_or_create_pending_limits = [&]() -> const resource_pending_object& {
       const auto* pending_limits = _db.find<resource_pending_object, by_owner>( account );
       if (pending_limits == nullptr) {
-         const auto& limits = _db.get<resource_object, by_owner>( account );
+         const auto& limits = get_account_resources(_db, account);
          return _db.create<resource_pending_object>([&](resource_pending_object& pending_limits){
             pending_limits.owner = limits.owner;
             pending_limits.ram_bytes = limits.ram_bytes;
@@ -357,7 +408,7 @@ void resource_limits_manager::get_account_limits( const account_name& account, i
       net_weight = pending_buo->net_weight;
       cpu_weight = pending_buo->cpu_weight;
    } else {
-      const auto& buo = _db.get<resource_object,by_owner>( account );
+      const auto& buo = get_account_resources(_db, account);
       ram_bytes  = buo.ram_bytes;
       net_weight = buo.net_weight;
       cpu_weight = buo.cpu_weight;
@@ -378,11 +429,7 @@ void resource_limits_manager::process_account_limit_updates() {
 
    // convenience local lambda to reduce clutter
    auto update_state_and_value = [](uint64_t &total, int64_t &value, int64_t pending_value, const char* debug_which) -> void {
-      if (value > 0) {
-         SYS_ASSERT(total >= static_cast<uint64_t>(value),
-                    rate_limiting_state_inconsistent, "underflow when reverting old value to {}", debug_which);
-         total -= value;
-      }
+      remove_from_total(total, value, debug_which);
 
       if (pending_value > 0) {
          SYS_ASSERT(UINT64_MAX - total >= static_cast<uint64_t>(pending_value), rate_limiting_state_inconsistent,
@@ -398,7 +445,7 @@ void resource_limits_manager::process_account_limit_updates() {
       while(!by_owner_index.empty()) {
          const auto& itr = by_owner_index.begin();
 
-         const auto& actual_entry = _db.get<resource_object, by_owner>(itr->owner);
+         const auto& actual_entry = get_account_resources(_db, itr->owner);
          _db.modify(actual_entry, [&](resource_object& rlo){
             update_state_and_value(rso.total_ram_bytes,  rlo.ram_bytes,  itr->ram_bytes, "ram_bytes");
             update_state_and_value(rso.total_cpu_weight, rlo.cpu_weight, itr->cpu_weight, "cpu_weight");
@@ -483,7 +530,7 @@ std::pair<account_resource_limit, bool>
 resource_limits_manager::get_account_cpu_limit_ex( const account_name& name, uint32_t greylist_limit, const std::optional<block_timestamp_type>& current_time) const {
 
    const auto& state = _db.get<resource_limits_state_object>();
-   const auto& usage = _db.get<resource_object, by_owner>(name);
+   const auto& usage = get_account_resources(_db, name);
    const auto& config = _db.get<resource_limits_config_object>();
 
    int64_t cpu_weight, x, y;
@@ -549,7 +596,7 @@ std::pair<account_resource_limit, bool>
 resource_limits_manager::get_account_net_limit_ex( const account_name& name, uint32_t greylist_limit, const std::optional<block_timestamp_type>& current_time) const {
    const auto& config = _db.get<resource_limits_config_object>();
    const auto& state  = _db.get<resource_limits_state_object>();
-   const auto& usage  = _db.get<resource_object, by_owner>(name);
+   const auto& usage  = get_account_resources(_db, name);
 
    int64_t net_weight, x, y;
    get_account_limits( name, x, net_weight, y );

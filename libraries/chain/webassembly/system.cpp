@@ -26,6 +26,8 @@ namespace sysio { namespace chain { namespace webassembly {
    }
 
    int64_t interface::get_ram_usage(account_name account) const {
+      if (context.is_released_account(account))
+         return 0;
       return context.control.get_resource_limits_manager().get_account_ram_usage(account);
    }
 

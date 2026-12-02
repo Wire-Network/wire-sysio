@@ -169,6 +169,25 @@
             "fields": []
         },
         {
+            "name": "delacctnp",
+            "base": "",
+            "fields": []
+        },
+        {
+            "name": "delacctraw",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "uint64"
+                },
+                {
+                    "name": "payer",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "gacbad",
             "base": "",
             "fields": []
@@ -643,6 +662,16 @@
         {
             "name": "chktrxem",
             "type": "chktrxem",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "delacctnp",
+            "type": "delacctnp",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "delacctraw",
+            "type": "delacctraw",
             "ricardian_contract": ""
         },
         {

@@ -476,6 +476,26 @@ BOOST_FIXTURE_TEST_CASE(set_resource_limits_nonpriv, intrinsic_probe_fixture) {
    BOOST_CHECK_THROW(t.run("setresnp"_n), unaccessible_api);
 }
 
+BOOST_FIXTURE_TEST_CASE(delete_account_nonpriv, intrinsic_probe_fixture) {
+   BOOST_CHECK_THROW(t.run("delacctnp"_n), unaccessible_api);
+}
+// Names no account has, an empty payer, and the calling contract itself: each refused before anything changes.
+BOOST_FIXTURE_TEST_CASE(delete_account_refused_names, intrinsic_probe_fixture) {
+   constexpr uint64_t no_account = std::numeric_limits<uint64_t>::max();
+   const std::vector<std::pair<uint64_t, uint64_t>> cases{
+      {no_account, config::system_account_name.to_uint64_t()},
+      {0, config::system_account_name.to_uint64_t()},
+      {probe_account.to_uint64_t(), 0},
+      {probe_account.to_uint64_t(), no_account},
+      {probe_priv_account.to_uint64_t(), config::system_account_name.to_uint64_t()},
+   };
+   for (const auto& [account, payer] : cases) {
+      BOOST_CHECK_THROW(t.run_priv_with_data("delacctraw"_n, fc::raw::pack(std::make_pair(account, payer))),
+                        action_validate_exception);
+   }
+   BOOST_CHECK(t.control->find_account(probe_account) != nullptr);
+}
+
 BOOST_FIXTURE_TEST_CASE(active_producers_ok,        intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("actprdok"_n)); }
 BOOST_FIXTURE_TEST_CASE(active_producers_size_only, intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("actprdsm"_n)); }
 

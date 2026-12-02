@@ -70,6 +70,17 @@ class apply_context {
        */
       bool has_recipient(account_name account)const;
 
+      /**
+       * Deletes `account`, freeing as much of its state as the chain can, and returns the bytes still billed to it,
+       * 0 once it is released. Implements the privileged `delete_account` intrinsic, whose full contract is in
+       * webassembly/interface.hpp.
+       */
+      int64_t delete_account(account_name account, account_name payer);
+
+      /// Whether `account` is a deleted account whose resource row delete_account released. Its RAM usage and
+      /// limits read as zero.
+      bool is_released_account(account_name account) const;
+
    /// Console methods:
    public:
 

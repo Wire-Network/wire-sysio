@@ -192,7 +192,8 @@ inline constexpr auto get_intrinsic_table() {
       "env.kv_idx_read",
       "env.kv_idx_destroy",
       "env.kv_idx_find",
-      "env.ed25519_verify"
+      "env.ed25519_verify",
+      "env.delete_account"
    );
 }
 inline constexpr std::size_t find_intrinsic_index(std::string_view hf) {

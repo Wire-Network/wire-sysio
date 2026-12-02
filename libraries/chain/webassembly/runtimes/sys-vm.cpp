@@ -322,6 +322,7 @@ REGISTER_ALIGNED_HOST_FUNCTION(get_blockchain_parameters_packed, privileged_chec
 REGISTER_ALIGNED_HOST_FUNCTION(set_blockchain_parameters_packed, privileged_check);
 REGISTER_HOST_FUNCTION(is_privileged, privileged_check);
 REGISTER_HOST_FUNCTION(set_privileged, privileged_check);
+REGISTER_HOST_FUNCTION(delete_account, privileged_check);
 REGISTER_HOST_FUNCTION(set_finalizers, privileged_check);
 
 // softfloat api

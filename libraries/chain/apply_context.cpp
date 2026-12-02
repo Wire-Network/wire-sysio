@@ -10,12 +10,27 @@
 #include <sysio/chain/account_object.hpp>
 #include <sysio/chain/code_object.hpp>
 #include <sysio/chain/global_property_object.hpp>
+#include <sysio/chain/kv_store.hpp>
+#include <sysio/chain/permission_link_object.hpp>
+#include <sysio/chain/permission_object.hpp>
 #include <sysio/chain/deep_mind.hpp>
 #include <boost/container/flat_set.hpp>
 
 using boost::container::flat_set;
 
 namespace sysio::chain {
+
+namespace {
+   /// Whether `code` holds any row or secondary index entry in its own tables.
+   bool has_table_state( const kv_store& kv, account_name code ) {
+      const kv_position first_of_code{ .code = code };
+      kv_row row;
+      if( kv.open_row_cursor()->seek_lower( first_of_code, row ) && row.code == code )
+         return true;
+      kv_index_entry entry;
+      return kv.open_index_cursor()->seek_lower( first_of_code, entry ) && entry.code == code;
+   }
+}
 
 // RAM billing formulas for kv primary rows and secondary index rows. Variable
 // key/value bytes plus a fixed overhead, which is a protocol constant in config.hpp.
@@ -154,7 +169,7 @@ void apply_context::exec_one()
    // Note: It should not be possible for receiver_account to be invalidated because:
    //    * a pointer to an object in a chainbase index is not invalidated if other objects in that index are modified, removed, or added;
    //    * a pointer to an object in a chainbase index is not invalidated if the fields of that object are modified;
-   //    * and, the *receiver_account object itself cannot be removed because accounts cannot be deleted in SYSIO.
+   //    * and, the *receiver_account object itself cannot be removed, because delete_account keeps an account's record.
 
    action_trace& trace = trx_context.get_action_trace( action_ordinal );
    trace.return_value  = std::move(action_return_value);
@@ -351,6 +366,98 @@ void apply_context::require_recipient( account_name recipient ) {
          dm_logger->on_require_recipient();
       }
    }
+}
+
+int64_t apply_context::delete_account( account_name account, account_name payer ) {
+   SYS_ASSERT( !trx_context.is_read_only(), action_validate_exception,
+               "delete_account not allowed in a read-only transaction" );
+   SYS_ASSERT( is_account( account ), action_validate_exception, "Account {} does not exist", account );
+   SYS_ASSERT( payer != account, action_validate_exception, "Account {} cannot pay for its own deletion", account );
+   SYS_ASSERT( is_account( payer ), action_validate_exception, "Payer {} does not exist", payer );
+   // exec_one holds pointers to the records of the action's account and of its receiver.
+   SYS_ASSERT( account != act->account && account != receiver, action_validate_exception,
+               "Cannot delete {}, the account or receiver of the current action", account );
+   // Signatures were checked when the transaction started, so a later action could otherwise act as the account. This
+   // also covers paying for an action, which takes authorizing it as `sysio.payer`, or code.
+   for( const auto& input : trx_context.packed_trx.get_transaction().actions ) {
+      for( const auto& auth : input.authorization ) {
+         SYS_ASSERT( auth.actor != account, action_validate_exception,
+                     "Cannot delete {}, which authorizes an action in this transaction", account );
+      }
+   }
+
+   auto& rl            = control.get_mutable_resource_limits_manager();
+   auto& authorization = control.get_mutable_authorization_manager();
+   auto* dm_logger     = control.get_deep_mind_logger( trx_context.is_transient() );
+
+   if( const auto* owner = authorization.find_permission( {account, config::owner_name} ) ) {
+      SYS_ASSERT( !config::is_system_account( account ), action_validate_exception,
+                  "Cannot delete system account {}", account );
+      const auto* metadata = db.find<account_metadata_object, by_name>( account );
+      SYS_ASSERT( metadata == nullptr || !metadata->is_privileged(), action_validate_exception,
+                  "Cannot delete privileged account {}", account );
+      SYS_ASSERT( metadata == nullptr || metadata->code_hash == digest_type(), action_validate_exception,
+                  "Cannot delete {}, which has code", account );
+      SYS_ASSERT( !has_table_state( kv, account ), action_validate_exception,
+                  "Cannot delete {}, which has rows in its own tables", account );
+
+      const auto& links = db.get_index<permission_link_index, by_action_name>();
+      const auto  link  = links.lower_bound( boost::make_tuple( account ) );
+      SYS_ASSERT( link == links.end() || link->account != account, action_validate_exception,
+                  "Cannot delete {}, which links {}::{} to a permission", account, link->code, link->message_type );
+
+      const auto& permissions = db.get_index<permission_index, by_owner>();
+      for( auto p = permissions.lower_bound( boost::make_tuple( account ) );
+           p != permissions.end() && p->owner == account; ++p ) {
+         SYS_ASSERT( p->name == config::owner_name || p->name == config::active_name, action_validate_exception,
+                     "Cannot delete {}, which has permission {}", account, p->name );
+      }
+
+      const auto& active = authorization.get_permission( {account, config::active_name} );
+      int64_t freed = billable_ram_size( active ) + billable_ram_size( *owner );
+      authorization.remove_permission( active, trx_context.is_transient() );
+      authorization.remove_permission( *owner, trx_context.is_transient() );
+
+      if( metadata != nullptr ) {
+         freed += static_cast<int64_t>( config::billable_size_v<account_metadata_object> + metadata->abi.size() );
+         db.remove( *metadata );
+         // Flag the account as modified, as setabi does, so state history exports it without an ABI.
+         db.modify( db.get<account_object, by_name>( account ), []( auto& ) {} );
+      }
+
+      // The account record stays, to keep the name taken, and payer takes over its RAM.
+      constexpr int64_t record_ram = config::billable_size_v<account_object>;
+      if( dm_logger ) {
+         dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "remove", "deleteaccount" );
+      }
+      add_ram_usage( account, -(freed + record_ram) );
+      if( dm_logger ) {
+         dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "add",
+                                  "deleteaccount_payer" );
+      }
+      add_ram_usage( payer, record_ram );
+   } else {
+      SYS_ASSERT( rl.has_account_resources( account ), action_validate_exception,
+                  "Account {} was already deleted", account );
+   }
+
+   // Rows the account pays for in other contracts keep its resource row, so their contracts can still bill it.
+   const int64_t remaining = rl.get_account_ram_usage( account );
+   if( remaining != resource_limits::resource_limits_manager::account_resources_billable_size() )
+      return remaining;
+
+   if( dm_logger ) {
+      dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "remove",
+                               "deleteaccount_release" );
+   }
+   add_ram_usage( account, -remaining );
+   rl.remove_account( account, trx_context.is_transient() );
+   trx_context.validate_ram_usage.erase( account );
+   return 0;
+}
+
+bool apply_context::is_released_account( account_name account ) const {
+   return !control.get_resource_limits_manager().has_account_resources( account ) && is_account( account );
 }
 
 

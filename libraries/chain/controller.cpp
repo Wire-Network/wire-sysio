@@ -1876,9 +1876,7 @@ struct controller_impl {
       const auto& active_permission = authorization.create_permission(name, sysio::chain::config::active_name, owner_permission.id,
                                                                       active, false, initial_timestamp );
 
-      ram_delta += 2 * config::billable_size_v<permission_object>;
-      ram_delta += owner_permission.auth.get_billable_size();
-      ram_delta += active_permission.auth.get_billable_size();
+      ram_delta += billable_ram_size(owner_permission) + billable_ram_size(active_permission);
 
       ram_delta += resource_limits.initialize_account(name, false);
 
@@ -4754,11 +4752,11 @@ void controller::replace_account_keys( name account, name permission, const publ
    auto* perm = db().find<permission_object, by_owner>(boost::make_tuple(account, permission));
    if (!perm)
       return;
-   int64_t old_size = (int64_t)(chain::config::billable_size_v<permission_object> + perm->auth.get_billable_size());
+   int64_t old_size = billable_ram_size(*perm);
    mutable_db().modify(*perm, [&](auto& p) {
       p.auth = authority(key);
    });
-   int64_t new_size = (int64_t)(chain::config::billable_size_v<permission_object> + perm->auth.get_billable_size());
+   int64_t new_size = billable_ram_size(*perm);
    rlm.add_pending_ram_usage(account, new_size - old_size, false); // false for doing dm logging
    rlm.verify_account_ram_usage(account);
 }
