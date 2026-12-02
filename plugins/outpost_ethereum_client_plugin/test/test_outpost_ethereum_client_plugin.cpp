@@ -427,6 +427,20 @@ std::string encode_outbound_cursor_result(std::string_view chain_hash, uint64_t 
    return std::string(hex_prefix) + std::string(chain_hash) + abi_word(message_end);
 }
 
+/// `outboundEnvelopes(uint32)` returns `(uint32 epochIndex, uint64 emittedAt, bytes32 checksum)`.
+std::string encode_outbound_record_result(uint64_t epoch, const fc::sha256& checksum) {
+   constexpr uint64_t emitted_at = 1'700'000'000;
+   return std::string(hex_prefix) + abi_word(epoch) + abi_word(emitted_at) + checksum.str();
+}
+
+/// The record `outboundEnvelopes` answers for an epoch with none: all zeros.
+std::string encode_absent_outbound_record_result() { return encode_outbound_record_result(0, fc::sha256{}); }
+
+/// The checksum OPP records for an envelope it publishes: the `keccak256` of its bytes.
+fc::sha256 published_checksum(const std::vector<char>& envelope) {
+   return fc::sha256(sysio::outpost_ethereum_client_detail::envelope_digest_word(envelope));
+}
+
 /// One `bytes` value's ABI tail: its length word, then the bytes right-padded to whole words.
 std::string abi_bytes_tail(const std::vector<char>& bytes) {
    auto data_hex = bytes.empty() ? std::string{} : fc::to_hex(bytes.data(), static_cast<uint32_t>(bytes.size()));
@@ -763,6 +777,11 @@ struct scripted_opp {
    std::vector<std::pair<uint32_t, std::vector<std::string>>> publications;
    /// The block every `getFinalizedOutbound` read was pinned to.
    std::vector<block_number_or_tag_t>                          finalized_read_blocks;
+   /// `outboundEnvelopes` per epoch at the read confirmation; an epoch without one, or a read at any other block,
+   /// reads as no record.
+   std::map<uint32_t, std::string>                             envelope_records;
+   /// The block every `outboundEnvelopes` read was pinned to.
+   std::vector<block_number_or_tag_t>                          envelope_record_read_blocks;
    /// Thrown by the publication stub before anything is signed, when set.
    std::optional<fc::network::json_rpc::json_rpc_error>        publication_refusal;
 
@@ -771,6 +790,11 @@ struct scripted_opp {
       finalized[epoch] = encode_finalized_outbound_result(end_hash, message_end, test_finalized_timestamp,
                                                           test_first_message_block, published_block);
       latest_finalized = std::max(latest_finalized, epoch);
+   }
+
+   /// Record `checksum` as the digest of the envelope published for `epoch`, at the read confirmation.
+   void record_publication(uint32_t epoch, const fc::sha256& checksum) {
+      envelope_records[epoch] = encode_outbound_record_result(epoch, checksum);
    }
 };
 
@@ -813,6 +837,12 @@ void stub_opp(sysio::opp_contract_client& opp, scripted_opp& script, const std::
    };
    opp.open_envelope_first_block = [raw](const block_number_or_tag_t&) {
       return fc::variant(encode_uint_result(raw->open_first_block));
+   };
+   opp.outbound_envelopes = [raw, settled](const block_number_or_tag_t& block, uint32_t& epoch) {
+      raw->envelope_record_read_blocks.push_back(block);
+      const auto record = settled(block) ? raw->envelope_records.find(epoch) : raw->envelope_records.end();
+      return fc::variant(record == raw->envelope_records.end() ? encode_absent_outbound_record_result()
+                                                               : record->second);
    };
    // Signed at the node's pending nonce and landed in a fresh block, as the journaled call is.
    opp.publish_outbound_envelope = [raw, rpc, entry](uint32_t& epoch, fc::variants& messages, fc::time_point,
@@ -1796,11 +1826,14 @@ std::vector<char> encoded_outbound_message(char fill) {
    return {bytes.begin(), bytes.end()};
 }
 
-/// The envelope OPP publishes for `epoch`: its header, then `messages` framed as `Envelope.messages`.
-std::vector<char> published_envelope(uint32_t epoch, uint64_t timestamp_ms, const std::vector<std::vector<char>>& messages) {
+/// The envelope OPP publishes for `epoch`: its header, naming `previous` (the checksum of the envelope published
+/// before it; the empty field when there is none), then `messages` framed as `Envelope.messages`.
+std::vector<char> published_envelope(uint32_t epoch, uint64_t timestamp_ms, const std::optional<fc::sha256>& previous,
+                                     const std::vector<std::vector<char>>& messages) {
    sysio::opp::Envelope envelope;
    envelope.set_epoch_index(epoch);
    envelope.set_epoch_timestamp(timestamp_ms);
+   if (previous) envelope.set_previous_envelope_hash(std::string(previous->data(), previous->data_size()));
    for (const auto& message : messages) {
       BOOST_REQUIRE(envelope.add_messages()->ParseFromArray(message.data(), static_cast<int>(message.size())));
    }
@@ -1871,14 +1904,17 @@ BOOST_AUTO_TEST_CASE(outbound_message_cache_holds_only_a_chain_it_can_check) try
    BOOST_CHECK_NE(cache.generation(), generation);
 } FC_LOG_AND_RETHROW();
 
-/// A publication matches the settled finalization only with the epoch, the timestamp and exactly the messages
-/// that chain from the epoch's start to its finalized end.
+/// A publication matches the settled finalization only with the epoch, the timestamp, the previous envelope's
+/// settled checksum (the empty field before the first) and exactly the messages that chain from the epoch's start
+/// to its finalized end.
 BOOST_AUTO_TEST_CASE(envelope_matches_only_the_finalized_envelope) try {
    namespace detail = sysio::outpost_ethereum_client_detail;
    const std::string zero(evm_abi_word_hex_chars, '0');
    const auto earlier  = encoded_outbound_message('a');
    const auto first    = encoded_outbound_message('b');
    const auto second   = encoded_outbound_message('c');
+   const auto previous = fc::sha256::hash(std::string("previous envelope"));
+   const auto other    = fc::sha256::hash(std::string("another envelope"));
    const detail::outbound_chain_point start{.chain_hash  = detail::outbound_chain_hash(zero, {earlier}),
                                             .message_end = test_cursor_message_end + 1};
    const detail::finalized_outbound finalized{
@@ -1889,17 +1925,33 @@ BOOST_AUTO_TEST_CASE(envelope_matches_only_the_finalized_envelope) try {
       .published_block = 0,
    };
    const auto matches = [&](const std::vector<char>& envelope) {
-      return detail::envelope_matches_finalized(envelope, test_wire_epoch, finalized, start);
+      return detail::envelope_matches_finalized(envelope, test_wire_epoch, finalized, start, previous);
+   };
+   const auto envelope = [&](uint32_t epoch, uint64_t timestamp_ms, const std::vector<std::vector<char>>& messages) {
+      return published_envelope(epoch, timestamp_ms, previous, messages);
    };
 
-   BOOST_CHECK(matches(published_envelope(test_wire_epoch, test_finalized_timestamp, {first, second})));
-   BOOST_CHECK(!matches(published_envelope(test_different_wire_epoch, test_finalized_timestamp, {first, second})));
-   BOOST_CHECK(!matches(published_envelope(test_wire_epoch, test_finalized_timestamp + 1, {first, second})));
-   BOOST_CHECK(!matches(published_envelope(test_wire_epoch, test_finalized_timestamp, {first, earlier})));
-   BOOST_CHECK(!matches(published_envelope(test_wire_epoch, test_finalized_timestamp, {first})));
+   BOOST_CHECK(matches(envelope(test_wire_epoch, test_finalized_timestamp, {first, second})));
+   BOOST_CHECK(!matches(envelope(test_different_wire_epoch, test_finalized_timestamp, {first, second})));
+   BOOST_CHECK(!matches(envelope(test_wire_epoch, test_finalized_timestamp + 1, {first, second})));
+   BOOST_CHECK(!matches(envelope(test_wire_epoch, test_finalized_timestamp, {first, earlier})));
+   BOOST_CHECK(!matches(envelope(test_wire_epoch, test_finalized_timestamp, {first})));
    // The previous epoch's last message carried along: one message too many from the epoch's start.
-   BOOST_CHECK(!matches(published_envelope(test_wire_epoch, test_finalized_timestamp, {earlier, first, second})));
+   BOOST_CHECK(!matches(envelope(test_wire_epoch, test_finalized_timestamp, {earlier, first, second})));
    BOOST_CHECK(!matches(std::vector<char>{malformed_envelope_byte}));
+
+   // The right messages under the wrong predecessor: another envelope's digest, or none at all.
+   BOOST_CHECK(!matches(published_envelope(test_wire_epoch, test_finalized_timestamp, other, {first, second})));
+   BOOST_CHECK(!matches(published_envelope(test_wire_epoch, test_finalized_timestamp, std::nullopt, {first, second})));
+
+   // The outpost's first envelope names no predecessor: the empty field matches, and any digest does not.
+   const auto matches_first = [&](const std::vector<char>& candidate) {
+      return detail::envelope_matches_finalized(candidate, test_wire_epoch, finalized, start, std::nullopt);
+   };
+   BOOST_CHECK(
+      matches_first(published_envelope(test_wire_epoch, test_finalized_timestamp, std::nullopt, {first, second})));
+   BOOST_CHECK(
+      !matches_first(published_envelope(test_wire_epoch, test_finalized_timestamp, previous, {first, second})));
 } FC_LOG_AND_RETHROW();
 
 namespace {
@@ -2022,12 +2074,14 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
 } FC_LOG_AND_RETHROW();
 
 /// A published epoch is read from the `OPPEnvelope` logs of the block the outpost recorded, picking this epoch's
-/// envelope out of any others there and skipping what does not decode.
+/// envelope out of any others there and skipping what does not decode. The checksum it is checked against is read
+/// at the same settled block as the record naming that block.
 BOOST_AUTO_TEST_CASE(read_inbound_envelope_reads_the_publication_the_outpost_recorded) try {
    auto fixture = create_outbound_read_fixture();
    fixture->settled_latest_published = test_wire_epoch;
    fixture->finalize(test_wire_epoch, chain_after_second_sample, test_cursor_message_end + 2, test_published_block);
    const auto matching = serialize_envelope(test_wire_epoch);
+   fixture->record_publication(test_wire_epoch, published_checksum(matching));
    fixture->stack.rpc->logs = {
       opp_envelope_log(test_published_block, serialize_envelope(test_stale_wire_epoch)),
       opp_envelope_log(test_published_block, std::vector<char>{malformed_envelope_byte}),
@@ -2042,10 +2096,44 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_reads_the_publication_the_outpost_rec
    const auto& filter = fixture->stack.rpc->log_filters.front();
    BOOST_CHECK_EQUAL(filter["fromBlock"].as_string(), pinned_block_hex(test_published_block));
    BOOST_CHECK_EQUAL(filter["toBlock"].as_string(), pinned_block_hex(test_published_block));
+   const block_number_or_tag_t settled_block{pinned_block_hex(fixture->stack.rpc->settled_block())};
+   BOOST_REQUIRE_EQUAL(fixture->finalized_read_blocks.size(), 1u);
+   BOOST_CHECK(fixture->finalized_read_blocks.front() == settled_block);
+   BOOST_REQUIRE_EQUAL(fixture->envelope_record_read_blocks.size(), 1u);
+   BOOST_CHECK(fixture->envelope_record_read_blocks.front() == settled_block);
 
    // The recorded block carrying no envelope of this epoch reads as nothing yet.
    fixture->stack.rpc->logs = {opp_envelope_log(test_published_block, serialize_envelope(test_different_wire_epoch))};
    BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+} FC_LOG_AND_RETHROW();
+
+/// Only the envelope whose digest the outpost recorded at the read confirmation is delivered from the block that
+/// record names. The logs come from another read than the record, possibly from a node on another fork: a log of
+/// the same epoch with other bytes is skipped, and with no checksum to check against nothing is read at all.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_delivers_only_the_settled_checksum) try {
+   auto fixture = create_outbound_read_fixture();
+   fixture->settled_latest_published = test_wire_epoch;
+   fixture->finalize(test_wire_epoch, chain_after_second_sample, test_cursor_message_end + 2, test_published_block);
+   const auto settled = published_envelope(test_wire_epoch, test_finalized_timestamp, std::nullopt, {});
+   const auto forked  = published_envelope(test_wire_epoch, test_finalized_timestamp + 1, std::nullopt, {});
+   fixture->record_publication(test_wire_epoch, published_checksum(settled));
+
+   // The block holds only a log of the epoch with other bytes: nothing is delivered.
+   fixture->stack.rpc->logs = {opp_envelope_log(test_published_block, forked)};
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+
+   // Beside the settled one it is skipped, whichever comes first.
+   fixture->stack.rpc->logs = {opp_envelope_log(test_published_block, forked),
+                               opp_envelope_log(test_published_block, settled)};
+   BOOST_CHECK(fixture->read(test_wire_epoch) == settled);
+
+   // No checksum at the read confirmation, though the finalized record there names a publication (reads that
+   // disagree): nothing is read, and nothing delivered.
+   fixture->envelope_records.clear();
+   const auto log_reads = fixture->stack.rpc->log_filters.size();
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK_EQUAL(fixture->stack.rpc->log_filters.size(), log_reads);
+   BOOST_CHECK(fixture->publications.empty());
 } FC_LOG_AND_RETHROW();
 
 /// Reads follow the read confirmation: at a tag confirmation, the finalized record is read at the tag itself.
@@ -2061,30 +2149,42 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_reads_at_the_read_confirmation) try {
 
 namespace {
 
+/// What `script_head_publication` scripts: the epoch's messages, and the settled checksum of the previous epoch's
+/// envelope, which the epoch's header names.
+struct head_publication {
+   std::vector<std::vector<char>> messages;
+   fc::sha256                     previous;
+};
+
 /// Script `epoch` as finalized at the read confirmation over two parseable messages after the previous epoch's
-/// end, and published at the head in `test_published_block` with `envelope`.
-std::vector<std::vector<char>> script_head_publication(outbound_read_fixture& fixture, uint32_t epoch) {
+/// end, the previous epoch as published there under a checksum, and `epoch` as published at the head in
+/// `test_published_block`.
+head_publication script_head_publication(outbound_read_fixture& fixture, uint32_t epoch) {
    namespace detail = sysio::outpost_ethereum_client_detail;
    const std::string zero(evm_abi_word_hex_chars, '0');
    std::vector<std::vector<char>> messages{encoded_outbound_message('b'), encoded_outbound_message('c')};
    const auto end_hash = detail::outbound_chain_hash(zero, messages);
+   const auto previous = fc::sha256::hash(std::string("previous envelope"));
    fixture.finalized[epoch - 1] = encode_finalized_outbound_result(zero, test_cursor_message_end,
                                                                    test_finalized_timestamp, test_first_message_block, 0);
+   fixture.record_publication(epoch - 1, previous);
    fixture.finalized[epoch] = encode_finalized_outbound_result(end_hash, test_cursor_message_end + 2,
                                                                test_finalized_timestamp, test_first_message_block, 0);
    fixture.head_finalized[epoch] = encode_finalized_outbound_result(
       end_hash, test_cursor_message_end + 2, test_finalized_timestamp, test_first_message_block, test_published_block);
-   return messages;
+   return {.messages = std::move(messages), .previous = previous};
 }
 
 } // namespace
 
 /// Once the finalization is settled the envelope is fixed: a publication at the head that matches it is
-/// delivered without waiting for its own block to settle.
+/// delivered without waiting for its own block to settle. The previous epoch's checksum it names is read at the
+/// read confirmation.
 BOOST_AUTO_TEST_CASE(read_inbound_envelope_delivers_a_head_publication_that_matches_the_settled_record) try {
    auto       fixture  = create_outbound_read_fixture();
-   const auto messages = script_head_publication(*fixture, test_wire_epoch);
-   const auto envelope = published_envelope(test_wire_epoch, test_finalized_timestamp, messages);
+   const auto scripted = script_head_publication(*fixture, test_wire_epoch);
+   const auto envelope =
+      published_envelope(test_wire_epoch, test_finalized_timestamp, scripted.previous, scripted.messages);
    fixture->stack.rpc->logs = {opp_envelope_log(test_published_block, envelope)};
 
    BOOST_CHECK(fixture->read(test_wire_epoch) == envelope);
@@ -2092,23 +2192,83 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_delivers_a_head_publication_that_matc
    BOOST_REQUIRE_EQUAL(fixture->stack.rpc->log_filters.size(), 1u);
    BOOST_CHECK_EQUAL(fixture->stack.rpc->log_filters.front()["fromBlock"].as_string(),
                      pinned_block_hex(test_published_block));
+   BOOST_REQUIRE_EQUAL(fixture->envelope_record_read_blocks.size(), 1u);
+   BOOST_CHECK(fixture->envelope_record_read_blocks.front() ==
+               block_number_or_tag_t{pinned_block_hex(fixture->stack.rpc->settled_block())});
 } FC_LOG_AND_RETHROW();
 
 /// A publication at the head that does not match the settled finalization is not delivered.
 BOOST_AUTO_TEST_CASE(read_inbound_envelope_refuses_a_head_publication_that_does_not_match) try {
    {
       auto       fixture  = create_outbound_read_fixture();
-      const auto messages = script_head_publication(*fixture, test_wire_epoch);
-      fixture->stack.rpc->logs = {
-         opp_envelope_log(test_published_block, published_envelope(test_wire_epoch, test_finalized_timestamp + 1, messages))};
+      const auto scripted = script_head_publication(*fixture, test_wire_epoch);
+      fixture->stack.rpc->logs = {opp_envelope_log(
+         test_published_block,
+         published_envelope(test_wire_epoch, test_finalized_timestamp + 1, scripted.previous, scripted.messages))};
       BOOST_CHECK(fixture->read(test_wire_epoch).empty());
    }
    {
+      auto       fixture  = create_outbound_read_fixture();
+      const auto scripted = script_head_publication(*fixture, test_wire_epoch);
+      fixture->stack.rpc->logs = {opp_envelope_log(
+         test_published_block, published_envelope(test_wire_epoch, test_finalized_timestamp, scripted.previous,
+                                                  {encoded_outbound_message('b'), encoded_outbound_message('x')}))};
+      BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   }
+} FC_LOG_AND_RETHROW();
+
+/// A publication at the head must name the previous epoch's settled checksum: one naming another digest, or none,
+/// is not delivered, and while that checksum cannot be read at the read confirmation nothing is read at all.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_refuses_a_head_publication_with_the_wrong_predecessor) try {
+   for (const auto& named : {std::optional{fc::sha256::hash(std::string("another envelope"))},
+                             std::optional<fc::sha256>{}}) {
+      auto       fixture  = create_outbound_read_fixture();
+      const auto scripted = script_head_publication(*fixture, test_wire_epoch);
+      fixture->stack.rpc->logs = {opp_envelope_log(
+         test_published_block,
+         published_envelope(test_wire_epoch, test_finalized_timestamp, named, scripted.messages))};
+      BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+      BOOST_CHECK(fixture->publications.empty());
+   }
+   {
+      auto       fixture  = create_outbound_read_fixture();
+      const auto scripted = script_head_publication(*fixture, test_wire_epoch);
+      fixture->envelope_records.erase(test_wire_epoch - 1);
+      fixture->stack.rpc->logs = {opp_envelope_log(
+         test_published_block,
+         published_envelope(test_wire_epoch, test_finalized_timestamp, scripted.previous, scripted.messages))};
+      BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+      BOOST_CHECK(fixture->stack.rpc->log_filters.empty());
+   }
+} FC_LOG_AND_RETHROW();
+
+/// The first epoch the outpost finalized has no predecessor: its publication at the head names none, and one that
+/// names a digest is not delivered.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_delivers_the_first_head_publication_naming_no_predecessor) try {
+   namespace detail = sysio::outpost_ethereum_client_detail;
+   const std::string                    zero(evm_abi_word_hex_chars, '0');
+   const std::vector<std::vector<char>> messages{encoded_outbound_message('b'), encoded_outbound_message('c')};
+   const auto                           end_hash = detail::outbound_chain_hash(zero, messages);
+   const auto script_first_epoch = [&](outbound_read_fixture& fixture) {
+      fixture.finalized[test_wire_epoch] = encode_finalized_outbound_result(
+         end_hash, messages.size(), test_finalized_timestamp, test_first_message_block, 0);
+      fixture.head_finalized[test_wire_epoch] = encode_finalized_outbound_result(
+         end_hash, messages.size(), test_finalized_timestamp, test_first_message_block, test_published_block);
+   };
+   {
       auto fixture = create_outbound_read_fixture();
-      script_head_publication(*fixture, test_wire_epoch);
+      script_first_epoch(*fixture);
+      const auto envelope = published_envelope(test_wire_epoch, test_finalized_timestamp, std::nullopt, messages);
+      fixture->stack.rpc->logs = {opp_envelope_log(test_published_block, envelope)};
+      BOOST_CHECK(fixture->read(test_wire_epoch) == envelope);
+      BOOST_CHECK(fixture->envelope_record_read_blocks.empty());
+   }
+   {
+      auto fixture = create_outbound_read_fixture();
+      script_first_epoch(*fixture);
       fixture->stack.rpc->logs = {opp_envelope_log(
          test_published_block, published_envelope(test_wire_epoch, test_finalized_timestamp,
-                                                  {encoded_outbound_message('b'), encoded_outbound_message('x')}))};
+                                                  fc::sha256::hash(std::string("previous envelope")), messages))};
       BOOST_CHECK(fixture->read(test_wire_epoch).empty());
    }
 } FC_LOG_AND_RETHROW();
@@ -2116,10 +2276,11 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_refuses_a_head_publication_that_does_
 /// A publication at the head is not read while the finalization it publishes is not yet settled.
 BOOST_AUTO_TEST_CASE(read_inbound_envelope_waits_for_the_finalization_to_settle) try {
    auto       fixture  = create_outbound_read_fixture();
-   const auto messages = script_head_publication(*fixture, test_wire_epoch);
+   const auto scripted = script_head_publication(*fixture, test_wire_epoch);
    fixture->finalized.erase(test_wire_epoch);
-   fixture->stack.rpc->logs = {
-      opp_envelope_log(test_published_block, published_envelope(test_wire_epoch, test_finalized_timestamp, messages))};
+   fixture->stack.rpc->logs = {opp_envelope_log(
+      test_published_block,
+      published_envelope(test_wire_epoch, test_finalized_timestamp, scripted.previous, scripted.messages))};
 
    BOOST_CHECK(fixture->read(test_wire_epoch).empty());
    BOOST_CHECK(fixture->stack.rpc->log_filters.empty());
@@ -2283,12 +2444,6 @@ BOOST_AUTO_TEST_CASE(follow_outpost_starts_again_when_a_followed_message_is_repl
    BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 3u);
    BOOST_CHECK_EQUAL(rpc.log_filters[2]["fromBlock"].as_string(), pinned_block_hex(test_first_message_block));
 } FC_LOG_AND_RETHROW();
-
-/// `outboundEnvelopes(uint32)` returns `(uint32 epochIndex, uint64 emittedAt, bytes32 checksum)`.
-std::string encode_outbound_record_result(uint64_t epoch, const fc::sha256& checksum) {
-   constexpr uint64_t emitted_at = 1'700'000'000;
-   return std::string(hex_prefix) + abi_word(epoch) + abi_word(emitted_at) + checksum.str();
-}
 
 BOOST_AUTO_TEST_CASE(read_emitted_envelope_digest_reads_the_outpost_record) try {
    auto clean_app = gsl_lite::finally([]() {

@@ -277,6 +277,8 @@ constexpr size_t OUTBOUND_CUT_WORDS       = 3;
 /// Words `pendingOutbound()` returns: `(uint32 latestFinalizedOutboundEpoch_, uint256 pendingMessageCount_,
 /// uint64 oldestPendingTimestampMs, uint64 oldestPendingBlock)`, all static.
 constexpr size_t PENDING_OUTBOUND_WORDS   = 4;
+/// Words `outboundEnvelopes(uint32)` returns: `(uint32 epochIndex, uint64 emittedAt, bytes32 checksum)`.
+constexpr size_t OUTBOUND_ENVELOPE_RECORD_WORDS = 3;
 
 /// The most blocks one `eth_getLogs` of the outbound messages spans. Hosted RPCs cap the range of one log query
 /// (commonly at a few thousand blocks); reading in ranges this size keeps a catch-up over a long idle stretch, or
@@ -727,7 +729,8 @@ void outbound_message_cache::forget_before(uint64_t index) {
 }
 
 bool envelope_matches_finalized(const std::vector<char>& envelope, uint32_t epoch_index,
-                                const finalized_outbound& finalized, const outbound_chain_point& start) {
+                                const finalized_outbound& finalized, const outbound_chain_point& start,
+                                const std::optional<fc::sha256>& previous_checksum) {
    using wire = google::protobuf::internal::WireFormatLite;
    if (envelope.size() > static_cast<size_t>(std::numeric_limits<int>::max())) return false;
    const auto size = static_cast<int>(envelope.size());
@@ -736,6 +739,11 @@ bool envelope_matches_finalized(const std::vector<char>& envelope, uint32_t epoc
    if (!header.ParseFromArray(envelope.data(), size)) return false;
    if (header.epoch_index() != epoch_index || header.epoch_timestamp() != finalized.timestamp_ms) return false;
    if (finalized.end.message_end < start.message_end) return false;
+   // The previous envelope's digest, verbatim; the empty field before the outpost's first publication (its one
+   // encoding of a zero previous hash).
+   const std::string previous_hash =
+      previous_checksum ? std::string(previous_checksum->data(), previous_checksum->data_size()) : std::string{};
+   if (header.previous_envelope_hash() != previous_hash) return false;
 
    // The messages exactly as the envelope frames them: encoding a parsed
    // message again need not give back the bytes the outpost chained.
@@ -1794,11 +1802,14 @@ outpost_ethereum_client::read_finalized_outbound(uint32_t epoch_index, const eth
    return finalized;
 }
 
-std::vector<char> outpost_ethereum_client::read_published_envelope(uint32_t epoch_index, uint64_t published_block) {
+std::vector<char>
+outpost_ethereum_client::read_published_envelope(uint32_t epoch_index, uint64_t published_block,
+                                                 const std::function<bool(const std::vector<char>&)>& matches) {
    const auto block  = pinned(fc::uint256{published_block});
    const auto events = _entry->client->get_events(_opp_addr, {opp_abi_name::event_envelope},
                                                   {_opp_client->get_abi(opp_abi_name::event_envelope)}, block, block);
-   // A block may hold more than one publication; the envelope's own epoch says which is this one's.
+   // A block may hold more than one publication; the envelope's own epoch says which is this one's, and the
+   // caller's check whether it is the envelope that is settled.
    for (const auto& event : events) {
       const auto decoded = event.decode<fc::variant_object>();
       if (!decoded) {
@@ -1826,12 +1837,19 @@ std::vector<char> outpost_ethereum_client::read_published_envelope(uint32_t epoc
       if (static_cast<uint32_t>(envelope.epoch_index()) != epoch_index) continue;
       std::vector<char> out(reinterpret_cast<const char*>(raw.data()),
                             reinterpret_cast<const char*>(raw.data() + raw.size()));
+      if (!matches(out)) {
+         wlog("outpost_ethereum_client[{}]: an {} log of epoch {} in block {} ({} bytes, digest {}) is not the "
+              "envelope that is settled; skipping it",
+              to_string(), opp_abi_name::event_envelope, epoch_index, published_block, out.size(),
+              detail::envelope_digest_word(out));
+         continue;
+      }
       ilog("outpost_ethereum_client[{}]: read inbound envelope epoch={} bytes={} published in block {}", to_string(),
            epoch_index, out.size(), published_block);
       return out;
    }
    wlog("outpost_ethereum_client[{}]: the outpost records epoch {} published in block {}, but no {} log there "
-        "carries it",
+        "carries the envelope that is settled",
         to_string(), epoch_index, published_block, opp_abi_name::event_envelope);
    return {};
 }
@@ -2204,29 +2222,57 @@ std::vector<char> outpost_ethereum_client::read_inbound_envelope(
            epoch_index);
       return {};
    }
-   if (finalized->published_block != 0) return read_published_envelope(epoch_index, finalized->published_block);
+   // Whichever block the publication is read from, its log comes from a different read than the record, possibly
+   // from a node on another fork, so its bytes are checked against what is settled before they are delivered.
+   if (finalized->published_block != 0) {
+      // Published at the read confirmation: the log must be the envelope whose digest the outpost recorded there.
+      // The publication writes that record and the publication block together.
+      const auto checksum = read_outbound_envelope_checksum(epoch_index, settled);
+      if (!checksum) {
+         wlog("outpost_ethereum_client[{}]: outbound epoch {} is published in block {} at the read confirmation, "
+              "but {} holds no checksum for it there; reading it again next poll",
+              to_string(), epoch_index, finalized->published_block, opp_abi_name::outbound_envelopes);
+         return {};
+      }
+      return read_published_envelope(epoch_index, finalized->published_block,
+                                     [&checksum](const std::vector<char>& envelope) {
+                                        return detail::envelope_digest_word(envelope) == checksum->str();
+                                     });
+   }
 
-   const auto head          = _entry->client->get_block_number();
+   const auto head           = _entry->client->get_block_number();
    const auto head_finalized = read_finalized_outbound(epoch_index, pinned(head));
    if (head_finalized && head_finalized->published_block != 0) {
-      // Published since the read confirmation. Its bytes are the envelope the
-      // settled record fixes, and they are checked against it.
-      auto envelope = read_published_envelope(epoch_index, head_finalized->published_block);
-      if (envelope.empty()) return envelope;
-      // Where the epoch's messages start: the previous epoch's end, settled with
-      // it; none before the first epoch the outpost finalized. A previous
-      // record past the retention window belongs to a published epoch, and this
-      // one is then published at the read confirmation, read above.
+      // Published since the read confirmation. Its bytes are the envelope the settled records fix: the messages
+      // from the previous epoch's settled end to this one's, under a header naming the previous epoch's settled
+      // checksum; no messages and an empty previous hash before the first epoch the outpost finalized. The
+      // outpost finalizes no epoch while the previous one waits for publication, so the previous epoch is
+      // published wherever this one's finalization is settled. A previous record past the retention window
+      // belongs to a published epoch, and this one is then published at the read confirmation, read above.
       const auto previous = epoch_index > 1 ? read_finalized_outbound(epoch_index - 1, settled) : std::nullopt;
-      const auto start    = previous ? previous->end
-                                     : detail::outbound_chain_point{.chain_hash  = std::string(EVM_ABI_WORD_HEX_CHARS, '0'),
-                                                                    .message_end = 0};
-      if (!detail::envelope_matches_finalized(envelope, epoch_index, *finalized, start)) {
-         wlog("outpost_ethereum_client[{}]: the publication of outbound epoch {} in block {} does not match the "
-              "settled record (end {} at message {}, timestamp {}); not delivering it",
-              to_string(), epoch_index, head_finalized->published_block, finalized->end.chain_hash,
-              finalized->end.message_end, finalized->timestamp_ms);
-         return {};
+      std::optional<fc::sha256> previous_checksum;
+      if (previous) {
+         previous_checksum = read_outbound_envelope_checksum(epoch_index - 1, settled);
+         if (!previous_checksum) {
+            wlog("outpost_ethereum_client[{}]: outbound epoch {} is finalized at the read confirmation, but {} "
+                 "holds no checksum for epoch {} there; reading it again next poll",
+                 to_string(), epoch_index, opp_abi_name::outbound_envelopes, epoch_index - 1);
+            return {};
+         }
+      }
+      const auto start = previous ? previous->end
+                                  : detail::outbound_chain_point{.chain_hash = std::string(EVM_ABI_WORD_HEX_CHARS, '0'),
+                                                                 .message_end = 0};
+      auto envelope = read_published_envelope(
+         epoch_index, head_finalized->published_block, [&](const std::vector<char>& candidate) {
+            return detail::envelope_matches_finalized(candidate, epoch_index, *finalized, start, previous_checksum);
+         });
+      if (envelope.empty()) {
+         dlog("outpost_ethereum_client[{}]: the settled record of outbound epoch {}: end {} at message {}, "
+              "timestamp {}, previous envelope {}",
+              to_string(), epoch_index, finalized->end.chain_hash, finalized->end.message_end,
+              finalized->timestamp_ms, previous_checksum ? previous_checksum->str() : std::string("none"));
+         return envelope;
       }
       ilog("outpost_ethereum_client[{}]: outbound epoch {} published in block {} matches its settled finalization; "
            "delivering it",
@@ -2266,10 +2312,15 @@ std::optional<fc::sha256> outpost_ethereum_client::read_emitted_envelope_digest(
 
    // At the read confirmation, as `read_inbound_envelope` reads: a record from a block that can still reorg out
    // proves nothing.
+   return read_outbound_envelope_checksum(epoch_index, read_settled_block());
+}
+
+std::optional<fc::sha256>
+outpost_ethereum_client::read_outbound_envelope_checksum(uint32_t                          epoch_index,
+                                                         const eth::block_number_or_tag_t& block) {
    uint32_t          epoch   = epoch_index;
-   const fc::variant raw_var = _opp_client->outbound_envelopes(read_settled_block(), epoch);
-   // Three static words: (uint32 epochIndex, uint64 emittedAt, bytes32 checksum).
-   constexpr size_t record_hex_chars = HEX_PREFIX_CHARS + 3 * EVM_ABI_WORD_BYTES * HEX_CHARS_PER_BYTE;
+   const fc::variant raw_var = _opp_client->outbound_envelopes(block, epoch);
+   constexpr size_t record_hex_chars = HEX_PREFIX_CHARS + OUTBOUND_ENVELOPE_RECORD_WORDS * EVM_ABI_WORD_HEX_CHARS;
    FC_ASSERT(raw_var.is_string() && raw_var.as_string().size() == record_hex_chars,
              "outpost_ethereum_client[{}]: {}({}) did not return one record", to_string(),
              opp_abi_name::outbound_envelopes, epoch_index);

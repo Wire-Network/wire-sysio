@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -455,19 +456,23 @@ private:
  * @brief Whether `envelope` is the envelope the outpost publishes for `epoch_index`, judged against the settled
  *        record of its finalization.
  *
- * Its header must carry the epoch and the timestamp the outpost finalized it with, and its messages must be
- * exactly those that chain from `start` to the finalized end. Every publication of a finalized epoch carries the
- * same bytes (the header's previous-envelope hash is itself fixed by the earlier epochs), so one that matches is
- * the envelope, whichever block it was read from.
+ * Its header must carry the epoch and the timestamp the outpost finalized it with, and the previous envelope's
+ * digest, and its messages must be exactly those that chain from `start` to the finalized end. Every publication
+ * of a finalized epoch carries the same bytes, so one that matches is the envelope, whichever block it was read
+ * from.
  *
- * @param envelope    The `OPPEnvelope` log's bytes.
- * @param epoch_index The epoch it must be.
- * @param finalized   `getFinalizedOutbound(epoch_index)` at the read confirmation.
- * @param start       Where the epoch's messages start on the outbound chain, at the read confirmation.
+ * @param envelope          The `OPPEnvelope` log's bytes.
+ * @param epoch_index       The epoch it must be.
+ * @param finalized         `getFinalizedOutbound(epoch_index)` at the read confirmation.
+ * @param start             Where the epoch's messages start on the outbound chain, at the read confirmation.
+ * @param previous_checksum `outboundEnvelopes(epoch_index - 1).checksum` at the read confirmation, or
+ *                          `std::nullopt` when the outpost published no envelope before this one: its
+ *                          previous-envelope hash is then the empty field.
  * @return Whether it matches; an envelope that does not decode does not.
  */
 bool envelope_matches_finalized(const std::vector<char>& envelope, uint32_t epoch_index,
-                                const finalized_outbound& finalized, const outbound_chain_point& start);
+                                const finalized_outbound& finalized, const outbound_chain_point& start,
+                                const std::optional<fc::sha256>& previous_checksum);
 
 } // namespace outpost_ethereum_client_detail
 
@@ -543,11 +548,14 @@ public:
    /// The envelope the outpost published for `epoch_index`, available once the outpost's record finalizing the
    /// epoch is as deep as the client's read confirmation (`read_settled_block`).
    ///
-   /// That record fixes the envelope: its end on the outbound chain, its message count and its timestamp. Any
-   /// publication of the epoch carries the same bytes, so the publication need not be settled itself. A
-   /// settled one is read from the `OPPEnvelope` log of the block the record names; otherwise one at the head is
-   /// read from its block and delivered once it matches the settled record
-   /// (`envelope_matches_finalized`).
+   /// That record fixes the envelope: its end on the outbound chain, its message count and its timestamp; the
+   /// previous epoch's settled checksum fixes its previous-envelope hash. Any publication of the epoch carries
+   /// the same bytes, so the publication need not be settled itself. Whichever block it is read from, a log is
+   /// delivered only once its bytes are checked against what is settled, since the log and the record may come
+   /// from nodes on different forks. A settled publication is read from the `OPPEnvelope` logs of the block the
+   /// record names, and delivered when its `keccak256` is the checksum `outboundEnvelopes(epoch)` holds at the
+   /// read confirmation. A publication at the head only is read from its block and delivered once it matches the
+   /// settled finalization and the previous epoch's settled checksum (`envelope_matches_finalized`).
    ///
    /// Publishing is part of reading. While the epoch is finalized but unpublished at the head, this relay
    /// publishes it. It is the only envelope that can be waiting: the outpost takes in no epoch, and so finalizes
@@ -559,8 +567,8 @@ public:
    /// racing to publish cost at most a no-op.
    ///
    /// @return The envelope bytes, or empty while the epoch's finalization is not settled, no publication of it
-   ///         is readable yet, the one read does not match, or its record has left the outpost's retention
-   ///         window.
+   ///         is readable yet, no publication read matches what is settled, or its record has left the
+   ///         outpost's retention window.
    /// @throws fc::exception on transport failure, deadline expiry, or a publication the outpost refuses.
    std::vector<char> read_inbound_envelope(uint32_t         epoch_index,
                                            fc::microseconds deadline) override;
@@ -710,10 +718,20 @@ private:
    std::optional<outpost_ethereum_client_detail::finalized_outbound>
    read_finalized_outbound(uint32_t epoch_index, const fc::network::ethereum::block_number_or_tag_t& block);
 
-   /// The envelope for `epoch_index` among the `OPPEnvelope` logs of `published_block`, or empty when none of
-   /// them decodes as that epoch's envelope under the platform cap.
+   /// `OPP.outboundEnvelopes(epoch_index).checksum` at `block`: the `keccak256` of the envelope the outpost
+   /// published for that epoch, or `std::nullopt` when it holds no record for it (not published yet, or pruned
+   /// past its retention window).
+   /// @throws fc::exception on transport failure, an unparsable response, or a record of another epoch.
+   std::optional<fc::sha256>
+   read_outbound_envelope_checksum(uint32_t epoch_index, const fc::network::ethereum::block_number_or_tag_t& block);
+
+   /// The envelope for `epoch_index` among the `OPPEnvelope` logs of `published_block` that `matches` accepts, or
+   /// empty when none of them decodes as that epoch's envelope under the platform cap and is accepted. A block
+   /// holds at most one publication of an epoch on one fork, so the check is what tells a log from a node on
+   /// another fork apart from the envelope that is settled.
    /// @throws fc::exception on transport failure.
-   std::vector<char> read_published_envelope(uint32_t epoch_index, uint64_t published_block);
+   std::vector<char> read_published_envelope(uint32_t epoch_index, uint64_t published_block,
+                                             const std::function<bool(const std::vector<char>&)>& matches);
 
    /// `OPP.publishedOutboundCursor()` at `block`: where the latest published envelope ended on the outbound chain.
    /// @throws fc::exception on transport failure or an unparsable response.
