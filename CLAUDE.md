@@ -98,12 +98,18 @@ Wire Sysio is a C++ implementation of the AntelopeIO protocol (a fork of Spring)
 **Note:** The build directory MUST be located under `<wire-sysio>/build/`, examples include `<wire-sysio>/build/claude`, `<wire-sysio>/build/debug-claude`, etc). Examples below use `$BUILD_DIR` — substitute your actual build path.
 
 ### Prerequisites (one-time setup)
+
+For Linux agent builds, use the refreshed Wire devcontainer, which includes Clang 23.
+On a bare Ubuntu host, have an administrator perform the package setup below if
+the build account lacks sudo.
+
 ```bash
 # Install system packages (Ubuntu 24.04+). openjdk-21-jre-headless runs the ANTLR parser
 # generator of the query engine plugin at build time.
 sudo apt-get install -y build-essential binutils ccache cmake curl git ninja-build \
-    libcurl4-openssl-dev libgmp-dev zlib1g-dev python3 python3-pip clang-18 libclang-18-dev \
+    libcurl4-openssl-dev libgmp-dev libstdc++-14-dev zlib1g-dev python3 python3-pip \
     openjdk-21-jre-headless
+sudo sh etc/docker/install-cdt-llvm.sh --host-compiler
 
 # Initialize required submodules
 git submodule update --init vcpkg libraries/appbase libraries/sys-vm
@@ -148,6 +154,14 @@ cmake --build $BUILD_DIR --target fc nodeop clio kiod sys-util unit_test plugin_
 
 
 ### Configure and Build
+
+On Linux with a sibling CDT build at `../wire-cdt/build/debug`, use
+`cmake --preset debug-sysio` and `cmake --build --preset debug-sysio`. When
+switching compilers, use a new build directory or run the first configure
+with `cmake --fresh --preset debug-sysio`.
+
+For a separate CDT install prefix, use the explicit configuration below.
+
 ```bash
 
 # Clear `linuxbrew` from PATH (if present) to avoid conflicts with system libraries and compilers.
@@ -158,8 +172,8 @@ export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v linuxbrew | tr '\n' ':' | sed
 export BUILD_DIR=$PWD/build/claude
 
 # Set compiler environment
-export CC=/usr/bin/clang-18
-export CXX=/usr/bin/clang++-18
+export CC=/usr/bin/clang-23
+export CXX=/usr/bin/clang++-23
 
 # Configure with CMake (Ninja recommended)
 cmake \

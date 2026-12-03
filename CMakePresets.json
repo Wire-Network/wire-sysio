@@ -13,12 +13,12 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "toolchainFile": "${sourceDir}/vcpkg/scripts/buildsystems/vcpkg.cmake",
       "environment": {
-        "CC": "/usr/bin/clang-18",
-        "CXX": "/usr/bin/clang++-18"
+        "CC": "/usr/bin/clang-23",
+        "CXX": "/usr/bin/clang++-23"
       },
       "cacheVariables": {
-        "CMAKE_C_COMPILER": "/usr/bin/clang-18",
-        "CMAKE_CXX_COMPILER": "/usr/bin/clang++-18",
+        "CMAKE_C_COMPILER": "/usr/bin/clang-23",
+        "CMAKE_CXX_COMPILER": "/usr/bin/clang++-23",
         "BUILD_SYSTEM_CONTRACTS": "ON",
         "BUILD_TEST_CONTRACTS": "ON",
         "ENABLE_TESTS": "ON",
@@ -30,7 +30,7 @@
     },
     {
       "name": "debug-sysio",
-      "displayName": "Debug SYSIO (clang-18, Ninja, vcpkg)",
+      "displayName": "Debug SYSIO (clang-23, Ninja, vcpkg)",
       "description": "Debug SYSIO build matching //wire-sysio:build with WIRE_BUILD_TYPE=Debug (the Bazel default). Resolves the CDT package from the sibling wire-cdt debug tree; vcpkg ports always build Release.",
       "inherits": "base-sysio",
       "cacheVariables": {
@@ -40,7 +40,7 @@
     },
     {
       "name": "release-sysio",
-      "displayName": "Release SYSIO (clang-18, Ninja, vcpkg)",
+      "displayName": "Release SYSIO (clang-23, Ninja, vcpkg)",
       "description": "Release SYSIO build matching //wire-sysio:build with WIRE_BUILD_TYPE=Release. Resolves the CDT package from the sibling wire-cdt release tree; vcpkg ports always build Release.",
       "inherits": "base-sysio",
       "cacheVariables": {

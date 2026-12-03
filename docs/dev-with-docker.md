@@ -58,10 +58,11 @@ mkdir -p build/debug-docker
 cmake -S . \
   -B build/debug-docker \
   -DCMAKE_BUILD_TYPE=Debug \
-  -DCMAKE_C_COMPILER=/opt/clang/clang-18/bin/clang-18 \
-  -DCMAKE_CXX_COMPILER=/opt/clang/clang-18/bin/clang++ \
+  -DCMAKE_C_COMPILER=/usr/bin/clang-23 \
+  -DCMAKE_CXX_COMPILER=/usr/bin/clang++-23 \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
   -DCMAKE_INSTALL_PREFIX=/opt/wire \
-  -DCMAKE_PREFIX_PATH="/opt/wire;/opt/clang/clang-18"
+  -DCMAKE_PREFIX_PATH=/opt/wire
 
 cmake --build build/debug-docker -- -j"$(nproc)"
 
