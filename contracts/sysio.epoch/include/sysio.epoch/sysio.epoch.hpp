@@ -31,9 +31,9 @@ namespace sysio {
       /// `sysio.msgch::deliver` takes a late delivery of the previous one; each is at most `epoch_duration_sec`,
       /// and zero sets its default, half the minimum (`default_share_of_minimum`). While the chain has traffic
       /// pending, its `due_at` is recomputed with the new values.
-      /// The window holds `MIN_BATCH_OP_GROUPS` (2) to `MAX_BATCH_OP_GROUPS` (8) groups. Refused when the schedule
-      /// would leave `sysio.opreg`'s stored `terminate_window_ms` too short for the percent rail's sample
-      /// (`opreg::duties_in_window`).
+      /// The window holds 1 to `MAX_BATCH_OP_GROUPS` (8) groups; one group is a fixed schedule (`finishadv`).
+      /// Refused when the schedule would leave `sysio.opreg`'s stored `terminate_window_ms` too short for the
+      /// percent rail's sample (`opreg::duties_in_window`).
       [[sysio::action]]
       void setconfig(sysio::slug_name chain_code,
                      uint32_t epoch_duration_sec,
@@ -97,6 +97,12 @@ namespace sysio {
       /// Stores the window's expiring front group as `previous_group` (empty when the chain is not an active
       /// outpost), then slides the window. A chain that is not an active outpost builds no envelope, so its
       /// queued general-lane rows record its traffic again, since the oldest became ready.
+      ///
+      /// A fixed schedule (`FIXED_SCHEDULE_GROUPS`) keeps its one group instead. The group announced at the
+      /// previous advance (`next_group`) takes duty. Then, on an active outpost, the first `operators_per_epoch`
+      /// operators of the serving pool, non-bootstrapped first, then members of the group, then by account,
+      /// become `next_group` when their members differ from the group's, and this envelope announces them.
+      /// `BATCH_OPERATOR_GROUPS` ships at genesis, with an announcement, and with every `OPERATORS` roster.
       [[sysio::action]]
       void finishadv(sysio::slug_name chain_code, uint32_t epoch_index);
 
@@ -123,7 +129,7 @@ namespace sysio {
       void tickeconomy(uint32_t epoch_index);
 
       /// Fill outpost `chain_code`'s schedule window from the ACTIVE batch operators serving it
-      /// (`SERVING` in `sysio.opreg::servchains`).
+      /// (`SERVING` in `sysio.opreg::servchains`), and drop any announced `next_group`.
       [[sysio::action]]
       void schbatchgps(sysio::slug_name chain_code);
 
@@ -206,10 +212,13 @@ namespace sysio {
          /// books (`closebooks` or the next `advance`) empties it; empty before epoch 2 and after an epoch the
          /// chain closed while not an active outpost.
          std::vector<name>                 previous_group;
+         /// On a fixed schedule, the group the last envelope announced to the outposts, which takes duty at the
+         /// next advance; empty when no change is pending, and always on a rotating schedule.
+         std::vector<name>                 next_group;
 
          SYSLIB_SERIALIZE(epoch_state,
             (chain_code)(current_epoch_index)(current_epoch_start)(traffic_since)(due_at)
-            (current_batch_op_group)(batch_op_groups)(is_paused)(previous_group))
+            (current_batch_op_group)(batch_op_groups)(is_paused)(previous_group)(next_group))
       };
 
       using epochstate_t = sysio::kv::table<"epochstate"_n, chain_key, epoch_state>;
@@ -453,10 +462,12 @@ namespace sysio {
       static constexpr uint32_t MIN_ECONOMIC_EPOCH_DURATION_SEC = 60;
       static constexpr uint32_t MAX_ECONOMIC_EPOCH_DURATION_SEC = 30u * 24u * 60u * 60u;
 
-      /// Lower bound on the number of batch-operator groups. Each envelope announces the group on duty in
-      /// the next epoch, so the group the slide appends must sit behind another to reach the outposts
-      /// before its duty starts.
-      static constexpr uint32_t MIN_BATCH_OP_GROUPS = 2;
+      /// The group count of a fixed schedule: one group that keeps its members and changes only with an
+      /// announcement one advance ahead (`finishadv`). Every larger count rotates.
+      static constexpr uint32_t FIXED_SCHEDULE_GROUPS = 1;
+
+      /// Whether `cfg` configures a fixed schedule (`FIXED_SCHEDULE_GROUPS`). Never throws.
+      static bool fixed_schedule(const epoch_config& cfg) { return cfg.batch_op_groups == FIXED_SCHEDULE_GROUPS; }
 
       /// Upper bound on the number of batch-operator groups: Solana's operator registry seats at most
       /// `MAX_OPERATOR_GROUPS` (8), and a window an outpost cannot seat stalls that outpost.

@@ -636,6 +636,10 @@ BOOST_AUTO_TEST_CASE(relayed_chains_follow_membership_and_seats) try {
    // A LEFT member whose last seat slid into the previous group still relays, to deliver that epoch late.
    views.at(left_free_chain.value).in_previous_group = true;
    BOOST_CHECK(relayed_chains(left_only, views) == std::set<uint64_t>{left_free_chain.value});
+   // So does a LEFT member seated only in the group a fixed schedule announced, which it still serves.
+   views.at(left_free_chain.value).in_previous_group  = false;
+   views.at(left_free_chain.value).in_announced_group = true;
+   BOOST_CHECK(relayed_chains(left_only, views) == std::set<uint64_t>{left_free_chain.value});
 } FC_LOG_AND_RETHROW();
 
 /// The own-status lookup is an exact read of the operator's `operators` row, keyed by its account's value.

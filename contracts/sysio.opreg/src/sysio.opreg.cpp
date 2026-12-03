@@ -229,13 +229,14 @@ void preserve_yield_debt(name self, const opreg::operator_entry& op) {
    }
 }
 
-/// True while one chain's schedule window `state` seats `account` in any of its groups. A seat stays
-/// until the window slides past it, whatever the operator's status in the meantime.
+/// True while one chain's schedule window `state` seats `account` in any of its groups or in the group a fixed
+/// schedule announced (`next_group`). A seat stays until the window slides past it or a fixed schedule replaces
+/// its group, whatever the operator's status in the meantime.
 bool window_seats(const sysio::epoch::epoch_state& state, name account) {
    for (const auto& group : state.batch_op_groups) {
       if (std::find(group.begin(), group.end(), account) != group.end()) return true;
    }
-   return false;
+   return std::find(state.next_group.begin(), state.next_group.end(), account) != state.next_group.end();
 }
 
 /// True while one chain's schedule `state` holds a seat of `account` whose books are open: one in its window, or
@@ -1564,9 +1565,10 @@ void opreg::slash(name account, std::string reason) {
    // Record one SLASH entry per (chain_code, token_code) with non-zero slashable
    // in the operator's recent_actions log (success=true since the slash itself
    // was applied). Nothing is sent to an outpost: each OPERATORS roster lists the
-   // operator as SLASHED while the schedule window seats it and leaves it out once
-   // its group has left, which revokes it on each outpost that applies that roster
-   // (an empty window queues none).
+   // operator as SLASHED while the groups it describes seat it and leaves it out
+   // once its group has left, or a fixed schedule's announced group omits it, which
+   // revokes it on each outpost that applies that roster (an empty window queues
+   // none).
    for (const auto& sp : to_slash) {
       auto slash_action = build_slash_action(op.account, op.type,
                                              sp.chain_code, sp.token_code, sp.amount,

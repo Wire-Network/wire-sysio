@@ -46,6 +46,7 @@ namespace epoch {
       constexpr auto batch_op_groups        = "batch_op_groups";
       constexpr auto is_paused              = "is_paused";
       constexpr auto previous_group         = "previous_group";  ///< the group that served the previous epoch
+      constexpr auto next_group             = "next_group";      ///< the group a fixed schedule announced
       constexpr auto epoch_duration_sec     = "epoch_duration_sec";   ///< on `epochcfg`
       constexpr auto late_window_sec        = "late_window_sec";      ///< on `epochcfg`
    }
@@ -127,6 +128,8 @@ struct chain_epoch_view {
    bool             in_previous_group = false;
    /// The previous epoch's books are open: its `previous_group` is not empty.
    bool             books_open        = false;
+   /// This operator sits in the group a fixed schedule announced (`next_group`), which the next advance puts on duty.
+   bool             in_announced_group = false;
    group_election   election;              ///< this operator's standing on the chain's own window
    epoch_cadence    cadence;               ///< derived from `epoch_duration`
 };
@@ -166,8 +169,9 @@ inline chain_epoch_view decode_chain_epoch(const fc::variant_object& state, cons
    view.late_window    = fc::seconds(config[epoch::field::late_window_sec].as<uint32_t>());
    view.is_paused      = state[epoch::field::is_paused].as_bool();
    const fc::variants& previous_group = state[epoch::field::previous_group].get_array();
-   view.in_previous_group = group_has(previous_group, operator_account);
-   view.books_open        = !previous_group.empty();
+   view.in_previous_group  = group_has(previous_group, operator_account);
+   view.books_open         = !previous_group.empty();
+   view.in_announced_group = group_has(state[epoch::field::next_group].get_array(), operator_account);
    const auto decided_epoch = decided.find(view.chain_code);
    view.decided  = view.epoch_index > 0 && decided_epoch != decided.end() && decided_epoch->second == view.epoch_index;
    view.election = evaluate_group_election(state[epoch::field::current_batch_op_group].as<uint8_t>(),
@@ -365,9 +369,10 @@ inline void record_paced_pushes(paced_pushes& paced, const std::vector<chkcons_p
    }
 }
 
-/// Whether this operator sits in the group after the one on duty in `view`'s chain's window, the group the next
-/// advance puts on duty.
+/// Whether this operator sits in the group the next advance puts on duty on `view`'s chain: the group after the one on
+/// duty in its window, or the group a fixed schedule announced.
 inline bool in_next_group(const chain_epoch_view& view) {
+   if (view.in_announced_group) return true;
    return view.election.my_group != GROUP_NONE && view.election.current_group != GROUP_NONE &&
           view.election.my_group == view.election.current_group + 1;
 }

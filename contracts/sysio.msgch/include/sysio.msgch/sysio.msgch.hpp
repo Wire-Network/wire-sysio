@@ -176,12 +176,13 @@ namespace sysio {
       /// accepted envelope proves the outpost emitted it, so no message that left in that emit counts as a backlog.
       ///
       /// The report replaces the operator's `qreports` row for the chain, erases the chain's rows of earlier epochs
-      /// and runs the tally of the reporter's group: the chain's group on duty, or the next group of its window,
-      /// which can report for a group on duty left without a majority of eligible reporters. Once that group's
-      /// eligible members as many as a strict majority of its seats (the majority `evalcons` needs) have reported
-      /// in the current epoch, it records the chain's traffic since the majority-th earliest of their times
-      /// (`sysio.epoch::notetraffic`), so a minority neither makes the chain due nor moves its traffic earlier than
-      /// the other members report. The two groups' reports never add up to one majority.
+      /// and runs the tally of each group the reporter sits in: the chain's group on duty, and its next group (the
+      /// window's, or the group a fixed schedule announced, which shares members with the group on duty), which can
+      /// report for a group on duty left without a majority of eligible reporters. Once a group's eligible members as
+      /// many as a strict majority of its seats (the majority `evalcons` needs) have reported in the current epoch, it
+      /// records the chain's traffic since the majority-th earliest of their times (`sysio.epoch::notetraffic`, the
+      /// earliest of the groups' when both have a majority), so a minority neither makes the chain due nor moves its
+      /// traffic earlier than the other members report. A group's majority counts only its own members' reports.
       ///
       /// Auth: `batch_op`, a member of the chain's group on duty or its next group, ACTIVE in sysio.opreg and a
       /// member of the chain that is not EVICTED. Refused for a chain that is not an active outpost or has not run its
@@ -232,7 +233,8 @@ namespace sysio {
       /// own current epoch index.
       /// Walks only this outpost's READY rows, schedule lane first, and stops at MAX_ENVELOPE_BYTES or
       /// MAX_ENVELOPE_ATTESTATIONS, so its cost does not grow with the backlog. Packs the rows into an
-      /// OPP Envelope, stores it in outenvelopes and erases them.
+      /// OPP Envelope, stores it in outenvelopes and erases them. With nothing READY the envelope carries
+      /// no attestations: an outpost takes the depot's epochs in sequence.
       /// Stamps the envelope's route endpoints (start = WIRE, end = the
       /// destination's `sysio.chains` `{kind, external_chain_id}`) so the
       /// receiving outpost can reject an envelope a misconfigured relay

@@ -189,14 +189,32 @@ BOOST_FIXTURE_TEST_CASE(queueout_basic, sysio_msgch_tester) { try {
    BOOST_REQUIRE_EQUAL(chain_code, attest["chain_code"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
-BOOST_FIXTURE_TEST_CASE(buildenv_basic, sysio_msgch_tester) { try {
-   // buildenv looks up the chain row in sysio.chains before doing any
-   // packing work; without a registered chain it would fail with "key not
-   // found". The empty-queue early-return happens before that lookup, so
-   // an unregistered chain_code still returns success when there are no
-   // candidate attestations. This test pins THAT invariant.
+/// An outpost takes the depot's epochs in sequence, so an epoch with nothing READY still ships an envelope, with no
+/// attestations.
+BOOST_FIXTURE_TEST_CASE(buildenv_ships_an_envelope_with_nothing_ready, sysio_msgch_tester) { try {
    const uint64_t chain_code = fc::slug_name{"ETH"}.value;
+   BOOST_REQUIRE_EQUAL(success(), regchain(opp::types::CHAIN_KIND_EVM, "ETH", 1));
    BOOST_REQUIRE_EQUAL(success(), buildenv(chain_code));
+
+   const fc::variant row = get_outbound_envelope(1);
+   BOOST_REQUIRE(!row.is_null());
+   BOOST_REQUIRE_EQUAL(chain_code, row["chain_code"].as_uint64());
+   const std::vector<char> raw = row["raw_envelope"].as<std::vector<char>>();
+   opp::Envelope env;
+   BOOST_REQUIRE(env.ParseFromArray(raw.data(), static_cast<int>(raw.size())));
+   BOOST_REQUIRE_EQUAL(env.messages_size(), 1);
+   BOOST_REQUIRE_EQUAL(env.messages(0).payload().attestations_size(), 0);
+   // The outposts refuse a message of any other payload version, an empty one included.
+   constexpr uint32_t supported_payload_version = 1;
+   BOOST_REQUIRE_EQUAL(env.messages(0).payload().version(), supported_payload_version);
+} FC_LOG_AND_RETHROW() }
+
+/// `buildenv` stamps the envelope's destination from the chain's `sysio.chains` row, so it refuses a chain that has
+/// none, even with nothing READY.
+BOOST_FIXTURE_TEST_CASE(buildenv_refuses_an_unregistered_chain, sysio_msgch_tester) { try {
+   const uint64_t chain_code = fc::slug_name{"ETH"}.value;
+   BOOST_REQUIRE_EXCEPTION(buildenv(chain_code), sysio_assert_message_exception,
+                           sysio_assert_message_is("sysio.msgch::buildenv: chain_code is not registered"));
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()
