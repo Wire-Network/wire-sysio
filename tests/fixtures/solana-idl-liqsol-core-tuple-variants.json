@@ -1,0 +1,168 @@
+{
+  "address": "5nBtmutQLrRKBUxNfHJPDjiW5u8id6QM9Hhjg1D1g1XH",
+  "metadata": {
+    "name": "liqsol_core",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Created with Anchor"
+  },
+  "instructions": [],
+  "accounts": [],
+  "types": [
+    {
+      "name": "CustodyIncidentState",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Unobserved"
+          },
+          {
+            "name": "Pending",
+            "fields": [
+              {
+                "defined": {
+                  "name": "IncidentObservation"
+                }
+              }
+            ]
+          },
+          {
+            "name": "Reported"
+          }
+        ]
+      }
+    },
+    {
+      "name": "IncidentObservation",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault_balance",
+            "type": {
+              "option": "u64"
+            }
+          },
+          {
+            "name": "liability",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SplCustodyDesyndicationState",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "Payable",
+            "fields": [
+              {
+                "defined": {
+                  "name": "SplCustodyPendingReason"
+                }
+              }
+            ]
+          },
+          {
+            "name": "Refused",
+            "fields": [
+              {
+                "defined": {
+                  "name": "SplCustodyDesyndicationRefusal"
+                }
+              }
+            ]
+          },
+          {
+            "name": "Cancelling"
+          },
+          {
+            "name": "Cancelled"
+          },
+          {
+            "name": "AwaitingPredecessor",
+            "fields": [
+              {
+                "option": {
+                  "defined": {
+                    "name": "SplCustodyDesyndicationRefusal"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "name": "CancelledAwaitingPredecessor"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SplCustodyPendingReason",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "OutpostFrozen"
+          },
+          {
+            "name": "VaultFrozen"
+          },
+          {
+            "name": "Contradiction"
+          },
+          {
+            "name": "RecipientFrozen"
+          },
+          {
+            "name": "Shortfall"
+          },
+          {
+            "name": "MissingRecipientAta"
+          },
+          {
+            "name": "RecipientAccountReassigned"
+          },
+          {
+            "name": "SettlementRefused"
+          },
+          {
+            "name": "InvalidVault"
+          },
+          {
+            "name": "ResultCapacity"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SplCustodyDesyndicationRefusal",
+      "type": {
+        "kind": "enum",
+        "variants": [
+          {
+            "name": "InvalidRecipient"
+          },
+          {
+            "name": "InvalidAmount"
+          },
+          {
+            "name": "InvalidPurpose"
+          },
+          {
+            "name": "InvalidRevision"
+          },
+          {
+            "name": "DecimalsMismatch"
+          },
+          {
+            "name": "AmountExceedsLiability"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -206,6 +206,11 @@ struct test_solana_program_client : solana_program_client {
 
    explicit test_solana_program_client(const std::vector<idl::program>& idls = {})
       : solana_program_client(solana_client_ptr{}, make_test_pubkey(700), idls) {}
+
+   /// Decode one IDL type; the base class also has a private overload, so it cannot be a using-declaration.
+   fc::variant decode_idl_type(borsh::decoder& decoder, const idl::idl_type& type) {
+      return decode_type(decoder, type);
+   }
 };
 
 /**
@@ -1313,6 +1318,80 @@ BOOST_AUTO_TEST_CASE(test_idl_enum_type_parsing) {
    BOOST_CHECK((*prog.types[0].enum_variants)[3].fields.has_value());
    BOOST_CHECK_EQUAL((*prog.types[0].enum_variants)[3].fields->size(), 1u);
    BOOST_CHECK_EQUAL((*(*prog.types[0].enum_variants)[3].fields)[0].name, "error_code");
+}
+
+BOOST_AUTO_TEST_CASE(test_idl_tuple_fields_parsing_and_roundtrip) {
+   // Anchor's IDL gives tuple variants and tuple structs bare types as fields, with no "name".
+   std::string idl_json = R"({
+      "address": "5nBtmutQLrRKBUxNfHJPDjiW5u8id6QM9Hhjg1D1g1XH",
+      "metadata": {"name": "tuple_program", "version": "0.1.0", "spec": "0.1.0"},
+      "instructions": [],
+      "accounts": [],
+      "types": [
+         {
+            "name": "Reason",
+            "type": {"kind": "enum", "variants": [{"name": "Frozen"}, {"name": "Shortfall"}]}
+         },
+         {
+            "name": "State",
+            "type": {
+               "kind": "enum",
+               "variants": [
+                  {"name": "Payable", "fields": [{"defined": {"name": "Reason"}}]},
+                  {"name": "Cancelled"},
+                  {"name": "Awaiting", "fields": [{"option": {"defined": {"name": "Reason"}}}, "u64"]}
+               ]
+            }
+         },
+         {
+            "name": "Wrapper",
+            "type": {"kind": "struct", "fields": ["u32", {"defined": {"name": "State"}}]}
+         }
+      ]
+   })";
+
+   auto prog = idl::parse_idl(fc::json::from_string(idl_json));
+
+   const auto* state = prog.find_type("State");
+   BOOST_REQUIRE(state && state->is_enum());
+   const auto& variants = *state->enum_variants;
+   BOOST_REQUIRE_EQUAL(variants.size(), 3u);
+   BOOST_REQUIRE(variants[0].fields.has_value());
+   BOOST_REQUIRE_EQUAL(variants[0].fields->size(), 1u);
+   BOOST_CHECK_EQUAL((*variants[0].fields)[0].name, "0");
+   BOOST_CHECK_EQUAL((*variants[0].fields)[0].type.get_defined_name(), "Reason");
+   BOOST_CHECK(!variants[1].fields.has_value());
+   BOOST_REQUIRE_EQUAL(variants[2].fields->size(), 2u);
+   BOOST_CHECK_EQUAL((*variants[2].fields)[0].name, "0");
+   BOOST_CHECK((*variants[2].fields)[0].type.is_option());
+   BOOST_CHECK_EQUAL((*variants[2].fields)[1].name, "1");
+   BOOST_CHECK((*variants[2].fields)[1].type.get_primitive() == idl::primitive_type::u64);
+
+   const auto* wrapper = prog.find_type("Wrapper");
+   BOOST_REQUIRE(wrapper && wrapper->is_struct());
+   BOOST_REQUIRE_EQUAL(wrapper->struct_fields->size(), 2u);
+   BOOST_CHECK_EQUAL((*wrapper->struct_fields)[0].name, "0");
+   BOOST_CHECK_EQUAL((*wrapper->struct_fields)[1].name, "1");
+
+   // Borsh: u32, then the State tag (2 = Awaiting), Option tag (1 = Some), Reason tag
+   // (1 = Shortfall), u64.
+   test_solana_program_client client({prog});
+   auto value = fc::json::from_string(
+      R"({"0": 7, "1": {"variant": "Awaiting", "fields": {"0": "Shortfall", "1": 9}}})");
+   borsh::encoder enc;
+   client.encode_type(enc, value, idl::idl_type::make_defined("Wrapper"));
+   auto encoded = enc.finish();
+   const std::vector<uint8_t> expected{7, 0, 0, 0, 2, 1, 1, 9, 0, 0, 0, 0, 0, 0, 0};
+   BOOST_CHECK(encoded == expected);
+
+   borsh::decoder dec(encoded);
+   auto decoded = client.decode_idl_type(dec, idl::idl_type::make_defined("Wrapper")).get_object();
+   BOOST_CHECK_EQUAL(decoded["0"].as_uint64(), 7u);
+   auto decoded_state = decoded["1"].get_object();
+   BOOST_CHECK_EQUAL(decoded_state["variant"].as_string(), "Awaiting");
+   auto decoded_fields = decoded_state["fields"].get_object();
+   BOOST_CHECK_EQUAL(decoded_fields["0"].get_object()["variant"].as_string(), "Shortfall");
+   BOOST_CHECK_EQUAL(decoded_fields["1"].as_uint64(), 9u);
 }
 
 BOOST_AUTO_TEST_CASE(test_borsh_encode_decode_struct_roundtrip) {
