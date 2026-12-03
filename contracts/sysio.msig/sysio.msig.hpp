@@ -50,14 +50,18 @@ public:
     * internal `provided_approvals` list of the proposal, thus persisting the approval for
     * the `proposal_name` proposal. Storage changes are billed to `proposer`.
     *
+    * The approval names the contents it approves: `proposal_hash` must equal the sha256 of the
+    * proposed transaction (its transaction ID), so a proposal cancelled and re-proposed under the
+    * same name with different contents does not collect it.
+    *
     * @param proposer - The account proposing a transaction
     * @param proposal_name - The name of the proposal (should be unique for proposer)
     * @param level - Permission level approving the transaction
-    * @param proposal_hash - Transaction's checksum
+    * @param proposal_hash - sha256 of the serialized proposed transaction (its transaction ID)
     */
    [[sysio::action]]
    void approve( name proposer, name proposal_name, permission_level level,
-                 const sysio::binary_extension<sysio::checksum256>& proposal_hash );
+                 const sysio::checksum256& proposal_hash );
    /**
     * Unapprove action revokes an existing proposal. This action is the reverse of the `approve` action: if all validations pass
     * the `level` permission is erased from internal `provided_approvals` and added to the internal

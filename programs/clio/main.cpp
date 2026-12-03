@@ -4469,7 +4469,7 @@ int main( int argc, char** argv ) {
    approve->add_option("proposer", proposer, localized("The proposer name (string)"))->required();
    approve->add_option("proposal_name", proposal_name, localized("The proposal name (string)"))->required();
    approve->add_option("permissions", perm, localized("The JSON string of filename defining approving permissions"))->required();
-   approve->add_option("proposal_hash", proposal_hash, localized("Hash of proposed transaction (i.e. transaction ID) to optionally enforce as a condition of the approval"));
+   approve->add_option("proposal_hash", proposal_hash, localized("Hash of the proposed transaction being approved (its transaction ID, printed by `multisig review` as transaction_id)"))->required();
    approve->callback([&] { approve_or_unapprove("approve"); });
 
    // multisig unapprove

@@ -203,6 +203,10 @@
                 {
                     "name": "previous_group",
                     "type": "name[]"
+                },
+                {
+                    "name": "next_group",
+                    "type": "name[]"
                 }
             ]
         },

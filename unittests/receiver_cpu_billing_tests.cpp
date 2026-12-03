@@ -890,7 +890,7 @@ BOOST_FIXTURE_TEST_CASE( msig_exec_bills_the_called_contract_without_a_stipend, 
                      ( "requested", vector<permission_level>{ { game, config::active_name } } ) );
    push_action( msig_account, "approve"_n, game,
                 mvo()( "proposer", alice )( "proposal_name", "spin" )
-                     ( "level", permission_level{ game, config::active_name } ) );
+                     ( "level", permission_level{ game, config::active_name } )( "proposal_hash", proposed.id() ) );
    produce_block();
 
    auto before = cpu_windows( { msig_account, alice, game } );

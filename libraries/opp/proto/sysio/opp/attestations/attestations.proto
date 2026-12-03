@@ -108,6 +108,11 @@ message BatchOperatorGroups {
   //
   //   Ethereum uses slot `activeGroupIndex + (epoch - rosterEpochIndex - 1)` of its stored window
   //   (`authorizedGroupIndexFor`, `_authorizedGroupSize`), so an epoch delivered late still maps to its own group.
+  //   A window of one group serves every epoch after `rosterEpochIndex` until another replaces it.
+  //
+  // FIXED SCHEDULE -- a depot schedule of one group ships a window of that one group, at index 0, only at genesis,
+  // when the group changes (one epoch before the new group takes duty), and with every OPERATORS roster. Both
+  // outposts keep it for every later epoch.
   //
   // Group size is per group, not a shared constant: a window whose groups differ in size (a short group, or an
   // `operators_per_epoch` change working through the tail) gives each epoch its own group's threshold on the depot
@@ -140,8 +145,10 @@ message BatchOperatorGroups {
   // The epoch this envelope is FOR. It identifies the envelope, not the roster
   // above; `active_group_index` names the group for `epoch_index + 1`.
   uint32                       epoch_index        = 2;
-  // The full sliding window, always shipped whole so a late-joining or
-  // soft-reset outpost re-converges on its next inbound envelope.
+  // The full sliding window, shipped whole on every envelope of a rotating
+  // schedule so a late-joining or soft-reset outpost re-converges on its next
+  // inbound envelope. A fixed schedule's one group, after which such an outpost
+  // re-converges at the next change or `resendroster`.
   repeated BatchOperatorGroup  groups             = 3;
   uint32                       epoch_duration_sec = 4;
 }

@@ -300,6 +300,7 @@ BOOST_FIXTURE_TEST_CASE(producers_upgrade_system_contract, sysio_system_tester) 
                                                        ("proposer",      "alice1111111")
                                                        ("proposal_name", "upgrade1")
                                                        ("level",         permission_level{ name(producer_names[i]), config::active_name })
+                                                       ("proposal_hash", trx.id())
                           )
       );
    }
@@ -318,6 +319,7 @@ BOOST_FIXTURE_TEST_CASE(producers_upgrade_system_contract, sysio_system_tester) 
                                                     ("proposer",      "alice1111111")
                                                     ("proposal_name", "upgrade1")
                                                     ("level",         permission_level{ name(producer_names[14]), config::active_name })
+                                                    ("proposal_hash", trx.id())
                           )
    );
 
@@ -417,6 +419,7 @@ BOOST_FIXTURE_TEST_CASE( setparams, sysio_system_tester ) try {
                                                        ("proposer",      "alice1111111")
                                                        ("proposal_name", "setparams1")
                                                        ("level",         permission_level{ name(producer_names[i]), config::active_name })
+                                                       ("proposal_hash", trx.id())
                           )
       );
    }
@@ -496,6 +499,7 @@ BOOST_FIXTURE_TEST_CASE( wasmcfg, sysio_system_tester ) try {
                                                        ("proposer",      "alice1111111")
                                                        ("proposal_name", "setparams1")
                                                        ("level",         permission_level{ name(producer_names[i]), config::active_name })
+                                                       ("proposal_hash", trx.id())
                           )
       );
    }

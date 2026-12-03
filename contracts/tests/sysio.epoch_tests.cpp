@@ -291,15 +291,12 @@ BOOST_FIXTURE_TEST_CASE(setconfig_validates_total, sysio_epoch_tester) { try {
    );
 } FC_LOG_AND_RETHROW() }
 
-BOOST_FIXTURE_TEST_CASE(setconfig_rejects_fewer_than_two_batch_op_groups, sysio_epoch_tester) { try {
-   // Each envelope announces the next epoch's group, so the group the slide appends must sit behind
-   // another: two groups is the smallest window.
-   const action_result below_floor =
-      error("assertion failure with message: batch_op_groups must be >= MIN_BATCH_OP_GROUPS (2)");
-   BOOST_REQUIRE_EQUAL(below_floor, setconfig(360, 7, 7, 1));
-   BOOST_REQUIRE_EQUAL(below_floor, setconfig(360, 7, 0, 0));
-   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 14, 2));
-   BOOST_REQUIRE_EQUAL(2u, get_epoch_config()["batch_op_groups"].as_uint64());
+/// One group is the smallest schedule, a fixed one; zero is refused.
+BOOST_FIXTURE_TEST_CASE(setconfig_accepts_one_batch_op_group_and_refuses_zero, sysio_epoch_tester) { try {
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: batch_op_groups must be positive"),
+                       setconfig(360, 7, 0, 0));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 7, 1));
+   BOOST_REQUIRE_EQUAL(1u, get_epoch_config()["batch_op_groups"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
 BOOST_FIXTURE_TEST_CASE(setconfig_rejects_excess_batch_op_groups, sysio_epoch_tester) { try {

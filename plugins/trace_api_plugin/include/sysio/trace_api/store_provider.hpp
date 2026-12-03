@@ -2,10 +2,14 @@
 
 #include <atomic>
 #include <ios>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <condition_variable>
+
+#include <boost/unordered/unordered_flat_map.hpp>
+
 #include <fc/io/cfile.hpp>
 #include <fc/variant.hpp>
 #include <sysio/trace_api/abi_log.hpp>
@@ -244,29 +248,12 @@ namespace sysio::trace_api {
       bool find_trx_id_slice(uint32_t slice_number, open_state state, fc::cfile& trx_id_file, bool open_file = true) const;
 
       /**
-       * Traverses the trx id slice files in reverse order of block num, latest block num stride first
-       *
-       * Call callback with each already opened at beginning trx id slice file
-       * @param callback return false to stop iteration
-       */
-      void for_each_trx_id_slice(std::function<bool(fc::cfile&)> callback) const;
-
-      /**
-       * Derive the slice number from a trx_id slice file path.
-       * Parses the block-range start from the filename.  Returns nullopt if
-       * the filename does not parse (callers should fall back to a slower
-       * lookup path rather than skipping the file silently).
-       */
-      std::optional<uint32_t> slice_number_from_path(const std::filesystem::path& trx_id_path) const;
-
-      /**
        * Find the trx_id index file for a given slice number (or return nullopt if not present).
        */
       std::optional<trx_id_index_reader> find_trx_id_index_slice(uint32_t slice_number) const;
 
       /**
-       * Build the trx_id index for a given slice from its trx_id log file.
-       * No-op if the index already exists for that slice.
+       * Build or map the slice's index, then replace its live transactions with the mapped reader.
        */
       void build_trx_id_index(uint32_t slice_number, const log_handler& log);
 
@@ -355,6 +342,67 @@ namespace sysio::trace_api {
       void run_maintenance_tasks(uint32_t lib, const log_handler& log);
 
    private:
+      friend class store_provider;
+
+      /// An immutable mapped reader and its slice number, used to search newest slices first.
+      struct indexed_trx_id_slice {
+         uint32_t number;
+         std::shared_ptr<const trx_id_index_reader> reader;
+      };
+      using trx_id_index_snapshot = std::vector<indexed_trx_id_slice>;
+
+      /// Locate the first mapped entry whose slice number is at least the requested slice.
+      static trx_id_index_snapshot::const_iterator lower_bound_trx_id_index(const trx_id_index_snapshot& indexes,
+                                                                            uint32_t slice);
+
+      /// Keep exact IDs in sorted block vectors and index prefixes in a flat hash table.
+      class live_trx_id_index {
+      public:
+         /// Replace a block's full set of IDs. The caller supplies the IDs in sorted order.
+         void replace_block(block_trxs_entry block);
+
+         /// Return the highest block whose sorted vector contains the full transaction ID.
+         get_block_n lookup(const chain::transaction_id_type& trx_id) const;
+
+      private:
+         /// Erase a block's IDs and all of its prefix entries.
+         void erase_block(uint32_t block_num);
+
+         /// Insert a block under a prefix, retaining all distinct heights when it spans multiple blocks.
+         void insert_prefix(uint64_t prefix, uint32_t block_num);
+
+         /// Remove a block from a prefix and promote the next candidate when needed.
+         void erase_prefix(uint64_t prefix, uint32_t block_num);
+
+         boost::unordered_flat_map<uint32_t, std::vector<chain::transaction_id_type>> _ids_by_block;
+         boost::unordered_flat_map<uint64_t, uint32_t> _latest_block_by_prefix;
+         /// Store ascending block heights only for prefixes present in multiple blocks.
+         std::map<uint64_t, std::vector<uint32_t>> _blocks_by_shared_prefix;
+      };
+
+      /// Recreate lookup state before starting extraction, maintenance, or the HTTP route.
+      void seed_trx_id_lookup();
+
+      /// Publish a durable block's current IDs. The last accepted record owns that block's live entries.
+      void note_trx_ids(block_trxs_entry block);
+
+      /// Return the newest exact live match and the corresponding mapped snapshot under one lock.
+      std::pair<get_block_n, std::shared_ptr<const trx_id_index_snapshot>>
+      get_trx_id_lookup(const chain::transaction_id_type& trx_id) const;
+
+      /// Publish a finalized reader, or remove a pruned slice. In both cases discard its live entries.
+      void set_trx_id_index(uint32_t slice, std::shared_ptr<const trx_id_index_reader> reader);
+
+      /// Map a valid sidecar, rebuilding it from the log if the slice is eligible and the sidecar is unusable.
+      std::optional<trx_id_index_reader>
+      load_trx_id_index(uint32_t slice, bool build_if_missing, const log_handler& log) const;
+
+      /// Open for reading without recreating a slice that retention pruning deletes concurrently.
+      std::optional<fc::cfile> open_trx_id_log(uint32_t slice) const;
+
+      /// Return the last complete slice eligible for an irreversible maintenance operation.
+      std::optional<uint32_t> last_irreversible_slice(uint32_t lib, uint32_t retained_blocks) const;
+
       // returns true if slice is found, slice_file will always be set to the appropriate path for
       // the slice_prefix and slice_number, but will only be opened if found
       bool find_slice(const char* slice_prefix, uint32_t slice_number, fc::cfile& slice_file, bool open_file) const;
@@ -396,6 +444,11 @@ namespace sysio::trace_api {
       // Highest block number ever appended (monotonic).  Atomic instead of _maintenance_mtx-guarded
       // because it is read on every query-envelope build; relaxed ordering suffices for a watermark.
       std::atomic<uint32_t> _last_recorded_block{0};
+
+      /// Protect live entries and publication together. Requests release the mutex before probing mapped readers.
+      mutable std::mutex _trx_id_lookup_mtx;
+      std::map<uint32_t, live_trx_id_index> _live_trx_ids;
+      std::shared_ptr<const trx_id_index_snapshot> _trx_id_indexes = std::make_shared<const trx_id_index_snapshot>();
    };
 
    /**
@@ -482,6 +535,7 @@ namespace sysio::trace_api {
        */
       get_block_t get_block(uint32_t block_height, const yield_function& yield= {});
 
+      /// Find the newest block containing the ID using the live index and retained mapped readers.
       get_block_n get_trx_block_number(const chain::transaction_id_type& trx_id, const yield_function& yield= {});
 
       /**
@@ -606,11 +660,8 @@ namespace sysio::trace_api {
        */
       std::optional<data_log_entry> read_block_from_sidecar(uint32_t block_num);
 
-      /**
-       * Check whether the trace for block_num contains trx_id. Return nullopt if the sidecar
-       * cannot resolve the block so callers can scan the slice's trx_id log.
-       */
-      std::optional<bool> confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id);
+      /// Check the full ID in the verified trace. Return false if the sidecar cannot confirm it.
+      bool confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id);
 
       // ABI sidecar: one global append-only log in the slice directory.  abi_log serialises its
       // own writes, allows concurrent lookups, and restores its reversible overlay from its own

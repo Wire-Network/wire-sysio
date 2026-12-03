@@ -28,7 +28,8 @@ The depot's two clocks, and batch operator scheduling, for the OPP (Outpost Prot
   the producer pay slot count, and never waits on outpost consensus.
 - Builds each chain's initial batch operator schedule with `schbatchgps` and maintains it as a sliding
   window of `batch_op_groups` groups of `operators_per_epoch` members; the group on duty is always the
-  front of the window. A chain seats only the `ACTIVE` batch operators that serve it (`SERVING` in
+  front of the window. One group is a fixed schedule: the group keeps its members and changes only with an
+  announcement one advance ahead. A chain seats only the `ACTIVE` batch operators that serve it (`SERVING` in
   `sysio.opreg::servchains`).
 - Advances a chain's consensus epoch (`advance`): its genesis from `sysio.msgch::bootstrap` /
   `bootchain`, every later epoch crank-driven by `sysio.msgch::chkcons(chain)`
@@ -46,7 +47,7 @@ Operator registration, collateral and status live on `sysio.opreg`; the outpost 
 | Table | Type | Description |
 |-------|------|-------------|
 | `epochcfg` | `kv::table` | One row per outpost chain, keyed by its `sysio.chains` code: `epoch_duration_sec`, `traffic_wait_sec` (half the minimum when set as zero), `late_window_sec` (how long after an epoch starts a late delivery of the previous one is taken; half the minimum when set as zero), `operators_per_epoch` (default 7), `batch_operator_minimum_active` (default 21), `batch_op_groups` (default 3), `epoch_retention_envelope_log_count` (default 200) |
-| `epochstate` | `kv::table` | One row per outpost chain: its consensus epoch index, current epoch start, `traffic_since` (when its pending traffic began) and `due_at` (when it may next advance), both zero while it is idle, active group cursor, the resident group window, pause flag, and `previous_group`, the group that served the previous epoch while that epoch's books are open (empty before epoch 2 and once they close) |
+| `epochstate` | `kv::table` | One row per outpost chain: its consensus epoch index, current epoch start, `traffic_since` (when its pending traffic began) and `due_at` (when it may next advance), both zero while it is idle, active group cursor, the resident group window, pause flag, `previous_group`, the group that served the previous epoch while that epoch's books are open (empty before epoch 2 and once they close), and `next_group`, the group a fixed schedule announced, which takes duty at the next advance (empty otherwise) |
 | `netgenesis` | `kv::global` | Network genesis marker, written by the first chain's genesis advance; closes the bootstrap window and starts the economic clock |
 | `economycfg` | `kv::global` | Economic clock: `epoch_duration_sec` (60 s .. 30 days) and the grid's `start_time` |
 | `economystate` | `kv::global` | Economic epoch index, its current / next boundary, and `caught_up`: whether a tick has found no later boundary passed (a payout spends only if it was set before its tick) |
@@ -57,9 +58,9 @@ Operator registration, collateral and status live on `sysio.opreg`; the outpost 
 
 | Action | Auth | Description |
 |--------|------|-------------|
-| `setconfig` | `sysio.epoch` | Set one chain's consensus epoch configuration. Bounds `epoch_duration_sec` to `MIN_EPOCH_DURATION_SEC` (10 s) .. `MAX_EPOCH_DURATION_SEC` (30 days) and `traffic_wait_sec` and `late_window_sec` each to at most `epoch_duration_sec`, zero taking half the minimum. Requires `operators_per_epoch * batch_op_groups == batch_operator_minimum_active` and at least `MIN_BATCH_OP_GROUPS` (2) groups, since each envelope announces the next epoch's group, and enforces the outposts' limits (`MAX_OPERATORS_PER_EPOCH` 7, Ethereum's group size; `MAX_BATCH_OP_GROUPS` 8, Solana's group count), so the window holds at most `MAX_SCHEDULED_BATCH_OPERATORS` (56). Refused when `sysio.opreg`'s `terminate_window_ms` would hold fewer of the shortest duty rotations (`epoch_duration_sec * batch_op_groups`) than `terminate_min_pct_samples`. Recomputes `due_at` with the new minimum and wait while the chain has traffic |
+| `setconfig` | `sysio.epoch` | Set one chain's consensus epoch configuration. Bounds `epoch_duration_sec` to `MIN_EPOCH_DURATION_SEC` (10 s) .. `MAX_EPOCH_DURATION_SEC` (30 days) and `traffic_wait_sec` and `late_window_sec` each to at most `epoch_duration_sec`, zero taking half the minimum. Requires `operators_per_epoch * batch_op_groups == batch_operator_minimum_active` and at least one group (`FIXED_SCHEDULE_GROUPS`, a fixed schedule), and enforces the outposts' limits (`MAX_OPERATORS_PER_EPOCH` 7, Ethereum's group size; `MAX_BATCH_OP_GROUPS` 8, Solana's group count), so the window holds at most `MAX_SCHEDULED_BATCH_OPERATORS` (56). Refused when `sysio.opreg`'s `terminate_window_ms` would hold fewer of the shortest duty rotations (`epoch_duration_sec * batch_op_groups`) than `terminate_min_pct_samples`. Recomputes `due_at` with the new minimum and wait while the chain has traffic |
 | `seteconomy` | `sysio.epoch` | Set the economic clock's duration and grid start. The grid may start in the past, but no change is accepted while a boundary has passed without its tick. Until the first tick a start still ahead may move, into the past too unless a collateral withdrawal is queued (its wait counts only boundaries after the request); after it the start is fixed, and a new duration spaces only the boundaries after the next one. So no boundary that has passed ever moves, and once the clock has ticked neither does the next one. A start set in the past cannot be corrected once boundaries have passed without their ticks: the crank must first tick every one of them, or the contracts are redeployed. Re-validated against `sysio.system`'s pay-period accrual bound |
-| `schbatchgps` | `sysio.epoch` | Build one chain's initial window from the `ACTIVE` batch operators on `sysio.opreg` that serve the chain (non-bootstrapped first, then bootstrapped, trimmed to `batch_operator_minimum_active`) |
+| `schbatchgps` | `sysio.epoch` | Build one chain's initial window from the `ACTIVE` batch operators on `sysio.opreg` that serve the chain (non-bootstrapped first, then bootstrapped, trimmed to `batch_operator_minimum_active`), and drop any announced `next_group` |
 | `advance` | `sysio.msgch` or `sysio.epoch` | Advance one chain's consensus epoch once it is due (`due_at` set and passed); until then it returns without effect, under either authority. Refused while the chain is paused. Under `sysio.epoch`'s authority it refuses an active outpost whose current epoch has not reached consensus (see Recovery). The genesis advance (epoch 0 → 1) needs no traffic and requires an active outpost whose schedule window `schbatchgps` has seated |
 | `closebooks` | `sysio.msgch` (`chkcons`) | Close the previous epoch's books as `advance` does, once its late-delivery window (`epochcfg.late_window_sec` from the current epoch's start) has passed and they are still open, then empty `previous_group`: they close once, and the epoch takes no more late deliveries. No effect otherwise |
 | `notetraffic` | `sysio.msgch` (`buildenv`, `reportqueue`, `resolvedisp`) | Record traffic for one chain since `since` (a zero or future `since` counts as now): `traffic_since` keeps the earliest, `due_at` = max(`current_epoch_start` + the chain's minimum, `traffic_since` + its `traffic_wait_sec`). No effect before the chain's genesis advance. A paused chain records traffic but does not advance |
@@ -93,12 +94,24 @@ After the chain's genesis, `advance` returns without effect unless the chain is 
    A member that an advance evicts keeps the seat the previous slide may already have drawn for it,
    which it cannot deliver; that one group runs a member short until the seat slides out. Bootstrapped
    operators are never evicted.
-3. Queue the chain's outpost `OPERATORS` (the operators its window seats, in account order, with their
-   status and authex links; none for an empty window) when its `rostersent` hash differs, and
-   `BATCH_OPERATOR_GROUPS` (withheld when the next group is empty), stamped with the chain's epoch
-   index and duration, through `sysio.msgch::queueout`, then `sysio.msgch::buildenv`. An outpost keeps
-   the last roster it received. General-lane rows the envelope leaves behind record traffic again, since
-   the oldest of them became ready; a chain that is not an active outpost builds no envelope, and its
+
+   A fixed schedule keeps its one group instead. The group the previous advance announced (`next_group`)
+   takes duty. Then, on an active outpost, the advance draws the first `operators_per_epoch` operators of
+   the serving pool, non-bootstrapped first, then the group's members, then by account, so only a
+   non-bootstrapped operator displaces a seated bootstrapped one. When the drawn members differ from the
+   group's, they become `next_group`, announced in this envelope. An empty pool keeps the group; a short
+   one makes a short group. A seated bootstrapped member, never evicted, keeps its seat until it leaves the
+   pool or a non-bootstrapped operator displaces it.
+3. Queue the chain's outpost `OPERATORS` (the operators of the groups the envelope describes, in account
+   order, with their status and authex links; none for an empty window) when its `rostersent` hash
+   differs, and `BATCH_OPERATOR_GROUPS`, stamped with the chain's epoch index and duration, through
+   `sysio.msgch::queueout`, then `sysio.msgch::buildenv`. A rotating schedule describes its window and
+   ships the groups every advance, withheld when the next group is empty. A fixed schedule describes its
+   one group, `next_group` while one is announced, and ships it at genesis, with an announcement, and with
+   every roster, since an outpost resolves a group's seats from the roster it holds. An outpost keeps the
+   last roster and groups it received. Every advance of an active outpost ships an envelope, with no
+   attestations when nothing is ready. General-lane rows the envelope leaves behind record traffic again,
+   since the oldest of them became ready; a chain that is not an active outpost builds no envelope, and its
    queued general-lane rows record traffic the same way.
 
 ## Recovery
@@ -112,13 +125,21 @@ is recovered instead:
   the group's seats, and a silent eligible member could still give one its majority, so no dispute opens. Remove
   the silent member from eligibility (`sysio.opreg::terminate`), then push `sysio.msgch::chkcons`: its re-tally
   finds that no version can win and opens the dispute. Its resolution decides the epoch, slashes the losers and
-  records the chain's traffic, so the chain advances to its next group.
+  records the chain's traffic, so the chain advances to its next group: on a fixed schedule the replacement its
+  last advance announced, or else the same group. The group taking duty then needs a majority of its seats from
+  the members the resolution left eligible.
 - **A group that can no longer reach its seat majority.** Too few eligible members remain to give a version a strict
   majority of the group's seats, and one version leaves nothing to dispute. The outposts admit only the groups of the
   window the depot last sent them and cannot replace it after bootstrap, so the chain stalls on the outposts too.
   Recovery reseats the depot's window with `schbatchgps` once at least `batch_operator_minimum_active` `ACTIVE`
   operators serve the chain and upgrades each outpost to install that window; the new group on duty then decides
   the epoch.
+- **A fixed group below its seat majority.** A fixed schedule's next epoch keeps the group on duty, since the
+  outposts admit a replacement only from the epoch after the envelope that announced it; a replacement announced
+  earlier takes duty instead, and may still hold its quorum. A resolved dispute, or slashes or evictions within one
+  epoch, that leave the group taking duty fewer eligible members than a strict majority of its seats stall the chain
+  on that epoch, and it is recovered as above: check the eligible seats of that group before reseating. A rotating
+  schedule puts a different group on that epoch. The larger the group, the more a single split can remove at once.
 
 ## What `tickeconomy` does
 

@@ -62,8 +62,9 @@ on, it records that chain's epoch index + `WITHDRAW_WAIT_EPOCHS`. A chain's wait
 reaches that index or once its current epoch is decided (its winner accepted, no dispute open on it); an
 undecided or disputed current epoch holds the request.
 
-- A batch operator waits on each chain it serves (`SERVING`) and each chain whose schedule window still
-  seats it (a `LEFT` or `EVICTED` member's remaining seats). Any other operator type waits on every chain.
+- A batch operator waits on each chain it serves (`SERVING`) and each chain whose schedule window, or a fixed
+  schedule's announced `next_group`, still seats it (a `LEFT` or `EVICTED` member's remaining seats). Any other
+  operator type waits on every chain.
 - Only a chain whose epoch has started at the request is waited on. With no chain to wait on, only the
   economic wait applies.
 
