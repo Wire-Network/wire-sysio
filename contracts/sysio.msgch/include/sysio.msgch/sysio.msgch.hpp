@@ -176,12 +176,13 @@ namespace sysio {
       /// accepted envelope proves the outpost emitted it, so no message that left in that emit counts as a backlog.
       ///
       /// The report replaces the operator's `qreports` row for the chain, erases the chain's rows of earlier epochs
-      /// and runs the tally of the reporter's group: the chain's group on duty, or the next group of its window,
-      /// which can report for a group on duty left without a majority of eligible reporters. Once that group's
-      /// eligible members as many as a strict majority of its seats (the majority `evalcons` needs) have reported
-      /// in the current epoch, it records the chain's traffic since the majority-th earliest of their times
-      /// (`sysio.epoch::notetraffic`), so a minority neither makes the chain due nor moves its traffic earlier than
-      /// the other members report. The two groups' reports never add up to one majority.
+      /// and runs the tally of each group the reporter sits in: the chain's group on duty, and its next group (the
+      /// window's, or the group a fixed schedule announced, which shares members with the group on duty), which can
+      /// report for a group on duty left without a majority of eligible reporters. Once a group's eligible members as
+      /// many as a strict majority of its seats (the majority `evalcons` needs) have reported in the current epoch, it
+      /// records the chain's traffic since the majority-th earliest of their times (`sysio.epoch::notetraffic`, the
+      /// earliest of the groups' when both have a majority), so a minority neither makes the chain due nor moves its
+      /// traffic earlier than the other members report. A group's majority counts only its own members' reports.
       ///
       /// Auth: `batch_op`, a member of the chain's group on duty or its next group, ACTIVE in sysio.opreg and a
       /// member of the chain that is not EVICTED. Refused for a chain that is not an active outpost or has not run its

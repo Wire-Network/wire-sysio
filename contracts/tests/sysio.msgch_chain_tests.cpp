@@ -1977,6 +1977,22 @@ public:
       return sorted_members(members);
    }
 
+   /// Leave a fixed schedule's replacement announced on ETH with the chain's current epoch decided: the group decides
+   /// epoch 1, BATCHOP_B is terminated, the advance announces the group that leaves it out, and BATCHOP and BATCHOP_C
+   /// decide the new epoch. Returns that epoch's start, which the blocks produced since have passed by enough that a
+   /// report time a few seconds after it is not in the future.
+   fc::time_point announce_fixed_replacement_decided() {
+      std::map<uint64_t, inbound_stream_tip> tips;
+      deliver_chain_unanimous(ETH_OUTPOST_ID, "announced-group-first", tips);
+      terminate_seated(BATCHOP_B);
+      advance_decided_epoch();
+      const uint32_t epoch = current_epoch();
+      deliver_chain_unanimous({BATCHOP, BATCHOP_C}, ETH_OUTPOST_ID, "announced-group-second", tips);
+      BOOST_REQUIRE(epoch_decided(ETH_OUTPOST_ID, epoch));
+      produce_blocks(20);
+      return epoch_start();
+   }
+
    /// The accounts the OPERATORS roster in the newest outbound envelope for `chain_code` lists, in its order.
    std::vector<name> shipped_roster_members(uint64_t chain_code) {
       const std::optional<std::string> roster = carried_roster(find_outbound_envelope(chain_code));
@@ -5308,26 +5324,48 @@ BOOST_FIXTURE_TEST_CASE(fixed_schedule_group_below_its_majority_stalls_until_a_r
    advance_decided_epoch();
 } FC_LOG_AND_RETHROW() }
 
-/// A member of the group a fixed schedule announced reports the chain's backlog as its next group, and that group's
-/// majority counts the reports of its members that also sit in the group on duty: BATCHOP_C's report is a minority in
-/// the group on duty, and BATCHOP_D's report beside it makes the announced group's majority.
-BOOST_FIXTURE_TEST_CASE(fixed_schedule_announced_group_reports_the_backlog, sysio_msgch_chain_tester) { try {
+/// A report counts toward each group its reporter sits in, whichever reports first: with BATCHOP_B terminated, the
+/// group on duty {BATCHOP, BATCHOP_B, BATCHOP_C} needs two of its eligible BATCHOP and BATCHOP_C, and the announced
+/// {BATCHOP, BATCHOP_C, BATCHOP_D} two of three. BATCHOP_C, in both, and BATCHOP_D, only in the announced group, make
+/// the announced group's majority in either order, while the group on duty holds one report.
+BOOST_FIXTURE_TEST_CASE(fixed_schedule_shared_member_first_makes_the_announced_majority,
+                        sysio_msgch_chain_tester) { try {
    bootstrap_fixed({BATCHOP_D});
-   std::map<uint64_t, inbound_stream_tip> tips;
-   deliver_chain_unanimous(ETH_OUTPOST_ID, "announced-group-first", tips);
-   terminate_seated(BATCHOP_B);
-   advance_decided_epoch();
+   const fc::time_point start = announce_fixed_replacement_decided();
    BOOST_REQUIRE(sorted_members(next_group()) == sorted_members({BATCHOP, BATCHOP_C, BATCHOP_D}));
-
-   const uint32_t epoch = current_epoch();
-   deliver_chain_unanimous({BATCHOP, BATCHOP_C}, ETH_OUTPOST_ID, "announced-group-second", tips);
-   BOOST_REQUIRE(epoch_decided(ETH_OUTPOST_ID, epoch));
-   produce_blocks(20); // past the reported times, which a later one would replace with now
-   const fc::time_point start = epoch_start();
-   const auto           at    = [&](int64_t sec) { return start + fc::seconds(sec); };
+   const auto at = [&](int64_t sec) { return start + fc::seconds(sec); };
    BOOST_REQUIRE_EQUAL(0u, note_traffic_count(report_backlog(BATCHOP_C, at(1))));
    BOOST_REQUIRE(traffic_since() == fc::time_point());
    BOOST_REQUIRE_EQUAL(1u, note_traffic_count(report_backlog(BATCHOP_D, at(2))));
+   BOOST_REQUIRE(traffic_since() == at(2));
+} FC_LOG_AND_RETHROW() }
+
+/// As above, with the member only in the announced group reporting first: the shared member's report then completes
+/// the announced group's majority though the group on duty, where it also counts, still holds no majority.
+BOOST_FIXTURE_TEST_CASE(fixed_schedule_announced_member_first_makes_the_announced_majority,
+                        sysio_msgch_chain_tester) { try {
+   bootstrap_fixed({BATCHOP_D});
+   const fc::time_point start = announce_fixed_replacement_decided();
+   BOOST_REQUIRE(sorted_members(next_group()) == sorted_members({BATCHOP, BATCHOP_C, BATCHOP_D}));
+   const auto at = [&](int64_t sec) { return start + fc::seconds(sec); };
+   BOOST_REQUIRE_EQUAL(0u, note_traffic_count(report_backlog(BATCHOP_D, at(1))));
+   BOOST_REQUIRE(traffic_since() == fc::time_point());
+   BOOST_REQUIRE_EQUAL(1u, note_traffic_count(report_backlog(BATCHOP_C, at(2))));
+   BOOST_REQUIRE(traffic_since() == at(2));
+} FC_LOG_AND_RETHROW() }
+
+/// With no standby, terminating BATCHOP_B announces the short group {BATCHOP, BATCHOP_C}, whose members all sit in the
+/// group on duty: their two reports make both groups' majority, and the chain's traffic is recorded once, at the
+/// second report's time.
+BOOST_FIXTURE_TEST_CASE(fixed_schedule_announced_subgroup_reports_with_the_group_on_duty,
+                        sysio_msgch_chain_tester) { try {
+   bootstrap_fixed();
+   const fc::time_point start = announce_fixed_replacement_decided();
+   BOOST_REQUIRE(sorted_members(next_group()) == sorted_members({BATCHOP, BATCHOP_C}));
+   const auto at = [&](int64_t sec) { return start + fc::seconds(sec); };
+   BOOST_REQUIRE_EQUAL(0u, note_traffic_count(report_backlog(BATCHOP, at(1))));
+   BOOST_REQUIRE(traffic_since() == fc::time_point());
+   BOOST_REQUIRE_EQUAL(1u, note_traffic_count(report_backlog(BATCHOP_C, at(2))));
    BOOST_REQUIRE(traffic_since() == at(2));
 } FC_LOG_AND_RETHROW() }
 

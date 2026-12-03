@@ -277,20 +277,22 @@ duty_group duty_group_of(uint64_t chain_code) {
 /// Groups of a chain's window whose members report its outbound backlog: the group on duty and the next one.
 constexpr size_t REPORTING_GROUPS = 2;
 
-/// The group of `state`'s schedule that `account` reports the chain's backlog in: the group on duty, or the next one,
+/// The groups of `state`'s schedule that `account` reports the chain's backlog in: the group on duty and the next one,
 /// the window's (`batch_op_groups[current + 1]`) or a fixed schedule's announced `next_group`, each of which makes the
-/// chain due by its own strict majority. Empty when `account` sits in none.
-std::vector<name> reporting_group_of(const epoch::epoch_state& state, name account) {
+/// chain due by its own strict majority. A window's groups are disjoint, while a fixed schedule's announced group shares
+/// members with the group on duty, so a member of both reports in both. Empty when `account` sits in none.
+std::vector<std::vector<name>> reporting_groups_of(const epoch::epoch_state& state, name account) {
+   const auto seats = [&](const std::vector<name>& members) {
+      return std::find(members.begin(), members.end(), account) != members.end();
+   };
+   std::vector<std::vector<name>> groups;
    const size_t on_duty = state.current_batch_op_group;
    const size_t end     = std::min(on_duty + REPORTING_GROUPS, state.batch_op_groups.size());
    for (size_t g = on_duty; g < end; ++g) {
-      const std::vector<name>& members = state.batch_op_groups[g];
-      if (std::find(members.begin(), members.end(), account) != members.end()) return members;
+      if (seats(state.batch_op_groups[g])) groups.push_back(state.batch_op_groups[g]);
    }
-   if (std::find(state.next_group.begin(), state.next_group.end(), account) != state.next_group.end()) {
-      return state.next_group;
-   }
-   return {};
+   if (seats(state.next_group)) groups.push_back(state.next_group);
+   return groups;
 }
 
 /// Smallest delivery count that is a strict majority of a group of `seats` (`count * 2 > seats`). An even group
@@ -1522,11 +1524,14 @@ void msgch::reportqueue(name batch_op, uint64_t chain_code, uint32_t epoch_index
    // No idle heartbeat: only a pending backlog is reported.
    check(pending_count > 0, REPORT_WITHOUT_BACKLOG);
 
-   // The reporter sits in the chain's group on duty or the next one, and is one of that group's eligible members.
-   const std::vector<name> members = reporting_group_of(*state, batch_op);
-   check(!members.empty(), REPORTER_NOT_IN_GROUP);
-   const duty_group group = duty_group_from(members, chain_code);
-   check(group.is_eligible(batch_op), REPORTER_NOT_ELIGIBLE);
+   // The reporter sits in the chain's group on duty or the next one, or both, and is eligible: eligibility is the
+   // member's own, the same in every group it sits in.
+   const std::vector<std::vector<name>> member_groups = reporting_groups_of(*state, batch_op);
+   check(!member_groups.empty(), REPORTER_NOT_IN_GROUP);
+   std::vector<duty_group> groups;
+   groups.reserve(member_groups.size());
+   for (const std::vector<name>& members : member_groups) groups.push_back(duty_group_from(members, chain_code));
+   check(groups.front().is_eligible(batch_op), REPORTER_NOT_ELIGIBLE);
 
    // A missing time, or one later than now, counts as now, never earlier. Capped in milliseconds, so the conversion
    // cannot overflow.
@@ -1545,29 +1550,35 @@ void msgch::reportqueue(name batch_op, uint64_t chain_code, uint32_t epoch_index
       .oldest_pending_at = oldest_pending_at,
    });
 
-   // Collect the times of the reporter's group's eligible members' reports in the current epoch. A report counts
-   // toward each group its reporter is eligible in: a window's groups are disjoint, and a fixed schedule's announced
-   // group shares members with the group on duty. A report of an earlier epoch never counts again, so the walk
-   // erases it.
-   std::vector<time_point> reported_since;
+   // Collect the current epoch's reports. A report of an earlier epoch never counts again, so the walk erases it.
+   std::vector<std::pair<name, time_point>> reported;
    for (auto it = reports.lower_bound(queue_report_key{chain_code, name{}});
         it != reports.end() && it->chain_code == chain_code;) {
       if (it->epoch_index != current_epoch) {
          it = reports.erase(std::move(it));
          continue;
       }
-      if (group.is_eligible(it->account)) reported_since.push_back(it->oldest_pending_at);
+      reported.emplace_back(it->account, it->oldest_pending_at);
       ++it;
    }
 
-   // A strict majority of the reporter's group's seats, as consensus needs; the majority-th earliest time, which a
-   // minority can never move earlier than the other members' earliest. sysio.epoch keeps the earliest traffic, so a
-   // repeat, or the other group's majority, is harmless.
-   const uint32_t majority_size = strict_majority_size(group.seats);
-   if (reported_since.size() < majority_size) return;
-   const auto majority_th = reported_since.begin() + (majority_size - 1);
-   std::nth_element(reported_since.begin(), majority_th, reported_since.end());
-   send_note_traffic(get_self(), chain_code, *majority_th);
+   // Tally each of the reporter's groups: a strict majority of its seats, as consensus needs, from its eligible members'
+   // reports, so a report counts toward every group its reporter sits in. A majority's time is its majority-th
+   // earliest, which a minority can never move earlier than the other members' earliest; the chain's traffic is the
+   // earliest such time. sysio.epoch keeps the earliest traffic, so a repeat is harmless.
+   std::optional<time_point> traffic_since;
+   for (const duty_group& group : groups) {
+      std::vector<time_point> reported_since;
+      for (const auto& [account, oldest] : reported) {
+         if (group.is_eligible(account)) reported_since.push_back(oldest);
+      }
+      const uint32_t majority_size = strict_majority_size(group.seats);
+      if (reported_since.size() < majority_size) continue;
+      const auto majority_th = reported_since.begin() + (majority_size - 1);
+      std::nth_element(reported_since.begin(), majority_th, reported_since.end());
+      if (!traffic_since || *majority_th < *traffic_since) traffic_since = *majority_th;
+   }
+   if (traffic_since) send_note_traffic(get_self(), chain_code, *traffic_since);
 }
 
 // ---------------------------------------------------------------------------

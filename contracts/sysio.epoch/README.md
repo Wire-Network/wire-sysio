@@ -134,9 +134,10 @@ is recovered instead:
   operators serve the chain and upgrades each outpost to install that window; the new group on duty then decides
   the epoch.
 - **A fixed group below its seat majority.** A fixed schedule's next epoch keeps the group on duty, since the
-  outposts admit a replacement only from the epoch after the envelope that announced it. A resolved dispute, or
-  slashes or evictions within one epoch, that leave the group fewer eligible members than a strict majority of its
-  seats stall the chain on that next epoch, and it is recovered as above. A rotating schedule puts a different group
+  outposts admit a replacement only from the epoch after the envelope that announced it; a replacement announced
+  earlier takes duty instead, and may still hold its quorum. A resolved dispute, or slashes or evictions within one
+  epoch, that leave the group taking duty fewer eligible members than a strict majority of its seats stall the chain
+  on that epoch, and it is recovered as above: check the eligible seats of that group before reseating. A rotating schedule puts a different group
   on that epoch. The larger the group, the more a single split can remove at once.
 
 ## What `tickeconomy` does
