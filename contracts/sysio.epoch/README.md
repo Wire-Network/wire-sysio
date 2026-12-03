@@ -125,8 +125,9 @@ is recovered instead:
   the group's seats, and a silent eligible member could still give one its majority, so no dispute opens. Remove
   the silent member from eligibility (`sysio.opreg::terminate`), then push `sysio.msgch::chkcons`: its re-tally
   finds that no version can win and opens the dispute. Its resolution decides the epoch, slashes the losers and
-  records the chain's traffic, so the chain advances to its next group. On a fixed schedule the next epoch keeps
-  that group, which then needs a majority of its seats from the members the resolution left eligible.
+  records the chain's traffic, so the chain advances to its next group: on a fixed schedule the replacement its
+  last advance announced, or else the same group. The group taking duty then needs a majority of its seats from
+  the members the resolution left eligible.
 - **A group that can no longer reach its seat majority.** Too few eligible members remain to give a version a strict
   majority of the group's seats, and one version leaves nothing to dispute. The outposts admit only the groups of the
   window the depot last sent them and cannot replace it after bootstrap, so the chain stalls on the outposts too.
@@ -137,8 +138,8 @@ is recovered instead:
   outposts admit a replacement only from the epoch after the envelope that announced it; a replacement announced
   earlier takes duty instead, and may still hold its quorum. A resolved dispute, or slashes or evictions within one
   epoch, that leave the group taking duty fewer eligible members than a strict majority of its seats stall the chain
-  on that epoch, and it is recovered as above: check the eligible seats of that group before reseating. A rotating schedule puts a different group
-  on that epoch. The larger the group, the more a single split can remove at once.
+  on that epoch, and it is recovered as above: check the eligible seats of that group before reseating. A rotating
+  schedule puts a different group on that epoch. The larger the group, the more a single split can remove at once.
 
 ## What `tickeconomy` does
 

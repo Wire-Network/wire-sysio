@@ -1627,7 +1627,7 @@ void msgch::resolvedisp(uint64_t chain_code, uint32_t epoch_index, checksum256 w
 
    // The resolution records the chain's traffic at its time, so the chain becomes due and moves on to its next group:
    // the resolved group, its losers slashed, holds no majority of its seats to report a backlog. On a fixed schedule
-   // the next epoch keeps the resolved group (sysio.epoch README, Recovery).
+   // that is the replacement its last advance announced, or else the resolved group (sysio.epoch README, Recovery).
    send_note_traffic(get_self(), chain_code, current_time_point());
 }
 
