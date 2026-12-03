@@ -313,6 +313,7 @@ namespace chalg_actions {
 constexpr name CHECK_DISPUTE  = "chkdispute"_n;
 constexpr name VOTE_DISPUTE   = "votedispute"_n;
 constexpr name OPEN_DISPUTE   = "opendispute"_n;
+constexpr name ADD_CANDIDATES = "addcands"_n;
 constexpr name SLASH_OPERATOR = "slashop"_n;
 } // namespace chalg_actions
 
@@ -3908,8 +3909,8 @@ BOOST_FIXTURE_TEST_CASE(late_delivery_repeats_a_winner_resolved_by_dispute, sysi
 
 /// A late delivery lands while a dispute pauses the current epoch: it is recorded without any evaluation and the
 /// dispute stays as it is. Once the late-delivery window has passed, `chkcons` closes the previous epoch's books, which
-/// record it, once, and neither re-tallies nor advances the disputed epoch; the advance after the resolution records
-/// those books nothing more.
+/// record it, once; it re-tallies the disputed epoch, which adds no candidate, and does not advance it. The advance
+/// after the resolution records those books nothing more.
 BOOST_FIXTURE_TEST_CASE(late_delivery_lands_while_the_current_epoch_is_disputed, sysio_msgch_chain_tester) { try {
    const std::vector<std::vector<name>> window = bootstrap_disjoint_groups();
    const std::vector<name>&             first  = window[0];
@@ -3938,14 +3939,15 @@ BOOST_FIXTURE_TEST_CASE(late_delivery_lands_while_the_current_epoch_is_disputed,
    BOOST_REQUIRE(epoch_is_paused());
    BOOST_REQUIRE(get_dispute(SECOND_DISPUTE_ID).is_null());
 
-   // Past the late-delivery window, the open dispute holds the re-tally and the advance, not the close of the books.
+   // Past the late-delivery window, the open dispute holds the advance, not the close of the books or the re-tally.
    open_block_at(epoch_start() + late_window());
    const transaction_trace_ptr closed = check_consensus_trace(ETH_OUTPOST_ID, MSGCH_ACCOUNT);
    produce_blocks();
    BOOST_REQUIRE_EQUAL(1u, action_count(closed, EPOCH_ACCOUNT, epoch_actions::CLOSE_BOOKS));
    BOOST_REQUIRE_EQUAL(DISJOINT_GROUP_SIZE, action_count(closed, OPREG_ACCOUNT, opreg_actions::RECORD_DELIVERY));
    BOOST_REQUIRE_EQUAL(1u, action_count(closed, SYSIO_ACCOUNT, system_actions::RECORD_DUTY));
-   BOOST_REQUIRE_EQUAL(0u, action_count(closed, MSGCH_ACCOUNT, msgch_actions::EVALUATE_CONSENSUS));
+   BOOST_REQUIRE_EQUAL(1u, action_count(closed, MSGCH_ACCOUNT, msgch_actions::EVALUATE_CONSENSUS));
+   BOOST_REQUIRE_EQUAL(0u, action_count(closed, CHALG_ACCOUNT, chalg_actions::ADD_CANDIDATES));
    BOOST_REQUIRE_EQUAL(0u, action_count(closed, EPOCH_ACCOUNT, epoch_actions::ADVANCE));
    BOOST_REQUIRE_EQUAL(epoch + 1, current_epoch());
    BOOST_REQUIRE(epoch_is_paused());
@@ -3961,7 +3963,8 @@ BOOST_FIXTURE_TEST_CASE(late_delivery_lands_while_the_current_epoch_is_disputed,
    const transaction_trace_ptr again = check_consensus_trace(ETH_OUTPOST_ID, MSGCH_ACCOUNT);
    produce_blocks();
    BOOST_REQUIRE_EQUAL(0u, action_count(again, EPOCH_ACCOUNT, epoch_actions::CLOSE_BOOKS));
-   BOOST_REQUIRE_EQUAL(0u, action_count(again, MSGCH_ACCOUNT, msgch_actions::EVALUATE_CONSENSUS));
+   BOOST_REQUIRE_EQUAL(1u, action_count(again, MSGCH_ACCOUNT, msgch_actions::EVALUATE_CONSENSUS));
+   BOOST_REQUIRE_EQUAL(0u, action_count(again, CHALG_ACCOUNT, chalg_actions::ADD_CANDIDATES));
    BOOST_REQUIRE_EQUAL(0u, action_count(again, EPOCH_ACCOUNT, epoch_actions::ADVANCE));
 
    resolve_tie_dispute(epoch + 1, fc::sha256::hash(versions[0].data(), versions[0].size()));
@@ -4639,6 +4642,259 @@ BOOST_FIXTURE_TEST_CASE(three_way_split_of_seven_disputes_with_a_member_still_si
    BOOST_REQUIRE(get_dispute(SECOND_DISPUTE_ID).is_null());
    BOOST_REQUIRE(epoch_is_paused());
    BOOST_REQUIRE(!epoch_decided(ETH_OUTPOST_ID, epoch));
+} FC_LOG_AND_RETHROW() }
+
+/// Three of seven members deliver three different versions while the other four are silent. Each version can still
+/// reach four with the silent members, so no dispute opens, on delivery or on the chkcons re-tally past the boundary.
+/// The four silent members' deliveries of the outpost's envelope decide the epoch and slash the three.
+BOOST_FIXTURE_TEST_CASE(three_versions_of_seven_with_four_silent_open_no_dispute, sysio_msgch_chain_tester) { try {
+   bootstrap(MAXIMUM_GROUP_SIZE);
+
+   const uint32_t          epoch     = current_epoch();
+   const std::vector<char> envelope  = encode_delivery(epoch, "four-silent-envelope");
+   const std::vector<name> splitters{BATCHOP, BATCHOP_B, BATCHOP_C};
+   const std::vector<name> silent{BATCHOP_D, BATCHOP_E, BATCHOP_F, BATCHOP_G};
+
+   for (size_t i = 0; i < splitters.size(); ++i) {
+      const std::vector<char>     version = encode_delivery(epoch, "four-silent-version-" + std::to_string(i));
+      const transaction_trace_ptr trace   = deliver_trace(splitters[i], ETH_OUTPOST_ID, version);
+      BOOST_REQUIRE_EQUAL(0u, action_count(trace, CHALG_ACCOUNT, chalg_actions::OPEN_DISPUTE));
+      produce_blocks();
+   }
+
+   elapse_epoch_boundary();
+   const transaction_trace_ptr retally = check_consensus_trace(ETH_OUTPOST_ID, BATCHOP_D);
+   BOOST_REQUIRE_EQUAL(1u, action_count(retally, MSGCH_ACCOUNT, msgch_actions::EVALUATE_CONSENSUS));
+   BOOST_REQUIRE_EQUAL(0u, action_count(retally, CHALG_ACCOUNT, chalg_actions::OPEN_DISPUTE));
+   produce_blocks();
+   BOOST_REQUIRE(get_dispute(FIRST_DISPUTE_ID).is_null());
+   BOOST_REQUIRE(!epoch_is_paused());
+
+   for (size_t i = 0; i + 1 < silent.size(); ++i) {
+      BOOST_REQUIRE_EQUAL(success(), deliver_as(silent[i], ETH_OUTPOST_ID, envelope));
+   }
+   produce_blocks();
+   BOOST_REQUIRE(!epoch_decided(ETH_OUTPOST_ID, epoch));
+   const transaction_trace_ptr deciding = deliver_trace(silent.back(), ETH_OUTPOST_ID, envelope);
+   const std::vector<slashop_record> slashed = slashops(deciding);
+   BOOST_REQUIRE_EQUAL(splitters.size(), slashed.size());
+   for (size_t i = 0; i < slashed.size(); ++i) {
+      BOOST_REQUIRE_EQUAL(splitters[i], slashed[i].operator_account);
+   }
+   produce_blocks();
+   require_outpcons_winner(ETH_OUTPOST_ID, epoch, fc::sha256::hash(envelope.data(), envelope.size()));
+   BOOST_REQUIRE(get_dispute(FIRST_DISPUTE_ID).is_null());
+} FC_LOG_AND_RETHROW() }
+
+/// A version delivered after a dispute opens joins its candidates. Of seven seats, C delivers the outpost's envelope
+/// H and is then slashed with D and E, leaving A and B the only honest eligible members. F and G deliver forged
+/// versions X and Y: with only A and B silent no version can reach four, so G's delivery opens the dispute with X and
+/// Y, C's delivery no longer counting. A's delivery of H adds H in A's own transaction, with A as its operator, and
+/// B's repeat of H adds nothing. The vote for H decides the epoch and slashes F and G; A and B stay ACTIVE.
+BOOST_FIXTURE_TEST_CASE(version_delivered_after_a_dispute_opens_joins_its_candidates, sysio_msgch_chain_tester) {
+try {
+   bootstrap(MAXIMUM_GROUP_SIZE);
+
+   const uint32_t          epoch    = current_epoch();
+   const std::vector<char> honest   = encode_delivery(epoch, "late-candidate-honest");
+   const std::vector<char> forged_x = encode_delivery(epoch, "late-candidate-forged-x");
+   const std::vector<char> forged_y = encode_delivery(epoch, "late-candidate-forged-y");
+   const fc::sha256        h        = fc::sha256::hash(honest.data(), honest.size());
+   const fc::sha256        x        = fc::sha256::hash(forged_x.data(), forged_x.size());
+   const fc::sha256        y        = fc::sha256::hash(forged_y.data(), forged_y.size());
+
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(BATCHOP_C, ETH_OUTPOST_ID, honest));
+   produce_blocks();
+   for (const name member : {BATCHOP_C, BATCHOP_D, BATCHOP_E}) slash_operator(member);
+
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(BATCHOP_F, ETH_OUTPOST_ID, forged_x));
+   produce_blocks();
+   BOOST_REQUIRE(get_dispute(FIRST_DISPUTE_ID).is_null());
+   const transaction_trace_ptr opening = deliver_trace(BATCHOP_G, ETH_OUTPOST_ID, forged_y);
+   BOOST_REQUIRE_EQUAL(1u, action_count(opening, CHALG_ACCOUNT, chalg_actions::OPEN_DISPUTE));
+   produce_blocks();
+   assert_open_tie_dispute(epoch, {x, y}, {ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION});
+   BOOST_REQUIRE(epoch_is_paused());
+
+   const transaction_trace_ptr joining = deliver_trace(BATCHOP, ETH_OUTPOST_ID, honest);
+   BOOST_REQUIRE_EQUAL(1u, action_count(joining, CHALG_ACCOUNT, chalg_actions::ADD_CANDIDATES));
+   BOOST_REQUIRE_EQUAL(0u, action_count(joining, CHALG_ACCOUNT, chalg_actions::OPEN_DISPUTE));
+   BOOST_REQUIRE(slashops(joining).empty());
+   produce_blocks();
+   assert_open_tie_dispute(epoch, {x, y, h},
+                           {ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION,
+                            ONE_OPERATOR_PER_TIED_VERSION});
+   BOOST_REQUIRE_EQUAL(BATCHOP, get_dispute(FIRST_DISPUTE_ID)[chalg_fields::CANDIDATES].get_array()[2]
+                                   [chalg_fields::OPERATORS].get_array()[0].as<name>());
+
+   const transaction_trace_ptr repeat = deliver_trace(BATCHOP_B, ETH_OUTPOST_ID, honest);
+   BOOST_REQUIRE_EQUAL(0u, action_count(repeat, CHALG_ACCOUNT, chalg_actions::ADD_CANDIDATES));
+   produce_blocks();
+   assert_open_tie_dispute(epoch, {x, y, h},
+                           {ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION,
+                            ONE_OPERATOR_PER_TIED_VERSION});
+   BOOST_REQUIRE(!epoch_decided(ETH_OUTPOST_ID, epoch));
+
+   BOOST_REQUIRE_EQUAL(success(), vote_dispute(FIRST_DISPUTE_ID, h));
+   const transaction_trace_ptr resolution = sysio_system::test_support::push_contract_action_trace(
+      *this, CHALG_ACCOUNT, chalg_abi, BATCHOP, chalg_actions::CHECK_DISPUTE,
+      mvo()(chalg_vote_fields::DISPUTE_ID, FIRST_DISPUTE_ID));
+   const std::vector<slashop_record> slashed = slashops(resolution);
+   const std::vector<name>           forgers{BATCHOP_F, BATCHOP_G};
+   BOOST_REQUIRE_EQUAL(forgers.size(), slashed.size());
+   for (size_t i = 0; i < slashed.size(); ++i) {
+      BOOST_REQUIRE_EQUAL(forgers[i], slashed[i].operator_account);
+      BOOST_REQUIRE_EQUAL(non_canonical_delivery_reason(ETH_CHAIN_CODE, epoch), slashed[i].reason);
+   }
+   produce_blocks();
+   require_outpcons_winner(ETH_OUTPOST_ID, epoch, h);
+   BOOST_REQUIRE(!epoch_is_paused());
+   for (const name member : forgers) {
+      BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_SLASHED, operator_status(member));
+   }
+   for (const name member : {BATCHOP, BATCHOP_B}) {
+      BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(member));
+   }
+} FC_LOG_AND_RETHROW() }
+
+/// A member that delivered before it turned ineligible adds its version once it is eligible again, with the next
+/// delivery. Of five seats, Y delivers H and withdraws below its collateral minimum. X, Z and W deliver three other
+/// versions; with Y ineligible and only V silent no version can reach three, so W's delivery opens the dispute
+/// without H. Y cancels its withdrawal and is ACTIVE again; V's delivery of a fifth version then adds both H and V's
+/// version in one `addcands`, and the vote for H decides the epoch.
+BOOST_FIXTURE_TEST_CASE(version_of_a_member_eligible_again_joins_with_the_next_delivery, sysio_msgch_chain_tester) {
+try {
+   constexpr uint32_t kGroupSize       = 5;
+   constexpr uint64_t kWithdrawRequest = 1;
+   bootstrap(kGroupSize, /*batchop_is_bootstrapped=*/false);
+   // BATCHOP alone carries a collateral minimum, so it is the member that withdraws below it.
+   const name y = BATCHOP;
+   const name x = BATCHOP_B;
+   const name z = BATCHOP_C;
+   const name w = BATCHOP_D;
+   const name v = BATCHOP_E;
+
+   const uint32_t          epoch    = current_epoch();
+   const std::vector<char> honest   = encode_delivery(epoch, "eligible-again-honest");
+   const std::vector<char> from_x   = encode_delivery(epoch, "eligible-again-x");
+   const std::vector<char> from_z   = encode_delivery(epoch, "eligible-again-z");
+   const std::vector<char> from_w   = encode_delivery(epoch, "eligible-again-w");
+   const std::vector<char> from_v   = encode_delivery(epoch, "eligible-again-v");
+   const fc::sha256        h        = fc::sha256::hash(honest.data(), honest.size());
+   const fc::sha256        cs_x     = fc::sha256::hash(from_x.data(), from_x.size());
+   const fc::sha256        cs_z     = fc::sha256::hash(from_z.data(), from_z.size());
+   const fc::sha256        cs_w     = fc::sha256::hash(from_w.data(), from_w.size());
+   const fc::sha256        cs_v     = fc::sha256::hash(from_v.data(), from_v.size());
+
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(y, ETH_OUTPOST_ID, honest));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, y, "withdraw"_n, mvo()
+      ("account", y)("token_code", WIRE_CHAIN_CODE)("amount", BATCH_OPERATOR_MINIMUM_COLLATERAL)));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_UNKNOWN, operator_status(y));
+
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(x, ETH_OUTPOST_ID, from_x));
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(z, ETH_OUTPOST_ID, from_z));
+   produce_blocks();
+   BOOST_REQUIRE(get_dispute(FIRST_DISPUTE_ID).is_null());
+   const transaction_trace_ptr opening = deliver_trace(w, ETH_OUTPOST_ID, from_w);
+   BOOST_REQUIRE_EQUAL(1u, action_count(opening, CHALG_ACCOUNT, chalg_actions::OPEN_DISPUTE));
+   produce_blocks();
+   assert_open_tie_dispute(epoch, {cs_x, cs_z, cs_w},
+                           {ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION,
+                            ONE_OPERATOR_PER_TIED_VERSION});
+
+   BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, y, "cancelwtdw"_n,
+                                       mvo()("account", y)("request_id", kWithdrawRequest)));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(y));
+
+   const transaction_trace_ptr joining = deliver_trace(v, ETH_OUTPOST_ID, from_v);
+   BOOST_REQUIRE_EQUAL(1u, action_count(joining, CHALG_ACCOUNT, chalg_actions::ADD_CANDIDATES));
+   produce_blocks();
+   assert_open_tie_dispute(epoch, {cs_x, cs_z, cs_w, h, cs_v},
+                           {ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION,
+                            ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION,
+                            ONE_OPERATOR_PER_TIED_VERSION});
+
+   resolve_tie_dispute(epoch, h);
+   BOOST_REQUIRE(!epoch_is_paused());
+   for (const name member : {x, z, w, v}) {
+      BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_SLASHED, operator_status(member));
+   }
+   BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(y));
+} FC_LOG_AND_RETHROW() }
+
+/// The chkcons re-tally adds the version of a member eligible again when no member is left to deliver. Of five seats,
+/// Y delivers H and withdraws below its collateral minimum. X, Z and W deliver three other versions, and W's delivery
+/// opens the dispute without H; V's fourth version then joins it. Y cancels its withdrawal and is ACTIVE again: every
+/// member has delivered, so only the chkcons re-tally can add H. It does, holding the advance, and the vote for H
+/// decides the epoch and slashes the four other members.
+BOOST_FIXTURE_TEST_CASE(chkcons_retally_adds_the_version_of_a_member_eligible_again, sysio_msgch_chain_tester) {
+try {
+   constexpr uint32_t kGroupSize       = 5;
+   constexpr uint64_t kWithdrawRequest = 1;
+   bootstrap(kGroupSize, /*batchop_is_bootstrapped=*/false);
+   // BATCHOP alone carries a collateral minimum, so it is the member that withdraws below it.
+   const name y = BATCHOP;
+   const name x = BATCHOP_B;
+   const name z = BATCHOP_C;
+   const name w = BATCHOP_D;
+   const name v = BATCHOP_E;
+
+   const uint32_t          epoch  = current_epoch();
+   const std::vector<char> honest = encode_delivery(epoch, "retally-honest");
+   const std::vector<char> from_x = encode_delivery(epoch, "retally-x");
+   const std::vector<char> from_z = encode_delivery(epoch, "retally-z");
+   const std::vector<char> from_w = encode_delivery(epoch, "retally-w");
+   const std::vector<char> from_v = encode_delivery(epoch, "retally-v");
+   const fc::sha256        h      = fc::sha256::hash(honest.data(), honest.size());
+   const fc::sha256        cs_x   = fc::sha256::hash(from_x.data(), from_x.size());
+   const fc::sha256        cs_z   = fc::sha256::hash(from_z.data(), from_z.size());
+   const fc::sha256        cs_w   = fc::sha256::hash(from_w.data(), from_w.size());
+   const fc::sha256        cs_v   = fc::sha256::hash(from_v.data(), from_v.size());
+
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(y, ETH_OUTPOST_ID, honest));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, y, "withdraw"_n, mvo()
+      ("account", y)("token_code", WIRE_CHAIN_CODE)("amount", BATCH_OPERATOR_MINIMUM_COLLATERAL)));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_UNKNOWN, operator_status(y));
+
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(x, ETH_OUTPOST_ID, from_x));
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(z, ETH_OUTPOST_ID, from_z));
+   produce_blocks();
+   const transaction_trace_ptr opening = deliver_trace(w, ETH_OUTPOST_ID, from_w);
+   BOOST_REQUIRE_EQUAL(1u, action_count(opening, CHALG_ACCOUNT, chalg_actions::OPEN_DISPUTE));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(v, ETH_OUTPOST_ID, from_v));
+   produce_blocks();
+   assert_open_tie_dispute(epoch, {cs_x, cs_z, cs_w, cs_v},
+                           {ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION,
+                            ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION});
+
+   BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, y, "cancelwtdw"_n,
+                                       mvo()("account", y)("request_id", kWithdrawRequest)));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(y));
+
+   const transaction_trace_ptr retally = check_consensus_trace(ETH_OUTPOST_ID, x);
+   BOOST_REQUIRE_EQUAL(1u, action_count(retally, MSGCH_ACCOUNT, msgch_actions::EVALUATE_CONSENSUS));
+   BOOST_REQUIRE_EQUAL(1u, action_count(retally, CHALG_ACCOUNT, chalg_actions::ADD_CANDIDATES));
+   BOOST_REQUIRE_EQUAL(0u, action_count(retally, EPOCH_ACCOUNT, epoch_actions::ADVANCE));
+   produce_blocks();
+   assert_open_tie_dispute(epoch, {cs_x, cs_z, cs_w, cs_v, h},
+                           {ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION,
+                            ONE_OPERATOR_PER_TIED_VERSION, ONE_OPERATOR_PER_TIED_VERSION,
+                            ONE_OPERATOR_PER_TIED_VERSION});
+   BOOST_REQUIRE(epoch_is_paused());
+
+   resolve_tie_dispute(epoch, h);
+   BOOST_REQUIRE(!epoch_is_paused());
+   for (const name member : {x, z, w, v}) {
+      BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_SLASHED, operator_status(member));
+   }
+   BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(y));
 } FC_LOG_AND_RETHROW() }
 
 /// A group of four needs three. On ETH 1-1-1 with one silent opens the dispute on the third delivery: the
