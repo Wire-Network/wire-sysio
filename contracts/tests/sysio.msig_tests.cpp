@@ -236,6 +236,7 @@ BOOST_FIXTURE_TEST_CASE( propose_approve_execute, sysio_msig_tester ) try {
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
@@ -311,6 +312,7 @@ BOOST_FIXTURE_TEST_CASE( propose_rejects_bytes_after_transaction, sysio_msig_tes
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 } FC_LOG_AND_RETHROW()
 
@@ -362,6 +364,7 @@ BOOST_FIXTURE_TEST_CASE( propose_approve_execute_with_delay, sysio_msig_tester )
                   ("proposer",      "alice")
                   ("proposal_name", "delayed")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "exec"_n, mvo()
@@ -427,16 +430,19 @@ BOOST_FIXTURE_TEST_CASE( delayed_extra_approval_does_not_restart_the_delay, sysi
    );
 
    push_action( "alice"_n, "approve"_n, mvo()("proposer","alice")("proposal_name","delayed")
-                  ("level", permission_level{ "alice"_n, config::active_name }) );
+                  ("level", permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id()) );
    // Second approval crosses the threshold and starts the clock.
    push_action( "bob"_n, "approve"_n, mvo()("proposer","alice")("proposal_name","delayed")
-                  ("level", permission_level{ "bob"_n, config::active_name }) );
+                  ("level", permission_level{ "bob"_n, config::active_name })
+                  ("proposal_hash", trx.id()) );
 
    // Halfway through the delay a third approver piles on. A restarted clock would push the
    // deadline out past the exec below.
    produce_block( fc::seconds( delay_sec / 2 ) );
    push_action( "carol"_n, "approve"_n, mvo()("proposer","alice")("proposal_name","delayed")
-                  ("level", permission_level{ "carol"_n, config::active_name }) );
+                  ("level", permission_level{ "carol"_n, config::active_name })
+                  ("proposal_hash", trx.id()) );
 
    produce_block( fc::seconds( delay_sec / 2 + 1 ) );
    transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
@@ -469,9 +475,11 @@ BOOST_FIXTURE_TEST_CASE( delayed_reapproval_after_invalidate_restarts_the_delay,
    );
 
    push_action( "alice"_n, "approve"_n, mvo()("proposer","alice")("proposal_name","delayed")
-                  ("level", permission_level{ "alice"_n, config::active_name }) );
+                  ("level", permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id()) );
    push_action( "bob"_n, "approve"_n, mvo()("proposer","alice")("proposal_name","delayed")
-                  ("level", permission_level{ "bob"_n, config::active_name }) );
+                  ("level", permission_level{ "bob"_n, config::active_name })
+                  ("proposal_hash", trx.id()) );
 
    // alice voids her own approval; the proposal drops to one valid approval of the two it
    // needs. Her approval row survives, so she never touches `unapprove`.
@@ -488,7 +496,8 @@ BOOST_FIXTURE_TEST_CASE( delayed_reapproval_after_invalidate_restarts_the_delay,
    // carol restores the threshold. The stale deadline has already elapsed, so if it were
    // reused the proposal would execute here with no delay served at all.
    push_action( "carol"_n, "approve"_n, mvo()("proposer","alice")("proposal_name","delayed")
-                  ("level", permission_level{ "carol"_n, config::active_name }) );
+                  ("level", permission_level{ "carol"_n, config::active_name })
+                  ("proposal_hash", trx.id()) );
    BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "exec"_n, mvo()
                                           ("proposer","alice")("proposal_name","delayed")("executer","alice") ),
                             sysio_assert_message_exception,
@@ -520,6 +529,7 @@ BOOST_FIXTURE_TEST_CASE( propose_approve_unapprove, sysio_msig_tester ) try {
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    push_action( "alice"_n, "unapprove"_n, mvo()
@@ -554,6 +564,7 @@ BOOST_FIXTURE_TEST_CASE( propose_approve_by_two, sysio_msig_tester ) try {
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    //fail because approval by bob is missing
@@ -572,6 +583,7 @@ BOOST_FIXTURE_TEST_CASE( propose_approve_by_two, sysio_msig_tester ) try {
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "bob"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
@@ -651,12 +663,14 @@ BOOST_FIXTURE_TEST_CASE( big_transaction, sysio_msig_tester ) try {
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
    //approve by bob and execute
    push_action( "bob"_n, "approve"_n, mvo()
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "bob"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
@@ -720,6 +734,7 @@ BOOST_FIXTURE_TEST_CASE( exec_with_large_declared_authority, sysio_msig_tester )
                   ("proposer",      "carol")
                   ("proposal_name", "large")
                   ("level",         approver)
+                  ("proposal_hash", proposed.id())
    );
 
    signed_transaction exec_trx = create_signed_trx( "sysio.msig"_n, "exec"_n, { { "carol"_n, config::active_name } },
@@ -831,18 +846,21 @@ BOOST_FIXTURE_TEST_CASE( update_system_contract_all_approve, sysio_msig_tester )
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
    //approve by bob
    push_action( "bob"_n, "approve"_n, mvo()
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "bob"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
    //approve by carol
    push_action( "carol"_n, "approve"_n, mvo()
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "carol"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    // execute by alice to replace the sysio system contract
@@ -952,12 +970,14 @@ BOOST_FIXTURE_TEST_CASE( update_system_contract_major_approve, sysio_msig_tester
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
    //approve by bob
    push_action( "bob"_n, "approve"_n, mvo()
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "bob"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    // not enough approvers
@@ -975,6 +995,7 @@ BOOST_FIXTURE_TEST_CASE( update_system_contract_major_approve, sysio_msig_tester
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "apple"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
    // execute by another producer different from proposer
    transaction_trace_ptr trace = push_action( "apple"_n, "exec"_n, mvo()
@@ -1020,6 +1041,7 @@ BOOST_FIXTURE_TEST_CASE( propose_approve_invalidate, sysio_msig_tester ) try {
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    //invalidate
@@ -1068,6 +1090,7 @@ BOOST_FIXTURE_TEST_CASE( propose_invalidate_approve, sysio_msig_tester ) try {
                   ("proposer",      "alice")
                   ("proposal_name", "first")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    transaction_trace_ptr trace = push_action( "bob"_n, "exec"_n, mvo()
@@ -1165,6 +1188,114 @@ BOOST_FIXTURE_TEST_CASE( switch_proposal_and_fail_approve_with_hash, sysio_msig_
    );
 } FC_LOG_AND_RETHROW()
 
+// `approve` has no form without a hash: the ABI refuses to pack one, and action data that ends before the hash is
+// refused by the contract, recording nothing.
+BOOST_FIXTURE_TEST_CASE( approve_without_hash_is_refused, sysio_msig_tester ) try {
+   const auto trx = reqauth( "alice"_n, {permission_level{"alice"_n, config::active_name}} );
+   push_action( "alice"_n, "propose"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("trx",           trx)
+                  ("requested", vector<permission_level>{{ "alice"_n, config::active_name }})
+   );
+
+   const permission_level alice_active{ "alice"_n, config::active_name };
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "approve"_n, mvo()
+                                          ("proposer",      "alice")
+                                          ("proposal_name", "first")
+                                          ("level",         alice_active)
+                            ),
+                            pack_exception,
+                            fc_exception_message_starts_with("Missing field 'proposal_hash'")
+   );
+
+   // The same approval with its trailing hash cut off.
+   action approve_act = get_action( "sysio.msig"_n, "approve"_n, { alice_active }, mvo()
+                                      ("proposer",      "alice")
+                                      ("proposal_name", "first")
+                                      ("level",         alice_active)
+                                      ("proposal_hash", trx.id())
+   );
+   approve_act.data.resize( approve_act.data.size() - sizeof(checksum256_type) );
+   signed_transaction hashless;
+   hashless.actions.push_back( approve_act );
+   set_transaction_headers( hashless );
+   hashless.sign( get_private_key( "alice"_n, "active" ), control->get_chain_id() );
+   BOOST_REQUIRE_EXCEPTION( push_transaction( hashless ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("datastream attempted to read past the end")
+   );
+
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "exec"_n, mvo()
+                                          ("proposer",      "alice")
+                                          ("proposal_name", "first")
+                                          ("executer",      "alice")
+                            ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("transaction authorization failed")
+   );
+} FC_LOG_AND_RETHROW()
+
+// An approval signed for one set of contents does not transfer to a replacement: the proposer cancels and re-proposes
+// the same name before the signed approval reaches the chain, and the approval is then refused. Here the replacement
+// drops the delay the approver agreed to.
+BOOST_FIXTURE_TEST_CASE( approval_signed_before_replacement_is_refused, sysio_msig_tester ) try {
+   const uint32_t agreed_delay_sec = 3600;
+   const permission_level bob_active{ "bob"_n, config::active_name };
+   const auto original    = reqauth( "bob"_n, { bob_active }, agreed_delay_sec );
+   const auto replacement = reqauth( "bob"_n, { bob_active } );
+   const auto propose_data = [&]( const transaction& trx ) {
+      return mvo()
+         ("proposer",      "alice")
+         ("proposal_name", "first")
+         ("trx",           trx)
+         ("requested",     vector<permission_level>{ bob_active });
+   };
+   const auto approve_data = [&]( const transaction& trx ) {
+      return mvo()
+         ("proposer",      "alice")
+         ("proposal_name", "first")
+         ("level",         bob_active)
+         ("proposal_hash", trx.id());
+   };
+
+   push_action( "alice"_n, "propose"_n, propose_data( original ) );
+   signed_transaction signed_approval = create_signed_trx( "sysio.msig"_n, "approve"_n, { bob_active },
+                                                           approve_data( original ) );
+
+   push_action( "alice"_n, "cancel"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("canceler",      "alice")
+   );
+   push_action( "alice"_n, "propose"_n, propose_data( replacement ) );
+
+   BOOST_REQUIRE_EXCEPTION( push_transaction( signed_approval ),
+                            crypto_api_exception,
+                            fc_exception_message_is("hash mismatch")
+   );
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "exec"_n, mvo()
+                                          ("proposer",      "alice")
+                                          ("proposal_name", "first")
+                                          ("executer",      "alice")
+                            ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("transaction authorization failed")
+   );
+
+   // Approving the replacement takes an approval that names it.
+   push_action( "bob"_n, "approve"_n, approve_data( replacement ) );
+   transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
+                                             ("proposer",      "alice")
+                                             ("proposal_name", "first")
+                                             ("executer",      "alice")
+   );
+   check_traces( trace, {
+                        {{"receiver", "sysio.msig"_n}, {"act_name", "exec"_n}},
+                        {{"receiver", config::system_account_name}, {"act_name", "reqauth"_n}}
+                        } );
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE( sendinline, sysio_msig_tester ) try {
    create_accounts( {"sendinline"_n} );
    set_code( "sendinline"_n, system_contracts::testing::test_contracts::sendinline_wasm() );
@@ -1216,13 +1347,14 @@ BOOST_FIXTURE_TEST_CASE( sendinline, sysio_msig_tester ) try {
 
    produce_blocks();
 
+   transaction trx = reqauth( "alice"_n, {permission_level{"alice"_n, "perm"_n}} );
+
    action approve_act = get_action("sysio.msig"_n, "approve"_n, {}, mvo()
                                     ("proposer", "bob")
                                     ("proposal_name", "first")
                                     ("level", permission_level{"sendinline"_n, config::active_name})
+                                    ("proposal_hash", trx.id())
    );
-
-   transaction trx = reqauth( "alice"_n, {permission_level{"alice"_n, "perm"_n}} );
 
    base_tester::push_action( "sysio.msig"_n, "propose"_n, payer_auths( "bob"_n ), mvo()
                               ("proposer", "bob")
@@ -1321,8 +1453,8 @@ namespace {
    }
 }
 
-// End-to-end: propose a >200 KiB inner trx, approve from both signers (one of
-// them with the optional `proposal_hash` arg), then exec. This implicitly
+// End-to-end: propose a >200 KiB inner trx, approve from both signers (after a
+// mismatched `proposal_hash` is refused), then exec. This implicitly
 // tests three load-bearing paths in one: (1) propose chunks the blob, (2)
 // approve verifies the precomputed `trx_hash` for a chunked proposal — there
 // is no inline `packed_transaction` to re-hash from, so this is the only path
@@ -1366,6 +1498,7 @@ BOOST_FIXTURE_TEST_CASE( big_transaction_chunked, sysio_msig_tester ) try {
                   ("proposer",      "alice")
                   ("proposal_name", "chunkprop")
                   ("level",         permission_level{ "bob"_n,   config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
@@ -1381,6 +1514,43 @@ BOOST_FIXTURE_TEST_CASE( big_transaction_chunked, sysio_msig_tester ) try {
                         {{"receiver", config::system_account_name},     {"act_name", "setcode"_n}},
                         {{"receiver", config::system_account_name},     {"act_name", "setcode"_n}}
                         } );
+} FC_LOG_AND_RETHROW()
+
+// Chunked counterpart of `approval_signed_before_replacement_is_refused`: the approval is checked against the
+// `trx_hash` stored by the replacing `propose`.
+BOOST_FIXTURE_TEST_CASE( chunked_approval_signed_before_replacement_is_refused, sysio_msig_tester ) try {
+   const vector<permission_level> perm = { { "alice"_n, config::active_name },
+                                           { "bob"_n,   config::active_name } };
+   const permission_level bob_active{ "bob"_n, config::active_name };
+   const transaction original    = build_chunking_trx( perm, *this );
+   const transaction replacement = build_chunking_trx( perm, *this, "2025-01-01T00:31" );
+   const auto propose_data = [&]( const transaction& trx ) {
+      return mvo()
+         ("proposer",      "alice")
+         ("proposal_name", "chunkprop")
+         ("trx",           trx)
+         ("requested",     perm);
+   };
+
+   push_action( "alice"_n, "propose"_n, propose_data( original ) );
+   signed_transaction signed_approval = create_signed_trx( "sysio.msig"_n, "approve"_n, { bob_active }, mvo()
+                                                              ("proposer",      "alice")
+                                                              ("proposal_name", "chunkprop")
+                                                              ("level",         bob_active)
+                                                              ("proposal_hash", original.id())
+   );
+
+   push_action( "alice"_n, "cancel"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "chunkprop")
+                  ("canceler",      "alice")
+   );
+   push_action( "alice"_n, "propose"_n, propose_data( replacement ) );
+
+   BOOST_REQUIRE_EXCEPTION( push_transaction( signed_approval ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("hash provided does not match stored proposal trx_hash")
+   );
 } FC_LOG_AND_RETHROW()
 
 // Verifies the read-only `getproposal` action: it must reassemble the chunked
@@ -1542,6 +1712,7 @@ BOOST_FIXTURE_TEST_CASE( unapprove_chunked_past_threshold, sysio_msig_tester ) t
                   ("proposer",      "alice")
                   ("proposal_name", "chunkprop")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    // Second approve: the approve-side recheck reassembles the chunked blob and
@@ -1551,6 +1722,7 @@ BOOST_FIXTURE_TEST_CASE( unapprove_chunked_past_threshold, sysio_msig_tester ) t
                   ("proposer",      "alice")
                   ("proposal_name", "chunkprop")
                   ("level",         permission_level{ "bob"_n,   config::active_name })
+                  ("proposal_hash", trx.id())
    );
 
    // Unapprove by bob: the unapprove-side recheck reassembles the chunked blob
@@ -1580,6 +1752,7 @@ BOOST_FIXTURE_TEST_CASE( unapprove_chunked_past_threshold, sysio_msig_tester ) t
                   ("proposer",      "alice")
                   ("proposal_name", "chunkprop")
                   ("level",         permission_level{ "bob"_n,   config::active_name })
+                  ("proposal_hash", trx.id())
    );
    transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
                                                ("proposer",      "alice")
@@ -1634,11 +1807,13 @@ BOOST_FIXTURE_TEST_CASE( cancel_chunked_proposal_cleans_chunks, sysio_msig_teste
                   ("proposer",      "alice")
                   ("proposal_name", "chunkprop")
                   ("level",         permission_level{ "alice"_n, config::active_name })
+                  ("proposal_hash", trx.id())
    );
    push_action( "bob"_n, "approve"_n, mvo()
                   ("proposer",      "alice")
                   ("proposal_name", "chunkprop")
                   ("level",         permission_level{ "bob"_n,   config::active_name })
+                  ("proposal_hash", trx.id())
    );
    transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, mvo()
                                                ("proposer",      "alice")

@@ -207,13 +207,18 @@ public:
       return push_transaction( trx );
    }
 
-   transaction_trace_ptr approve_packed( name proposal_name, const vector<permission_level>& levels ) {
+   /// Approves `proposal_name` from each of `levels`, naming the proposal by the sha256 of `packed_trx`, the bytes it
+   /// was proposed with.
+   transaction_trace_ptr approve_packed( name proposal_name, const vector<permission_level>& levels,
+                                         const std::vector<char>& packed_trx ) {
+      const auto proposal_hash = fc::sha256::hash( packed_trx.data(), packed_trx.size() );
       signed_transaction trx;
       for( const auto& level : levels ) {
          trx.actions.push_back( get_action( msig_account, "approve"_n, { level }, mvo()
                         ("proposer",      packer)
                         ("proposal_name", proposal_name)
                         ("level",         level)
+                        ("proposal_hash", proposal_hash)
          ) );
       }
       set_transaction_headers( trx );
@@ -302,7 +307,7 @@ BOOST_FIXTURE_TEST_CASE( canonical_proposals_execute, sysio_msig_canonical_teste
             const auto packed = fc::raw::pack( trx );
             const name proposal_name = numbered_name( n++ );
             propose_packed( proposal_name, { level }, packed );
-            approve_packed( proposal_name, { level } );
+            approve_packed( proposal_name, { level }, packed );
             require_sent_actions( exec_packed( proposal_name ), packed );
             produce_block();
          }
@@ -425,7 +430,7 @@ BOOST_FIXTURE_TEST_CASE( exec_rejects_stored_padded_integer, sysio_msig_canonica
    deploy_msig( contracts::msig_wasm(), contracts::msig_abi() );
    for( int index = 0; index < num_varuints; ++index ) {
       const name proposal_name = numbered_name( index );
-      approve_packed( proposal_name, { level } );
+      approve_packed( proposal_name, { level }, pack_trx( trx, index, pad ) );
       BOOST_REQUIRE_EXCEPTION( exec_packed( proposal_name ),
                                sysio_assert_message_exception,
                                sysio_assert_message_is( non_canonical_message ) );
@@ -441,7 +446,7 @@ BOOST_FIXTURE_TEST_CASE( large_proposals_execute, sysio_msig_canonical_tester ) 
       const auto packed = fc::raw::pack( packer_trx( 1, data_size ) );
       const name proposal_name = numbered_name( n++ );
       const auto propose_trace = propose_packed( proposal_name, { level }, packed );
-      approve_packed( proposal_name, { level } );
+      approve_packed( proposal_name, { level }, packed );
       const auto exec_trace = exec_packed( proposal_name );
       require_sent_actions( exec_trace, packed );
       BOOST_TEST_MESSAGE( "size " << packed.size() << " propose us " << propose_trace->elapsed.count()
@@ -487,7 +492,7 @@ BOOST_FIXTURE_TEST_CASE( random_edits_propose, sysio_msig_canonical_tester ) try
       if( ok ) {
          ++accepted;
          BOOST_REQUIRE( canonical );
-         approve_packed( proposal_name, requested );
+         approve_packed( proposal_name, requested, packed );
          try {
             require_sent_actions( exec_packed( proposal_name ), packed );
             ++executed;
@@ -547,7 +552,7 @@ BOOST_FIXTURE_TEST_CASE( random_edits_stored_before_upgrade, sysio_msig_canonica
       const bool canonical = is_canonical( packed );
       if( !canonical ) ++stored_not_canonical;
       try {
-         approve_packed( proposal_name, requested );
+         approve_packed( proposal_name, requested, packed );
          auto trace = exec_packed( proposal_name );
          BOOST_REQUIRE( canonical );
          require_sent_actions( trace, packed );

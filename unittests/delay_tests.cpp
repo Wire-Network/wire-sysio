@@ -53,6 +53,7 @@ static void propose_approve_msig_trx(validating_tester& chain, const name& propo
          ("proposer",      "tester")
          ("proposal_name", proposal_name)
          ("level",         perm)
+         ("proposal_hash", trx.id())
    );
 }
 
