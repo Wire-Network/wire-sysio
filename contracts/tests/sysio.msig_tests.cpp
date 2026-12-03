@@ -615,6 +615,147 @@ BOOST_FIXTURE_TEST_CASE( propose_with_wrong_requested_auth, sysio_msig_tester ) 
 } FC_LOG_AND_RETHROW()
 
 
+// `propose` rejects a `requested` list that names a permission level twice, whether or not the repeats are adjacent.
+BOOST_FIXTURE_TEST_CASE( propose_rejects_repeated_requested_level, sysio_msig_tester ) try {
+   const permission_level alice_active{ "alice"_n, config::active_name };
+   const permission_level bob_active{ "bob"_n, config::active_name };
+   auto trx = reqauth( "alice"_n, { alice_active } );
+
+   for( const auto& requested : { vector<permission_level>{ alice_active, alice_active },
+                                  vector<permission_level>{ alice_active, bob_active, alice_active } } ) {
+      BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "propose"_n, mvo()
+                                                ("proposer",      "alice")
+                                                ("proposal_name", "first")
+                                                ("trx",           trx)
+                                                ("requested",     requested)
+                               ),
+                               sysio_assert_message_exception,
+                               sysio_assert_message_is("requested approvals must not repeat a permission level")
+      );
+   }
+
+   push_action( "alice"_n, "propose"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("trx",           trx)
+                  ("requested",     vector<permission_level>{ alice_active, bob_active })
+   );
+} FC_LOG_AND_RETHROW()
+
+
+// The duplicate check sorts its own copy: `propose` stores `requested` in the order it was given.
+BOOST_FIXTURE_TEST_CASE( propose_keeps_requested_order, sysio_msig_tester ) try {
+   const vector<permission_level> requested = { { "carol"_n, config::active_name },
+                                                { "alice"_n, config::active_name },
+                                                { "bob"_n,   config::active_name } };
+   push_action( "alice"_n, "propose"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("trx",           reqauth( "alice"_n, { { "alice"_n, config::active_name } } ))
+                  ("requested",     requested)
+   );
+
+   const auto key = make_kv_scoped_key( "alice"_n, "first"_n.to_uint64_t() );
+   const auto row = control->kv().find_row( "sysio.msig"_n, compute_table_id( "approvals2"_n.to_uint64_t() ),
+                                            key.to_string_view() );
+   BOOST_REQUIRE( row );
+   const auto info = abi_ser.binary_to_variant( "approvals_info", bytes( row->value.data(), row->value.data() + row->value.size() ),
+                                                fixture_abi_yield_function() );
+   vector<permission_level> stored;
+   for( const auto& approval : info["requested_approvals"].get_array() )
+      stored.push_back( approval["level"].as<permission_level>() );
+   BOOST_REQUIRE( stored == requested );
+} FC_LOG_AND_RETHROW()
+
+
+// Two permissions of one actor are distinct levels: both may be requested, and each is approved on its own.
+BOOST_FIXTURE_TEST_CASE( propose_accepts_distinct_permissions_of_one_actor, sysio_msig_tester ) try {
+   const permission_level alice_active{ "alice"_n, config::active_name };
+   const permission_level alice_owner{ "alice"_n, config::owner_name };
+   auto trx = reqauth( "alice"_n, { alice_owner } );
+
+   push_action( "alice"_n, "propose"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("trx",           trx)
+                  ("requested",     vector<permission_level>{ alice_active, alice_owner })
+   );
+
+   const auto exec = mvo()
+      ("proposer",      "alice")
+      ("proposal_name", "first")
+      ("executer",      "alice");
+
+   push_action( "alice"_n, "approve"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("level",         alice_active)
+                  ("proposal_hash", trx.id())
+   );
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "exec"_n, exec ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("transaction authorization failed")
+   );
+
+   base_tester::push_action( "sysio.msig"_n, "approve"_n, vector<permission_level>{ alice_owner }, mvo()
+                                ("proposer",      "alice")
+                                ("proposal_name", "first")
+                                ("level",         alice_owner)
+                                ("proposal_hash", trx.id())
+   );
+   produce_block();
+
+   transaction_trace_ptr trace = push_action( "alice"_n, "exec"_n, exec );
+
+   check_traces( trace, {
+                        {{"receiver", "sysio.msig"_n}, {"act_name", "exec"_n}},
+                        {{"receiver", config::system_account_name}, {"act_name", "reqauth"_n}}
+                        } );
+} FC_LOG_AND_RETHROW()
+
+
+// A level approves at most once, so a single `unapprove` withdraws its consent and `exec` no longer authorizes.
+BOOST_FIXTURE_TEST_CASE( single_unapprove_withdraws_the_only_approval, sysio_msig_tester ) try {
+   const permission_level alice_active{ "alice"_n, config::active_name };
+   auto trx = reqauth( "alice"_n, { alice_active } );
+
+   push_action( "alice"_n, "propose"_n, mvo()
+                  ("proposer",      "alice")
+                  ("proposal_name", "first")
+                  ("trx",           trx)
+                  ("requested",     vector<permission_level>{ alice_active })
+   );
+
+   const auto withdrawal = mvo()
+      ("proposer",      "alice")
+      ("proposal_name", "first")
+      ("level",         alice_active);
+   const auto approval = mvo( withdrawal )
+      ("proposal_hash", trx.id());
+
+   push_action( "alice"_n, "approve"_n, approval );
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "approve"_n, approval ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("approval is not on the list of requested approvals")
+   );
+
+   push_action( "alice"_n, "unapprove"_n, withdrawal );
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "unapprove"_n, withdrawal ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("no approval previously granted")
+   );
+
+   BOOST_REQUIRE_EXCEPTION( push_action( "alice"_n, "exec"_n, mvo()
+                                          ("proposer",      "alice")
+                                          ("proposal_name", "first")
+                                          ("executer",      "alice")
+                            ),
+                            sysio_assert_message_exception,
+                            sysio_assert_message_is("transaction authorization failed")
+   );
+} FC_LOG_AND_RETHROW()
+
+
 BOOST_FIXTURE_TEST_CASE( big_transaction, sysio_msig_tester ) try {
    //change `default_max_inline_action_size` to 512 KB
    sysio::chain::chain_config params = control->get_global_properties().configuration;

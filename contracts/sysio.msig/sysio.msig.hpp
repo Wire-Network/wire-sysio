@@ -37,7 +37,7 @@ public:
     *
     * @param proposer - The account proposing a transaction
     * @param proposal_name - The name of the proposal (should be unique for proposer)
-    * @param requested - Permission levels expected to approve the proposal
+    * @param requested - Permission levels expected to approve the proposal, each listed at most once
     * @param trx - Proposed transaction
     */
    [[sysio::action]]
