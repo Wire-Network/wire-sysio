@@ -266,6 +266,13 @@ inline bool books_closable(const chain_epoch_view& view, fc::time_point now) {
    return view.books_open && now >= late_window_end(view);
 }
 
+/// Whether this operator sits in the group on duty on `view`'s chain, whether or not a dispute pauses the chain. On a
+/// chain that is not paused, that is being elected. While a dispute pauses it, the group on duty still delivers the
+/// current epoch and re-tallies it, which adds the versions its eligible members deliver to the dispute's candidates.
+inline bool is_on_duty(const chain_epoch_view& view) {
+   return view.election.my_group != GROUP_NONE && view.election.my_group == view.election.current_group;
+}
+
 /// Whether this operator pushes `sysio.msgch::chkcons` for `view`'s chain right after its own delivery of the chain's
 /// current epoch landed at `now`: the chain is past its genesis, not paused, and due. The delivery may itself have
 /// decided the epoch, which the last-read view cannot show yet; on an epoch it left undecided, `chkcons` re-tallies.
@@ -277,8 +284,10 @@ inline bool pushes_chkcons_after_delivery(const chain_epoch_view& view, fc::time
 enum class chkcons_reason {
    /// Elected, and the decided epoch is due: `chkcons` advances it.
    due,
-   /// Elected, and the epoch has been undecided past the chain minimum: `chkcons` re-tallies it, since its eligible
-   /// members can change with no new delivery. Paced: at most once per chain minimum from this operator.
+   /// Elected, and the epoch has been undecided past the chain minimum, or seated in the group on duty of a chain a
+   /// dispute pauses: `chkcons` re-tallies it, since its eligible members can change with no new delivery, and on a
+   /// paused chain adds their versions to the dispute's candidates. Paced: at most once per chain minimum from this
+   /// operator.
    retally,
    /// Elected, or seated in the group on duty of a chain a dispute pauses, and the previous epoch's books are open past
    /// its late-delivery window: `chkcons` closes them, so an idle or disputed current epoch holds none of that epoch's
@@ -312,8 +321,9 @@ inline fc::microseconds liveness_grace(const chain_epoch_view& view) {
 }
 
 /// Why this operator pushes `sysio.msgch::chkcons` for `view`'s chain at `now`, or nullopt when it does not. Nothing
-/// is pushed before the chain's genesis advance. While a dispute pauses the chain, only the books close is: `chkcons`
-/// holds the re-tally and the advance, and nobody is elected, so the members seated in the group on duty push it.
+/// is pushed before the chain's genesis advance. While a dispute pauses the chain, `chkcons` holds the advance and
+/// nobody is elected, so the members seated in the group on duty push the paced re-tally of its undecided epoch, which
+/// also closes the previous epoch's books, or the books close alone.
 ///
 /// @param last_paced      when this operator last pushed a paced `chkcons` for the chain; zero when it never did.
 /// @param serves_actively this operator serves the chain and its status is ACTIVE, which the liveness push needs.
@@ -323,9 +333,9 @@ inline std::optional<chkcons_reason> chkcons_reason_of(const chain_epoch_view& v
    // The paced pushes come a chain minimum past this operator's last one.
    const bool pace_elapsed = now >= last_paced + view.epoch_duration;
    if (view.is_paused) {
-      const bool seated_on_duty =
-         view.election.my_group != GROUP_NONE && view.election.my_group == view.election.current_group;
-      if (seated_on_duty && pace_elapsed && books_closable(view, now)) return chkcons_reason::books;
+      if (!is_on_duty(view) || !pace_elapsed) return std::nullopt;
+      if (!view.decided) return chkcons_reason::retally;
+      if (books_closable(view, now)) return chkcons_reason::books;
       return std::nullopt;
    }
    if (view.election.is_elected) {

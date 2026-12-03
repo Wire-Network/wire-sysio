@@ -120,6 +120,16 @@ struct depot_ops {
    virtual bool is_elected(uint64_t chain_code) const = 0;
 
    /**
+    * True when this batch operator sits in the group on duty in outpost
+    * `chain_code`'s schedule window, whether or not a dispute pauses the
+    * chain (`batch_operator_detail::is_on_duty`). It delivers the chain's
+    * current-epoch inbound envelope: while a dispute is open, the depot adds
+    * the version it delivers to the dispute's candidates. False while the
+    * chain's epoch state has not been read.
+    */
+   virtual bool is_on_duty(uint64_t chain_code) const = 0;
+
+   /**
     * The most recent `current_epoch_index` read from outpost `chain_code`'s
     * `sysio.epoch::epochstate` row, or 0 while it has not been read. Cached by
     * the depot implementation; refreshed by the epoch tick.

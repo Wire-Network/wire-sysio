@@ -518,6 +518,10 @@ struct batch_operator_plugin::impl {
          const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
          return view && view->election.is_elected;
       }
+      bool is_on_duty(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view && batch_operator_detail::is_on_duty(*view);
+      }
       uint32_t current_epoch(uint64_t chain_code) const override {
          const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
          return view ? view->epoch_index : 0;
