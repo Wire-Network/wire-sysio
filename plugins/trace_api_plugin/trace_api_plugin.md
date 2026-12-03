@@ -90,10 +90,11 @@ default).
 plugin = sysio::trace_api_plugin
 trace-dir = /var/lib/nodeop/traces
 trace-slice-stride = 10000
-# Keep 2 weeks of uncompressed data (~2M blocks/day = ~28M blocks)
-trace-minimum-uncompressed-irreversible-history-blocks = 28000000
-# Keep 1 year total (compressed)
-trace-minimum-irreversible-history-blocks = 365000000
+# 0.5 s blocks = 172,800 blocks/day
+# Keep 2 weeks uncompressed (14 * 172,800 = 2,419,200 blocks)
+trace-minimum-uncompressed-irreversible-history-blocks = 2419200
+# Keep 1 year total (365 * 172,800 = 63,072,000 blocks)
+trace-minimum-irreversible-history-blocks = 63072000
 # Widen per-request scan window for private/trusted nodes
 trace-max-block-range = 5000
 ```
