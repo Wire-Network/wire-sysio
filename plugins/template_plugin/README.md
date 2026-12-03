@@ -9,7 +9,7 @@ options, and is absent from `plugins/CMakeLists.txt`, so nothing builds it, it i
 `npx plop create-cxx-plugin` — when adding a plugin.
 
 Because nothing builds it, the scaffold is not checked by any CI target. It compiles clean when checked
-with a neighbouring plugin's flags (`clang++-18 -std=gnu++23 -fsyntax-only` against `build/<dir>`'s
+with a neighbouring plugin's flags (`clang++-23 -std=gnu++23 -fsyntax-only` against `build/<dir>`'s
 `compile_commands.json` entry for `test_control_api_plugin`, with this directory's `include/` added); repeat
 that check after editing it, since a mistake here is copied into every new plugin.
 

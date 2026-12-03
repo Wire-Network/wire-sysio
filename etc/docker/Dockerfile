@@ -1,7 +1,7 @@
 # Multi-stage Dockerfile
 # Stages:
 #   1) distro-deps   - Install OS-level toolchain and libraries (base for all other stages)
-#   2) source-deps   - Build clang 18
+#   2) source-deps   - Install the Clang 23 host toolchain
 #   3) app-source-*  - Prepare application sources (from local context or remote repo)
 #   4) app-build-*   - Build the application from the chosen app-source-* stage
 #
@@ -27,8 +27,6 @@ ENV CDT_BUILD_DIR="${CDT_DIR}/build/${BUILD_TYPE}"
 
 ENV APP_DEV_BUILD_DIR="${APP_DIR}/build/debug-docker"
 ENV CDT_DEV_BUILD_DIR="${CDT_DIR}/build/debug-docker"
-
-ENV CLANG_18_DIR=/opt/clang/clang-18
 
 # vcpkg deterministic behavior (manifests/registries/versions + compiler tracking)
 ENV VCPKG_FEATURE_FLAGS=manifests,registries,versions,compilertracking
@@ -84,21 +82,17 @@ RUN mkdir -p /opt/ccache-storage && ccache -M 40GB -d /opt/ccache-storage
 
 # Stage 2: source-deps
 FROM distro-deps AS source-deps
-# Prepare build context for Clang 18 scripts
-RUN mkdir -p /opt/clang/scripts
+RUN --mount=type=bind,source=install-cdt-llvm.sh,target=/tmp/install-cdt-llvm.sh \
+    sh /tmp/install-cdt-llvm.sh --host-compiler
 
-# Build clang-18 once; this layer will cache unless scripts or args change
-RUN --mount=type=bind,from=clang-18-scripts,target=/opt/clang/scripts \
-    BASE_DIR=/opt/clang /opt/clang/scripts/clang-18-ubuntu-build-source.sh
+ENV PATH="/usr/lib/llvm-23/bin:${PATH}"
 
-ENV PATH="${CLANG_18_DIR}/bin:${PATH}"
-
-# A tiny chainloaded toolchain so vcpkg sub-builds always use clang-18
-RUN cat > /opt/clang/clang18-vcpkg-toolchain.cmake <<'EOF'
-set(CMAKE_C_COMPILER   /opt/clang/clang-18/bin/clang)
-set(CMAKE_CXX_COMPILER /opt/clang/clang-18/bin/clang++)
-set(CMAKE_AR           /opt/clang/clang-18/bin/llvm-ar)
-set(CMAKE_RANLIB       /opt/clang/clang-18/bin/llvm-ranlib)
+# A chainloaded toolchain so vcpkg sub-builds use the same compiler and archive tools.
+RUN mkdir -p /opt/clang && cat > /opt/clang/clang23-vcpkg-toolchain.cmake <<'EOF'
+set(CMAKE_C_COMPILER   /usr/bin/clang-23)
+set(CMAKE_CXX_COMPILER /usr/bin/clang++-23)
+set(CMAKE_AR           /usr/bin/llvm-ar-23)
+set(CMAKE_RANLIB       /usr/bin/llvm-ranlib-23)
 # Be explicit; some ports gate on language level
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -106,9 +100,11 @@ EOF
 
 # Make sure vcpkg keeps (and uses) the chainloaded toolchain in all sub-configures
 ENV B2_TOOLSET=clang \
-    CC=${CLANG_18_DIR}/bin/clang \
-    CXX=${CLANG_18_DIR}/bin/clang++ \
-    VCPKG_CHAINLOAD_TOOLCHAIN_FILE=/opt/clang/clang18-vcpkg-toolchain.cmake \
+    CC=/usr/bin/clang-23 \
+    CXX=/usr/bin/clang++-23 \
+    AR=/usr/bin/llvm-ar-23 \
+    RANLIB=/usr/bin/llvm-ranlib-23 \
+    VCPKG_CHAINLOAD_TOOLCHAIN_FILE=/opt/clang/clang23-vcpkg-toolchain.cmake \
     VCPKG_KEEP_ENV_VARS="CC;CXX;AR;RANLIB;B2_TOOLSET;VCPKG_CHAINLOAD_TOOLCHAIN_FILE"
 
 ENV MAX_JOBS=16
@@ -159,9 +155,8 @@ RUN set -eux; \
       -DCMAKE_TOOLCHAIN_FILE="${APP_DIR}/vcpkg/scripts/buildsystems/vcpkg.cmake" \
       -DCMAKE_C_COMPILER="${CC}" \
       -DCMAKE_CXX_COMPILER="${CXX}" \
-      -DCMAKE_AR="${CLANG_18_DIR}/bin/llvm-ar" \
-      -DCMAKE_RANLIB="${CLANG_18_DIR}/bin/llvm-ranlib" \
-      -DCMAKE_PREFIX_PATH="${CLANG_18_DIR}" \
+      -DCMAKE_AR="${AR}" \
+      -DCMAKE_RANLIB="${RANLIB}" \
       -DENABLE_CCACHE=ON 
 
 RUN cmake --build . -- -j$(( $([[ "$(nproc)" -gt ${MAX_JOBS} ]] && echo ${MAX_JOBS} || nproc) - 1 ))
@@ -184,7 +179,8 @@ RUN env CC=${CC} CXX=${CXX} \
     -DCMAKE_TOOLCHAIN_FILE=${APP_DIR}/vcpkg/scripts/buildsystems/vcpkg.cmake \
     -DCMAKE_C_COMPILER=${CC} \
     -DCMAKE_CXX_COMPILER=${CXX} \
-    -DCMAKE_PREFIX_PATH="${CLANG_18_DIR}" \
+    -DCMAKE_AR="${AR}" \
+    -DCMAKE_RANLIB="${RANLIB}" \
     -DENABLE_CCACHE=ON
 
 RUN cmake --build . -- -j$(( $([[ "$(nproc)" -gt ${MAX_JOBS} ]] && echo ${MAX_JOBS} || nproc) - 1 ))
@@ -231,7 +227,6 @@ WORKDIR ${CDT_BUILD_DIR}
 RUN set -eu; \
     if [ -f "${CDT_DIR}/cmake/SystemLLVM.cmake" ]; then \
         unset VCPKG_CHAINLOAD_TOOLCHAIN_FILE VCPKG_OVERLAY_TRIPLETS; \
-        export CC=/usr/bin/clang-23 CXX=/usr/bin/clang++-23; \
     fi; \
     cmake -S "${CDT_DIR}" \
         -B . \

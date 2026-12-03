@@ -176,7 +176,7 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
-          key: vcpkg-binaries-${{ matrix.platform }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/vcpkg-triplets/**') }}
+          key: vcpkg-binaries-${{ matrix.platform }}-${{ hashFiles(format('.cicd/platforms/{0}.Dockerfile', matrix.platform), 'vcpkg.json', 'vcpkg-configuration.json', '.github/vcpkg-triplets/**') }}
           restore-keys: |
             vcpkg-binaries-${{ matrix.platform }}-
 
@@ -315,7 +315,7 @@ jobs:
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
-          key: vcpkg-binaries-${{ matrix.platform }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/vcpkg-triplets/**') }}
+          key: vcpkg-binaries-${{ matrix.platform }}-${{ hashFiles(format('.cicd/platforms/{0}.Dockerfile', matrix.platform), 'vcpkg.json', 'vcpkg-configuration.json', '.github/vcpkg-triplets/**') }}
 
       - name: Show vcpkg logs if failure
         if: failure()

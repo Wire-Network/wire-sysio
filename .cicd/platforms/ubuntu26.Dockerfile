@@ -2,7 +2,7 @@ FROM ubuntu:resolute
 ENV TZ="America/New_York"
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Builds with the Ubuntu 26.04 default toolchain: clang 21 over GCC 15's libstdc++.
+# Builds with Clang 23 and Ubuntu 26.04's libstdc++.
 RUN apt-get update && apt-get upgrade -y && \
     apt-get install -y \
     lsb-release          \
@@ -34,14 +34,17 @@ RUN apt-get update && apt-get upgrade -y && \
     libzstd-dev          \
     libssl-dev           \
     ccache               \
-    clang-21             \
-    clang-tools-21       \
     libc++-21-dev        \
     libbz2-dev           \
     autoconf automake libtool libltdl-dev
 
-ENV CC=/usr/bin/clang-21
-ENV CXX=/usr/bin/clang++-21
+RUN wget -nv -O /usr/share/keyrings/apt-llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key && \
+    echo "deb [signed-by=/usr/share/keyrings/apt-llvm.asc] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main" > /etc/apt/sources.list.d/apt-llvm.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends -t llvm-toolchain-resolute-23 clang-23 clang-tools-23
+
+ENV CC=/usr/bin/clang-23
+ENV CXX=/usr/bin/clang++-23
 ENV CMAKE_MAKE_PROGRAM=/usr/bin/ninja
 
 # GitHub CLI from the official apt repository, as in every platform image.

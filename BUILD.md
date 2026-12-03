@@ -2,10 +2,8 @@
 
 > **Supported Platforms:** As of this release, Wire Sysio can be built on **Ubuntu 24.04 LTS (and newer, e.g. Ubuntu 25.x)** on x86_64. Earlier Ubuntu versions (20.04, 22.04) are no longer supported for building from source.
 
-> For Ubuntu 24.04 and above, some dependencies (notably **LLVM 11** and **Clang 18**) are not available as standard packages and must be built from source. We provide helper scripts:
-> - [scripts/llvm-11/llvm-11-ubuntu-build-source.sh](scripts/llvm-11/llvm-11-ubuntu-build-source.sh) to build and install LLVM 11.
-> - [scripts/clang-18/clang-18-ubuntu-build-source.sh](scripts/clang-18/clang-18-ubuntu-build-source.sh) to build and install Clang 18.
-> These scripts can also be used on other major Linux distributions (Arch, Fedora, etc.) to facilitate building Wire Sysio on those systems, since they compile the required toolchain components from source.
+The default Linux host compiler is Clang 23. Sysio's JIT uses LLVM 18.1.6 from vcpkg.
+The Wire devcontainer includes the host compiler for builds that run without sudo.
 
 # Get the source code
 
@@ -32,13 +30,12 @@ standalone `libraries/sys-vm/vcpkg` checkout is not used by Sysio.
 # On Host Machine
 
 > **ONLY SUPPORTS:** Ubuntu 24.04 LTS and Ubuntu 25.x (x86_64).
-> (Other Linux distributions may work using the provided build scripts for Clang/LLVM, but Ubuntu 24.04 is the minimum officially supported environment.)
 
 ## Prerequisites
 
 You will need to build on a [supported operating system](README.md#supported-operating-systems) with the following tools and libraries available:
 
-- **Clang 18 (C++20 compiler)** – A C++20 capable compiler. Wire Sysio is developed and tested with Clang 18 (LLVM 18).
+- **Clang 23** – The default C/C++ compiler for native Linux builds.
 - **CMake 3.16+** – Build system generator.
 - **libcurl 7.40.0+** – HTTP client library.
 - **GMP** – Arbitrary precision arithmetic library.
@@ -96,41 +93,15 @@ sudo apt-get install -y \
         zlib1g-dev
 ```
 
-### 1b. Install Clang 18
+### 1b. Install Clang 23
 
-- **Build Clang 18 from source using our script** – If you prefer to compile Clang 18 (to match our Docker build environment or if a pre-built package is unavailable for your distro), use the provided script:
-  
-  ```bash
-  # Choose an installation directory for Clang 18 
-  export BASE_DIR=/opt/clang    # you can choose a different prefix if desired
+On an Ubuntu host, an administrator can install the compiler from the
+[LLVM APT repository](https://apt.llvm.org/) using:
 
-  # Build and install Clang 18 from source (this will download LLVM/Clang source and take some time)
-
-  # Option A (recommended): precreate and chown once, then run as your user
-  sudo mkdir -p "$BASE_DIR"; sudo chown "$USER":"$USER" "$BASE_DIR"
-  ./scripts/clang-18/clang-18-ubuntu-build-source.sh
-
-  # Option B: keep /opt/clang root-owned, but preserve the env for sudo
-  sudo --preserve-env=BASE_DIR ./scripts/clang-18/clang-18-ubuntu-build-source.sh
-  ```
-  
-  This script will compile Clang 18 and install it under `$BASE_DIR/clang-18`. (Using `/opt/clang/clang-18` as an example location.) 
-
-After installing Clang 18, ensure the `clang-18` and `clang++-18` executables are available in your PATH (or note their full paths for use in the build step). If you built from source in `/opt/clang`, the compiler binaries will be in `/opt/clang/clang-18/bin/`.
-
-**Example (PATH + CC/CXX):**
 ```bash
-# If you built Clang 18 at /opt/clang/clang-18:
-export PATH=/opt/clang/clang-18/bin:$PATH
-
-# Verify they’re visible:
-command -v clang-18 && clang-18 --version
-command -v clang++-18 && clang++-18 --version
-
-# Tell CMake/vcpkg to use them explicitly:
-export CC=$(command -v clang-18)
-export CXX=$(command -v clang++-18)
+sudo sh etc/docker/install-cdt-llvm.sh --host-compiler
 ```
+
 ### 1c. Bootstrap vcpkg
 
 Wire Sysio uses the **vcpkg** package manager for managing third-party dependencies. After installing the required system packages above, you must bootstrap vcpkg from the root of the cloned `wire-sysio` repository:
@@ -153,12 +124,11 @@ Make sure you are in the root of the `wire-sysio` repo, then perform the build w
 
 ### Build Instructions
 
-First, ensure the environment is set to use **Clang 18** as the compiler:
+Use a fresh CMake build directory when switching from an older compiler.
 
 ```bash
-# Example: set CC and CXX to Clang 18 compilers (adjust path if installed elsewhere)
-export CC=/opt/clang/clang-18/bin/clang
-export CXX=/opt/clang/clang-18/bin/clang++
+export CC=/usr/bin/clang-23
+export CXX=/usr/bin/clang++-23
 ```
 
 Now run CMake to configure the build and generate build files. We recommend using **Ninja** as the build generator for faster builds (we installed `ninja-build` earlier):
@@ -169,17 +139,16 @@ cmake -B build -S . -G Ninja \
   -DCMAKE_CXX_COMPILER="$CXX" \
   -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH="/opt/clang/clang-18" \
   -DENABLE_CCACHE=ON
 ```
 
 In the above command:
 - `-B build -S .` tells CMake to create (or use) the directory `build/` for the build files.
 - `-G Ninja` chooses the Ninja generator. If you prefer Makefiles, you can omit this (default is Unix Makefiles), but ensure you adjust build commands accordingly.
-- `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER` are pointed to Clang 18 (from Step 1b).
+- `CMAKE_C_COMPILER` and `CMAKE_CXX_COMPILER` are pointed to Clang 23 (from Step 1b).
 - `CMAKE_TOOLCHAIN_FILE` points to the vcpkg toolchain file, so CMake will integrate vcpkg dependencies automatically.
 - `CMAKE_BUILD_TYPE=Release` produces an optimized build. (You can use `Debug` for development, etc.)
-- `CMAKE_PREFIX_PATH` is set to install location where you plan to install the CDT tooling (if not the system prefix `/usr`).
+- Set `CMAKE_PREFIX_PATH` to your CDT installation if it is outside the system prefix.
 - `ENABLE_CCACHE=ON` will use **ccache** to cache compilation results (if `ccache` is installed). This can significantly speed up rebuilds. You can omit this or set `OFF` if you do not have ccache or do not want to use it.
 
 If CMake configuration is successful, it will generate the build files in the `build/` directory. Now proceed to compile:
@@ -232,7 +201,7 @@ Choose **either** method A or B according to your preference. Method A (deb pack
 
 # Docker Container
 
-Wire Sysio also provides a Docker-based build environment for convenience. This is the easiest way to build and run Wire Sysio without manually installing all dependencies, as the Dockerfile encapsulates all requirements (including Clang 18, etc.) and build steps.
+The Docker-based environment includes Clang 23 and the other tools used to build Wire Sysio.
 
 The provided Docker setup supports building on any modern 64-bit Linux or Apple Silicon (arm64) host that can run Docker (x86_64, arm64/aarch64). The container will produce Wire Sysio binaries for the same architecture as the host.
 
