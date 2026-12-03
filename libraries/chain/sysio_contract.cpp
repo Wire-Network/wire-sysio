@@ -217,6 +217,8 @@ void apply_sysio_setabi(apply_context& context) {
 
    context.require_authorization(act.account);
 
+   SYS_ASSERT( context.control.find_account(act.account) != nullptr, account_query_exception,
+               "Account not found {}", act.account );
    const auto* account_metadata = db.find<account_metadata_object,by_name>(act.account);
    int64_t metadata_ram_delta  = 0;
    if(account_metadata == nullptr){
@@ -234,9 +236,6 @@ void apply_sysio_setabi(apply_context& context) {
    db.modify( *account_metadata, [&]( auto& a ) {
       a.abi_sequence += 1;
       a.abi.assign(act.abi.data(), abi_size);
-   });
-   db.modify(db.get<account_object,by_name>(act.account), []( auto& ) {
-      // flag as modified so state_history will export abi of account_metadata as part of account
    });
 
    if (new_size != old_size || metadata_ram_delta > 0) {
