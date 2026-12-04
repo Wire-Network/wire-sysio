@@ -178,8 +178,9 @@ namespace sysio {
       ///
       /// The report replaces the operator's `qreports` row for the chain, erases the chain's rows of earlier epochs
       /// and runs the tally of each group the reporter sits in: the chain's group on duty, and the group announced to
-      /// take duty next (`sysio.epoch`'s `next_group`, which shares members with the group on duty), which can report
-      /// for a group on duty left without a majority of eligible reporters. Once a group's eligible members as
+      /// take duty next (`sysio.epoch`'s `next_group`, which may share members with the group on duty; a shared
+      /// member's report counts toward both), which can report for a group on duty left without a majority of
+      /// eligible reporters. Once a group's eligible members as
       /// many as a strict majority of its seats (the majority `evalcons` needs) have reported in the current epoch, it
       /// records the chain's traffic since the majority-th earliest of their times (`sysio.epoch::notetraffic`, the
       /// earliest of the groups' when both have a majority), so a minority neither makes the chain due nor moves its

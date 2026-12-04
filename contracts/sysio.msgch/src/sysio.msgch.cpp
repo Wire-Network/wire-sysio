@@ -278,8 +278,8 @@ duty_group duty_group_of(uint64_t chain_code) {
 
 /// The groups of `state`'s schedule that `account` reports the chain's backlog in: the group on duty and the group
 /// announced to take duty next (`next_group`), each of which makes the chain due by its own strict majority. The
-/// announced group shares members with the group on duty, so a member of both reports in both. Empty when `account`
-/// sits in neither.
+/// two groups may share members, and a shared member's report counts toward both. Empty when `account` sits in
+/// neither.
 std::vector<std::vector<name>> reporting_groups_of(const epoch::epoch_state& state, name account) {
    std::vector<std::vector<name>> groups;
    if (epoch::in_current_group(state, account)) groups.push_back(state.batch_op_groups[state.current_batch_op_group]);

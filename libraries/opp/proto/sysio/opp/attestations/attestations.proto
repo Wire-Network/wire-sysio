@@ -100,15 +100,16 @@ message BatchOperatorGroups {
   //   Solana uses `groups[active_group_index]`, seated by the previous envelope (`check_epoch_in_signer`,
   //   `active_group_member_count`).
   //
-  //   Ethereum uses slot `activeGroupIndex + (epoch - rosterEpochIndex - 1)` of its stored groups
-  //   (`authorizedGroupIndexFor`, `_authorizedGroupSize`), so an epoch delivered late still maps to its own group.
-  //   One group serves every epoch after `rosterEpochIndex` until another replaces it.
+  //   Ethereum uses slot `(activeGroupIndex + (epoch - rosterEpochIndex - 1)) % groups.length` of its stored groups
+  //   (`cyclicGroupIndex`, `authorizedGroupIndexFor`, `_authorizedGroupSize`), so an epoch delivered late still maps
+  //   to its own group. One group serves every epoch after `rosterEpochIndex` until another replaces it.
   //
   // INVARIANT -- the group is NEVER EMPTY: the depot withholds this attestation while no group is seated. It may
   // hold fewer than `operators_per_epoch` members: the depot replaces it only with a draw of at least its seat floor
-  // (`2 * (operators_per_epoch / 2)`, at least one), whose strict majority equals that of `operators_per_epoch`, and
-  // a member that left keeps its seat without a vote. Even sizes are normal (6 of 7); both outposts' strict
-  // `n / 2 + 1` holds at every size.
+  // (`2 * (operators_per_epoch / 2)`, at least one), whose strict majority equals that of `operators_per_epoch`. A
+  // seated member that left the chain keeps its vote while it is eligible; one slashed, evicted or no longer ACTIVE
+  // keeps its seat without a vote. Even sizes are normal (6 of 7); both outposts' strict `n / 2 + 1` holds at every
+  // size.
   //
   // BASE CASE -- epoch 1's own duty group is deliberately NOT shipped here. The
   // genesis advance (0 -> 1) ships the group for epoch 2; each outpost obtains
