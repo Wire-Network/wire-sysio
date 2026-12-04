@@ -66,6 +66,9 @@ and its backlog makes the chain due.
 4. Depot accepts the first strict majority of the group's deliveries; right after its own delivery
    lands, the operator pushes `sysio.msgch::chkcons` if the chain is due, which advances it
 
+While a dispute pauses the chain, nobody is elected on it, but the members of the group on duty still deliver the
+current epoch: the depot adds each version an eligible member delivers to the dispute's candidates.
+
 A member of the group that served the chain's previous epoch (`epochstate.previous_group`) that has
 no delivery recorded for that epoch delivers it late, credited when that epoch's books close, while
 the chain's late-delivery window is open (`epochcfg.late_window_sec` from the current epoch's start);
@@ -113,11 +116,12 @@ passed since its epoch start, and its traffic wait since that traffic began) —
 | An elected operator, from the epoch tick | The epoch is decided (`sysio.msgch::outpcons` records it) and `due_at` has passed |
 | An elected operator, right after its own delivery of the current epoch | `due_at` has passed (the delivery may itself have decided the epoch) |
 | An elected operator, from the epoch tick | The epoch has stayed undecided one chain minimum past its start, at most once per chain minimum from this operator: its eligible members can change with no new delivery |
+| A member of the group on duty of a chain a dispute pauses, from the epoch tick | The epoch is undecided, at most once per chain minimum from this operator: the re-tally adds the versions its eligible members delivered to the dispute's candidates, and closes the previous epoch's books once they can close |
 | An elected operator, or a member of the group on duty of a chain a dispute pauses, from the epoch tick | The previous epoch's books are still open past its late-delivery window, at most once per chain minimum from this operator, in step with the re-tally: `chkcons` closes them, a dispute open on the current epoch included |
 | Any ACTIVE operator serving the chain, from the epoch tick | The epoch is decided and has stayed due one chain minimum past `due_at`, so its elected group is not advancing it |
 
-None goes to a chain before its genesis advance, to a paused chain other than the books close, or to an
-idle decided chain whose books have closed. The
+None goes to a chain before its genesis advance, to a paused chain other than the re-tally and the books close,
+or to an idle decided chain whose books have closed. The
 rest come every `--batch-epoch-poll-ms` from their own cron job, from every ACTIVE
 operator, because the elected one may be the operator that is offline, and each is a
 cheap no-op once its work is done:

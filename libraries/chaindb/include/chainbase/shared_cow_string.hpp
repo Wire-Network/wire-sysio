@@ -178,14 +178,15 @@ namespace chainbase {
       }
 #endif
 
+      /// An empty string holds no buffer, so its data() is null, which memcmp must not receive even for zero bytes.
       bool operator==(const shared_cow_string& rhs) const {
-        return size() == rhs.size() && std::memcmp(data(), rhs.data(), size()) == 0;
+        return size() == rhs.size() && (size() == 0 || std::memcmp(data(), rhs.data(), size()) == 0);
       }
 
       bool operator!=(const shared_cow_string& rhs) const { return !(*this == rhs); }
 
       bool operator==(std::string_view sv) const {
-        return size() == sv.size() && std::memcmp(data(), sv.data(), size()) == 0;
+        return size() == sv.size() && (size() == 0 || std::memcmp(data(), sv.data(), size()) == 0);
       }
 
       bool operator!=(std::string_view sv) const { return !(*this == sv); }

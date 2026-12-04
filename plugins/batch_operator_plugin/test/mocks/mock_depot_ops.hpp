@@ -86,6 +86,11 @@ public:
    }
 
    bool is_elected(uint64_t chain_code) const override { return knobs_of(chain_code).elected; }
+   /// Elected, or seated on duty in a chain a dispute pauses.
+   bool is_on_duty(uint64_t chain_code) const override {
+      const chain_knobs knobs = knobs_of(chain_code);
+      return knobs.elected || knobs.on_duty_while_paused;
+   }
    uint32_t current_epoch(uint64_t chain_code) const override { return knobs_of(chain_code).epoch; }
    /// The chain's `late_window_remaining` while it owes a late delivery, else zero.
    fc::microseconds late_window_left(uint64_t chain_code) const override {
@@ -129,6 +134,8 @@ public:
       fc::microseconds late_window_remaining = default_late_window_remaining;
       /// Whether `reports_backlog` answers true without `elected`: the operator reports for the chain's next group.
       bool             next_group_reports    = false;
+      /// Whether `is_on_duty` answers true without `elected`: the operator sits on duty in a chain a dispute pauses.
+      bool             on_duty_while_paused  = false;
    };
 
    // Knobs callers can set before driving the job under test. They answer for
@@ -140,6 +147,7 @@ public:
    fc::microseconds chain_minimum         = default_minimum_duration;
    fc::microseconds late_window_remaining = default_late_window_remaining;
    bool             next_group_reports    = false;
+   bool             on_duty_while_paused  = false;
    /// What `deliver_to_depot` answers once it records the call.
    sysio::push_outcome deliver_outcome = sysio::push_outcome::accepted;
    /// What `report_backlog` answers once it records the call.
@@ -189,7 +197,8 @@ private:
                          .decided               = decided,
                          .chain_minimum         = chain_minimum,
                          .late_window_remaining = late_window_remaining,
-                         .next_group_reports    = next_group_reports};
+                         .next_group_reports    = next_group_reports,
+                         .on_duty_while_paused  = on_duty_while_paused};
    }
 
    mutable std::mutex _mx;

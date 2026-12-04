@@ -149,8 +149,10 @@ namespace sysio {
       /// `chain_code` is the originating chain's slug_name value
       /// (see `deliver` for the convention). No effect before the chain's
       /// genesis advance, for an epoch that is not the chain's current one, nor
-      /// for an epoch that already reached consensus or has a dispute. Once an
-      /// epoch is decided, `deliver` records a later delivery of the accepted
+      /// for an epoch that already reached consensus. An epoch with a dispute is
+      /// never decided here: while it is open, every version an eligible member has
+      /// delivered that is not yet a candidate joins it (`sysio.chalg::addcands`).
+      /// Once an epoch is decided, `deliver` records a later delivery of the accepted
       /// bytes as delivered and refuses a differing one, in that epoch and, as a
       /// late delivery, in the next.
       [[sysio::action]]
@@ -159,13 +161,12 @@ namespace sysio {
       /// Permissionless crank for outpost `chain_code`'s current epoch. Once the previous epoch's
       /// late-delivery window has passed with its books still open, it closes them
       /// (`sysio.epoch::closebooks`), so an idle or disputed current epoch holds none of that epoch's duty
-      /// back. The rest is held while a dispute is open on the current epoch. An undecided epoch is
-      /// re-tallied (`evalcons` inline, at any time), since its eligible members can change with no new
-      /// delivery. A decided epoch
-      /// advances once the chain is due (`sysio.epoch` `advance_due`: it has traffic, its minimum duration
-      /// has passed since its epoch start, and its traffic wait since that traffic began); an idle chain stays in
-      /// its decided epoch. No effect before the chain's genesis advance, which only `bootstrap` /
-      /// `bootchain` run.
+      /// back. An undecided epoch is re-tallied (`evalcons` inline, at any time), since its eligible
+      /// members can change with no new delivery; with a dispute open, the re-tally only adds candidates.
+      /// A decided epoch, unless a dispute is open on it, advances once the chain is due (`sysio.epoch`
+      /// `advance_due`: it has traffic, its minimum duration has passed since its epoch start, and its traffic
+      /// wait since that traffic began); an idle chain stays in its decided epoch. No effect before the chain's
+      /// genesis advance, which only `bootstrap` / `bootchain` run.
       [[sysio::action]]
       void chkcons(uint64_t chain_code);
 

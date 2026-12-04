@@ -70,8 +70,9 @@ public:
    /// the previous epoch while this operator sat in that epoch's group, the
    /// chain's late-delivery window is open (`depot_ops::late_window_left`) and
    /// the depot holds no delivery of its for it, which the depot credits as a
-   /// late delivery; then for the chain's current epoch while this operator is
-   /// elected on it. The late delivery goes first, its outpost read and depot
+   /// late delivery; then for the chain's current epoch while this operator
+   /// sits in the group on duty (`depot_ops::is_on_duty`), during a dispute
+   /// pause too. The late delivery goes first, its outpost read and depot
    /// push sharing one deadline, the window's end or a delivery timeout away,
    /// whichever is earlier: the push gets what the read left, and is skipped
    /// once nothing is left. The outpost keeps only its

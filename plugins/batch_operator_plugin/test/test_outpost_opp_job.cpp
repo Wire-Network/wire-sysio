@@ -86,7 +86,7 @@ BOOST_AUTO_TEST_CASE(run_outbound_skips_when_not_elected) {
    BOOST_CHECK(depot.emitted_events.empty());
 }
 
-BOOST_AUTO_TEST_CASE(run_inbound_skips_when_not_elected) {
+BOOST_AUTO_TEST_CASE(run_inbound_skips_when_not_on_duty) {
    auto client = make_client(CHAIN_KIND_SVM, 1, 0);
    mock_depot_ops depot;
    depot.elected = false;
@@ -97,6 +97,29 @@ BOOST_AUTO_TEST_CASE(run_inbound_skips_when_not_elected) {
    BOOST_CHECK(client->inbound_calls.empty());
    BOOST_CHECK(depot.has_delivered_calls.empty());
    BOOST_CHECK(depot.deliver_calls.empty());
+}
+
+/// While a dispute pauses the chain nobody is elected on it, but a member of the group on duty still delivers the
+/// current epoch, whose version the depot adds to the dispute's candidates. Outbound stays with the elected group.
+BOOST_AUTO_TEST_CASE(run_inbound_delivers_the_current_epoch_on_duty_while_paused) {
+   auto client = make_client(CHAIN_KIND_EVM, 0, 31337);
+   mock_depot_ops depot;
+   depot.elected              = false;
+   depot.on_duty_while_paused = true;
+   const std::vector<char> raw{'p', 'a', 'u', 's', 'e', 'd'};
+   client->inbound_response = [raw](const auto&) { return raw; };
+
+   outpost_opp_job job(client, depot);
+   job.run_inbound();
+
+   BOOST_REQUIRE_EQUAL(depot.deliver_calls.size(), 1u);
+   BOOST_CHECK(depot.deliver_calls[0].raw_messages == raw);
+   BOOST_REQUIRE_EQUAL(client->inbound_calls.size(), 1u);
+   BOOST_CHECK_EQUAL(client->inbound_calls[0].epoch_index, depot.epoch);
+
+   job.run_outbound();
+   BOOST_CHECK(client->outbound_calls.empty());
+   BOOST_CHECK(depot.read_pending_calls.empty());
 }
 
 // ─── run_follow ─────────────────────────────────────────────────────────────

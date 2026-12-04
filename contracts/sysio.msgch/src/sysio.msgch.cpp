@@ -54,6 +54,8 @@ constexpr name NOTE_TRAFFIC = "notetraffic"_n;
 /// Action identifiers owned by sysio.chalg and sent by msgch.
 namespace chalg_actions {
 constexpr name SLASH_OPERATOR = "slashop"_n;
+constexpr name OPEN_DISPUTE   = "opendispute"_n;
+constexpr name ADD_CANDIDATES = "addcands"_n;
 } // namespace chalg_actions
 
 /// Durable reason text for the slash of a non-canonical delivery: the prefix, the outpost chain, the epoch
@@ -1055,6 +1057,21 @@ void send_note_traffic(name self, uint64_t chain_code, time_point since) {
    ).send();
 }
 
+/// One dispute candidate per version in `seen_checksums`, each listing the eligible members in `checksum_operators`
+/// that delivered it.
+std::vector<chalg::dispute_candidate> dispute_candidates(const std::vector<checksum256>&       seen_checksums,
+                                                         const std::vector<std::vector<name>>& checksum_operators) {
+   std::vector<chalg::dispute_candidate> candidates;
+   candidates.reserve(seen_checksums.size());
+   for (size_t g = 0; g < seen_checksums.size(); ++g) {
+      candidates.push_back(chalg::dispute_candidate{
+         .checksum  = seen_checksums[g],
+         .operators = checksum_operators[g],
+      });
+   }
+   return candidates;
+}
+
 /// Open a Tier-1 dispute vote via sysio.chalg for a split of (`chain_code`, `epoch_index`), the chain's
 /// current epoch, with at least two delivered versions and no strict majority of `group`'s seats, once no version
 /// can still win: with `s` eligible members still silent and `m` the strict majority of the seats, every version's
@@ -1097,20 +1114,31 @@ void maybe_open_dispute(name self, uint64_t chain_code, uint32_t epoch_index, co
       return;
    }
 
-   std::vector<chalg::dispute_candidate> candidates;
-   candidates.reserve(seen_checksums.size());
-   for (size_t g = 0; g < seen_checksums.size(); ++g) {
-      candidates.push_back(chalg::dispute_candidate{
-         .checksum  = seen_checksums[g],
-         .operators = checksum_operators[g],
-      });
-   }
+   action(
+      permission_level{self, "active"_n},
+      CHALG_ACCOUNT,
+      chalg_actions::OPEN_DISPUTE,
+      std::make_tuple(chain_code, epoch_index, dispute_candidates(seen_checksums, checksum_operators))
+   ).send();
+}
+
+/// Add to the OPEN `dispute` every version in `seen_checksums` (delivered by the eligible members in
+/// `checksum_operators`) that is not yet one of its candidates, through `sysio.chalg::addcands`, so a version
+/// delivered after the dispute opened can still be voted on. Sends nothing when every version is listed.
+void add_late_candidates(name self, const chalg::dispute_entry& dispute,
+                         const std::vector<checksum256>& seen_checksums,
+                         const std::vector<std::vector<name>>& checksum_operators) {
+   std::vector<chalg::dispute_candidate> late = dispute_candidates(seen_checksums, checksum_operators);
+   late.erase(std::remove_if(late.begin(), late.end(),
+                             [&](const chalg::dispute_candidate& c) { return dispute.has_candidate(c.checksum); }),
+              late.end());
+   if (late.empty()) return;
 
    action(
       permission_level{self, "active"_n},
       CHALG_ACCOUNT,
-      "opendispute"_n,
-      std::make_tuple(chain_code, epoch_index, candidates)
+      chalg_actions::ADD_CANDIDATES,
+      std::make_tuple(dispute.chain_code, dispute.epoch_index, late)
    ).send();
 }
 
@@ -1355,13 +1383,11 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
    uint128_t composite = opp::outpost_epoch_key(chain_code, epoch_index);
 
    // If a dispute has been opened for this (outpost, epoch), the dispute-vote flow owns its
-   // resolution and winner dispatch (via `resolvedisp`). evalcons is a no-op for this bucket so a
-   // late delivery cannot re-open the dispute or re-dispatch the envelope.
-   {
-      chalg::disputes_t disputes(CHALG_ACCOUNT);
-      auto d_idx = disputes.get_index<"byoutepoch"_n>();
-      if (d_idx.find(composite) != d_idx.end()) return;
-   }
+   // resolution and winner dispatch (via `resolvedisp`): evalcons never decides the epoch or opens
+   // another dispute for it. While the dispute is open, the tally below only adds to its candidates
+   // the versions eligible members have delivered that it does not list yet.
+   const std::optional<chalg::dispute_entry> dispute = chalg::dispute_of(CHALG_ACCOUNT, chain_code, epoch_index);
+   if (dispute && dispute->status != opp::types::DisputeStatus::DISPUTE_STATUS_OPEN) return;
 
    // The group is resolved BEFORE the tally so both the counts and the threshold come from one snapshot -- see
    // duty_group_of(). A delivery from a member that is no longer eligible is skipped outright.
@@ -1374,7 +1400,7 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
 
    // Group envelopes by checksum, tracking the operators that delivered each version (CDT-compatible
    // parallel vectors). The per-version operator lists become dispute candidates once no version
-   // can still win.
+   // can still win, or join an open dispute's candidates.
    std::vector<checksum256>       seen_checksums;
    std::vector<uint32_t>          checksum_counts;
    std::vector<std::vector<char>> checksum_data;
@@ -1396,10 +1422,16 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
       if (!found) {
          seen_checksums.push_back(it->checksum);
          checksum_counts.push_back(1);
-         checksum_data.push_back(it->raw_data);
+         // The bytes serve only the acceptance of a winner, which an epoch with a dispute never reaches here.
+         checksum_data.push_back(dispute ? std::vector<char>{} : it->raw_data);
          checksum_operators.push_back(std::vector<name>{it->batch_op_name});
       }
       total_deliveries++;
+   }
+
+   if (dispute) {
+      add_late_candidates(get_self(), *dispute, seen_checksums, checksum_operators);
+      return;
    }
 
    // Consensus on the first strict majority of the group's seats, whenever its eligible members' deliveries form
@@ -1454,14 +1486,6 @@ void msgch::chkcons(uint64_t chain_code) {
          .send();
    }
 
-   // Open-dispute gate: while this chain's current epoch has an OPEN OPP dispute, hold its
-   // re-tally and advancement. Two overlapping holds protect a disputed epoch: the chain's
-   // `sysio.epoch::is_paused` (set by opendispute) is the hard stop -- advance() itself throws while
-   // paused -- and this gate is the soft one that returns BEFORE chkcons triggers advance, so it
-   // never hits that throw mid-dispute. chkdispute resolves the dispute (resolvedisp) and lifts the
-   // chain's pause. Another chain's dispute does not hold this one.
-   if (chalg::has_open_dispute(CHALG_ACCOUNT, chain_code, epoch)) return;
-
    // Readiness is the durable `epoch_index == current epoch` signal that apply_consensus writes on
    // dispatch. We intentionally do NOT also gate on `consensus_reached`: advance() can return without
    // bumping the epoch (its due check returns gracefully), and that
@@ -1473,8 +1497,9 @@ void msgch::chkcons(uint64_t chain_code) {
    if (!has_consensus) {
       // Re-tally the undecided epoch, at any time: its eligible members can change mid-epoch (a slash, an
       // eviction, a collateral change) with no new delivery, which can leave no version able to win or, for a
-      // member made eligible again, decide it. The inline is sent as msgch itself, so evalcons's require_auth
-      // holds. It runs after this action returns, so an epoch it decides advances on a later chkcons.
+      // member made eligible again, decide it, or add its version to the epoch's open dispute. The inline is sent
+      // as msgch itself, so evalcons's require_auth holds. It runs after this action returns, so an epoch it
+      // decides advances on a later chkcons.
       action(
          permission_level{get_self(), "active"_n},
          get_self(),
@@ -1483,6 +1508,13 @@ void msgch::chkcons(uint64_t chain_code) {
       ).send();
       return;
    }
+
+   // Open-dispute gate: while this chain's current epoch has an OPEN OPP dispute, hold its advancement. Two
+   // overlapping holds protect a disputed epoch: the chain's `sysio.epoch::is_paused` (set by opendispute) is the
+   // hard stop -- advance() itself throws while paused -- and this gate is the soft one that returns BEFORE chkcons
+   // triggers advance, so it never hits that throw mid-dispute. chkdispute resolves the dispute (resolvedisp) and
+   // lifts the chain's pause. Another chain's dispute does not hold this one.
+   if (chalg::has_open_dispute(CHALG_ACCOUNT, chain_code, epoch)) return;
 
    // A decided epoch advances once the chain is due (`sysio.epoch` `due_at`). An idle chain stays in its decided
    // epoch.

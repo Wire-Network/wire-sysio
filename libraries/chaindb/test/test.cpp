@@ -664,6 +664,14 @@ BOOST_AUTO_TEST_CASE(shared_cow_string_apis) {
       BOOST_REQUIRE_LT(s0, s3);
       BOOST_REQUIRE_LT(s1, s3);
       BOOST_REQUIRE_LT(s2, s3);
+
+      // equality, including empty strings, which hold no buffer
+      BOOST_REQUIRE(s1 == s2);
+      BOOST_REQUIRE(s2 == shared_cow_string{});
+      BOOST_REQUIRE(s2 == std::string_view{});
+      BOOST_REQUIRE(s0 == std::string_view{"abc"});
+      BOOST_REQUIRE(s0 != s2);
+      BOOST_REQUIRE(s2 != std::string_view{"abc"});
    }
 }
 
