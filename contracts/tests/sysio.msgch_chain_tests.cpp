@@ -109,6 +109,8 @@ constexpr const char* ACCOUNT        = "account";
 constexpr const char* EPOCH          = "epoch";
 constexpr const char* DELIVERED      = "delivered";
 constexpr const char* REASON         = "reason";
+constexpr const char* JOINED_AT_MS   = "joined_at_ms";
+constexpr const char* TALLY          = "tally";
 } // namespace opreg_fields
 
 /// sysio.opreg tables read by delivery-log assertions.
@@ -149,8 +151,8 @@ constexpr const char* SCHEDULE_SHORT_OF_GROUP_ERROR = "not enough available batc
 
 /// `joinchain`'s refusal for an operator the chain's schedule still seats.
 constexpr const char* STILL_SEATED_JOIN_ERROR =
-   "assertion failure with message: operator still holds a seat in this chain's schedule: it may rejoin once its "
-   "seats have closed";
+   "assertion failure with message: an evicted operator still holds a seat in this chain's schedule: it may rejoin "
+   "once its seats have closed";
 
 /// `deliver`'s refusal of a delivery to a decided epoch that differs from the accepted envelope.
 constexpr const char* DECIDED_EPOCH_DIFFERING_DELIVERY_ERROR =
@@ -1496,6 +1498,16 @@ public:
    std::string membership_status(name account, uint64_t chain_code) {
       const auto row = membership(account, chain_code);
       return row.is_null() ? std::string{} : row[opreg_fields::STATUS].as_string();
+   }
+
+   /// `account` serves ETH again with the join time and duty tally of its ETH membership `before`: a cancelled leave.
+   void require_resumed_on_its_rails(name account, const fc::variant& before) {
+      const fc::variant after = membership(account, ETH_OUTPOST_ID);
+      BOOST_REQUIRE_EQUAL(std::string(sysio_system::test_support::served_chains::status::serving),
+                          after[opreg_fields::STATUS].as_string());
+      BOOST_REQUIRE_EQUAL(before[opreg_fields::JOINED_AT_MS].as_uint64(), after[opreg_fields::JOINED_AT_MS].as_uint64());
+      BOOST_REQUIRE_EQUAL(fc::json::to_string(before[opreg_fields::TALLY], fc::time_point::maximum()),
+                          fc::json::to_string(after[opreg_fields::TALLY], fc::time_point::maximum()));
    }
 
    /// Count DELIVERED dellog rows still present for `account`. recorddel PRUNES (erases) rows that
@@ -5142,8 +5154,8 @@ BOOST_FIXTURE_TEST_CASE(fixed_schedule_announces_a_replacement_one_advance_ahead
    }
 } FC_LOG_AND_RETHROW() }
 
-/// The member a fixed schedule announced holds its seat before its duty starts: having left the chain, it rejoins
-/// only once that seat closes.
+/// The member a fixed schedule announced holds its seat before its duty starts: having left the chain, it cancels its
+/// leave with `joinchain` while that seat is open, and serves again with the join time and rails it had.
 BOOST_FIXTURE_TEST_CASE(fixed_schedule_announced_member_holds_its_seat, sysio_msgch_chain_tester) { try {
    bootstrap_fixed({BATCHOP_D});
    terminate_seated(BATCHOP_B);
@@ -5154,8 +5166,12 @@ BOOST_FIXTURE_TEST_CASE(fixed_schedule_announced_member_holds_its_seat, sysio_ms
 
    namespace served_chains = sysio_system::test_support::served_chains;
    BOOST_REQUIRE_EQUAL(success(), served_chains::leave(*this, BATCHOP_D, ETH_CHAIN_CODE));
-   BOOST_REQUIRE_EQUAL(error(STILL_SEATED_JOIN_ERROR),
-                       served_chains::join(*this, BATCHOP_D, ETH_CHAIN_CODE, BATCHOP_D));
+   produce_blocks();
+   const fc::variant left = membership(BATCHOP_D, ETH_OUTPOST_ID);
+   BOOST_REQUIRE_EQUAL(std::string(served_chains::status::left), left[opreg_fields::STATUS].as_string());
+   BOOST_REQUIRE_EQUAL(success(), served_chains::join(*this, BATCHOP_D, ETH_CHAIN_CODE, BATCHOP_D));
+   produce_blocks();
+   require_resumed_on_its_rails(BATCHOP_D, left);
 } FC_LOG_AND_RETHROW() }
 
 /// A fixed schedule's draw prefers non-bootstrapped operators, then the group's own members: a bonded newcomer
@@ -5553,35 +5569,46 @@ BOOST_FIXTURE_TEST_CASE(a_member_that_left_delivers_its_remaining_seat, sysio_ms
    BOOST_REQUIRE(rows.front()[opreg_fields::DELIVERED].as<bool>());
 } FC_LOG_AND_RETHROW() }
 
-/// An operator that left a chain rejoins it only once its seats there have closed, the books of its last one
-/// included. Leaving, it keeps its seat for the epoch after: the advance announces its replacement, the first spare
-/// by account, which takes duty one advance later. After the rejoin it serves the chain again, unseated while the
-/// spare, also bootstrapped, keeps the seat.
-BOOST_FIXTURE_TEST_CASE(rejoining_a_chain_waits_for_its_seats_to_close, sysio_msgch_chain_tester) { try {
+/// An operator that left a chain cancels its leave with `joinchain` while it still holds a seat there, the books of
+/// its last one included, keeping its join time and rails; once those seats have closed, a join starts new rails.
+/// Leaving, it keeps its seat for the epoch after: the advance announces its replacement, the first spare by account,
+/// which takes duty one advance later. After the rejoin it serves the chain again, unseated while the spare, also
+/// bootstrapped, keeps the seat.
+BOOST_FIXTURE_TEST_CASE(rejoining_a_chain_keeps_its_rails_only_while_seated, sysio_msgch_chain_tester) { try {
    bootstrap_rotation(ROTATION_WINDOW_MS, /*batchop_is_bootstrapped=*/true);
    BOOST_REQUIRE_EQUAL(BATCHOP, duty_member());
+   const fc::variant joined = membership(BATCHOP, ETH_OUTPOST_ID);
 
    BOOST_REQUIRE_EQUAL(success(), served::leave(*this, BATCHOP, ETH_CHAIN_CODE));
-   BOOST_REQUIRE_EQUAL(error(STILL_SEATED_JOIN_ERROR), served::join(*this, BATCHOP, ETH_CHAIN_CODE, BATCHOP));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), served::join(*this, BATCHOP, ETH_CHAIN_CODE, BATCHOP));
+   produce_blocks();
+   require_resumed_on_its_rails(BATCHOP, joined);
+   BOOST_REQUIRE_EQUAL(success(), served::leave(*this, BATCHOP, ETH_CHAIN_CODE));
    produce_blocks();
 
    advance_to_next_epoch();
    BOOST_REQUIRE_EQUAL(BATCHOP, duty_member());
    BOOST_REQUIRE(next_group() == std::vector<name>{BATCHOP_B});
-   BOOST_REQUIRE_EQUAL(error(STILL_SEATED_JOIN_ERROR), served::join(*this, BATCHOP, ETH_CHAIN_CODE, BATCHOP));
-   produce_blocks();
 
-   // The spare is on duty; the leaver's last seat's books are still open, so the rejoin waits for the advance that
-   // closes them.
+   // The spare is on duty; the leaver's last seat is `previous_group`, whose books are still open.
    advance_to_next_epoch();
    BOOST_REQUIRE(!seated_on(BATCHOP, ETH_OUTPOST_ID));
    BOOST_REQUIRE(previous_group() == std::vector<name>{BATCHOP});
-   BOOST_REQUIRE_EQUAL(error(STILL_SEATED_JOIN_ERROR), served::join(*this, BATCHOP, ETH_CHAIN_CODE, BATCHOP));
+   const fc::variant left = membership(BATCHOP, ETH_OUTPOST_ID);
+   BOOST_REQUIRE_EQUAL(success(), served::join(*this, BATCHOP, ETH_CHAIN_CODE, BATCHOP));
    produce_blocks();
+   require_resumed_on_its_rails(BATCHOP, left);
+   BOOST_REQUIRE_EQUAL(success(), served::leave(*this, BATCHOP, ETH_CHAIN_CODE));
+   produce_blocks();
+
+   // The advance that closes those books leaves it no seat: the join starts new rails.
    advance_to_next_epoch();
    BOOST_REQUIRE_EQUAL(2u, dellog_rows(BATCHOP).size());
    BOOST_REQUIRE_EQUAL(success(), served::join(*this, BATCHOP, ETH_CHAIN_CODE, BATCHOP));
    produce_blocks();
+   BOOST_REQUIRE_GT(membership(BATCHOP, ETH_OUTPOST_ID)[opreg_fields::JOINED_AT_MS].as_uint64(),
+                    joined[opreg_fields::JOINED_AT_MS].as_uint64());
 
    advance_to_next_epoch();
    BOOST_REQUIRE_EQUAL(std::string(served::status::serving),
@@ -6115,6 +6142,43 @@ BOOST_FIXTURE_TEST_CASE(a_group_of_seven_shrinks_only_to_six, sysio_msgch_chain_
    advance_to_next_epoch();
    BOOST_REQUIRE(next_group(ETH_OUTPOST_ID).empty());
    BOOST_REQUIRE(sorted(duty_group(ETH_OUTPOST_ID)) == sorted(six));
+} FC_LOG_AND_RETHROW() }
+
+/// In a four-seat group with no standby, a member that leaves keeps its seat and its vote: a draw of three is below the
+/// floor of four, so the group stays as it is across advances, and the leaver's delivery makes the majority of three
+/// with one member silent. `joinchain` cancels its leave with its join time and rails as they were, and the advance
+/// after draws the same four again.
+BOOST_FIXTURE_TEST_CASE(a_member_that_left_an_even_group_votes_until_it_cancels_its_leave,
+                        sysio_msgch_chain_tester) { try {
+   namespace served = sysio_system::test_support::served_chains;
+   constexpr uint32_t kEvenGroup = 4;
+   bootstrap(kEvenGroup);
+   const std::vector<name> group = sorted({BATCHOP, BATCHOP_B, BATCHOP_C, BATCHOP_D});
+   BOOST_REQUIRE_EQUAL(success(), served::leave(*this, BATCHOP_D, ETH_CHAIN_CODE));
+   produce_blocks();
+
+   const uint32_t          epoch    = current_epoch();
+   const std::vector<char> envelope = encode_delivery(epoch, "leaver-votes");
+   deliver_all({BATCHOP, BATCHOP_B}, envelope);
+   BOOST_REQUIRE(!epoch_decided(ETH_OUTPOST_ID, epoch));
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(BATCHOP_D, ETH_OUTPOST_ID, envelope));
+   produce_blocks();
+   require_outpcons_winner(ETH_OUTPOST_ID, epoch, fc::sha256::hash(envelope.data(), envelope.size()));
+
+   for (uint32_t advance = 0; advance < kEvenGroup; ++advance) {
+      advance_to_next_epoch();
+      BOOST_REQUIRE(sorted(duty_group(ETH_OUTPOST_ID)) == group);
+      BOOST_REQUIRE(next_group(ETH_OUTPOST_ID).empty());
+   }
+
+   const fc::variant left = membership(BATCHOP_D, ETH_OUTPOST_ID);
+   BOOST_REQUIRE_EQUAL(std::string(served::status::left), left[opreg_fields::STATUS].as_string());
+   BOOST_REQUIRE_EQUAL(success(), served::join(*this, BATCHOP_D, ETH_CHAIN_CODE, BATCHOP_D));
+   produce_blocks();
+   require_resumed_on_its_rails(BATCHOP_D, left);
+   advance_to_next_epoch();
+   BOOST_REQUIRE(sorted(duty_group(ETH_OUTPOST_ID)) == group);
+   BOOST_REQUIRE(next_group(ETH_OUTPOST_ID).empty());
 } FC_LOG_AND_RETHROW() }
 
 /// An outpost keeps the last roster and group it received, so `advance` queues the roster only when it differs

@@ -613,9 +613,10 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
    // On an active outpost, the operators serving the chain may call for a different group, announced in this
    // envelope. A draw replaces the group only when it seats at least `min_group_seats`, so every group's strict
    // majority (sysio.msgch counts every seat) stays a strict majority of `operators_per_epoch`. Below that the group
-   // keeps its members: one that left keeps its seat, without a vote. A group that can no longer reach its majority
-   // waits for governance (README, Recovery). A draw at the floor still drops a member that is no longer eligible,
-   // which the outposts need: Solana refuses a group that seats one.
+   // keeps its members: one that left keeps its seat and its vote, and one evicted, slashed or no longer ACTIVE keeps
+   // its seat without one. A group that can no longer reach its majority waits for governance (README, Recovery). A
+   // draw at the floor still drops a member that is no longer eligible, which the outposts need: Solana refuses a
+   // group that seats one.
    bool announced = false;
    if (had_expiring_group && active_outpost && !state.batch_op_groups.empty()) {
       const std::vector<name>& group     = state.batch_op_groups.front();

@@ -85,15 +85,18 @@ is `SERVING`.
 - **`joinchain(account, chain_code)`** needs a batch operator that is neither `SLASHED` nor
   `TERMINATED`, an active outpost, and the operator's `sysio.authex` link for the chain's kind, since
   the chain's roster carries the operator's address from it. With no row the operator becomes
-  `SERVING`. A `LEFT` or `EVICTED` operator rejoins only once that chain's schedule holds none of its
-  seats, and rejoining restarts the join time. A seat stays in the schedule until its epoch's books close:
-  once a replacement group takes its place, it is the chain's `previous_group` until the next epoch's late-delivery
-  window has passed and `sysio.msgch::chkcons` closes those books, or the next advance does. A chain
-  advances only with traffic, so on an idle chain a seat, and the `regoperator` and `joinchain`
-  refusals it causes, holds until enough advances happen (each needs traffic or a
+  `SERVING`. A `LEFT` operator that the chain's schedule still seats cancels its leave: it is `SERVING`
+  again with its join time and rails unchanged. An `EVICTED` operator rejoins only once that chain's schedule
+  holds none of its seats, and a rejoin with no seat restarts the join time. A seat stays in the schedule until
+  its epoch's books close: once a replacement group takes its place, it is the chain's `previous_group` until the
+  next epoch's late-delivery window has passed and `sysio.msgch::chkcons` closes those books, or the next advance
+  does. A chain advances only with traffic, so on an idle chain a seat, and the `regoperator` and evicted
+  `joinchain` refusals it causes, holds until enough advances happen (each needs traffic or a
   `sysio.epoch::resendroster`).
 - **`leavechain(account, chain_code)`** turns `SERVING` into `LEFT`. The operator draws no new seat on
-  the chain and still owes the duty of each seat it holds there.
+  the chain and still owes the duty of each seat it holds there, delivering for it with a vote. A group whose
+  draw would fall below its seat floor keeps a member that left (`sysio.epoch` README), so on a group with no
+  standby a leave holds until another operator serves the chain.
 - **`EVICTED`** removes the operator from one chain. `sysio.msgch::deliver` refuses its deliveries on
   that chain and consensus no longer counts one it made, while each seat it holds still counts toward
   the group's majority. A `LEFT` member still delivers its remaining seats.

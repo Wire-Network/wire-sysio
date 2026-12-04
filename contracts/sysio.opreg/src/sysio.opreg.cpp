@@ -89,7 +89,7 @@ constexpr std::string_view chain_not_active_outpost_msg = "chain is not an activ
 constexpr std::string_view missing_chain_link_msg       = "missing authex link for the chain's kind";
 constexpr std::string_view already_serving_msg          = "operator already serves this chain";
 constexpr std::string_view still_seated_on_chain_msg =
-   "operator still holds a seat in this chain's schedule: it may rejoin once its seats have closed";
+   "an evicted operator still holds a seat in this chain's schedule: it may rejoin once its seats have closed";
 constexpr std::string_view not_serving_msg              = "operator does not serve this chain";
 
 /// Message of the `check` `setconfig` raises for a window too short for the percent rail at a chain's schedule.
@@ -496,13 +496,22 @@ void opreg::joinchain(name account, sysio::slug_name chain_code) {
    servchains_t                       members(get_self());
    const served_chain_key             key{chain_code, account};
    const std::optional<served_chain> existing = members.try_get(key);
+   const uint64_t                     now      = current_time_ms();
    if (existing) {
       check(existing->status != chain_service_status::SERVING, already_serving_msg);
-      check(!holds_open_seat(account, chain_code), still_seated_on_chain_msg);
+      if (holds_open_seat(account, chain_code)) {
+         // A member that left and still holds a seat cancels its leave: it serves again on the rails it has. An
+         // evicted member waits for its seats to close: its eviction stands for every seat it holds.
+         check(existing->status == chain_service_status::LEFT, still_seated_on_chain_msg);
+         served_chain resumed  = *existing;
+         resumed.status        = chain_service_status::SERVING;
+         resumed.updated_at_ms = now;
+         members.set(ram_payer, key, resumed);
+         return;
+      }
    }
 
    // A join starts new rails: rows recorded before it belong to an earlier membership.
-   const uint64_t now = current_time_ms();
    members.set(ram_payer, key, served_chain{
       .account       = account,
       .chain_code    = chain_code,

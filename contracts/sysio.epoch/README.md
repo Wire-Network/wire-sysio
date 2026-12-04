@@ -94,10 +94,10 @@ After the chain's genesis, `advance` returns without effect unless the chain is 
    (at least one), the smallest group whose strict majority is still a strict majority of
    `operators_per_epoch` (2 of 3, 6 of 7), and its members differ from the group's, it becomes
    `next_group`, announced in this envelope. A short draw at that floor drops a member that is no longer
-   eligible, which Solana requires: it refuses a group that seats one. A smaller draw keeps the group: a
-   member that left (or was evicted, slashed or dropped out of `ACTIVE`) keeps its seat, without a vote,
-   so every decision needs a strict majority of `operators_per_epoch`. Bootstrapped operators are never
-   evicted.
+   eligible, which Solana requires: it refuses a group that seats one. A smaller draw keeps the group, so
+   every decision needs a strict majority of `operators_per_epoch`. A member that left keeps its seat and
+   its vote: it still delivers, and `sysio.opreg::joinchain` cancels its leave. A member evicted, slashed or
+   dropped out of `ACTIVE` keeps its seat without a vote. Bootstrapped operators are never evicted.
 3. Queue the chain's outpost `OPERATORS` (the operators of the group the envelope describes, in account
    order, with their status and authex links; none before `schbatchgps` seats a group) when its
    `rostersent` hash differs, and `BATCH_OPERATOR_GROUPS`, stamped with the chain's epoch index and

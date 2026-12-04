@@ -245,9 +245,10 @@ namespace sysio {
       /// Serve outpost `chain_code`: the operator becomes SERVING there and draws new schedule seats on
       /// it. Auth = `account`, or `sysio.opreg` (the bootstrap path). Requires a batch operator that is
       /// neither SLASHED nor TERMINATED, an active outpost, and the operator's `sysio.authex` link for
-      /// the chain's kind. A LEFT or EVICTED operator rejoins only once it holds no seat in that chain's
-      /// schedule window, its announced `next_group` or its `previous_group`, whose books are still open;
-      /// rejoining restarts the chain's miss rails.
+      /// the chain's kind. A LEFT operator that still holds a seat in that chain's group, its announced
+      /// `next_group` or its `previous_group`, whose books are still open, cancels its leave and keeps its
+      /// miss rails. An EVICTED operator rejoins only once it holds none of those seats. Any other rejoin
+      /// restarts the chain's miss rails.
       [[sysio::action]]
       void joinchain(name account, sysio::slug_name chain_code);
 
