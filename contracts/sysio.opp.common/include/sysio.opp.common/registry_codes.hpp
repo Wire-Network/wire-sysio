@@ -43,7 +43,7 @@ namespace sysio::opp::registry {
  * The zero code passes deliberately: it spells as `""`, which is a valid literal that
  * packs back to zero, so it round-trips like any other code. Whether an EMPTY code
  * belongs in a given registry row is that registry's own question -- this guard is only
- * about values that do not survive the round trip.
+ * about values that do not survive the round trip. `check_key_codes` refuses it too.
  *
  * @param codes   The row's `slug_name` columns.
  * @param context Contract-scoped message prefix, e.g. `"sysio.tokens"`.
@@ -56,6 +56,21 @@ inline void check_codes(std::initializer_list<sysio::slug_name> codes, std::stri
          sysio::check(false, std::string(context) + ": code " + std::to_string(code.value)
                              + " has no canonical slug_name spelling");
       }
+   }
+}
+
+/**
+ * @brief Refuse a code that cannot name a registry row: one `check_codes` refuses, or the empty code.
+ *
+ * The empty code round-trips, but it names nothing: a registry code starts with a letter.
+ *
+ * @param codes   The `slug_name` columns that identify the row.
+ * @param context Contract-scoped message prefix, e.g. `"sysio.chains"`.
+ */
+inline void check_key_codes(std::initializer_list<sysio::slug_name> codes, std::string_view context) {
+   check_codes(codes, context);
+   for (const sysio::slug_name code : codes) {
+      sysio::check(code.value != 0, [&] { return std::string(context) + ": code must not be empty"; });
    }
 }
 

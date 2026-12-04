@@ -5,6 +5,8 @@
 #include <fc/variant_object.hpp>
 #include <fc/slug_name.hpp>
 
+#include <limits>
+
 #include "contracts.hpp"
 #include "contract_test_support.hpp"
 #include <sysio/opp/opp.hpp>
@@ -203,9 +205,16 @@ public:
                           uint32_t external_chain_id,
                           const std::string& name_str = "test outpost",
                           const std::string& description = "") {
+      return regchain_as(fc::variant(kind), fc::variant(code_str), external_chain_id, name_str, description);
+   }
+
+   /// `regchain` with `kind` and `code` as given in the action JSON: the ABI packs an integer kind the enum does not
+   /// name, and a `{"value": N}` code, without checking either.
+   action_result regchain_as(const fc::variant& kind, const fc::variant& code, uint32_t external_chain_id,
+                             const std::string& name_str = "test outpost", const std::string& description = "") {
       return push_chains_action(CHAINS_ACCOUNT, "regchain"_n, mvo()
          ("kind", kind)
-         ("code", code_str)
+         ("code", code)
          ("external_chain_id", external_chain_id)
          ("name", name_str)
          ("description", description)
@@ -409,6 +418,50 @@ BOOST_FIXTURE_TEST_CASE(regchain_wire_code_reserved_from_other_kinds, sysio_epoc
    BOOST_REQUIRE_EQUAL(true, row["is_depot"].as<bool>());
 
    // Non-WIRE codes are unaffected by the reservation.
+   BOOST_REQUIRE_EQUAL(success(), regchain(ChainKind::CHAIN_KIND_EVM, "ETH", 1));
+} FC_LOG_AND_RETHROW() }
+
+/// Only the kinds the depot serves register: WIRE for the depot self-row, EVM and SVM for outposts. UNKNOWN, the
+/// retired slot 4 and integers the enum does not name are refused inside the bootstrap window, where a stored row would
+/// be active at once, and before the code or anything else is checked.
+BOOST_FIXTURE_TEST_CASE(regchain_registers_only_supported_kinds, sysio_epoch_tester) { try {
+   const auto unsupported = [](int64_t kind) {
+      return error("assertion failure with message: sysio.chains: chain kind " + std::to_string(kind) +
+                   " is not supported");
+   };
+   BOOST_REQUIRE(get_network_genesis().is_null());
+   for (const int64_t kind : {int64_t{0}, int64_t{4}, int64_t{99}, int64_t{std::numeric_limits<int32_t>::max()},
+                              int64_t{-1}, int64_t{std::numeric_limits<int32_t>::min()}}) {
+      BOOST_TEST_CONTEXT("kind " << kind) {
+         BOOST_REQUIRE_EQUAL(unsupported(kind), regchain_as(fc::variant(kind), fc::variant("ETH"), 1));
+         BOOST_REQUIRE(get_chain("ETH").is_null());
+      }
+   }
+   // UNKNOWN by name too.
+   BOOST_REQUIRE_EQUAL(unsupported(0), regchain(ChainKind::CHAIN_KIND_UNKNOWN, "ETH", 1));
+   // The kind is checked first: an empty code with an unsupported kind reports the kind.
+   BOOST_REQUIRE_EQUAL(unsupported(4), regchain_as(fc::variant(4), fc::variant(""), 1));
+
+   // Each supported kind registers.
+   BOOST_REQUIRE_EQUAL(success(), regchain(ChainKind::CHAIN_KIND_WIRE, "WIRE", 0));
+   BOOST_REQUIRE_EQUAL(success(), regchain(ChainKind::CHAIN_KIND_EVM, "ETH", 1));
+   BOOST_REQUIRE_EQUAL(success(), regchain_as(fc::variant(magic_enum::enum_integer(ChainKind::CHAIN_KIND_SVM)),
+                                              fc::variant("SOL"), 0));
+   BOOST_REQUIRE(ChainKind::CHAIN_KIND_SVM == get_chain("SOL")["kind"].as<ChainKind>());
+} FC_LOG_AND_RETHROW() }
+
+/// A chain code must name the row: the empty code, which the shared spelling guard lets through because it
+/// round-trips, is refused for every kind, whether spelled `""` or `{"value": 0}`, and nothing is stored.
+BOOST_FIXTURE_TEST_CASE(regchain_refuses_an_empty_code, sysio_epoch_tester) { try {
+   const action_result empty_code = error("assertion failure with message: sysio.chains: code must not be empty");
+   for (const ChainKind kind : {ChainKind::CHAIN_KIND_WIRE, ChainKind::CHAIN_KIND_EVM, ChainKind::CHAIN_KIND_SVM}) {
+      BOOST_TEST_CONTEXT(ChainKind_Name(kind)) {
+         BOOST_REQUIRE_EQUAL(empty_code, regchain(kind, "", 1));
+         BOOST_REQUIRE_EQUAL(empty_code, regchain_as(fc::variant(kind), fc::variant(mvo()("value", 0)), 1));
+         BOOST_REQUIRE(get_chain("").is_null());
+      }
+   }
+   // A code that names the row registers on the same shape.
    BOOST_REQUIRE_EQUAL(success(), regchain(ChainKind::CHAIN_KIND_EVM, "ETH", 1));
 } FC_LOG_AND_RETHROW() }
 

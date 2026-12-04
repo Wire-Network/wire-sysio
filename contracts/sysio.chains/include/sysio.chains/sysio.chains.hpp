@@ -70,6 +70,9 @@ namespace sysio {
       /// inline; else `active=false`.
       ///
       /// Validation:
+      ///  * `kind` must be `WIRE`, `EVM` or `SVM` (`sysio.opp.common/chain_kinds.hpp`). UNKNOWN, a reserved
+      ///    slot or a value the enum does not name is refused before anything else is checked.
+      ///  * `code` must not be empty.
       ///  * `code` canonicality is enforced by the WRITER guard, not by the type:
       ///     reflected/raw action deserialization writes the packed member directly
       ///     and validates nothing. A spelling supplied as a string goes through the
