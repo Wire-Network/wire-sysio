@@ -157,16 +157,12 @@ public:
       return get_epoch_state(chain)["current_epoch_index"].as<uint32_t>();
    }
 
-   /// The placeholder members `seat_window` seats, one per group. The fixture deploys no sysio.opreg, so
-   /// none of them delivers.
-   static constexpr std::array WINDOW_MEMBERS{"operator1"_n, "operator2"_n, "operator3"_n, "operator4"_n};
+   /// The placeholder member `seat_window` seats. The fixture deploys no sysio.opreg, so it never delivers.
+   static constexpr name WINDOW_MEMBER = "operator1"_n;
 
-   /// Seat `chain`'s schedule window with `groups` one-member groups, the window a genesis advance needs.
-   void seat_window(std::string_view chain = ETH, uint32_t groups = 3) {
-      BOOST_REQUIRE_LE(groups, WINDOW_MEMBERS.size());
-      std::vector<std::vector<name>> window;
-      for (uint32_t g = 0; g < groups; ++g) window.push_back({WINDOW_MEMBERS[g]});
-      sysio_system::test_support::epoch_state::seat_window(*this, abi_ser, chain, window);
+   /// Seat `chain`'s group with one member, the group a genesis advance needs.
+   void seat_window(std::string_view chain = ETH) {
+      sysio_system::test_support::epoch_state::seat_window(*this, abi_ser, chain, {{WINDOW_MEMBER}});
    }
 
    /// Make `chain` ready for its genesis advance: an active outpost of `kind` (registered inside the

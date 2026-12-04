@@ -62,8 +62,8 @@ on, it records that chain's epoch index + `WITHDRAW_WAIT_EPOCHS`. A chain's wait
 reaches that index or once its current epoch is decided (its winner accepted, no dispute open on it); an
 undecided or disputed current epoch holds the request.
 
-- A batch operator waits on each chain it serves (`SERVING`) and each chain whose schedule window, or a fixed
-  schedule's announced `next_group`, still seats it (a `LEFT` or `EVICTED` member's remaining seats). Any other
+- A batch operator waits on each chain it serves (`SERVING`) and each chain whose group, or its announced
+  `next_group`, still seats it (a `LEFT` or `EVICTED` member's remaining seats). Any other
   operator type waits on every chain.
 - Only a chain whose epoch has started at the request is waited on. With no chain to wait on, only the
   economic wait applies.
@@ -78,8 +78,8 @@ resumes the sweep at the request it stopped on.
 
 ## Served chains
 
-A batch operator chooses the outpost chains it serves. Each chain runs its own schedule window, and
-`sysio.epoch` fills a chain's window only from `ACTIVE` batch operators whose membership of that chain
+A batch operator chooses the outpost chains it serves. Each chain runs its own group, and
+`sysio.epoch` seats a chain's group only from `ACTIVE` batch operators whose membership of that chain
 is `SERVING`.
 
 - **`joinchain(account, chain_code)`** needs a batch operator that is neither `SLASHED` nor

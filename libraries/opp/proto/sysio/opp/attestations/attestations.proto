@@ -85,51 +85,31 @@ message OperatorEntry {
 }
 
 message BatchOperatorGroups {
-  // Index into `groups` of the batch-operator group that will be on duty for
-  // the epoch AFTER `epoch_index` -- a one-epoch LOOKAHEAD, not the group
-  // serving right now (SOL-378 / WNS-141).
+  // Index into `groups` of the group on duty for the epoch AFTER `epoch_index`. The depot runs one group per chain
+  // and ships it at index 0.
   //
-  // An outpost that scopes `epoch_in` admission to its seated active group has
-  // to know epoch N's duty group before epoch N's envelope arrives: that
-  // envelope's own deliverer belongs to epoch N's group, so shipping epoch N's
-  // roster inside it is circular and stalls the bridge at the first rotation.
-  // Looking one epoch ahead means envelope N-1 seats the group that authorises
-  // envelope N.
+  // The depot ships this attestation at genesis, with every OPERATORS roster, and when it announces a new group, one
+  // envelope before that group takes duty: an outpost that scopes `epoch_in` admission to its seated group must hold
+  // epoch N's group before epoch N's envelope arrives, since that envelope's own deliverers belong to it. Both
+  // outposts keep the group for every later epoch until another replaces it. The depot's `epoch_state` names the
+  // group on duty now; only this attestation looks ahead.
   //
-  // The depot's internal schedule is NOT shifted -- `epoch_state`'s
-  // `current_batch_op_group` still names the group on duty now. Only this field
-  // looks ahead.
-  //
-  // WHAT OUTPOSTS DO WITH IT -- both take signer admission AND the quorum denominator from the ONE group scheduled
-  // for the epoch being delivered, and require a strict majority (`n / 2 + 1`) of that group's seats:
+  // WHAT OUTPOSTS DO WITH IT -- both take signer admission AND the quorum denominator from the group scheduled for the
+  // epoch being delivered, and require a strict majority (`n / 2 + 1`) of that group's seats:
   //
   //   Solana uses `groups[active_group_index]`, seated by the previous envelope (`check_epoch_in_signer`,
   //   `active_group_member_count`).
   //
-  //   Ethereum uses slot `activeGroupIndex + (epoch - rosterEpochIndex - 1)` of its stored window
-  //   (`authorizedGroupIndexFor`, `_authorizedGroupSize`), so an epoch delivered late still maps to its own group.
-  //   A window of one group serves every epoch after `rosterEpochIndex` until another replaces it.
+  //   Ethereum uses slot `(activeGroupIndex + (epoch - rosterEpochIndex - 1)) % groups.length` of its stored groups
+  //   (`cyclicGroupIndex`, `authorizedGroupIndexFor`, `_authorizedGroupSize`), so an epoch delivered late still maps
+  //   to its own group. One group serves every epoch after `rosterEpochIndex` until another replaces it.
   //
-  // FIXED SCHEDULE -- a depot schedule of one group ships a window of that one group, at index 0, only at genesis,
-  // when the group changes (one epoch before the new group takes duty), and with every OPERATORS roster. Both
-  // outposts keep it for every later epoch.
-  //
-  // Group size is per group, not a shared constant: a window whose groups differ in size (a short group, or an
-  // `operators_per_epoch` change working through the tail) gives each epoch its own group's threshold on the depot
-  // and on both outposts.
-  //
-  // INVARIANT -- the group this index names is NEVER EMPTY. `advance` WITHHOLDS
-  // this attestation entirely rather than publish an empty active group, so an
-  // outpost that scopes admission or a quorum denominator to this index may rely
-  // on non-emptiness. It may NOT rely on the group being FULL: a group short of
-  // `operators_per_epoch` is reachable whenever the ACTIVE batch-operator roster
-  // falls below `batch_operator_minimum_active`, and the depot deliberately does
-  // not repair that by re-seating a resident operator (window groups stay
-  // DISJOINT).
-  //
-  // A SHORT group is therefore a real, degraded state: group size IS the quorum denominator on both outposts, so
-  // short lowers the bar and makes EVEN sizes reachable. Both outposts use a strict `n / 2 + 1`, which is safe at
-  // even sizes. Treat a short group as an operations alarm, not as a supported configuration.
+  // INVARIANT -- the group is NEVER EMPTY: the depot withholds this attestation while no group is seated. It may
+  // hold fewer than `operators_per_epoch` members: the depot replaces it only with a draw of at least its seat floor
+  // (`2 * (operators_per_epoch / 2)`, at least one), whose strict majority equals that of `operators_per_epoch`. A
+  // seated member that left the chain keeps its vote while it is eligible; one slashed, evicted or no longer ACTIVE
+  // keeps its seat without a vote. Even sizes are normal (6 of 7); both outposts' strict `n / 2 + 1` holds at every
+  // size.
   //
   // BASE CASE -- epoch 1's own duty group is deliberately NOT shipped here. The
   // genesis advance (0 -> 1) ships the group for epoch 2; each outpost obtains
@@ -142,13 +122,11 @@ message BatchOperatorGroups {
   // "fix" the apparently-missing base case by shipping epoch 1's group through
   // this field.
   uint32                       active_group_index = 1;
-  // The epoch this envelope is FOR. It identifies the envelope, not the roster
+  // The epoch this envelope is FOR. It identifies the envelope, not the group
   // above; `active_group_index` names the group for `epoch_index + 1`.
   uint32                       epoch_index        = 2;
-  // The full sliding window, shipped whole on every envelope of a rotating
-  // schedule so a late-joining or soft-reset outpost re-converges on its next
-  // inbound envelope. A fixed schedule's one group, after which such an outpost
-  // re-converges at the next change or `resendroster`.
+  // The chain's one group. A late-joining or soft-reset outpost re-converges at
+  // the next change or `resendroster`.
   repeated BatchOperatorGroup  groups             = 3;
   uint32                       epoch_duration_sec = 4;
 }

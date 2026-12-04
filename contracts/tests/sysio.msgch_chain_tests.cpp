@@ -7116,8 +7116,7 @@ BOOST_FIXTURE_TEST_CASE(a_foreign_queueout_notification_records_no_traffic, sysi
 BOOST_FIXTURE_TEST_CASE(a_queueout_before_genesis_records_no_traffic, sysio_msgch_chain_tester) { try {
    set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, 1, BOOTSTRAP_GROUPS);
    register_chain(opp::types::ChainKind::CHAIN_KIND_EVM, ETH_CHAIN_CODE, ETH_EXTERNAL_CHAIN_ID);
-   sysio_system::test_support::epoch_state::seat_window(*this, epoch_abi, ETH_CHAIN_CODE,
-                                                        {{BATCHOP}, {SECOND_GROUP_BATCHOPS[0]}});
+   sysio_system::test_support::epoch_state::seat_window(*this, epoch_abi, ETH_CHAIN_CODE, {{BATCHOP}});
    produce_blocks();
 
    const transaction_trace_ptr trace =
@@ -7601,8 +7600,7 @@ BOOST_FIXTURE_TEST_CASE(a_backlog_report_needs_the_current_epoch_and_a_backlog, 
 BOOST_FIXTURE_TEST_CASE(a_backlog_report_needs_an_active_outpost_past_its_genesis, sysio_msgch_chain_tester) { try {
    set_epoch_config(ETH_CHAIN_CODE, EPOCH_DURATION_SEC, 1, BOOTSTRAP_GROUPS);
    register_chain(opp::types::ChainKind::CHAIN_KIND_EVM, ETH_CHAIN_CODE, ETH_EXTERNAL_CHAIN_ID);
-   sysio_system::test_support::epoch_state::seat_window(*this, epoch_abi, ETH_CHAIN_CODE,
-                                                        {{BATCHOP}, {SECOND_GROUP_BATCHOPS[0]}});
+   sysio_system::test_support::epoch_state::seat_window(*this, epoch_abi, ETH_CHAIN_CODE, {{BATCHOP}});
    produce_blocks();
    const uint64_t since_ms = to_ms(control->head().block_time());
 

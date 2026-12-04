@@ -315,11 +315,11 @@ bool same_members(std::vector<name> a, std::vector<name> b) {
    return a == b;
 }
 
-/// The groups the chain in `state` describes to its outpost: the group announced (`next_group`) while one is
-/// pending, otherwise its group on duty.
-std::vector<std::vector<name>> announced_window(const epoch::epoch_state& state) {
-   if (!state.next_group.empty()) return {state.next_group};
-   return state.batch_op_groups;
+/// The group the chain in `state` describes to its outpost: the group announced (`next_group`) while one is pending,
+/// otherwise its group on duty; empty while the schedule is unseated.
+std::vector<name> announced_group(const epoch::epoch_state& state) {
+   if (!state.next_group.empty()) return state.next_group;
+   return state.batch_op_groups.empty() ? std::vector<name>{} : state.batch_op_groups.front();
 }
 
 /// Recompute `state.due_at` from its pending traffic: the later of `current_epoch_start` plus the chain's minimum
@@ -456,7 +456,7 @@ void epoch::setconfig(sysio::slug_name chain_code,
       opreg::opconfig_t op_cfg_tbl(OPREG_ACCOUNT);
       if (op_cfg_tbl.exists()) {
          const opreg::op_config op_cfg = op_cfg_tbl.get();
-         check(opreg::duties_in_window(op_cfg.terminate_window_ms, epoch_duration_sec, batch_op_groups) >=
+         check(opreg::duties_in_window(op_cfg.terminate_window_ms, epoch_duration_sec) >=
                   op_cfg.terminate_min_pct_samples,
                schedule_vacates_pct_samples_msg);
       }
@@ -500,8 +500,8 @@ void epoch::advance(sysio::slug_name chain_code) {
    // `chkcons`. sysio.epoch's own authority is the governance path.
    check(has_auth(MSGCH_ACCOUNT) || has_auth(get_self()), advance_auth_msg);
 
-   // A chain starts only as an active outpost with its schedule window seated: the genesis advance
-   // opens epoch 1 with the window's front group on duty.
+   // A chain starts only as an active outpost with its group seated: the genesis advance opens epoch 1
+   // with that group on duty.
    const bool active_outpost = sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code).has_value();
    if (state.current_epoch_index == 0) {
       check(active_outpost, genesis_not_active_outpost_msg);
@@ -648,10 +648,10 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
 
    state_tbl.set(ram_payer, key, state);
 
-   // Queue the OPERATORS roster for this outpost: every operator seated in the groups it describes to the
-   // outpost (`announced_window`), with its current status and authex chain addresses. Outposts read the
-   // roster only to map those members to the keys they deliver with (Solana also refuses a window that seats
-   // an ineligible member), so they are all it needs, and the roster stays within
+   // Queue the OPERATORS roster for this outpost: every member of the group it describes to the outpost
+   // (`announced_group`), with its current status and authex chain addresses. Outposts read the roster only
+   // to map those members to the keys they deliver with (Solana also refuses a group that seats an
+   // ineligible member), so they are all it needs, and the roster stays within
    // MAX_OPERATORS_PER_EPOCH however many operators register. A member whose opreg row was pruned is
    // left out.
    // An outpost keeps the last roster it received, so the roster is queued to it only when it
@@ -659,18 +659,15 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
    // IMPORTANT: Must come before BATCH_OPERATOR_GROUPS: Solana applies attestations in order and
    // resolves the groups against the roster it holds. (Ethereum seats the groups after the envelope's
    // last attestation.)
-   const std::vector<std::vector<name>> window = announced_window(state);
-   bool roster_queued = false;
+   const std::vector<name> group         = announced_group(state);
+   bool                    roster_queued = false;
    if (active_outpost) {
       opp::attestations::Operators ops_attest;
       opreg::operators_t opreg_ops(OPREG_ACCOUNT);
       authex::links_t authex_links(AUTHEX_ACCOUNT);
       auto links_by_name = authex_links.get_index<"byname"_n>();
 
-      std::vector<name> members;
-      for (const std::vector<name>& group : window) {
-         members.insert(members.end(), group.begin(), group.end());
-      }
+      std::vector<name> members = group;
       std::sort(members.begin(), members.end());
 
       for (const name member : members) {
@@ -742,13 +739,13 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
    }
 
    // Queue the BATCH_OPERATOR_GROUPS attestation for this outpost: the one group it admits `epoch_in` against
-   // (`announced_window`, at `ONLY_GROUP_INDEX`), stamped with the epoch this envelope is for. An outpost keeps the
+   // (`announced_group`, at `ONLY_GROUP_INDEX`), stamped with the epoch this envelope is for. An outpost keeps the
    // group for every later epoch until another replaces it, and resolves its seats from the roster it holds when it
    // seats it, so the group ships at genesis, with an announcement and with an OPERATORS roster. An unseated schedule
    // (`schbatchgps` not run) has no group to publish; withholding it leaves the outpost on the group it holds.
    // Withheld by skipping the queueout only, never by returning: `finishadv` still builds the envelope below.
    if (active_outpost) {
-      const bool have_group = !window.empty() && !window.front().empty();
+      const bool have_group = !group.empty();
       if (!have_group) {
          sysio::print("sysio.epoch::finishadv: no seated group to publish for chain ", chain_code.to_string(),
                       " at epoch ", state.current_epoch_index,
@@ -762,7 +759,7 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
          // the first strict majority, at any time.
          attest.epoch_duration_sec = zpp::bits::vuint32_t{cfg.epoch_duration_sec};
          opp::attestations::BatchOperatorGroup grp;
-         for (const name op_name : window.front()) {
+         for (const name op_name : group) {
             opp::types::ChainAddress addr;
             addr.kind = opp::types::CHAIN_KIND_WIRE;
             const std::string name_str = op_name.to_string();
