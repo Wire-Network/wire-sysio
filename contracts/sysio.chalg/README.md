@@ -8,7 +8,7 @@ OPP envelope dispute resolution and slash-execution contract.
   consensus rules in `sysio.msgch` see a split for one (outpost, epoch) in which no delivered version
   can still reach a strict majority of the group's seats with the eligible operators still silent. A
   split that a silent operator can still decide is not disputed: it waits for that operator, or for
-  governance.
+  governance. A version an eligible operator delivers while the dispute is open joins its candidates.
 - Pauses the disputed chain's epoch advancement while its dispute is open and releases it on
   resolution; other chains keep advancing
 - Dispatches the winning envelope (via `sysio.msgch::resolvedisp`) once a checksum wins
@@ -27,6 +27,7 @@ OPP envelope dispute resolution and slash-execution contract.
 | Action | Auth | Description |
 |--------|------|-------------|
 | `opendispute` | `sysio.msgch` | Open a dispute, snapshot its Tier-1 electorate/quorum, and pause the disputed chain's epoch |
+| `addcands` | `sysio.msgch` | Add delivered versions to an open dispute's candidates; a listed checksum is ignored |
 | `votedispute` | `owner` (Tier-1) | Cast a Tier-1 node-owner vote for the canonical envelope checksum |
 | `chkdispute` | permissionless | Tally the votes; on resolution dispatch the winner and unpause the chain's epoch |
 | `slashop` | `sysio.chalg` or `sysio.msgch` | Execute a slash on an operator via `sysio.opreg` |
@@ -38,7 +39,8 @@ OPP envelope dispute resolution and slash-execution contract.
    the group's seats with the eligible operators still silent (so at least two versions). The dispute
    records the candidate checksums, snapshots the active ROA generation's Tier-1 electorate
    and fixed quorum, and pauses the disputed chain's `sysio.epoch` advancement; other chains keep
-   advancing.
+   advancing. While it is open, each `evalcons` adds every version an eligible operator has delivered
+   that is not yet a candidate (`addcands`); the candidates listed and the votes cast stay as they are.
 2. **Vote**: owners in the dispute's frozen Tier-1 electorate call `votedispute` with one of the
    candidate checksums. Later ROA registrations cannot join an in-flight dispute. One vote per owner.
    Ballots stay open past the deadline while the tally has no winner; once it has one,
@@ -57,7 +59,8 @@ OPP envelope dispute resolution and slash-execution contract.
 
 ## Dependencies
 
-- Triggered by `sysio.msgch::evalcons`; dispatches the winning envelope via `sysio.msgch::resolvedisp`
+- Triggered by `sysio.msgch::evalcons`, which also adds late candidates (`addcands`); dispatches the
+  winning envelope via `sysio.msgch::resolvedisp`
 - `slashop` is sent by `sysio.msgch` when it accepts an epoch's winner, by consensus or by dispute
   resolution
 - Tier-1 electorate snapshot from `sysio.roa::nodeowners`; the active `network_gen` is read through

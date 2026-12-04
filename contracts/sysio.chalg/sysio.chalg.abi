@@ -4,6 +4,24 @@
     "types": [],
     "structs": [
         {
+            "name": "addcands",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "candidates",
+                    "type": "dispute_candidate[]"
+                }
+            ]
+        },
+        {
             "name": "chkdispute",
             "base": "",
             "fields": [
@@ -167,6 +185,11 @@
         }
     ],
     "actions": [
+        {
+            "name": "addcands",
+            "type": "addcands",
+            "ricardian_contract": ""
+        },
         {
             "name": "chkdispute",
             "type": "chkdispute",

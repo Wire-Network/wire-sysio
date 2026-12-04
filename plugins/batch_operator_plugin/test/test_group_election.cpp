@@ -578,11 +578,13 @@ BOOST_AUTO_TEST_CASE(chkcons_closes_previous_books_once_the_late_window_passes) 
    BOOST_CHECK(chkcons_chains(views, relayed, closes + fc::days(1), {}, true).empty());
 } FC_LOG_AND_RETHROW();
 
-/// While a dispute pauses a chain, which elects nobody, the members seated in its group on duty push only the books
-/// close: once the late-delivery window has passed, paced as ever, whether the epoch is decided and due past the
-/// liveness grace or undecided past the chain minimum, since `chkcons` holds the re-tally and the advance. No other
-/// seat pushes anything for it, the liveness push included, and nothing goes once the books have closed.
-BOOST_AUTO_TEST_CASE(a_paused_chain_gets_only_the_books_close) try {
+/// While a dispute pauses a chain, which elects nobody, only the members seated in its group on duty push `chkcons`,
+/// paced as ever, and never for the advance, which `chkcons` holds. On an undecided epoch, as a disputed one is, they
+/// push the re-tally at any time, which also closes the books, and still once the books have closed: it adds the
+/// versions eligible members delivered to the dispute's candidates. On a decided epoch they push only the books close,
+/// once the late-delivery window has passed, even when the epoch is due past the liveness grace, and nothing once the
+/// books have closed. No other seat pushes anything for it, the liveness push included.
+BOOST_AUTO_TEST_CASE(a_paused_chain_gets_the_retally_and_the_books_close_from_its_group_on_duty) try {
    constexpr bool paused = true;
    const fc::variant_object state =
       state_row(fast_chain, fast_epoch, fast_start_sec, self_group, fast_traffic(), paused, {on_duty_peer, stranger});
@@ -596,6 +598,7 @@ BOOST_AUTO_TEST_CASE(a_paused_chain_gets_only_the_books_close) try {
    BOOST_REQUIRE(fast.books_open);
    BOOST_REQUIRE(fast.decided);
    BOOST_REQUIRE(!fast.election.is_elected);
+   BOOST_REQUIRE(is_on_duty(fast));
    const fc::time_point closes = late_window_end(fast);
    const fc::time_point live   = fast.due_at + liveness_grace(fast);
    BOOST_REQUIRE(closes < fast.due_at);
@@ -610,20 +613,36 @@ BOOST_AUTO_TEST_CASE(a_paused_chain_gets_only_the_books_close) try {
    const paced_pushes pushed{{fast_chain.value, live}};
    BOOST_CHECK(chkcons_chains(views, relayed, live + fast.epoch_duration - fc::milliseconds(1), pushed, true).empty());
    BOOST_CHECK(chkcons_chains(views, relayed, live + fast.epoch_duration, pushed, true) == books);
-   // Undecided past the chain minimum: the books close, never the re-tally.
-   fast.decided = false;
-   BOOST_CHECK(chkcons_chains(views, relayed, fast.epoch_start + fast.epoch_duration, {}, true) == books);
-   fast.decided = true;
 
-   // A seat in another group, ACTIVE and serving the chain, or no seat: nothing, the liveness push included.
+   // Undecided: the re-tally at any time, from a member not ACTIVE too, paced once per chain minimum, and still once
+   // the books have closed.
+   fast.decided = false;
+   const std::vector<chkcons_push> retally{{.chain_code = fast_chain.value, .reason = chkcons_reason::retally}};
+   BOOST_CHECK(chkcons_chains(views, relayed, fast.epoch_start, {}, true) == retally);
+   BOOST_CHECK(chkcons_chains(views, relayed, closes, {}, false) == retally);
+   const paced_pushes retallied{{fast_chain.value, closes}};
+   BOOST_CHECK(
+      chkcons_chains(views, relayed, closes + fast.epoch_duration - fc::milliseconds(1), retallied, true).empty());
+   BOOST_CHECK(chkcons_chains(views, relayed, closes + fast.epoch_duration, retallied, true) == retally);
+   fast.books_open = false;
+   BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true) == retally);
+   fast.books_open = true;
+   fast.decided    = true;
+
+   // A seat in another group, ACTIVE and serving the chain, or no seat: nothing, decided or not, the liveness push
+   // included.
    const chain_epoch_view on_duty = fast;
-   fast.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name(self));
-   BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
-   fast.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name("batchop.z"));
-   BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
+   for (const std::string_view other : {self, "batchop.z"}) {
+      fast.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name(other));
+      BOOST_CHECK(!is_on_duty(fast));
+      BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
+      fast.decided = false;
+      BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
+      fast.decided = true;
+   }
    fast = on_duty;
 
-   // Closed: nothing.
+   // Decided, and the books closed: nothing.
    fast.books_open = false;
    BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
 } FC_LOG_AND_RETHROW();
