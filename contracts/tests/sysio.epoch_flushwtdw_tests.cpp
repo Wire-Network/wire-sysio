@@ -49,10 +49,10 @@ public:
    static constexpr auto AUTHEX_ACCOUNT = "sysio.authex"_n;
    static constexpr auto DCLAIM_ACCOUNT = "sysio.dclaim"_n;
    static constexpr auto BATCHOP        = "batchop.a"_n;
-   /// The bootstrapped batch operator seated in each chain's second group.
+   /// A bootstrapped batch operator serving each chain but not seated: a spare after its one-operator group.
    static constexpr auto BATCHOP_B      = "batchop.b"_n;
-   /// Groups in each chain's schedule window, one operator each: `sysio.epoch`'s floor.
-   static constexpr uint32_t SCHEDULE_GROUPS = 2;
+   /// Groups in each chain's schedule: `sysio.epoch` runs one.
+   static constexpr uint32_t SCHEDULE_GROUPS = 1;
    static constexpr auto UWRIT_OP       = "uwrit.alice"_n;
    static constexpr auto UWRIT_OP_B     = "uwrit.bob"_n;
    /// `sysio.opreg::WITHDRAW_WAIT_ECONOMIC_EPOCHS`: economic epochs between a request and its release.
@@ -620,9 +620,9 @@ public:
    /// ETH's group size in the three-member tests: a strict majority is two.
    static constexpr uint32_t THREE_MEMBER_GROUP = 3;
 
-   /// Seat ETH's next group with three members: BATCHOP_ETH, bonded and ACTIVE under a one-unit WIRE minimum
-   /// and serving ETH alone, beside the bootstrapped BATCHOP and BATCHOP_PEER. ETH then closes two epochs: the
-   /// first slide draws that group as the window's tail, beside BATCHOP_B on duty, and the second puts it on duty.
+   /// Seat ETH's group with three members: BATCHOP_ETH, bonded and ACTIVE under a one-unit WIRE minimum and
+   /// serving ETH alone, beside the bootstrapped BATCHOP and BATCHOP_PEER. BATCHOP_B, the spare, leaves ETH so the
+   /// draw passes it over. ETH then closes two epochs: the first announces the group, the second puts it on duty.
    void seat_three_member_eth_group() {
       BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, OPREG_ACCOUNT, "setconfig"_n, mvo()
          ("terminate_prune_delay_ms",         600000)
@@ -651,7 +651,10 @@ public:
          ("batch_op_groups",                     SCHEDULE_GROUPS)
          ("epoch_retention_envelope_log_count",  200)));
       produce_blocks();
-      close_epochs(ETH_CHAIN, SCHEDULE_GROUPS);
+      BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::served_chains::leave(*this, BATCHOP_B, ETH_CHAIN));
+      produce_blocks();
+      // The next advance's draw announces the three-member group; the one after puts it on duty.
+      close_epochs(ETH_CHAIN, 2);
       const std::vector<name> on_duty = current_group(ETH_CHAIN);
       BOOST_REQUIRE_EQUAL(THREE_MEMBER_GROUP, on_duty.size());
       for (const name member : {BATCHOP_ETH, BATCHOP, BATCHOP_PEER}) {
@@ -1051,8 +1054,9 @@ BOOST_FIXTURE_TEST_CASE(a_left_member_waits_on_the_chain_only_while_seated, sysi
       ("req_uw_collat",                    fc::variants{})));
    register_serving_batch_operator(BATCHOP_BOTH, {SOL_OUTPOST, ETH_OUTPOST}, OPERATOR_BOND);
    BOOST_REQUIRE(get_operator(BATCHOP_BOTH)["status"].as<OperatorStatus>() == OperatorStatus::OPERATOR_STATUS_ACTIVE);
-   // The slide seats a non-bootstrapped operator first: SOL's new tail group is BATCHOP_BOTH alone.
-   close_epochs(SOL_CHAIN, 1);
+   // The draw seats a non-bootstrapped operator first: the next advance announces SOL's group as BATCHOP_BOTH
+   // alone, and the one after puts it on duty.
+   close_epochs(SOL_CHAIN, 2);
    BOOST_REQUIRE(seated(BATCHOP_BOTH, SOL_CHAIN));
    BOOST_REQUIRE_EQUAL(success(),
       sysio_system::test_support::served_chains::leave(*this, BATCHOP_BOTH, SOL_CHAIN));
@@ -1066,9 +1070,10 @@ BOOST_FIXTURE_TEST_CASE(a_left_member_waits_on_the_chain_only_while_seated, sysi
    BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, BATCHOP_BOTH, "cancelwtdw"_n,
                                        mvo()("account", BATCHOP_BOTH)("request_id", 1)));
 
-   // SOL's window slides past its seat, the tail one epoch and its duty the next, and a LEFT member gets
-   // no new one: a request now waits on ETH alone, and is released while SOL stands still.
-   close_epochs(SOL_CHAIN, SCHEDULE_GROUPS);
+   // The next advance announces SOL's group without the LEFT member, the one after puts it on duty, and the third
+   // closes the books of the member's last seat: a request now waits on ETH alone, and is released while SOL stands
+   // still.
+   close_epochs(SOL_CHAIN, 3);
    BOOST_REQUIRE(!seated(BATCHOP_BOTH, SOL_CHAIN));
    BOOST_REQUIRE_EQUAL(success(), withdraw(BATCHOP_BOTH, "WIRE", "WIRE", OPERATOR_WITHDRAWAL));
    BOOST_REQUIRE(waits_from_now({ETH_CHAIN}) == consensus_waits(2));

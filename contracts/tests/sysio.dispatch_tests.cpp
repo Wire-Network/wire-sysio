@@ -377,10 +377,10 @@ public:
    static constexpr auto CHAINS_ACCOUNT = "sysio.chains"_n;
    static constexpr auto ROA_ACCOUNT    = "sysio.roa"_n;
    static constexpr auto BATCHOP        = "batchop.a"_n;
-   /// The bootstrapped batch operator seated in the outpost's second group.
+   /// A bootstrapped batch operator serving the outpost but not seated: a spare after BATCHOP's one-operator group.
    static constexpr auto BATCHOP_NEXT   = "batchop.next"_n;
-   /// Groups in the outpost's schedule window, one operator each: `sysio.epoch`'s floor.
-   static constexpr uint32_t SCHEDULE_GROUPS = 2;
+   /// Groups in the outpost's schedule: `sysio.epoch` runs one.
+   static constexpr uint32_t SCHEDULE_GROUPS = 1;
    static constexpr auto UWRIT_OP       = "uwrit.alice"_n;
    /// Node-owner claim target, deliberately absent until depot dispatch.
    static constexpr auto CLAIM_ACCOUNT  = "claimacct"_n;

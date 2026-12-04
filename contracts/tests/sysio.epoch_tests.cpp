@@ -99,7 +99,7 @@ public:
 
    /// `traffic_wait` and `late_window` zero take their default, half the minimum.
    action_result setconfig(uint32_t duration = 360, uint32_t ops_per = 7,
-                           uint32_t total = 21, uint32_t grps = 3,
+                           uint32_t total = 7, uint32_t grps = 1,
                            uint32_t retention = 200, std::string_view chain = ETH, uint32_t traffic_wait = 0,
                            uint32_t late_window = 0) {
       return push_epoch_action(EPOCH_ACCOUNT, "setconfig"_n, mvo()
@@ -279,66 +279,42 @@ BOOST_FIXTURE_TEST_CASE(setconfig_basic, sysio_epoch_tester) { try {
    auto cfg = get_epoch_config();
    BOOST_REQUIRE_EQUAL(360, cfg["epoch_duration_sec"].as_uint64());
    BOOST_REQUIRE_EQUAL(7, cfg["operators_per_epoch"].as_uint64());
-   BOOST_REQUIRE_EQUAL(21, cfg["batch_operator_minimum_active"].as_uint64());
-   BOOST_REQUIRE_EQUAL(3, cfg["batch_op_groups"].as_uint64());
+   BOOST_REQUIRE_EQUAL(7, cfg["batch_operator_minimum_active"].as_uint64());
+   BOOST_REQUIRE_EQUAL(1, cfg["batch_op_groups"].as_uint64());
    BOOST_REQUIRE_EQUAL(200, cfg["epoch_retention_envelope_log_count"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
 BOOST_FIXTURE_TEST_CASE(setconfig_validates_total, sysio_epoch_tester) { try {
    BOOST_REQUIRE_EQUAL(
-      error("assertion failure with message: batch_operator_minimum_active must equal operators_per_epoch * batch_op_groups"),
-      setconfig(360, 7, 20, 3)
+      error("assertion failure with message: batch_operator_minimum_active must equal operators_per_epoch"),
+      setconfig(360, 7, 6, 1)
    );
 } FC_LOG_AND_RETHROW() }
 
-/// One group is the smallest schedule, a fixed one; zero is refused.
-BOOST_FIXTURE_TEST_CASE(setconfig_accepts_one_batch_op_group_and_refuses_zero, sysio_epoch_tester) { try {
-   BOOST_REQUIRE_EQUAL(error("assertion failure with message: batch_op_groups must be positive"),
-                       setconfig(360, 7, 0, 0));
+/// A chain runs exactly one batch operator group: zero is refused, and so is any rotation of several.
+BOOST_FIXTURE_TEST_CASE(setconfig_requires_one_batch_op_group, sysio_epoch_tester) { try {
+   const action_result not_one =
+      error("assertion failure with message: batch_op_groups must be 1: a chain runs one batch operator group");
+   BOOST_REQUIRE_EQUAL(not_one, setconfig(360, 7, 0, 0));
+   BOOST_REQUIRE_EQUAL(not_one, setconfig(360, 7, 14, 2));
+   BOOST_REQUIRE_EQUAL(not_one, setconfig(360, 1, 8, 8));
+   BOOST_REQUIRE(get_epoch_config().is_null());
    BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 7, 1));
    BOOST_REQUIRE_EQUAL(1u, get_epoch_config()["batch_op_groups"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
-BOOST_FIXTURE_TEST_CASE(setconfig_rejects_excess_batch_op_groups, sysio_epoch_tester) { try {
-   // Solana seats at most 8 groups. minimum_active must equal
-   // operators_per_epoch * batch_op_groups, so 1 * 8 == 8 here.
-   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 1, 8, 8));
-   BOOST_REQUIRE_EQUAL(
-      error("assertion failure with message: batch_op_groups exceeds the outpost group ceiling (8)"),
-      setconfig(360, 1, 9, 9)
-   );
-} FC_LOG_AND_RETHROW() }
-
-BOOST_FIXTURE_TEST_CASE(setconfig_total_check_survives_uint32_wrap, sysio_epoch_tester) { try {
-   // 536'870'913 * 8 == 4'294'967'304, which wraps a uint32 multiply to 8. The
-   // widened uint64 product must reject a minimum_active of 8 rather than
-   // spuriously matching the wrapped value.
-   BOOST_REQUIRE_EQUAL(
-      error("assertion failure with message: batch_operator_minimum_active must equal operators_per_epoch * batch_op_groups"),
-      setconfig(360, 536'870'913u, 8, 8)
-   );
-} FC_LOG_AND_RETHROW() }
-
 BOOST_FIXTURE_TEST_CASE(setconfig_rejects_oversized_operators_per_epoch, sysio_epoch_tester) { try {
-   // Group size drives advance()'s per-epoch inline fanout and vector reserves,
-   // and Ethereum is sized for 7 per group, so it carries a bound independent of
-   // the product equality: a window of two groups of 0x7FFF'FFFF operators is
-   // internally consistent (0x7FFF'FFFF * 2 == 0xFFFF'FFFE) yet must be rejected.
-   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 14, 2));
+   // Group size drives advance()'s per-epoch inline fanout and vector reserves, and Ethereum is sized for 7 per
+   // group: 7 is the largest group, and a larger one is refused however consistent its minimum.
+   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 7, 1));
    BOOST_REQUIRE_EQUAL(
       error("assertion failure with message: operators_per_epoch exceeds the outpost group-size ceiling (7)"),
-      setconfig(360, 8, 16, 2)
+      setconfig(360, 8, 8, 1)
    );
    BOOST_REQUIRE_EQUAL(
       error("assertion failure with message: operators_per_epoch exceeds the outpost group-size ceiling (7)"),
-      setconfig(360, 0x7FFF'FFFFu, 0xFFFF'FFFEu, 2)
+      setconfig(360, 0x7FFF'FFFFu, 0x7FFF'FFFFu, 1)
    );
-} FC_LOG_AND_RETHROW() }
-
-BOOST_FIXTURE_TEST_CASE(setconfig_accepts_the_largest_schedule_window, sysio_epoch_tester) { try {
-   // 8 groups of 7 is the largest window the outposts take. The two per-factor ceilings
-   // bound the window, so it needs none of its own.
-   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 56, 8));
 } FC_LOG_AND_RETHROW() }
 
 BOOST_FIXTURE_TEST_CASE(regchain_basic, sysio_epoch_tester) { try {
@@ -536,18 +512,18 @@ BOOST_FIXTURE_TEST_CASE(pause_unpause, sysio_epoch_tester) { try {
 
 /// Each outpost chain holds its own config row; configuring one leaves the other untouched.
 BOOST_FIXTURE_TEST_CASE(setconfig_is_per_chain, sysio_epoch_tester) { try {
-   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 21, 3, 200, ETH));
-   BOOST_REQUIRE_EQUAL(success(), setconfig(120, 1, 2, 2, 50, SOL));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 7, 1, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(120, 1, 1, 1, 50, SOL));
 
    const auto eth = get_epoch_config(ETH);
    BOOST_REQUIRE_EQUAL(fc::slug_name{ETH}.value, eth["chain_code"].as_uint64());
    BOOST_REQUIRE_EQUAL(360u, eth["epoch_duration_sec"].as_uint64());
-   BOOST_REQUIRE_EQUAL(3u, eth["batch_op_groups"].as_uint64());
+   BOOST_REQUIRE_EQUAL(7u, eth["operators_per_epoch"].as_uint64());
    BOOST_REQUIRE_EQUAL(200u, eth["epoch_retention_envelope_log_count"].as_uint64());
    const auto sol = get_epoch_config(SOL);
    BOOST_REQUIRE_EQUAL(fc::slug_name{SOL}.value, sol["chain_code"].as_uint64());
    BOOST_REQUIRE_EQUAL(120u, sol["epoch_duration_sec"].as_uint64());
-   BOOST_REQUIRE_EQUAL(2u, sol["batch_op_groups"].as_uint64());
+   BOOST_REQUIRE_EQUAL(1u, sol["operators_per_epoch"].as_uint64());
    BOOST_REQUIRE_EQUAL(50u, sol["epoch_retention_envelope_log_count"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
@@ -566,18 +542,18 @@ BOOST_FIXTURE_TEST_CASE(setconfig_bounds_the_epoch_duration_per_chain, sysio_epo
       return get_epoch_config(chain)["epoch_duration_sec"].as<uint32_t>();
    };
 
-   BOOST_REQUIRE_EQUAL(below_floor, setconfig(kFloorSec - 1, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(below_floor, setconfig(kFloorSec - 1, 7, 7, 1, 200, ETH));
    BOOST_REQUIRE(get_epoch_config(ETH).is_null());
-   BOOST_REQUIRE_EQUAL(above_ceiling, setconfig(kCeilingSec + 1, 7, 21, 3, 200, SOL));
+   BOOST_REQUIRE_EQUAL(above_ceiling, setconfig(kCeilingSec + 1, 7, 7, 1, 200, SOL));
    BOOST_REQUIRE(get_epoch_config(SOL).is_null());
 
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kFloorSec, 7, 21, 3, 200, ETH));
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kCeilingSec, 7, 21, 3, 200, SOL));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kFloorSec, 7, 7, 1, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kCeilingSec, 7, 7, 1, 200, SOL));
    BOOST_REQUIRE_EQUAL(kFloorSec, duration_of(ETH));
    BOOST_REQUIRE_EQUAL(kCeilingSec, duration_of(SOL));
 
-   BOOST_REQUIRE_EQUAL(below_floor, setconfig(kFloorSec - 1, 7, 21, 3, 200, SOL));
-   BOOST_REQUIRE_EQUAL(above_ceiling, setconfig(kCeilingSec + 1, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(below_floor, setconfig(kFloorSec - 1, 7, 7, 1, 200, SOL));
+   BOOST_REQUIRE_EQUAL(above_ceiling, setconfig(kCeilingSec + 1, 7, 7, 1, 200, ETH));
    BOOST_REQUIRE_EQUAL(kFloorSec, duration_of(ETH));
    BOOST_REQUIRE_EQUAL(kCeilingSec, duration_of(SOL));
 
@@ -601,8 +577,8 @@ BOOST_FIXTURE_TEST_CASE(chains_advance_on_their_own_cadence, sysio_epoch_tester)
    const auto index = [&](std::string_view chain) {
       return get_epoch_state(chain)["current_epoch_index"].as<uint32_t>();
    };
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kEthDurationSec, 7, 21, 3, 200, ETH));
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kSolDurationSec, 7, 21, 3, 200, SOL));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kEthDurationSec, 7, 7, 1, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kSolDurationSec, 7, 7, 1, 200, SOL));
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
    ready_genesis(SOL, ChainKind::CHAIN_KIND_SVM);
    BOOST_REQUIRE_EQUAL(success(), advance(ETH));
@@ -648,8 +624,8 @@ BOOST_FIXTURE_TEST_CASE(first_genesis_advance_is_the_network_genesis, sysio_epoc
    BOOST_REQUIRE(get_chain(std::string(ETH))["active"].as<bool>());
    BOOST_REQUIRE(get_network_genesis().is_null());
 
-   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 21, 3, 200, ETH));
-   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 21, 3, 200, SOL));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 7, 1, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(360, 7, 7, 1, 200, SOL));
    seat_window(ETH);
    BOOST_REQUIRE_EQUAL(success(), advance(ETH));
    produce_blocks();
@@ -671,7 +647,7 @@ BOOST_FIXTURE_TEST_CASE(first_genesis_advance_is_the_network_genesis, sysio_epoc
 
 /// Only sysio.msgch (bootstrap, bootchain, chkcons) or sysio.epoch advances a chain, its genesis included.
 BOOST_FIXTURE_TEST_CASE(advance_requires_msgch_or_epoch_authority, sysio_epoch_tester) { try {
-   BOOST_REQUIRE_EQUAL(success(), setconfig(60, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(60, 7, 7, 1, 200, ETH));
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
    BOOST_REQUIRE_EQUAL(unauthorized_advance, advance(ETH, "operator1"_n));
    BOOST_REQUIRE(get_network_genesis().is_null());
@@ -693,7 +669,7 @@ BOOST_FIXTURE_TEST_CASE(advance_requires_msgch_or_epoch_authority, sysio_epoch_t
 /// A chain's genesis advance needs an active outpost whose schedule window is seated; each refusal
 /// leaves the chain and the network unstarted.
 BOOST_FIXTURE_TEST_CASE(genesis_advance_requires_an_active_outpost_with_a_window, sysio_epoch_tester) { try {
-   BOOST_REQUIRE_EQUAL(success(), setconfig(60, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(60, 7, 7, 1, 200, ETH));
    BOOST_REQUIRE_EQUAL(not_active_outpost, advance(ETH));
 
    BOOST_REQUIRE_EQUAL(success(), regchain(ChainKind::CHAIN_KIND_EVM, std::string(ETH), 1));
@@ -712,7 +688,7 @@ BOOST_FIXTURE_TEST_CASE(genesis_advance_requires_an_active_outpost_with_a_window
 /// The genesis advance needs no traffic and opens epoch 1 at its own time with none; traffic noted before it is
 /// ignored.
 BOOST_FIXTURE_TEST_CASE(the_genesis_advance_needs_no_traffic, sysio_epoch_tester) { try {
-   BOOST_REQUIRE_EQUAL(success(), setconfig(60, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(60, 7, 7, 1, 200, ETH));
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
    produce_blocks();
    BOOST_REQUIRE_EQUAL(success(), notetraffic(ETH, control->head().block_time()));
@@ -735,7 +711,7 @@ BOOST_FIXTURE_TEST_CASE(an_idle_chain_never_advances, sysio_epoch_tester) { try 
    constexpr uint32_t kDurationSec     = 60;
    constexpr uint32_t kBlocksPerSecond = 2;
    constexpr uint32_t kIdleMinimums    = 5;
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH));
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
    BOOST_REQUIRE_EQUAL(success(), advance(ETH));
    produce_blocks();
@@ -764,7 +740,7 @@ BOOST_FIXTURE_TEST_CASE(due_is_the_later_of_the_minimum_and_the_traffic_wait, sy
    constexpr std::string_view BASE     = "BASE";
    constexpr uint32_t     kBaseChainId = 8453;
    for (const std::string_view chain : {ETH, SOL, BASE}) {
-      BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, chain));
+      BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, chain));
       BOOST_REQUIRE_EQUAL(kDurationSec / 2, get_epoch_config(chain)["traffic_wait_sec"].as<uint32_t>());
    }
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
@@ -815,11 +791,11 @@ BOOST_FIXTURE_TEST_CASE(setconfig_sets_the_traffic_wait_up_to_the_minimum, sysio
    constexpr uint32_t kShortWaitSec = 10;
    constexpr int64_t  kIdleSec      = 40;
    BOOST_REQUIRE_EQUAL(error("assertion failure with message: traffic_wait_sec must be <= epoch_duration_sec"),
-                       setconfig(kDurationSec, 7, 21, 3, 200, ETH, kDurationSec + 1));
+                       setconfig(kDurationSec, 7, 7, 1, 200, ETH, kDurationSec + 1));
    BOOST_REQUIRE(get_epoch_config(ETH).is_null());
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH, kDurationSec));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH, kDurationSec));
    BOOST_REQUIRE_EQUAL(kDurationSec, get_epoch_config(ETH)["traffic_wait_sec"].as<uint32_t>());
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH, kShortWaitSec));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH, kShortWaitSec));
    BOOST_REQUIRE_EQUAL(kShortWaitSec, get_epoch_config(ETH)["traffic_wait_sec"].as<uint32_t>());
 
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
@@ -831,7 +807,7 @@ BOOST_FIXTURE_TEST_CASE(setconfig_sets_the_traffic_wait_up_to_the_minimum, sysio
    BOOST_REQUIRE_EQUAL(success(), notetraffic(ETH, since));
    BOOST_REQUIRE(since + fc::seconds(kShortWaitSec) == state_time(ETH, "due_at"));
 
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH));
    BOOST_REQUIRE_EQUAL(kDurationSec / 2, get_epoch_config(ETH)["traffic_wait_sec"].as<uint32_t>());
    BOOST_REQUIRE(since + fc::seconds(kDurationSec / 2) == state_time(ETH, "due_at"));
 } FC_LOG_AND_RETHROW() }
@@ -842,13 +818,13 @@ BOOST_FIXTURE_TEST_CASE(setconfig_sets_the_late_window_up_to_the_minimum, sysio_
    constexpr uint32_t kDurationSec    = 60;
    constexpr uint32_t kShortWindowSec = 10;
    BOOST_REQUIRE_EQUAL(error("assertion failure with message: late_window_sec must be <= epoch_duration_sec"),
-                       setconfig(kDurationSec, 7, 21, 3, 200, ETH, 0, kDurationSec + 1));
+                       setconfig(kDurationSec, 7, 7, 1, 200, ETH, 0, kDurationSec + 1));
    BOOST_REQUIRE(get_epoch_config(ETH).is_null());
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH, 0, kDurationSec));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH, 0, kDurationSec));
    BOOST_REQUIRE_EQUAL(kDurationSec, get_epoch_config(ETH)["late_window_sec"].as<uint32_t>());
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH, 0, kShortWindowSec));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH, 0, kShortWindowSec));
    BOOST_REQUIRE_EQUAL(kShortWindowSec, get_epoch_config(ETH)["late_window_sec"].as<uint32_t>());
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH));
    BOOST_REQUIRE_EQUAL(kDurationSec / 2, get_epoch_config(ETH)["late_window_sec"].as<uint32_t>());
 } FC_LOG_AND_RETHROW() }
 
@@ -858,7 +834,7 @@ BOOST_FIXTURE_TEST_CASE(a_chain_advances_only_once_due_and_opens_the_next_epoch_
    constexpr uint32_t     kDurationSec   = 60;
    const fc::microseconds block_interval = fc::milliseconds(config::block_interval_ms);
    constexpr int64_t      kLateSec       = 7;
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH));
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
    BOOST_REQUIRE_EQUAL(success(), advance(ETH));
    produce_blocks(10);
@@ -893,18 +869,18 @@ BOOST_FIXTURE_TEST_CASE(setconfig_recomputes_due_while_traffic_is_pending, sysio
    constexpr uint32_t kLongerDurationSec  = 120;
    constexpr uint32_t kShorterDurationSec = 30;
    constexpr uint32_t kBlocksPerSecond    = 2;
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH));
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
    BOOST_REQUIRE_EQUAL(success(), advance(ETH));
    produce_blocks();
    const time_point start = state_time(ETH, "current_epoch_start");
 
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kLongerDurationSec, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kLongerDurationSec, 7, 7, 1, 200, ETH));
    BOOST_REQUIRE(time_point() == state_time(ETH, "due_at"));
 
    mark_traffic(ETH);
    BOOST_REQUIRE(start + fc::seconds(kLongerDurationSec) == state_time(ETH, "due_at"));
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kShorterDurationSec, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kShorterDurationSec, 7, 7, 1, 200, ETH));
    BOOST_REQUIRE(start == state_time(ETH, "traffic_since"));
    BOOST_REQUIRE(start + fc::seconds(kShorterDurationSec) == state_time(ETH, "due_at"));
 
@@ -917,7 +893,7 @@ BOOST_FIXTURE_TEST_CASE(setconfig_recomputes_due_while_traffic_is_pending, sysio
 BOOST_FIXTURE_TEST_CASE(a_paused_chain_records_traffic_but_holds, sysio_epoch_tester) { try {
    constexpr uint32_t kDurationSec     = 60;
    constexpr uint32_t kBlocksPerSecond = 2;
-   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(kDurationSec, 7, 7, 1, 200, ETH));
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
    BOOST_REQUIRE_EQUAL(success(), advance(ETH));
    produce_blocks();
@@ -940,7 +916,7 @@ BOOST_FIXTURE_TEST_CASE(a_paused_chain_records_traffic_but_holds, sysio_epoch_te
 
 /// `resendroster` before the chain's genesis advance still forgets the roster, but records no traffic.
 BOOST_FIXTURE_TEST_CASE(resendroster_before_genesis_records_no_traffic, sysio_epoch_tester) { try {
-   BOOST_REQUIRE_EQUAL(success(), setconfig(60, 7, 21, 3, 200, ETH));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(60, 7, 7, 1, 200, ETH));
    ready_genesis(ETH, ChainKind::CHAIN_KIND_EVM);
    const uint64_t chain_code = fc::slug_name{ETH}.value;
    sysio_system::test_support::write_kv_row(

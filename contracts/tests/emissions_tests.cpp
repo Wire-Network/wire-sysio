@@ -1350,16 +1350,15 @@ public:
    // seteconomy, its grid starting UNANCHORED_ECONOMIC_START_SEC ahead until the
    // first advance_epoch_state anchors it. Tests cross a boundary by produce_blocks(120).
    action_result init_epoch_state(uint32_t epoch_duration_sec = 60,
-                                   uint32_t operators_per_epoch = 7,
-                                   uint32_t batch_op_groups_count = 3) {
+                                   uint32_t operators_per_epoch = 7) {
       auto r = push_epoch_action(EPOCH, "setconfig"_n, mvo()
          ("chain_code", EPOCH_CHAIN)
          ("epoch_duration_sec", epoch_duration_sec)
          ("traffic_wait_sec", 0)
          ("late_window_sec", 0)
          ("operators_per_epoch", operators_per_epoch)
-         ("batch_operator_minimum_active", operators_per_epoch * batch_op_groups_count)
-         ("batch_op_groups", batch_op_groups_count)
+         ("batch_operator_minimum_active", operators_per_epoch)
+         ("batch_op_groups", 1)
          ("epoch_retention_envelope_log_count", 1000u)
       );
       if (r != success()) return r;
@@ -5495,8 +5494,7 @@ BOOST_FIXTURE_TEST_CASE( cadence_drop_midperiod_does_not_multiply_batch_payout,
    create_accounts( { BATCH_OP }, false, false, false, true );
    BOOST_REQUIRE_EQUAL( success(),
       register_operator( BATCH_OP, OperatorType::OPERATOR_TYPE_BATCH, /*is_bootstrapped*/true ) );
-   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(60, /*operators_per_epoch*/1,
-                                                    /*batch_op_groups_count*/2) );
+   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(60, /*operators_per_epoch*/1) );
    produce_blocks(1);
 
    setup_producers(1);
@@ -5983,8 +5981,7 @@ BOOST_FIXTURE_TEST_CASE( claimnodedis_reserves_outstanding_epoch_pay, sysio_emis
    create_accounts( { BATCH_OP }, false, false, false, true );
    BOOST_REQUIRE_EQUAL( success(),
       register_operator( BATCH_OP, OperatorType::OPERATOR_TYPE_BATCH, /*is_bootstrapped*/true ) );
-   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(60, /*operators_per_epoch*/1,
-                                                    /*batch_op_groups_count*/2) );
+   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(60, /*operators_per_epoch*/1) );
    produce_blocks(1);
    setup_producers(1);
    wait_for_producer_schedule();
