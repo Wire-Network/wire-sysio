@@ -252,7 +252,8 @@ struct [[sysio::table("t5state"), sysio::contract("sysio.system")]] t5_state {
    /// The economic clock's start time (sysio.epoch::economycfg), copied at initt5.
    sysio::time_point_sec  start_time;
    uint64_t               epoch_count         = 0;   ///< payepoch invocations
-   /// The most recently accrued economic epoch. accrueepoch requires each new index to exceed it.
+   /// The most recently accrued economic epoch, never ahead of sysio.epoch's economic clock. accrueepoch requires
+   /// each new index to exceed it.
    uint32_t               last_epoch_index    = 0;
    sysio::time_point_sec  last_epoch_time;
    /// Most recent positive per-epoch share: the base the next share decays from. A zero-share epoch leaves it
