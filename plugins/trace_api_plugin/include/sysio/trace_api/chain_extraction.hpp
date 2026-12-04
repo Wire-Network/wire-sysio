@@ -302,9 +302,12 @@ private:
          traces.reserve( block->transactions.size() + 1 );
          block_trxs_entry tt;
          tt.ids.reserve(block->transactions.size() + 1);
+         // Absent only in the rare case the onblock failed: its trace has no receipt, so on_applied_transaction
+         // skipped it.
          if( onblock_trace ) {
             traces.emplace_back( to_transaction_trace( *onblock_trace ));
             commit_abi_ops( bt.number, onblock_trace->trace->id );
+            tt.ids.emplace_back( onblock_trace->trace->id );
          }
          for( const auto& r : block->transactions ) {
             const chain::transaction_id_type& id = r.trx.id();
