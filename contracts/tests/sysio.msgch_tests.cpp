@@ -281,8 +281,8 @@ public:
                ("traffic_wait_sec", 0)
                ("late_window_sec", 0)
                ("operators_per_epoch", 1)
-               ("batch_operator_minimum_active", 3)
-               ("batch_op_groups", 3)
+               ("batch_operator_minimum_active", 1)
+               ("batch_op_groups", 1)
                ("epoch_retention_envelope_log_count", retention_count)
             ));
       }

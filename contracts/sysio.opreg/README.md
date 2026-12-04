@@ -35,7 +35,7 @@ the collateral each has bonded, and the outpost chains each batch operator serve
 
 | Action | Auth | Description |
 |--------|------|-------------|
-| `setconfig` | `sysio.opreg` | Set the eviction rails, the prune delay and the per-role minimum bonds. `terminate_window_ms` must span `terminate_min_pct_samples` of the shortest duty rotations (`epoch_duration_sec * batch_op_groups`) of every chain's epoch schedule |
+| `setconfig` | `sysio.opreg` | Set the eviction rails, the prune delay and the per-role minimum bonds. `terminate_window_ms` must span `terminate_min_pct_samples` duty epochs (one per `epoch_duration_sec`) of every chain's epoch schedule |
 | `regoperator` | the account, or `sysio.opreg` | Register an operator. Only `sysio.opreg` registers a bootstrapped one. An account registering itself needs a `sysio.authex` link for every active outpost, except a batch operator, whose links `joinchain` checks. A terminated account registers again once its balances are drained and no schedule seats it, its last seat's books included; the new registration serves no chain and forfeits the account's unsettled batch duty from the earlier one |
 | `joinchain` | the operator, or `sysio.opreg` | Serve one active outpost: see below |
 | `leavechain` | the operator | Stop serving one outpost: see below |
@@ -87,9 +87,9 @@ is `SERVING`.
   the chain's roster carries the operator's address from it. With no row the operator becomes
   `SERVING`. A `LEFT` or `EVICTED` operator rejoins only once that chain's schedule holds none of its
   seats, and rejoining restarts the join time. A seat stays in the schedule until its epoch's books close:
-  past its slide out of the window, it is the chain's `previous_group` until the next epoch's late-delivery
+  once a replacement group takes its place, it is the chain's `previous_group` until the next epoch's late-delivery
   window has passed and `sysio.msgch::chkcons` closes those books, or the next advance does. A chain
-  advances only with traffic, so on an idle chain a window seat, and the `regoperator` and `joinchain`
+  advances only with traffic, so on an idle chain a seat, and the `regoperator` and `joinchain`
   refusals it causes, holds until enough advances happen (each needs traffic or a
   `sysio.epoch::resendroster`).
 - **`leavechain(account, chain_code)`** turns `SERVING` into `LEFT`. The operator draws no new seat on

@@ -229,9 +229,9 @@ void preserve_yield_debt(name self, const opreg::operator_entry& op) {
    }
 }
 
-/// True while one chain's schedule window `state` seats `account` in any of its groups or in the group a fixed
-/// schedule announced (`next_group`). A seat stays until the window slides past it or a fixed schedule replaces
-/// its group, whatever the operator's status in the meantime.
+/// True while one chain's schedule `state` seats `account` in its group or in the group it announced
+/// (`next_group`). A seat stays until an announced group replaces its group, whatever the operator's status in the
+/// meantime.
 bool window_seats(const sysio::epoch::epoch_state& state, name account) {
    for (const auto& group : state.batch_op_groups) {
       if (std::find(group.begin(), group.end(), account) != group.end()) return true;
@@ -329,8 +329,8 @@ void opreg::setconfig(uint64_t terminate_prune_delay_ms,
          "terminate_min_pct_samples must be in [1, 100]");
    check(terminate_window_ms > 0, "terminate_window_ms must be positive");
 
-   // Delivery records accrue only on duty epochs -- one per `batch_op_groups`-epoch
-   // rotation for a resident operator -- so the rolling window must hold the
+   // Delivery records accrue only on duty epochs -- every epoch for a seated
+   // operator, as a chain runs one group -- so the rolling window must hold the
    // percent rail's sample minimum at every outpost chain's fastest pace (see
    // duties_in_window). Bootstrap installs opreg config before sysio.epoch is
    // configured, so a chain without an epochcfg row is not checked here;
@@ -1565,10 +1565,9 @@ void opreg::slash(name account, std::string reason) {
    // Record one SLASH entry per (chain_code, token_code) with non-zero slashable
    // in the operator's recent_actions log (success=true since the slash itself
    // was applied). Nothing is sent to an outpost: each OPERATORS roster lists the
-   // operator as SLASHED while the groups it describes seat it and leaves it out
-   // once its group has left, or a fixed schedule's announced group omits it, which
-   // revokes it on each outpost that applies that roster (an empty window queues
-   // none).
+   // operator as SLASHED while the group it describes seats it and leaves it out
+   // once an announced group omits it, which revokes it on each outpost that
+   // applies that roster (an unseated schedule queues none).
    for (const auto& sp : to_slash) {
       auto slash_action = build_slash_action(op.account, op.type,
                                              sp.chain_code, sp.token_code, sp.amount,

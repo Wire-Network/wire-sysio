@@ -6,11 +6,9 @@ Cranks Depot and Outpost contracts, ferrying OPP message chains between the WIRE
 
 Every batch operator runs this plugin. Each outpost chain runs its own consensus epoch:
 `sysio.epoch` keeps, per chain, an epoch counter, a minimum duration between two envelopes
-(`epochcfg`, default 6 minutes) and a sliding window of `batch_op_groups` groups of `operators_per_epoch`
-operators (default 3 groups of 7) drawn from the operators serving that chain; one group is a fixed schedule
-that keeps its members. The group
-at the front of a chain's window is elected for that chain's current epoch and its
-members execute the epoch cycle on that chain. Each poll the plugin also reads its own
+(`epochcfg`, default 6 minutes) and one group of `operators_per_epoch` operators (default 3) drawn from the
+operators serving that chain, which changes only to an announced replacement. The group is
+elected for every epoch of that chain and its members execute the epoch cycle on that chain. Each poll the plugin also reads its own
 `sysio.opreg` status (one exact lookup of its `operators` row):
 
 | Status | Relay jobs | `chkcons` and depot cranks |
@@ -83,7 +81,7 @@ cannot be built is retried from them on the next cycle.
 **Backlog (Outposts → WIRE):**
 
 Run by the members of the elected group and, once the chain has stayed not due a chain minimum past its
-epoch start, by the members of the next group (the window's, or the group a fixed schedule announced), whose own
+epoch start, by the members of the next group (the replacement `sysio.epoch` announced, when there is one), whose own
 strict majority makes the chain due
 when the group on duty no longer holds a majority of eligible reporters:
 

@@ -104,10 +104,10 @@ public:
    static constexpr auto AUTHEX_ACCOUNT = "sysio.authex"_n;
    static constexpr auto DCLAIM_ACCOUNT = "sysio.dclaim"_n;
    static constexpr auto BATCHOP        = "batchop.a"_n;
-   /// The bootstrapped batch operator seated in ETH's second group; sorts after the tests' own operators.
+   /// A bootstrapped batch operator serving ETH but not seated; sorts after the tests' own operators.
    static constexpr auto BATCHOP_NEXT   = "batchop.next"_n;
-   /// Groups in the ETH schedule window, one operator each: `sysio.epoch`'s floor.
-   static constexpr uint32_t SCHEDULE_GROUPS = 2;
+   /// Groups in the ETH schedule: `sysio.epoch` runs one.
+   static constexpr uint32_t SCHEDULE_GROUPS = 1;
    static constexpr uint64_t ROA_NETWORK_GEN = 0;
 
    /// @param defer_emission_config When true, skip `setup_emission_config()` during construction
@@ -1125,7 +1125,11 @@ BOOST_FIXTURE_TEST_CASE(slashed_op_excluded_from_scheduling_no_double_slash, sys
    BOOST_REQUIRE_EQUAL(success(), regop(BATCHOP_B));
    serve_eth({BATCHOP_B});
 
-   // Two one-member groups, filled by account order: a and b are placed, BATCHOP_NEXT is not.
+   // One group of two, filled by account order: a and b are placed, BATCHOP_NEXT is not.
+   BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, EPOCH_ACCOUNT, "setconfig"_n, mvo()
+      ("chain_code", ETH_CHAIN_CODE)("epoch_duration_sec", 60)("traffic_wait_sec", 0)("late_window_sec", 0)
+      ("operators_per_epoch", 2)("batch_operator_minimum_active", 2)("batch_op_groups", SCHEDULE_GROUPS)
+      ("epoch_retention_envelope_log_count", 200)));
    BOOST_REQUIRE_EQUAL(success(), schbatchgps());
    const std::vector<name> w0 = window_members();
    BOOST_REQUIRE(group_contains(w0, BATCHOP));

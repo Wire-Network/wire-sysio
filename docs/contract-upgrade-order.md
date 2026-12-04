@@ -234,7 +234,7 @@ the duty tally `termcheck` reads. No migration is supplied: deploy
 `sysio.liq` and `sysio.synd` together on a fresh chain with the matching `batch_operator_plugin`.
 Before `sysio.msgch::bootstrap`, configure each active outpost with
 `sysio.epoch::setconfig(chain, ...)`, have each batch operator `joinchain` the chains it serves, and
-build each chain's window with `schbatchgps(chain)`.
+seat each chain's group with `schbatchgps(chain)`.
 
 ### Late deliveries and an epoch's books one advance later
 

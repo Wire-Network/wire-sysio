@@ -51,7 +51,7 @@ OPP envelope dispute resolution and slash-execution contract.
 4. **Resolve**: the winning checksum is recorded and dispatched via `sysio.msgch::resolvedisp`, whose
    acceptance of the winner slashes, through `slashop`, every operator whose delivery for the epoch
    differs from it, one delivered after the dispute opened included, and records the chain's traffic at
-   the resolution, so the chain becomes due and advances to its next group, the same group on a fixed schedule
+   the resolution, so the chain becomes due and advances, its group kept unless a replacement was announced
    (`sysio.epoch` README, Recovery). The disputed chain's epoch is
    then unpaused.
 
