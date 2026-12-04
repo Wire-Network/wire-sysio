@@ -655,6 +655,27 @@ typename Tester::action_result clear(Tester& tester, abi_serializer& ser, name a
 /// compares against `wasm_assert_msg(frozen_message)`.
 inline constexpr const char* frozen_message = "the andon cord is pulled: funds cannot leave custody";
 
+/// Pull the account-creation cord with Andon active authorization, signed by its delegated actor.
+template <typename Tester>
+typename Tester::action_result pull_account_creation(Tester& tester, abi_serializer& ser, name actor = system_account,
+                                                     const std::string& reason = "test") {
+   return push_contract_action_and_produce_block(tester, account, ser, actor, "pullacct"_n,
+                                                 fc::mutable_variant_object()("reason", reason), {{account, config::active_name}});
+}
+
+/// Clear the account-creation cord with Andon active authorization, signed by its delegated actor.
+template <typename Tester>
+typename Tester::action_result clear_account_creation(Tester& tester, abi_serializer& ser, name actor = system_account,
+                                                      const std::string& note = "test") {
+   return push_contract_action_and_produce_block(tester, account, ser, actor, "clearacct"_n,
+                                                 fc::mutable_variant_object()("note", note), {{account, config::active_name}});
+}
+
+/// The refusal account creation raises while the account-creation cord is pulled
+/// (`andon::ACCOUNT_CREATION_FROZEN_MESSAGE`).
+inline constexpr const char* account_creation_frozen_message =
+   "the account-creation andon cord is pulled: account creation is frozen";
+
 } // namespace andon
 
 // ---------------------------------------------------------------------------
