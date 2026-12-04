@@ -2744,8 +2744,12 @@ BOOST_FIXTURE_TEST_CASE( accrueepoch_refuses_an_epoch_the_economic_clock_has_not
    BOOST_REQUIRE_EQUAL( success(), initt5( config::system_account_name ) );
 
    BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
-   BOOST_REQUIRE_EQUAL( economic_epoch_index(), 1u );
    BOOST_REQUIRE_EQUAL( get_t5_state()["last_epoch_index"].as<uint32_t>(), 1u );
+
+   // Epoch 2's boundary passes but its tick has not run: the bound is the epoch opened, not the time-derived one.
+   produce_blocks(130);
+   BOOST_REQUIRE( economic_epoch_due() );
+   BOOST_REQUIRE_EQUAL( economic_epoch_index(), 1u );
    const auto t5_row = get_row_by_account(config::system_account_name, config::system_account_name,
                                           "t5state"_n, "t5state"_n);
 
@@ -2756,7 +2760,6 @@ BOOST_FIXTURE_TEST_CASE( accrueepoch_refuses_an_epoch_the_economic_clock_has_not
    BOOST_REQUIRE( t5_row == get_row_by_account(config::system_account_name, config::system_account_name,
                                                "t5state"_n, "t5state"_n) );
 
-   produce_blocks(130);
    BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
    BOOST_REQUIRE_EQUAL( economic_epoch_index(), 2u );
    BOOST_REQUIRE_EQUAL( get_t5_state()["last_epoch_index"].as<uint32_t>(), 2u );
