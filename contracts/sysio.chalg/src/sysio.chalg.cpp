@@ -33,6 +33,15 @@ constexpr const char* DISPUTE_REQUIRES_TWO_CANDIDATES =
 /// Rejection text for a ballot on a dispute whose tally already has a winner.
 constexpr const char* DISPUTE_ALREADY_HAS_WINNER = "dispute already has a winner";
 
+/// Rejection text for an action on a dispute that is no longer open.
+constexpr const char* DISPUTE_NOT_OPEN = "dispute is not open";
+
+/// Rejection text for adding candidates to an (outpost, epoch) with no dispute.
+constexpr const char* DISPUTE_NOT_FOUND_FOR_EPOCH = "no dispute exists for this outpost+epoch";
+
+/// Rejection text for a ballot on a checksum that is not one of the dispute's candidates.
+constexpr const char* CHOSEN_CHECKSUM_NOT_A_CANDIDATE = "chosen checksum is not a candidate in this dispute";
+
 /// Rejection text for a `slashop` authorized by neither sysio.chalg nor sysio.msgch.
 constexpr const char* SLASHOP_REQUIRES_CHALG_OR_MSGCH = "slashop requires sysio.chalg or sysio.msgch authority";
 
@@ -162,6 +171,29 @@ void chalg::opendispute(uint64_t chain_code,
 }
 
 // ---------------------------------------------------------------------------
+//  addcands — add versions delivered after a dispute opened (called inline by sysio.msgch)
+// ---------------------------------------------------------------------------
+void chalg::addcands(uint64_t chain_code,
+                     uint32_t epoch_index,
+                     std::vector<dispute_candidate> candidates) {
+   require_auth(MSGCH_ACCOUNT);
+
+   std::optional<dispute_entry> dispute = dispute_of(get_self(), chain_code, epoch_index);
+   check(dispute.has_value(), DISPUTE_NOT_FOUND_FOR_EPOCH);
+   check(dispute->status == DisputeStatus::DISPUTE_STATUS_OPEN, DISPUTE_NOT_OPEN);
+
+   const size_t listed = dispute->candidates.size();
+   for (dispute_candidate& candidate : candidates) {
+      if (!dispute->has_candidate(candidate.checksum)) dispute->candidates.push_back(std::move(candidate));
+   }
+   if (dispute->candidates.size() == listed) return;
+
+   disputes_t disputes(get_self());
+   disputes.modify(same_payer, dispute_key{dispute->id},
+                   [&](auto& r) { r.candidates = std::move(dispute->candidates); });
+}
+
+// ---------------------------------------------------------------------------
 //  votedispute — Tier-1 node owner votes for the canonical envelope checksum
 // ---------------------------------------------------------------------------
 void chalg::votedispute(name owner, uint64_t dispute_id, checksum256 chosen_checksum) {
@@ -169,14 +201,10 @@ void chalg::votedispute(name owner, uint64_t dispute_id, checksum256 chosen_chec
 
    disputes_t disputes(get_self());
    auto d = disputes.get(dispute_key{dispute_id}, "dispute not found");
-   check(d.status == DisputeStatus::DISPUTE_STATUS_OPEN, "dispute is not open");
+   check(d.status == DisputeStatus::DISPUTE_STATUS_OPEN, DISPUTE_NOT_OPEN);
 
    // `chosen_checksum` must be one of the dispute's candidate versions.
-   bool is_candidate = false;
-   for (const auto& c : d.candidates) {
-      if (c.checksum == chosen_checksum) { is_candidate = true; break; }
-   }
-   check(is_candidate, "chosen checksum is not a candidate in this dispute");
+   check(d.has_candidate(chosen_checksum), CHOSEN_CHECKSUM_NOT_A_CANDIDATE);
 
    // Voter eligibility: membership in the dispute's snapshotted Tier-1 electorate. The snapshot is
    // the same list chkdispute's quorum is measured against, so a voter the tally would not count
@@ -211,7 +239,7 @@ void chalg::chkdispute(uint64_t dispute_id) {
    disputes_t disputes(get_self());
    auto d_pk = dispute_key{dispute_id};
    auto d = disputes.get(d_pk, "dispute not found");
-   check(d.status == DisputeStatus::DISPUTE_STATUS_OPEN, "dispute is not open");
+   check(d.status == DisputeStatus::DISPUTE_STATUS_OPEN, DISPUTE_NOT_OPEN);
 
    // N = the dispute's snapshotted Tier-1 electorate size; Q = its quorum, both fixed when the
    // dispute opened, so registry changes while it is open can never raise, lower, or zero the

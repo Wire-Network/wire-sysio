@@ -4,6 +4,8 @@
 ///   * opendispute  -- auth (sysio.msgch), >=2 candidates, no duplicate (outpost,epoch), pauses the
 ///                     disputed chain's epoch, snapshots the Tier-1 electorate + quorum from
 ///                     sysio.roa::nodeowners (rejecting an empty electorate)
+///   * addcands     -- auth (sysio.msgch), an OPEN dispute only, a listed checksum ignored; a version
+///                     delivered after the dispute opened joins it and can win the vote
 ///   * votedispute  -- electorate-snapshot eligibility (the Tier-1 set frozen at open; later
 ///                     registrations cannot join), candidate validation, one-vote,
 ///                     dispute-must-be-open, no ballot once the tally has a winner (late
@@ -289,6 +291,12 @@ public:
    action_result opendispute(uint64_t chain_code, uint32_t epoch_index,
                              const std::vector<fc::variant>& candidates, name signer = MSGCH_ACCOUNT) {
       return push(CHALG_ACCOUNT, chalg_abi, signer, "opendispute"_n, mvo()
+         ("chain_code", chain_code)("epoch_index", epoch_index)("candidates", candidates));
+   }
+
+   action_result addcands(uint64_t chain_code, uint32_t epoch_index,
+                          const std::vector<fc::variant>& candidates, name signer = MSGCH_ACCOUNT) {
+      return push(CHALG_ACCOUNT, chalg_abi, signer, "addcands"_n, mvo()
          ("chain_code", chain_code)("epoch_index", epoch_index)("candidates", candidates));
    }
 
@@ -648,6 +656,128 @@ BOOST_FIXTURE_TEST_CASE(opendispute_counts_pre_emitcfg_owners, sysio_dispute_pre
    BOOST_REQUIRE_EQUAL(success(), votedispute("voter3"_n, 1, cs_win));
    BOOST_REQUIRE_EQUAL(success(), chkdispute(1));
    BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_RESOLVED", get_dispute(1)["status"].as_string());
+   BOOST_REQUIRE(!epoch_paused());
+} FC_LOG_AND_RETHROW() }
+
+// =============================================================================
+//  addcands
+// =============================================================================
+
+/// New checksums are appended in order; a checksum already listed, or repeated in the same call, is
+/// ignored, and a listed candidate keeps its operators. The dispute stays open and its chain paused.
+BOOST_FIXTURE_TEST_CASE(addcands_appends_new_versions_and_ignores_listed_ones, sysio_dispute_tester) { try {
+   const uint32_t epoch = current_epoch();
+   const auto cs_a = fc::sha256::hash(std::string("a"));
+   const auto cs_b = fc::sha256::hash(std::string("b"));
+   const auto cs_c = fc::sha256::hash(std::string("c"));
+   BOOST_REQUIRE_EQUAL(success(), opendispute(eth_code(), epoch, {candidate(cs_a, {BATCHOP}),
+                                                                  candidate(cs_b, {"voter1"_n})}));
+
+   // Every checksum already listed: nothing changes.
+   BOOST_REQUIRE_EQUAL(success(), addcands(eth_code(), epoch, {candidate(cs_a, {"voter2"_n}),
+                                                               candidate(cs_b, {"voter3"_n})}));
+   const auto unchanged = get_dispute(1);
+   BOOST_REQUIRE_EQUAL(2u, unchanged["candidates"].get_array().size());
+   BOOST_REQUIRE_EQUAL("voter1"_n, unchanged["candidates"].get_array()[1]["operators"].get_array()[0].as<name>());
+
+   BOOST_REQUIRE_EQUAL(success(), addcands(eth_code(), epoch, {candidate(cs_b, {"voter2"_n}),
+                                                               candidate(cs_c, {"voter3"_n}),
+                                                               candidate(cs_c, {"voter4"_n})}));
+
+   const auto d = get_dispute(1);
+   BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_OPEN", d["status"].as_string());
+   const auto& cands = d["candidates"].get_array();
+   BOOST_REQUIRE_EQUAL(3u, cands.size());
+   BOOST_REQUIRE_EQUAL(cs_a.str(), cands[0]["checksum"].as_string());
+   BOOST_REQUIRE_EQUAL(cs_b.str(), cands[1]["checksum"].as_string());
+   BOOST_REQUIRE_EQUAL(cs_c.str(), cands[2]["checksum"].as_string());
+   const auto& b_ops = cands[1]["operators"].get_array();
+   BOOST_REQUIRE_EQUAL(1u, b_ops.size());
+   BOOST_REQUIRE_EQUAL("voter1"_n, b_ops[0].as<name>());
+   const auto& c_ops = cands[2]["operators"].get_array();
+   BOOST_REQUIRE_EQUAL(1u, c_ops.size());
+   BOOST_REQUIRE_EQUAL("voter3"_n, c_ops[0].as<name>());
+   BOOST_REQUIRE(epoch_paused());
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(addcands_requires_msgch_auth, sysio_dispute_tester) { try {
+   const uint32_t epoch = current_epoch();
+   BOOST_REQUIRE_EQUAL(success(), opendispute(eth_code(), epoch,
+                                              {candidate(fc::sha256::hash(std::string("a")), {BATCHOP}),
+                                               candidate(fc::sha256::hash(std::string("b")), {"voter1"_n})}));
+   BOOST_REQUIRE_EQUAL(error("missing authority of sysio.msgch"),
+                       addcands(eth_code(), epoch, {candidate(fc::sha256::hash(std::string("c")), {BATCHOP})},
+                                /*signer=*/BATCHOP));
+   BOOST_REQUIRE_EQUAL(2u, get_dispute(1)["candidates"].get_array().size());
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(addcands_refuses_an_epoch_without_dispute, sysio_dispute_tester) { try {
+   BOOST_REQUIRE_EQUAL(
+      error("assertion failure with message: no dispute exists for this outpost+epoch"),
+      addcands(eth_code(), current_epoch(), {candidate(fc::sha256::hash(std::string("a")), {BATCHOP})}));
+} FC_LOG_AND_RETHROW() }
+
+/// A resolved dispute takes no more candidates.
+BOOST_FIXTURE_TEST_CASE(addcands_refuses_a_resolved_dispute, sysio_dispute_tester) { try {
+   register_node_owner("voter1"_n, 1);
+   register_node_owner("voter2"_n, 1);   // with nodedaddy: N = 3, Q = 2
+
+   const uint32_t epoch = current_epoch();
+   auto winner_bytes = encode_envelope(epoch, "winner");
+   auto cs_win = fc::sha256::hash(winner_bytes.data(), winner_bytes.size());
+   BOOST_REQUIRE_EQUAL(success(), opendispute(eth_code(), epoch,
+                                              {candidate(cs_win, {BATCHOP}),
+                                               candidate(fc::sha256::hash(std::string("loser")), {"voter2"_n})}));
+   BOOST_REQUIRE_EQUAL(success(), deliver(eth_code(), winner_bytes));
+   BOOST_REQUIRE_EQUAL(success(), votedispute("voter1"_n, 1, cs_win));
+   BOOST_REQUIRE_EQUAL(success(), votedispute("voter2"_n, 1, cs_win));
+   BOOST_REQUIRE_EQUAL(success(), chkdispute(1));
+   BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_RESOLVED", get_dispute(1)["status"].as_string());
+
+   BOOST_REQUIRE_EQUAL(
+      error("assertion failure with message: dispute is not open"),
+      addcands(eth_code(), epoch, {candidate(fc::sha256::hash(std::string("late")), {BATCHOP})}));
+   BOOST_REQUIRE_EQUAL(2u, get_dispute(1)["candidates"].get_array().size());
+} FC_LOG_AND_RETHROW() }
+
+/// A version delivered after the dispute opened joins its candidates through the deliver -> evalcons route and
+/// can win the vote. A ballot cast for another candidate before the version joined stays cast.
+BOOST_FIXTURE_TEST_CASE(version_delivered_after_open_joins_and_wins, sysio_dispute_tester) { try {
+   register_node_owner("voter1"_n, 1);
+   register_node_owner("voter2"_n, 1);   // with nodedaddy: N = 3, Q = 2
+
+   const uint32_t epoch = current_epoch();
+   auto winner_bytes = encode_envelope(epoch, "late-winner");
+   auto cs_win  = fc::sha256::hash(winner_bytes.data(), winner_bytes.size());
+   auto cs_fake = fc::sha256::hash(std::string("fake"));
+   BOOST_REQUIRE_EQUAL(success(), opendispute(eth_code(), epoch,
+                                              {candidate(cs_fake, {"voter2"_n}),
+                                               candidate(fc::sha256::hash(std::string("forged")), {"voter3"_n})}));
+   BOOST_REQUIRE_EQUAL(success(), votedispute("voter1"_n, 1, cs_fake));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: chosen checksum is not a candidate in this dispute"),
+                       votedispute("voter2"_n, 1, cs_win));
+
+   BOOST_REQUIRE_EQUAL(success(), deliver(eth_code(), winner_bytes));
+   const auto  joined = get_dispute(1);
+   const auto& cands  = joined["candidates"].get_array();
+   BOOST_REQUIRE_EQUAL(3u, cands.size());
+   BOOST_REQUIRE_EQUAL(cs_win.str(), cands[2]["checksum"].as_string());
+   const auto& win_ops = cands[2]["operators"].get_array();
+   BOOST_REQUIRE_EQUAL(1u, win_ops.size());
+   BOOST_REQUIRE_EQUAL(BATCHOP, win_ops[0].as<name>());
+   BOOST_REQUIRE(epoch_paused());
+   BOOST_REQUIRE_EQUAL(-1, outpcons_epoch(eth_code()));
+
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: owner has already voted in this dispute"),
+                       votedispute("voter1"_n, 1, cs_win));
+   BOOST_REQUIRE_EQUAL(success(), votedispute("voter2"_n, 1, cs_win));
+   BOOST_REQUIRE_EQUAL(success(), votedispute(NODE_DADDY, 1, cs_win));
+   BOOST_REQUIRE_EQUAL(success(), chkdispute(1));
+
+   const auto d = get_dispute(1);
+   BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_RESOLVED", d["status"].as_string());
+   BOOST_REQUIRE_EQUAL(cs_win.str(), d["winning_checksum"].as_string());
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(epoch), outpcons_epoch(eth_code()));
    BOOST_REQUIRE(!epoch_paused());
 } FC_LOG_AND_RETHROW() }
 
