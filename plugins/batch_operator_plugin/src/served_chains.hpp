@@ -26,6 +26,8 @@
 #include <sysio.opreg/opreg_constants.hpp>
 #include <sysio/batch_operator_plugin/table_range.hpp>
 #include <sysio/chain/name.hpp>
+#include <sysio/opp/depot/chains_registry.hpp>
+#include <sysio/opp/opp.hpp>
 #include <sysio/opp/types/types.pb.h>
 #include <sysio/outpost_client/outpost_client.hpp>
 
@@ -46,6 +48,50 @@ struct outpost_descriptor {
    std::string opp_addr;
    std::string opp_inbound_addr;
 };
+
+/// A `sysio.chains` kind as the ABI renders it: the member's name, or its value when the ABI does not name it.
+/// CHAIN_KIND_UNKNOWN, which `sysio.chains` never registers, for a kind this build does not know.
+inline sysio::opp::types::ChainKind decode_chain_kind(const fc::variant& kind) {
+   try {
+      return kind.as<sysio::opp::types::ChainKind>();
+   } catch (const fc::exception&) {
+      return sysio::opp::types::CHAIN_KIND_UNKNOWN;
+   }
+}
+
+/// The active outposts among `sysio.chains` rows as the ABI renders them: each active row but the depot's. A row whose
+/// kind this build does not know is kept with CHAIN_KIND_UNKNOWN, so only that chain is one the node cannot serve.
+/// Throws when another field of a row does not decode.
+inline std::vector<outpost_descriptor> decode_active_outposts(const fc::variants& rows) {
+   namespace chains = sysio::opp::depot::chains;
+   std::vector<outpost_descriptor> active;
+   for (const fc::variant& row : rows) {
+      const fc::variant_object& obj = row.get_object();
+      if (obj[chains::field::is_depot].as_bool() || !obj[chains::field::active].as_bool()) continue;
+      outpost_descriptor op;
+      // `code` is a `slug_name`. fc::slug_name's own from_variant reads the decoded slug string ("" for zero) and the
+      // transitional `{value: <uint64>}` object, so the shape is not probed here.
+      if (const auto code = obj.find(chains::field::code); code != obj.end()) {
+         op.id = code->value().as<fc::slug_name>().value;
+      }
+      op.chain_kind = decode_chain_kind(obj[chains::field::kind]);
+      op.chain_id   = static_cast<uint32_t>(obj[chains::field::external_chain_id].as_uint64());
+      // The remote contract identities live in a nested struct on the row. Absent, they read as empty, which fails
+      // closed in the plugin's client build exactly like a row governance has not configured yet.
+      if (const auto outpost = obj.find(chains::field::outpost);
+          outpost != obj.end() && outpost->value().is_object()) {
+         const fc::variant_object& addrs = outpost->value().get_object();
+         if (const auto a = addrs.find(chains::field::outpost_addr::opp_addr); a != addrs.end()) {
+            op.opp_addr = a->value().as_string();
+         }
+         if (const auto a = addrs.find(chains::field::outpost_addr::opp_inbound_addr); a != addrs.end()) {
+            op.opp_inbound_addr = a->value().as_string();
+         }
+      }
+      active.push_back(std::move(op));
+   }
+   return active;
+}
 
 /// This operator's membership status on each chain it has a `servchains` row for, by chain code.
 using chain_memberships = std::map<uint64_t, chain_service_status>;

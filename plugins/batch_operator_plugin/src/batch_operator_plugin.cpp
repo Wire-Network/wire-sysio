@@ -1297,10 +1297,8 @@ struct batch_operator_plugin::impl {
    //  Outpost registry
    // -----------------------------------------------------------------------
 
-   /// The active outposts on `sysio.chains::chains`, or nullopt when the table cannot be read.
-   ///
-   /// Each row carries the chain's slug_name + kind + external_chain_id + is_depot + active. Outposts are the
-   /// non-depot, active rows; the single is_depot=true row is the WIRE chain itself and is skipped.
+   /// The active outposts on `sysio.chains::chains` (`batch_operator_detail::decode_active_outposts`), or nullopt when
+   /// the table cannot be read or a row does not decode.
    ///
    /// Startup race: in a multi-node cluster the batch-op node replays blocks from the producer asynchronously.
    /// There's a brief window where `sysio.chains` exists on the producer but the local node hasn't replayed far
@@ -1312,37 +1310,12 @@ struct batch_operator_plugin::impl {
          wlog("batch_operator: outpost refresh deferred: sysio.chains could not be read");
          return std::nullopt;
       }
-      std::vector<outpost_descriptor> active;
-      for (const fc::variant& row : *rows) {
-         const fc::variant_object& obj = row.get_object();
-         // `code` is a `slug_name`. fc::slug_name's own from_variant reads the
-         // decoded slug string ("" for zero) and the transitional
-         // `{value: <uint64>}` object, so the shape is not probed here.
-         uint64_t code_val = 0;
-         if (auto code_obj = obj.find(chains::field::code); code_obj != obj.end()) {
-            code_val = code_obj->value().as<fc::slug_name>().value;
-         }
-         bool is_depot = obj[chains::field::is_depot].as_bool();
-         bool is_active = obj[chains::field::active].as_bool();
-         if (is_depot || !is_active) continue;
-         outpost_descriptor od;
-         od.id         = code_val;  // slug_name uint64 doubles as outpost id
-         od.chain_kind = obj[chains::field::kind].as<ChainKind>();
-         od.chain_id   = static_cast<uint32_t>(obj[chains::field::external_chain_id].as_uint64());
-         // The remote contract identities live in a nested struct on the row.
-         // Absent (pre-upgrade row) reads as empty, which fails closed in
-         // `make_outpost_client` exactly like a row governance has not configured yet.
-         if (auto out_it = obj.find(chains::field::outpost);
-             out_it != obj.end() && out_it->value().is_object()) {
-            const fc::variant_object& out_obj = out_it->value().get_object();
-            if (auto a = out_obj.find(chains::field::outpost_addr::opp_addr); a != out_obj.end())
-               od.opp_addr = a->value().as_string();
-            if (auto a = out_obj.find(chains::field::outpost_addr::opp_inbound_addr); a != out_obj.end())
-               od.opp_inbound_addr = a->value().as_string();
-         }
-         active.push_back(std::move(od));
+      try {
+         return batch_operator_detail::decode_active_outposts(*rows);
+      } catch (const fc::exception& e) {
+         wlog("batch_operator: outposts left as last read: a sysio.chains row did not decode: {}", e.top_message());
+         return std::nullopt;
       }
-      return active;
    }
 
    /// Build the outpost client for `op` with the chain-specific plugin factories, for `role` (which Solana IDL

@@ -4,6 +4,7 @@
 #include <sysio.epoch/sysio.epoch.hpp>
 #include <sysio.system/treasury.hpp>
 #include <sysio.tokens/sysio.tokens.hpp>
+#include <sysio.opp.common/chain_kinds.hpp>
 #include <sysio.opp.common/require_privileged.hpp>
 #include <sysio.opp.common/safe_ops.hpp>
 #include <sysio/print.hpp>
@@ -55,8 +56,7 @@ void liq::create(symbol sym, sysio::slug_name chain_code, sysio::slug_name token
    check(sym.is_valid(), "invalid symbol");
 
    const ChainKind kind = kind_of_chain(chain_code);
-   check(kind == ChainKind::CHAIN_KIND_EVM || kind == ChainKind::CHAIN_KIND_SVM,
-         "the chain must be an EVM or SVM outpost");
+   check(opp::registry::is_outpost_chain_kind(kind), "the chain must be an EVM or SVM outpost");
 
    sysio::tokens::tokens_t tokens(TOKENS_ACCOUNT);
    const auto token = tokens.try_get(sysio::tokens::token_key{ token_code });
