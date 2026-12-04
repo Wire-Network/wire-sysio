@@ -485,6 +485,27 @@ BOOST_AUTO_TEST_SUITE(block_extraction)
       BOOST_CHECK( id_log.at(1) == expected_ids );
    }
 
+   /// When the replacement block's onblock fails, nothing replaces the abandoned onblock, so only the block start
+   /// clearing it keeps it out of the accepted block.
+   BOOST_FIXTURE_TEST_CASE(failed_onblock_after_abandoned_block_not_recorded, extraction_test_fixture) {
+      // Different data stands in for the different parent of the replacement block.
+      const packed_transaction abandoned   = make_onblock_trx( 1 );
+      const packed_transaction replacement = make_onblock_trx( 2 );
+      const chain::transaction_trace_ptr failed = make_onblock_trace( replacement, 1, 0 );
+      failed->receipt.reset();
+
+      signal_block_start( 1 );
+      signal_applied_transaction( make_onblock_trace( abandoned, 1, 0 ),
+                                  std::make_shared<packed_transaction>( abandoned ) );
+      signal_block_start( 1 );
+      signal_applied_transaction( failed, std::make_shared<packed_transaction>( replacement ) );
+      signal_accepted_block( make_block( chain::block_id_type(), 1, 1, "bp.one"_n, {} ) );
+
+      BOOST_REQUIRE_EQUAL( data_log.size(), 1u );
+      BOOST_CHECK( std::get<block_trace_v0>( data_log.at(0) ).transactions.empty() );
+      BOOST_CHECK( id_log.at(1).empty() );
+   }
+
 BOOST_AUTO_TEST_SUITE_END()
 
 
