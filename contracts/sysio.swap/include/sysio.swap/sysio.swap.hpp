@@ -323,8 +323,9 @@ namespace sysio {
          void restart_tick_clock(const pair_key& key);
          /// The WIRE this contract is owed right now on the shadow it holds, from the
          /// token's public state: `shadow::owed` over the contract's row and the current
-         /// index. Zero when the token has never distributed (no index row), so a
-         /// plain token in a yield leg reads as owing nothing.
+         /// index. Zero when the token has no index row or a zero index (it has never
+         /// distributed, so a plain token in a yield leg owes nothing), or when the
+         /// contract has no row in it.
          uint64_t owed_yield(const extended_symbol& shadow) const;
          /// Settle the owed yield of a yield pool into its other leg without minting:
          /// credit the pool, record the receipt keyed by the shadow contract, and call
