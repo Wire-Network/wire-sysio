@@ -21,8 +21,9 @@ The depot's two clocks, and batch operator scheduling, for the OPP (Outpost Prot
   (`sysio.msgch::chkcons`, through `closebooks`), or at the advance after it, whichever runs first. A late
   delivery made within that window counts, and an idle or disputed next epoch holds none of the epoch's duty back.
 - On an idle chain the group stays as it is, so an operator it seats stays blocked from
-  `sysio.opreg::regoperator` and `joinchain` until enough advances happen, each of which needs traffic or
-  a `resendroster`; a seat in `previous_group` blocks them until its epoch's books close.
+  `sysio.opreg::regoperator`, and an evicted one from `joinchain`, until enough advances happen, each of
+  which needs traffic or a `resendroster`; a seat in `previous_group` blocks them until its epoch's books
+  close. A seated operator that left the chain cancels its leave with `joinchain` at any time.
 - Owns the **economic clock** (`economycfg`): a fixed grid of economic epochs from a configured start
   time that may lie in the past. It drives emissions accrual and pay, collateral-withdrawal maturity and
   the producer pay slot count, and never waits on outpost consensus.
