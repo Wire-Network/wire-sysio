@@ -211,6 +211,9 @@ memory and skip older slices once a newer match is known. A candidate whose
 full ID cannot be confirmed from the canonical trace can require reading that
 slice's transaction ID log.
 
+The ID of a block's implicit `onblock` transaction resolves like any other
+transaction ID.
+
 **Response (200):** A single transaction object in the same shape as one
 element of `transactions` in the `get_block` response (`id`, `block_num`,
 `block_time`, `producer_block_id`, `actions`, `cpu_usage_us`,
