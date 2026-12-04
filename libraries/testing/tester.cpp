@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdlib>
 #include <ranges>
+#include <set>
 #include <filesystem>
 #include <string_view>
 
@@ -46,6 +47,17 @@ namespace {
    /// wasm tests' contracts.
    constexpr std::string_view account_policy_bandwidth_weight = "0.0010 SYS";
    constexpr std::string_view account_policy_ram_weight       = "10.0000 SYS";
+
+   /// Sign `trx` with the active key of each of `signers`, once per distinct key.
+   void sign_with_active_keys(signed_transaction& trx, const vector<account_name>& signers,
+                              const chain_id_type& chain_id) {
+      std::set<public_key_type> signed_keys;
+      for (const account_name& signer : signers) {
+         const private_key_type key = base_tester::get_private_key(signer, "active");
+         if (signed_keys.insert(key.get_public_key()).second)
+            trx.sign(key, chain_id);
+      }
+   }
 
 } // namespace
 
@@ -690,7 +702,9 @@ namespace {
       include_roa_policy &= under_roa && sysio_sets_limits;
       include_ram_gift &= under_roa && sysio_sets_limits;
 
+      bool sets_limits = false;
       const auto set_limits = [&](int64_t ram_bytes, int64_t bandwidth_weight) {
+         sets_limits = true;
          trx.actions.emplace_back(get_action(sysio::chain::config::system_account_name, "setalimits"_n,
                                              vector<permission_level>{{sysio::chain::config::system_account_name, sysio::chain::config::active_name}},
                                              fc::mutable_variant_object()
@@ -726,10 +740,13 @@ namespace {
       }
 
       set_transaction_headers(trx);
-      trx.sign( get_private_key( creator, "active" ), control->get_chain_id()  );
-      if (include_roa_policy) {
-         trx.sign( get_private_key( NODE_DADDY, "active" ), control->get_chain_id() );
-      }
+      // the creator, sysio for setalimits, and NODE_DADDY for the policy
+      vector<account_name> signers{creator};
+      if (sets_limits)
+         signers.push_back(sysio::chain::config::system_account_name);
+      if (include_roa_policy)
+         signers.push_back(NODE_DADDY);
+      sign_with_active_keys(trx, signers, control->get_chain_id());
       return push_transaction( trx );
    }
 
@@ -797,9 +814,10 @@ namespace {
       ));
 
       set_transaction_headers(trx);
-      trx.sign(get_private_key(issuer, "active"), control->get_chain_id());
-      if (sets_limits && issuer != sysio::chain::config::system_account_name)
-         trx.sign(get_private_key(sysio::chain::config::system_account_name, "active"), control->get_chain_id());
+      vector<account_name> signers{issuer};
+      if (sets_limits)
+         signers.push_back(sysio::chain::config::system_account_name);
+      sign_with_active_keys(trx, signers, control->get_chain_id());
       return push_transaction(trx);
    }
 

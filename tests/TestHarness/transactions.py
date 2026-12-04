@@ -370,9 +370,9 @@ class Transactions(NodeopQueries):
             trx = {"actions": [setLimits, addPolicy]}
             opts = ""
             if sign:
-                # Of the issuer's key and sysio@active's keys (for setalimits), only those the chain requires.
-                available = [issuer.activePublicKey] + self.permissionKeys("sysio", "active")
-                opts = "--sign-with " + json.dumps(self.requiredKeys(trx, available), separators=(",", ":"))
+                # Of the unlocked wallets' keys, only those the chain requires (the issuer, and sysio for setalimits),
+                # as clio selects keys itself.
+                opts = "--sign-with " + json.dumps(self.requiredKeys(trx, self.walletKeys()), separators=(",", ":"))
             executed, trans = self.pushTransaction(trx, opts=opts)
             if not executed:
                 if exitOnError:
@@ -393,13 +393,9 @@ class Transactions(NodeopQueries):
         result = self.processUrllibRequest("chain", "get_required_keys", payload, exitOnError=True)
         return result["payload"]["required_keys"]
 
-    def permissionKeys(self, accountName, permission):
-        """Return the public keys of ``accountName@permission`` as the chain reports them."""
-        account = self.getSysioAccount(accountName, exitOnError=True)
-        for perm in account["permissions"]:
-            if perm["perm_name"] == permission:
-                return [keyWeight["key"] for keyWeight in perm["required_auth"]["keys"]]
-        Utils.errorExit(f"{accountName} has no {permission} permission")
+    def walletKeys(self):
+        """Return the public keys of every unlocked wallet (``clio wallet keys``)."""
+        return self.processClioCmd("wallet keys", "wallet keys", silentErrors=False, exitOnError=True)
 
     def finiteLimitsAction(self, owner):
         """Return sysio's ``setalimits`` action giving ``owner`` finite limits, or None when every limit is finite or

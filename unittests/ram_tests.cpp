@@ -59,6 +59,23 @@ void check_failed_policy_creates_no_account(base_tester& chain) {
    BOOST_REQUIRE(account_exists());
 }
 
+/// create_account by a privileged creator other than sysio (sysio.roa), with and without the RAM gift: the setalimits
+/// it adds is signed by sysio as well. `no_gift_ram` is the RAM the account holds before its policy without the gift.
+void check_privileged_creator(base_tester& chain, int64_t no_gift_ram) {
+   const account_name creator = config::roa_account_name;
+   const account_name with_gift = "bycreatora"_n;
+   const account_name without_gift = "bycreatorb"_n;
+
+   chain.create_account(with_gift, creator, false, true, true, true);
+   BOOST_TEST((account_limits(chain, with_gift) ==
+               std::array{static_cast<int64_t>(base_tester::newaccount_ram) + account_policy_ram,
+                          account_policy_bandwidth, account_policy_bandwidth}));
+
+   chain.create_account(without_gift, creator, false, true, true, false);
+   BOOST_TEST((account_limits(chain, without_gift) ==
+               std::array{no_gift_ram + account_policy_ram, account_policy_bandwidth, account_policy_bandwidth}));
+}
+
 /**
  * Validating tester with an account whose RAM quota can be set to leave an exact number of bytes free, and a
  * contract (`ram_restrictions_test`) that bills its rows to a named payer. The chain checks native `setcode`, `setabi`
@@ -795,6 +812,16 @@ BOOST_FIXTURE_TEST_CASE(account_policy_failure_creates_no_account_bios, validati
 
 BOOST_FIXTURE_TEST_CASE(account_policy_failure_creates_no_account_system, sysio_system::sysio_system_tester) { try {
     check_failed_policy_creates_no_account(*this);
+} FC_LOG_AND_RETHROW() }
+
+// Under sysio.bios an account created without the gift starts unlimited: its RAM is the policy's alone.
+BOOST_FIXTURE_TEST_CASE(account_policy_privileged_creator_bios, validating_tester) { try {
+    check_privileged_creator(*this, 0);
+} FC_LOG_AND_RETHROW() }
+
+// Under sysio.system newaccount gives every account newaccount_ram first.
+BOOST_FIXTURE_TEST_CASE(account_policy_privileged_creator_system, sysio_system::sysio_system_tester) { try {
+    check_privileged_creator(*this, static_cast<int64_t>(newaccount_ram));
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()
