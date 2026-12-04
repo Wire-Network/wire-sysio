@@ -348,7 +348,7 @@ class Transactions(NodeopQueries):
     def addRoaPolicy(self, issuer, owner, net=0, cpu=0, ram=0, waitForTransBlock=False, exitOnError=False, sign=False):
         assert(isinstance(owner, Account))
         assert(isinstance(issuer, Account))
-        signStr = NodeopQueries.sign_str(sign, [owner.activePublicKey])
+        signStr = NodeopQueries.sign_str(sign, [issuer.activePublicKey])
         cmdDesc="push action"
         time_block = self.getHeadBlockNum()
         # sysio.roa::addpolicy requires every weight in the core SYS symbol (4-precision); a bare
@@ -367,7 +367,12 @@ class Transactions(NodeopQueries):
             # In the grant's transaction: an unlimited RAM limit set to 0 on its own fails the RAM check.
             addPolicy = {"account": "sysio.roa", "name": "addpolicy",
                          "authorization": [{"actor": issuer.name, "permission": "active"}], "data": args}
-            executed, trans = self.pushTransaction({"actions": [setLimits, addPolicy]})
+            opts = ""
+            if sign:
+                # The issuer's key, and sysio@active's for setalimits.
+                keys = dict.fromkeys([issuer.activePublicKey] + self.permissionKeys("sysio", "active"))
+                opts = "--sign-with " + json.dumps(list(keys), separators=(",", ":"))
+            executed, trans = self.pushTransaction({"actions": [setLimits, addPolicy]}, opts=opts)
             if not executed:
                 if exitOnError:
                     Utils.errorExit(f"addpolicy for {owner.name} failed: {trans}")
@@ -380,6 +385,14 @@ class Transactions(NodeopQueries):
         self.trackCmdTransaction(trans)
 
         return self.waitForTransBlockIfNeeded(trans, waitForTransBlock, exitOnError=exitOnError)
+
+    def permissionKeys(self, accountName, permission):
+        """Return the public keys of ``accountName@permission`` as the chain reports them."""
+        account = self.getSysioAccount(accountName, exitOnError=True)
+        for perm in account["permissions"]:
+            if perm["perm_name"] == permission:
+                return [keyWeight["key"] for keyWeight in perm["required_auth"]["keys"]]
+        Utils.errorExit(f"{accountName} has no {permission} permission")
 
     def finiteLimitsAction(self, owner):
         """Return sysio's ``setalimits`` action giving ``owner`` finite limits, or None when every limit is finite or

@@ -42,6 +42,11 @@ namespace {
    constexpr std::string_view node_daddy_self_funded_ram = "0.1000 SYS";
    constexpr std::string_view zero_sys                   = "0.0000 SYS";
 
+   /// The policy create_account has NODE_DADDY issue: NET and CPU weight each, and RAM weight, which covers the
+   /// wasm tests' contracts.
+   constexpr std::string_view account_policy_bandwidth_weight = "0.0010 SYS";
+   constexpr std::string_view account_policy_ram_weight       = "10.0000 SYS";
+
 } // namespace
 
    kv_engine default_kv_engine() {
@@ -691,8 +696,11 @@ namespace {
                                              ("cpu_weight", bandwidth_weight)));
       }
 
-      if( include_roa_policy ) {
-         // ramWeight of 4 SYS needed to cover wasmtest contract use
+      // The gift makes the limits finite in the policy's own transaction. Without it they are known only once the
+      // account exists (unlimited under sysio.bios, finite under sysio.system), so the policy follows in a second
+      // transaction through add_roa_policy, which makes only the unlimited ones finite.
+      const bool policy_in_trx = include_roa_policy && include_ram_gift;
+      if( policy_in_trx ) {
          trx.actions.emplace_back(get_action(config::roa_account_name, "addpolicy"_n,
                                              vector<permission_level>{
                                                 {NODE_DADDY, sysio::chain::config::active_name},
@@ -700,9 +708,9 @@ namespace {
                                              mutable_variant_object()
                                              ("owner", a)
                                              ("issuer", NODE_DADDY)
-                                             ("net_weight", "0.0010 SYS")
-                                             ("cpu_weight", "0.0010 SYS")
-                                             ("ram_weight", "10.0000 SYS")
+                                             ("net_weight", std::string(account_policy_bandwidth_weight))
+                                             ("cpu_weight", std::string(account_policy_bandwidth_weight))
+                                             ("ram_weight", std::string(account_policy_ram_weight))
                                              ("network_gen", 0)
                                              ("time_block", 0)
          ));
@@ -710,10 +718,15 @@ namespace {
 
       set_transaction_headers(trx);
       trx.sign( get_private_key( creator, "active" ), control->get_chain_id()  );
-      if (include_roa_policy) {
+      if (policy_in_trx) {
          trx.sign( get_private_key( NODE_DADDY, "active" ), control->get_chain_id() );
       }
-      return push_transaction( trx );
+      transaction_trace_ptr trace = push_transaction( trx );
+      if (include_roa_policy && !policy_in_trx) {
+         add_roa_policy(NODE_DADDY, a, std::string(account_policy_bandwidth_weight),
+                        std::string(account_policy_bandwidth_weight), std::string(account_policy_ram_weight), 0, 0);
+      }
+      return trace;
    }
 
    transaction_trace_ptr base_tester::register_node_owner(account_name owner, uint32_t tier) {

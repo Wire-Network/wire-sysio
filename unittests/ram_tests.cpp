@@ -25,6 +25,18 @@ using namespace sysio::chain;
 using namespace sysio::testing;
 using mvo = fc::mutable_variant_object;
 
+/// RAM bytes of the policy create_account issues each account (10.0000 SYS at the testers' byte price).
+constexpr int64_t account_policy_ram = 100'000 * base_tester::bytes_per_unit;
+/// NET and CPU weight of that policy (0.0010 SYS).
+constexpr int64_t account_policy_bandwidth = 10;
+
+/// The chain resource limits of `account`.
+std::array<int64_t, 3> account_limits(const base_tester& chain, account_name account) {
+   int64_t ram = 0, net = 0, cpu = 0;
+   chain.control->get_resource_limits_manager().get_account_limits(account, ram, net, cpu);
+   return {ram, net, cpu};
+}
+
 /**
  * Validating tester with an account whose RAM quota can be set to leave an exact number of bytes free, and a
  * contract (`ram_restrictions_test`) that bills its rows to a named payer. The chain checks native `setcode`, `setabi`
@@ -737,6 +749,22 @@ BOOST_FIXTURE_TEST_CASE(native_shrink_passes_while_account_is_over_ram_quota, na
     set_ram_headroom(0);
     BOOST_REQUIRE_EXCEPTION(push_actions({setdata_action(row_bytes), updateauth_action(keys_authority(3))}),
                             ram_usage_exceeded, fc_exception_message_contains("insufficient ram"));
+} FC_LOG_AND_RETHROW() }
+
+// create_account with a ROA policy but no RAM gift issues the policy once the account exists. Under sysio.bios the
+// account starts unlimited, so its limits are exactly the policy's.
+BOOST_FIXTURE_TEST_CASE(account_policy_without_ram_gift_bios, validating_tester) { try {
+    create_account("nogift"_n, config::system_account_name, false, true, true, false);
+    BOOST_TEST((account_limits(*this, "nogift"_n) ==
+                std::array{account_policy_ram, account_policy_bandwidth, account_policy_bandwidth}));
+} FC_LOG_AND_RETHROW() }
+
+// Under sysio.system newaccount already gave the account finite limits, and the policy adds to them.
+BOOST_FIXTURE_TEST_CASE(account_policy_without_ram_gift_system, sysio_system::sysio_system_tester) { try {
+    create_account("nogift"_n, config::system_account_name, false, true, true, false);
+    BOOST_TEST((account_limits(*this, "nogift"_n) ==
+                std::array{static_cast<int64_t>(newaccount_ram) + account_policy_ram, account_policy_bandwidth,
+                           account_policy_bandwidth}));
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()
