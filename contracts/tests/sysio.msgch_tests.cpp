@@ -469,8 +469,7 @@ constexpr size_t   SCHEDULE_LANE_BYTES       = 24 * 1024;
 constexpr size_t   MAX_GENERAL_ATTESTATION_DATA_BYTES =
    MAX_ENVELOPE_BYTES - ENVELOPE_BASELINE_BYTES - SCHEDULE_LANE_BYTES - ATTESTATION_OVERHEAD_BYTES;
 
-/// Mirrors of the window ceilings `sysio.epoch::setconfig` enforces in `sysio.epoch.hpp`.
-constexpr uint32_t MAX_BATCH_OP_GROUPS     = 8;
+/// Mirror of the group-size ceiling `sysio.epoch::setconfig` enforces in `sysio.epoch.hpp`.
 constexpr uint32_t MAX_OPERATORS_PER_EPOCH = 7;
 
 /// `register_outpost(CHAIN_KIND_SVM, ...)` registers the spelling `"SOL"`.
@@ -860,42 +859,40 @@ BOOST_FIXTURE_TEST_CASE(buildenv_ships_only_its_own_outposts_rows, sysio_msgch_e
    BOOST_REQUIRE_EQUAL(0u, queued_attestations(SOL_OUTPOST_ID));
 } FC_LOG_AND_RETHROW() }
 
-/// WIRE-415: the largest window's schedule rows fit SCHEDULE_LANE_BYTES, so a general row at
+/// WIRE-415: the largest group's schedule rows fit SCHEDULE_LANE_BYTES, so a general row at
 /// MAX_GENERAL_ATTESTATION_DATA_BYTES always ships beside them. Built at the extremes `sysio.epoch` allows:
-/// 8 groups of 7, 13-character names, and an EVM and an SVM link on every operator.
-BOOST_AUTO_TEST_CASE(the_largest_windows_schedule_fits_its_lane_budget) { try {
+/// one group of 7, 13-character names, and an EVM and an SVM link on every operator.
+BOOST_AUTO_TEST_CASE(the_largest_groups_schedule_fits_its_lane_budget) { try {
    constexpr size_t EVM_KEY_BYTES = 33;   // a compressed EM key, as authex stores it
    constexpr size_t SVM_KEY_BYTES = 32;   // an ED key
    const std::string longest_name = "zzzzzzzzzzzzj";
 
    opp::attestations::Operators           roster;
    opp::attestations::BatchOperatorGroups groups;
-   groups.set_active_group_index(MAX_BATCH_OP_GROUPS - 1);
+   groups.set_active_group_index(0);
    groups.set_epoch_index(std::numeric_limits<uint32_t>::max());
    groups.set_epoch_duration_sec(std::numeric_limits<uint32_t>::max());
-   for (uint32_t g = 0; g < MAX_BATCH_OP_GROUPS; ++g) {
-      auto* group = groups.add_groups();
-      for (uint32_t m = 0; m < MAX_OPERATORS_PER_EPOCH; ++m) {
-         auto* member = group->add_operators();
-         member->set_kind(opp::types::CHAIN_KIND_WIRE);
-         member->set_address(longest_name);
+   auto* group = groups.add_groups();
+   for (uint32_t m = 0; m < MAX_OPERATORS_PER_EPOCH; ++m) {
+      auto* member = group->add_operators();
+      member->set_kind(opp::types::CHAIN_KIND_WIRE);
+      member->set_address(longest_name);
 
-         auto* entry = roster.add_operators();
-         entry->mutable_account()->set_name(longest_name);
-         entry->set_type(opp::types::OPERATOR_TYPE_BATCH);
-         entry->set_status(opp::types::OPERATOR_STATUS_SLASHED);   // the widest status varint
-         auto* evm = entry->add_addresses();
-         evm->set_kind(opp::types::CHAIN_KIND_EVM);
-         evm->set_address(std::string(EVM_KEY_BYTES, '\xff'));
-         auto* svm = entry->add_addresses();
-         svm->set_kind(opp::types::CHAIN_KIND_SVM);
-         svm->set_address(std::string(SVM_KEY_BYTES, '\xff'));
-      }
+      auto* entry = roster.add_operators();
+      entry->mutable_account()->set_name(longest_name);
+      entry->set_type(opp::types::OPERATOR_TYPE_BATCH);
+      entry->set_status(opp::types::OPERATOR_STATUS_SLASHED);   // the widest status varint
+      auto* evm = entry->add_addresses();
+      evm->set_kind(opp::types::CHAIN_KIND_EVM);
+      evm->set_address(std::string(EVM_KEY_BYTES, '\xff'));
+      auto* svm = entry->add_addresses();
+      svm->set_kind(opp::types::CHAIN_KIND_SVM);
+      svm->set_address(std::string(SVM_KEY_BYTES, '\xff'));
    }
 
    const size_t schedule_bytes =
       2 * ATTESTATION_OVERHEAD_BYTES + roster.ByteSizeLong() + groups.ByteSizeLong();
-   BOOST_TEST_MESSAGE("largest window's schedule lane = " << schedule_bytes << " bytes");
+   BOOST_TEST_MESSAGE("largest group's schedule lane = " << schedule_bytes << " bytes");
    BOOST_REQUIRE_LE(schedule_bytes, SCHEDULE_LANE_BYTES);
 } FC_LOG_AND_RETHROW() }
 

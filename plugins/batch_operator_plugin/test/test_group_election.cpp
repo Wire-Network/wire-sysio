@@ -628,56 +628,47 @@ BOOST_AUTO_TEST_CASE(a_paused_chain_gets_only_the_books_close) try {
    BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
 } FC_LOG_AND_RETHROW();
 
-/// The group on duty reports the chain's backlog at any time; the next group of the window only once the chain has
-/// stayed not due the liveness grace past its epoch start, and never once it is due; any other seat never does.
-BOOST_AUTO_TEST_CASE(the_next_group_reports_the_backlog_once_the_chain_stays_not_due) try {
+/// The group on duty reports the chain's backlog at any time; a seat in another group of the window never does, the
+/// group after the one on duty included, and neither does an operator seated nowhere.
+BOOST_AUTO_TEST_CASE(only_the_group_on_duty_reports_the_backlog_at_any_time) try {
    const chain_epochs views = decode_both().views;
    const chain_epoch_view& elected = views.at(fast_chain.value);
-   BOOST_CHECK(!in_next_group(elected));
    BOOST_CHECK(reports_backlog(elected, elected.epoch_start));
 
-   // `self` sits in group 1, after the slow chain's group 0 on duty.
-   chain_epoch_view next = views.at(slow_chain.value);
-   BOOST_CHECK(in_next_group(next));
-   const fc::time_point reports_from = next.epoch_start + liveness_grace(next);
-   BOOST_CHECK(!reports_backlog(next, reports_from - fc::milliseconds(1)));
-   BOOST_CHECK(reports_backlog(next, reports_from));
-   BOOST_CHECK(reports_backlog(next, reports_from + fc::days(1)));
-   next.due_at = reports_from;
-   BOOST_CHECK(!reports_backlog(next, reports_from + fc::days(1)));
+   // `self` sits in group 1, after the slow chain's group 0 on duty, and in no announced group.
+   const chain_epoch_view after = views.at(slow_chain.value);
+   BOOST_CHECK(!after.in_announced_group);
+   const fc::time_point reports_from = after.epoch_start + liveness_grace(after);
+   BOOST_CHECK(!reports_backlog(after, reports_from + fc::days(1)));
 
-   // Group 2 on duty, `self` in group 1: neither on duty nor next.
-   chain_epoch_view behind = views.at(slow_chain.value);
-   behind.election = evaluate_group_election(idle_group, sliding_window(), sysio::chain::name(self));
-   BOOST_CHECK(!in_next_group(behind));
-   BOOST_CHECK(!reports_backlog(behind, reports_from + fc::days(1)));
    // Seated in no group.
    chain_epoch_view unseated = views.at(slow_chain.value);
    unseated.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name("batchop.z"));
-   BOOST_CHECK(!in_next_group(unseated));
    BOOST_CHECK(!reports_backlog(unseated, reports_from + fc::days(1)));
 } FC_LOG_AND_RETHROW();
 
-/// A member of the group a fixed schedule announced (`next_group`) sits in the next group though the window seats it
-/// nowhere, so it reports the chain's backlog under the next group's rule; a row without the field does not decode.
-BOOST_AUTO_TEST_CASE(the_announced_group_reports_the_backlog_as_the_next_group) try {
+/// A member of the group announced to take duty next (`next_group`), though the group on duty does not seat it, reports
+/// the chain's backlog once the chain has stayed not due the liveness grace past its epoch start, and never once it is
+/// due; a row without the field does not decode.
+BOOST_AUTO_TEST_CASE(the_announced_group_reports_the_backlog_once_the_chain_stays_not_due) try {
    constexpr auto newcomer = "batchop.z";
    const auto view_announcing = [&](std::initializer_list<const char*> announced) {
       return decode_chain_epoch(
          state_row(slow_chain, slow_epoch, slow_start_sec, on_duty_group, traffic(), false, {}, announced),
          config_row(slow_chain, slow_duration_sec), decided_epochs{}, sysio::chain::name(newcomer), max_poll);
    };
-   const chain_epoch_view announced = view_announcing({on_duty_peer, newcomer});
+   chain_epoch_view announced = view_announcing({on_duty_peer, newcomer});
    BOOST_CHECK(announced.in_announced_group);
    BOOST_CHECK_EQUAL(static_cast<unsigned>(announced.election.my_group), static_cast<unsigned>(GROUP_NONE));
-   BOOST_CHECK(in_next_group(announced));
    const fc::time_point reports_from = announced.epoch_start + liveness_grace(announced);
    BOOST_CHECK(!reports_backlog(announced, reports_from - fc::milliseconds(1)));
    BOOST_CHECK(reports_backlog(announced, reports_from));
+   BOOST_CHECK(reports_backlog(announced, reports_from + fc::days(1)));
+   announced.due_at = reports_from;
+   BOOST_CHECK(!reports_backlog(announced, reports_from + fc::days(1)));
 
    const chain_epoch_view not_announced = view_announcing({on_duty_peer});
    BOOST_CHECK(!not_announced.in_announced_group);
-   BOOST_CHECK(!in_next_group(not_announced));
    BOOST_CHECK(!reports_backlog(not_announced, reports_from));
 
    fc::mutable_variant_object without(state_row(slow_chain, slow_epoch, slow_start_sec, on_duty_group));

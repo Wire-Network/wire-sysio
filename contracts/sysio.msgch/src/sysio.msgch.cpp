@@ -250,11 +250,11 @@ struct duty_group {
    }
 };
 
-/// `members`, a group of outpost `chain_code`'s window, as consensus counts it: a seat per member and the eligible
+/// `members`, a group of outpost `chain_code`'s schedule, as consensus counts it: a seat per member and the eligible
 /// members, read in one pass so the majority and the members counted toward it cannot diverge.
 ///
-/// The group is a snapshot taken at `schbatchgps` / `advance`; it may be shorter than the configured
-/// `operators_per_epoch` when the chain's serving roster could not fill it, and the seats are the members it holds.
+/// The group is a snapshot taken at `schbatchgps` / `advance`; it may hold fewer than `operators_per_epoch` members
+/// (`sysio.epoch::finishadv`), and the seats are the members it holds.
 /// A member slashed, terminated, evicted or dropped below its collateral minimum mid-epoch keeps its seat but is no
 /// longer eligible: `deliver` refuses it, and a delivery it made earlier no longer counts.
 duty_group duty_group_from(const std::vector<name>& members, uint64_t chain_code) {
@@ -274,24 +274,16 @@ duty_group duty_group_of(uint64_t chain_code) {
    return duty_group_from(state->batch_op_groups[state->current_batch_op_group], chain_code);
 }
 
-/// Groups of a chain's window whose members report its outbound backlog: the group on duty and the next one.
-constexpr size_t REPORTING_GROUPS = 2;
-
-/// The groups of `state`'s schedule that `account` reports the chain's backlog in: the group on duty and the next one,
-/// the window's (`batch_op_groups[current + 1]`) or a fixed schedule's announced `next_group`, each of which makes the
-/// chain due by its own strict majority. A window's groups are disjoint, while a fixed schedule's announced group shares
-/// members with the group on duty, so a member of both reports in both. Empty when `account` sits in none.
+/// The groups of `state`'s schedule that `account` reports the chain's backlog in: the group on duty and the group
+/// announced to take duty next (`next_group`), each of which makes the chain due by its own strict majority. The
+/// announced group shares members with the group on duty, so a member of both reports in both. Empty when `account`
+/// sits in neither.
 std::vector<std::vector<name>> reporting_groups_of(const epoch::epoch_state& state, name account) {
-   const auto seats = [&](const std::vector<name>& members) {
-      return std::find(members.begin(), members.end(), account) != members.end();
-   };
    std::vector<std::vector<name>> groups;
-   const size_t on_duty = state.current_batch_op_group;
-   const size_t end     = std::min(on_duty + REPORTING_GROUPS, state.batch_op_groups.size());
-   for (size_t g = on_duty; g < end; ++g) {
-      if (seats(state.batch_op_groups[g])) groups.push_back(state.batch_op_groups[g]);
+   if (epoch::in_current_group(state, account)) groups.push_back(state.batch_op_groups[state.current_batch_op_group]);
+   if (std::find(state.next_group.begin(), state.next_group.end(), account) != state.next_group.end()) {
+      groups.push_back(state.next_group);
    }
-   if (seats(state.next_group)) groups.push_back(state.next_group);
    return groups;
 }
 
@@ -1524,8 +1516,8 @@ void msgch::reportqueue(name batch_op, uint64_t chain_code, uint32_t epoch_index
    // No idle heartbeat: only a pending backlog is reported.
    check(pending_count > 0, REPORT_WITHOUT_BACKLOG);
 
-   // The reporter sits in the chain's group on duty or the next one, or both, and is eligible: eligibility is the
-   // member's own, the same in every group it sits in.
+   // The reporter sits in the chain's group on duty or the announced one, or both, and is eligible: eligibility is
+   // the member's own, the same in every group it sits in.
    const std::vector<std::vector<name>> member_groups = reporting_groups_of(*state, batch_op);
    check(!member_groups.empty(), REPORTER_NOT_IN_GROUP);
    std::vector<duty_group> groups;
@@ -1625,9 +1617,9 @@ void msgch::resolvedisp(uint64_t chain_code, uint32_t epoch_index, checksum256 w
    check(apply_consensus(get_self(), chain_code, epoch_index, raw, winning_checksum),
          "resolvedisp: winning envelope failed depot validation; dispute left OPEN");
 
-   // The resolution records the chain's traffic at its time, so the chain becomes due and moves on to its next group:
-   // the resolved group, its losers slashed, holds no majority of its seats to report a backlog. On a fixed schedule
-   // that is the replacement its last advance announced, or else the resolved group (sysio.epoch README, Recovery).
+   // The resolution records the chain's traffic at its time, so the chain becomes due and moves on: the resolved group,
+   // its losers slashed, holds no majority of its seats to report a backlog. The next group on duty is the replacement
+   // its last advance announced, or else the resolved group (sysio.epoch README, Recovery).
    send_note_traffic(get_self(), chain_code, current_time_point());
 }
 

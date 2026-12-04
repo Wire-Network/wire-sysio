@@ -81,9 +81,8 @@ cannot be built is retried from them on the next cycle.
 **Backlog (Outposts → WIRE):**
 
 Run by the members of the elected group and, once the chain has stayed not due a chain minimum past its
-epoch start, by the members of the next group (the replacement `sysio.epoch` announced, when there is one), whose own
-strict majority makes the chain due
-when the group on duty no longer holds a majority of eligible reporters:
+epoch start, by the members of the group `sysio.epoch` announced to take duty next, when there is one, whose own
+strict majority makes the chain due when the group on duty no longer holds a majority of eligible reporters:
 
 1. Once the depot has decided the chain's current epoch N and the outpost's latest emitted epoch is N,
    read the outpost's outbound backlog at one block or slot (ETH `OPP.latestFinalizedOutboundEpoch()`,

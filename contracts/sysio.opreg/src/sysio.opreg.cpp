@@ -339,7 +339,7 @@ void opreg::setconfig(uint64_t terminate_prune_delay_ms,
    {
       sysio::epoch::epochcfg_t epoch_cfgs(EPOCH_ACCOUNT);
       for (auto it = epoch_cfgs.begin(); it != epoch_cfgs.end(); ++it) {
-         check(duties_in_window(terminate_window_ms, it->epoch_duration_sec, it->batch_op_groups) >=
+         check(duties_in_window(terminate_window_ms, it->epoch_duration_sec) >=
                   terminate_min_pct_samples,
                window_short_of_pct_samples_msg);
       }

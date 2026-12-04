@@ -46,7 +46,7 @@ namespace epoch {
       constexpr auto batch_op_groups        = "batch_op_groups";
       constexpr auto is_paused              = "is_paused";
       constexpr auto previous_group         = "previous_group";  ///< the group that served the previous epoch
-      constexpr auto next_group             = "next_group";      ///< the group a fixed schedule announced
+      constexpr auto next_group             = "next_group";      ///< the group announced to take duty next
       constexpr auto epoch_duration_sec     = "epoch_duration_sec";   ///< on `epochcfg`
       constexpr auto late_window_sec        = "late_window_sec";      ///< on `epochcfg`
    }
@@ -91,7 +91,7 @@ inline constexpr fc::microseconds min_delivery_timeout = fc::seconds(5);
 inline constexpr fc::microseconds max_delivery_timeout = fc::seconds(60);
 /// Chain minimums a decided epoch stays due before every operator serving the chain, elected or not, pushes
 /// `chkcons` for it: the elected group has that long, many of its polls, to advance it first. Also how long past its
-/// epoch start a chain stays not due before the next group of its window reports its backlog.
+/// epoch start a chain stays not due before the group announced to take duty next reports its backlog.
 inline constexpr int64_t liveness_grace_minimums = 1;
 
 /// How the relay paces itself on one chain.
@@ -128,7 +128,7 @@ struct chain_epoch_view {
    bool             in_previous_group = false;
    /// The previous epoch's books are open: its `previous_group` is not empty.
    bool             books_open        = false;
-   /// This operator sits in the group a fixed schedule announced (`next_group`), which the next advance puts on duty.
+   /// This operator sits in the group announced to take duty at the next advance (`next_group`).
    bool             in_announced_group = false;
    group_election   election;              ///< this operator's standing on the chain's own window
    epoch_cadence    cadence;               ///< derived from `epoch_duration`
@@ -369,21 +369,14 @@ inline void record_paced_pushes(paced_pushes& paced, const std::vector<chkcons_p
    }
 }
 
-/// Whether this operator sits in the group the next advance puts on duty on `view`'s chain: the group after the one on
-/// duty in its window, or the group a fixed schedule announced.
-inline bool in_next_group(const chain_epoch_view& view) {
-   if (view.in_announced_group) return true;
-   return view.election.my_group != GROUP_NONE && view.election.current_group != GROUP_NONE &&
-          view.election.my_group == view.election.current_group + 1;
-}
-
 /// Whether this operator reports `view`'s chain's outbound backlog at `now` (`sysio.msgch::reportqueue`): elected on
-/// the chain's current epoch, or seated in its next group while the chain is still not due the liveness grace past
-/// its epoch start, so the next group's own majority makes it due when the group on duty no longer holds a majority
-/// of eligible reporters.
+/// the chain's current epoch, or seated in the group `sysio.epoch` announced to take duty next while the chain is still
+/// not due the liveness grace past its epoch start, so the announced group's own majority makes it due when the group
+/// on duty no longer holds a majority of eligible reporters.
 inline bool reports_backlog(const chain_epoch_view& view, fc::time_point now) {
    if (view.election.is_elected) return true;
-   return in_next_group(view) && view.due_at == fc::time_point() && now >= view.epoch_start + liveness_grace(view);
+   return view.in_announced_group && view.due_at == fc::time_point() &&
+          now >= view.epoch_start + liveness_grace(view);
 }
 
 /// The exact-lookup key of `account`'s `sysio.msgch::qreports` row for `chain_code`, as chain_plugin's key codec

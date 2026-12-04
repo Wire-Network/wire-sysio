@@ -72,10 +72,10 @@ namespace sysio {
                    : queue_lane::general;
       }
 
-      /// Most envelope bytes one epoch's schedule-lane rows take, counted as `buildenv` estimates them
-      /// (`data` plus ATTESTATION_OVERHEAD_BYTES each). The largest window's OPERATORS and
-      /// BATCH_OPERATOR_GROUPS come to about 6.8 KB, and 15.4 KB even at Solana's 16 per group; 24 KiB also
-      /// matches Solana's OPERATORS payload cap.
+      /// Envelope bytes reserved for one epoch's schedule-lane rows, counted as `buildenv` estimates them
+      /// (`data` plus ATTESTATION_OVERHEAD_BYTES each). One group's OPERATORS and BATCH_OPERATOR_GROUPS come
+      /// to about 0.9 KB at seven members. The reserve matches Solana's OPERATORS payload cap and holds a
+      /// general-lane row to MAX_GENERAL_ATTESTATION_DATA_BYTES (7,656 bytes).
       static constexpr size_t SCHEDULE_LANE_BYTES = 24 * 1024;
 
       /// Largest general-lane `data` that fits beside a full schedule lane, which every envelope carries
@@ -176,15 +176,15 @@ namespace sysio {
       /// accepted envelope proves the outpost emitted it, so no message that left in that emit counts as a backlog.
       ///
       /// The report replaces the operator's `qreports` row for the chain, erases the chain's rows of earlier epochs
-      /// and runs the tally of each group the reporter sits in: the chain's group on duty, and its next group (the
-      /// window's, or the group a fixed schedule announced, which shares members with the group on duty), which can
-      /// report for a group on duty left without a majority of eligible reporters. Once a group's eligible members as
+      /// and runs the tally of each group the reporter sits in: the chain's group on duty, and the group announced to
+      /// take duty next (`sysio.epoch`'s `next_group`, which shares members with the group on duty), which can report
+      /// for a group on duty left without a majority of eligible reporters. Once a group's eligible members as
       /// many as a strict majority of its seats (the majority `evalcons` needs) have reported in the current epoch, it
       /// records the chain's traffic since the majority-th earliest of their times (`sysio.epoch::notetraffic`, the
       /// earliest of the groups' when both have a majority), so a minority neither makes the chain due nor moves its
       /// traffic earlier than the other members report. A group's majority counts only its own members' reports.
       ///
-      /// Auth: `batch_op`, a member of the chain's group on duty or its next group, ACTIVE in sysio.opreg and a
+      /// Auth: `batch_op`, a member of the chain's group on duty or its announced group, ACTIVE in sysio.opreg and a
       /// member of the chain that is not EVICTED. Refused for a chain that is not an active outpost or has not run its
       /// genesis advance, for any other epoch, for an undecided epoch (a disputed one included), and with a zero
       /// `pending_count`. A paused chain records the traffic but does not advance until it resumes.
