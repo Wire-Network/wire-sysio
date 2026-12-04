@@ -61,7 +61,7 @@ inline sysio::opp::types::ChainKind decode_chain_kind(const fc::variant& kind) {
 
 /// The active outposts among `sysio.chains` rows as the ABI renders them: each active row but the depot's. A row whose
 /// kind this build does not know is kept with CHAIN_KIND_UNKNOWN, so only that chain is one the node cannot serve.
-/// Throws when another field of a row does not decode.
+/// Throws when another field of a row is missing or does not decode.
 inline std::vector<outpost_descriptor> decode_active_outposts(const fc::variants& rows) {
    namespace chains = sysio::opp::depot::chains;
    std::vector<outpost_descriptor> active;
@@ -71,9 +71,7 @@ inline std::vector<outpost_descriptor> decode_active_outposts(const fc::variants
       outpost_descriptor op;
       // `code` is a `slug_name`. fc::slug_name's own from_variant reads the decoded slug string ("" for zero) and the
       // transitional `{value: <uint64>}` object, so the shape is not probed here.
-      if (const auto code = obj.find(chains::field::code); code != obj.end()) {
-         op.id = code->value().as<fc::slug_name>().value;
-      }
+      op.id         = obj[chains::field::code].as<fc::slug_name>().value;
       op.chain_kind = decode_chain_kind(obj[chains::field::kind]);
       op.chain_id   = static_cast<uint32_t>(obj[chains::field::external_chain_id].as_uint64());
       // The remote contract identities live in a nested struct on the row. Absent, they read as empty, which fails

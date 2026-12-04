@@ -449,7 +449,7 @@ BOOST_FIXTURE_TEST_CASE(regchain_wire_code_reserved_from_other_kinds, sysio_epoc
 /// retired slot 4 and integers the enum does not name are refused inside the bootstrap window, where a stored row would
 /// be active at once, and before the code or anything else is checked.
 BOOST_FIXTURE_TEST_CASE(regchain_registers_only_supported_kinds, sysio_epoch_tester) { try {
-   const auto unsupported = [this](int64_t kind) {
+   const auto unsupported = [](int64_t kind) {
       return error("assertion failure with message: sysio.chains: chain kind " + std::to_string(kind) +
                    " is not supported");
    };

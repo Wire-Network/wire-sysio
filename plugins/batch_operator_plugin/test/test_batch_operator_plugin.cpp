@@ -839,13 +839,21 @@ BOOST_AUTO_TEST_CASE(an_unknown_chain_kind_leaves_the_other_outposts) try {
    BOOST_CHECK(active[3].chain_kind == ChainKind::CHAIN_KIND_SVM);
 } FC_LOG_AND_RETHROW();
 
-/// A row missing a field the relay needs fails the decode, so the plugin keeps the outposts it last read.
+/// A row missing any field the relay reads fails the decode, so the plugin keeps the outposts it last read: a missing
+/// code is not read as code 0.
 BOOST_AUTO_TEST_CASE(a_row_that_does_not_decode_fails_the_outposts_read) try {
    namespace field = sysio::opp::depot::chains::field;
-   fc::mutable_variant_object row(
-      chain_row(fc::variant(serving_chain), kind_name(sysio::opp::types::CHAIN_KIND_EVM), 1, true).get_object());
-   row.erase(field::active);
-   BOOST_CHECK_THROW(decode_active_outposts({fc::variant(std::move(row))}), fc::exception);
+   const fc::variant whole =
+      chain_row(fc::variant(serving_chain), kind_name(sysio::opp::types::CHAIN_KIND_EVM), 1, true);
+   BOOST_REQUIRE_EQUAL(decode_active_outposts({whole}).size(), 1u);
+   for (const std::string_view missing :
+        {field::code, field::kind, field::external_chain_id, field::is_depot, field::active}) {
+      BOOST_TEST_CONTEXT(missing) {
+         fc::mutable_variant_object row(whole.get_object());
+         row.erase(std::string(missing));
+         BOOST_CHECK_THROW(decode_active_outposts({fc::variant(std::move(row))}), fc::exception);
+      }
+   }
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_SUITE_END()
