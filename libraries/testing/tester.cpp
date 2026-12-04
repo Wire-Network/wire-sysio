@@ -670,37 +670,46 @@ namespace {
                                    .active   = active_auth,
                                 });
 
+      // The code on sysio: setalimits is on sysio.bios and sysio.system; setacctram marks sysio.system, whose
+      // newaccount gives a new account newaccount_ram and zero NET and CPU. Under sysio.bios it starts unlimited.
       const bool under_roa = has_roa && !sysio::chain::config::is_system_account(a);
       bool sysio_sets_limits = false;
+      bool newaccount_sets_limits = false;
       if (under_roa) {
          const auto* acnt = control->find_account_metadata(sysio::chain::config::system_account_name);
          FC_ASSERT(acnt != nullptr, "system account metadata not found");
-         sysio_sets_limits = std::ranges::any_of(acnt->get_abi().actions,
-                                                 [](const auto& action) { return action.name == "setalimits"_n; });
+         const abi_def abi = acnt->get_abi();
+         const auto has_action = [&](action_name name) {
+            return std::ranges::any_of(abi.actions, [&](const auto& action) { return action.name == name; });
+         };
+         sysio_sets_limits = has_action("setalimits"_n);
+         newaccount_sets_limits = has_action("setacctram"_n);
       }
       // Without setalimits on sysio the new account keeps unlimited limits, so it gets no policy: sysio.roa refuses
       // a policy for an unlimited owner.
       include_roa_policy &= under_roa && sysio_sets_limits;
       include_ram_gift &= under_roa && sysio_sets_limits;
 
-      if (include_ram_gift) {
-         // provide ram for the account, similar to what the sysio.system contract does; NET and CPU stay unlimited
-         // unless a policy follows
-         const int64_t bandwidth_weight = include_roa_policy ? 0 : -1;
+      const auto set_limits = [&](int64_t ram_bytes, int64_t bandwidth_weight) {
          trx.actions.emplace_back(get_action(sysio::chain::config::system_account_name, "setalimits"_n,
                                              vector<permission_level>{{sysio::chain::config::system_account_name, sysio::chain::config::active_name}},
                                              fc::mutable_variant_object()
                                              ("account", a)
-                                             ("ram_bytes", newaccount_ram) // matches newaccount_ram of system contract
+                                             ("ram_bytes", ram_bytes)
                                              ("net_weight", bandwidth_weight)
                                              ("cpu_weight", bandwidth_weight)));
+      };
+      // The limits are set in the policy's transaction, so a failed grant leaves no account behind.
+      if (include_ram_gift) {
+         // provide ram for the account, similar to what the sysio.system contract does; NET and CPU stay unlimited
+         // unless a policy follows
+         set_limits(static_cast<int64_t>(newaccount_ram), include_roa_policy ? 0 : -1);
+      } else if (include_roa_policy && !newaccount_sets_limits) {
+         // unlimited under sysio.bios: the policy supplies all of its limits
+         set_limits(0, 0);
       }
 
-      // The gift makes the limits finite in the policy's own transaction. Without it they are known only once the
-      // account exists (unlimited under sysio.bios, finite under sysio.system), so the policy follows in a second
-      // transaction through add_roa_policy, which makes only the unlimited ones finite.
-      const bool policy_in_trx = include_roa_policy && include_ram_gift;
-      if( policy_in_trx ) {
+      if( include_roa_policy ) {
          trx.actions.emplace_back(get_action(config::roa_account_name, "addpolicy"_n,
                                              vector<permission_level>{
                                                 {NODE_DADDY, sysio::chain::config::active_name},
@@ -718,15 +727,10 @@ namespace {
 
       set_transaction_headers(trx);
       trx.sign( get_private_key( creator, "active" ), control->get_chain_id()  );
-      if (policy_in_trx) {
+      if (include_roa_policy) {
          trx.sign( get_private_key( NODE_DADDY, "active" ), control->get_chain_id() );
       }
-      transaction_trace_ptr trace = push_transaction( trx );
-      if (include_roa_policy && !policy_in_trx) {
-         add_roa_policy(NODE_DADDY, a, std::string(account_policy_bandwidth_weight),
-                        std::string(account_policy_bandwidth_weight), std::string(account_policy_ram_weight), 0, 0);
-      }
-      return trace;
+      return push_transaction( trx );
    }
 
    transaction_trace_ptr base_tester::register_node_owner(account_name owner, uint32_t tier) {

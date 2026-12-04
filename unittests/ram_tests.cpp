@@ -37,6 +37,28 @@ std::array<int64_t, 3> account_limits(const base_tester& chain, account_name acc
    return {ram, net, cpu};
 }
 
+/// create_account with a ROA policy and no RAM gift fails as a whole when the grant fails: with NODE_DADDY's active key
+/// replaced, the tester's signature no longer authorizes the grant. The account is not created, and once the key is
+/// back the same name can be created.
+void check_failed_policy_creates_no_account(base_tester& chain) {
+   const account_name account = "nogift"_n;
+   const auto set_node_daddy_key = [&](account_name key_name) {
+      chain.set_authority(base_tester::NODE_DADDY, config::active_name,
+                          authority(base_tester::get_public_key(key_name, "active")), config::owner_name);
+   };
+   const auto account_exists = [&] { return chain.control->db().find<account_object, by_name>(account) != nullptr; };
+
+   set_node_daddy_key("otherkey"_n);
+   BOOST_REQUIRE_THROW(chain.create_account(account, config::system_account_name, false, true, true, false),
+                       fc::exception);
+   chain.produce_block();
+   BOOST_REQUIRE(!account_exists());
+
+   set_node_daddy_key(base_tester::NODE_DADDY);
+   chain.create_account(account, config::system_account_name, false, true, true, false);
+   BOOST_REQUIRE(account_exists());
+}
+
 /**
  * Validating tester with an account whose RAM quota can be set to leave an exact number of bytes free, and a
  * contract (`ram_restrictions_test`) that bills its rows to a named payer. The chain checks native `setcode`, `setabi`
@@ -751,8 +773,8 @@ BOOST_FIXTURE_TEST_CASE(native_shrink_passes_while_account_is_over_ram_quota, na
                             ram_usage_exceeded, fc_exception_message_contains("insufficient ram"));
 } FC_LOG_AND_RETHROW() }
 
-// create_account with a ROA policy but no RAM gift issues the policy once the account exists. Under sysio.bios the
-// account starts unlimited, so its limits are exactly the policy's.
+// create_account with a ROA policy but no RAM gift: under sysio.bios the account starts unlimited, so its limits are
+// exactly the policy's.
 BOOST_FIXTURE_TEST_CASE(account_policy_without_ram_gift_bios, validating_tester) { try {
     create_account("nogift"_n, config::system_account_name, false, true, true, false);
     BOOST_TEST((account_limits(*this, "nogift"_n) ==
@@ -765,6 +787,14 @@ BOOST_FIXTURE_TEST_CASE(account_policy_without_ram_gift_system, sysio_system::sy
     BOOST_TEST((account_limits(*this, "nogift"_n) ==
                 std::array{static_cast<int64_t>(newaccount_ram) + account_policy_ram, account_policy_bandwidth,
                            account_policy_bandwidth}));
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(account_policy_failure_creates_no_account_bios, validating_tester) { try {
+    check_failed_policy_creates_no_account(*this);
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(account_policy_failure_creates_no_account_system, sysio_system::sysio_system_tester) { try {
+    check_failed_policy_creates_no_account(*this);
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()

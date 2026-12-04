@@ -367,12 +367,13 @@ class Transactions(NodeopQueries):
             # In the grant's transaction: an unlimited RAM limit set to 0 on its own fails the RAM check.
             addPolicy = {"account": "sysio.roa", "name": "addpolicy",
                          "authorization": [{"actor": issuer.name, "permission": "active"}], "data": args}
+            trx = {"actions": [setLimits, addPolicy]}
             opts = ""
             if sign:
-                # The issuer's key, and sysio@active's for setalimits.
-                keys = dict.fromkeys([issuer.activePublicKey] + self.permissionKeys("sysio", "active"))
-                opts = "--sign-with " + json.dumps(list(keys), separators=(",", ":"))
-            executed, trans = self.pushTransaction({"actions": [setLimits, addPolicy]}, opts=opts)
+                # Of the issuer's key and sysio@active's keys (for setalimits), only those the chain requires.
+                available = [issuer.activePublicKey] + self.permissionKeys("sysio", "active")
+                opts = "--sign-with " + json.dumps(self.requiredKeys(trx, available), separators=(",", ":"))
+            executed, trans = self.pushTransaction(trx, opts=opts)
             if not executed:
                 if exitOnError:
                     Utils.errorExit(f"addpolicy for {owner.name} failed: {trans}")
@@ -385,6 +386,12 @@ class Transactions(NodeopQueries):
         self.trackCmdTransaction(trans)
 
         return self.waitForTransBlockIfNeeded(trans, waitForTransBlock, exitOnError=exitOnError)
+
+    def requiredKeys(self, trx, availableKeys):
+        """Return the subset of ``availableKeys`` the chain requires to sign ``trx`` (``get_required_keys``)."""
+        payload = {"transaction": trx, "available_keys": list(dict.fromkeys(availableKeys))}
+        result = self.processUrllibRequest("chain", "get_required_keys", payload, exitOnError=True)
+        return result["payload"]["required_keys"]
 
     def permissionKeys(self, accountName, permission):
         """Return the public keys of ``accountName@permission`` as the chain reports them."""
