@@ -381,6 +381,19 @@ namespace sysio::testing {
                                              );
 
          transaction_trace_ptr register_node_owner( account_name account, uint32_t tier );
+
+         /**
+          * sysio's `setalimits` giving `account` finite limits, each unlimited limit set to 0, or nothing when every
+          * limit is finite or the account does not exist. sysio accounts keep unlimited NET and CPU. Accounts made
+          * under sysio.bios start unlimited, and sysio.roa refuses a policy for an owner with an unlimited limit; in
+          * production sysio.system's newaccount makes every account finite.
+          */
+         std::optional<action> finite_limits_action( account_name account ) const;
+
+         /**
+          * Issue a policy to `owner`, first giving it finite limits (finite_limits_action) in the same transaction.
+          * For an unlimited owner the code on `sysio` must have `setalimits`, signed with sysio's default test key.
+          */
          transaction_trace_ptr add_roa_policy( account_name issuer, account_name owner,
             string net_weight, string cpu_weight, string ram_weight, uint32_t time_block, int64_t network_gen );
          transaction_trace_ptr expand_roa_policy( account_name issuer, account_name owner,

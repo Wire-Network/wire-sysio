@@ -16,6 +16,8 @@ class Transactions(NodeopQueries):
     push_message_timeout_default = 45
     # Default number of clio action-push attempts for transient subjective CPU overages.
     push_message_cpu_retry_attempts_default = 5
+    # Name prefix of the sysio accounts, which keep unlimited NET and CPU under sysio.roa.
+    sysio_account_prefix = "sysio"
 
     def __init__(self, host, port, walletMgr=None):
         super().__init__(host, port, walletMgr)
@@ -357,12 +359,49 @@ class Transactions(NodeopQueries):
         netStr = NodeopQueries.currencyIntToStr(net, CORE_SYMBOL)
         cpuStr = NodeopQueries.currencyIntToStr(cpu, CORE_SYMBOL)
         ramStr = NodeopQueries.currencyIntToStr(ram, CORE_SYMBOL)
-        argsStr = "{" + f'"issuer":"{issuer.name}", "owner":"{owner.name}", "net_weight":"{netStr}", "cpu_weight":"{cpuStr}", "ram_weight":"{ramStr}", "time_block":{time_block}, "network_gen":0' + "}"
+        args = {"issuer": issuer.name, "owner": owner.name, "net_weight": netStr, "cpu_weight": cpuStr,
+                "ram_weight": ramStr, "time_block": time_block, "network_gen": 0}
+
+        setLimits = self.finiteLimitsAction(owner)
+        if setLimits is not None:
+            # In the grant's transaction: an unlimited RAM limit set to 0 on its own fails the RAM check.
+            addPolicy = {"account": "sysio.roa", "name": "addpolicy",
+                         "authorization": [{"actor": issuer.name, "permission": "active"}], "data": args}
+            executed, trans = self.pushTransaction({"actions": [setLimits, addPolicy]})
+            if not executed:
+                if exitOnError:
+                    Utils.errorExit(f"addpolicy for {owner.name} failed: {trans}")
+                return None
+            return self.waitForTransBlockIfNeeded(trans, waitForTransBlock, exitOnError=exitOnError)
+
+        argsStr = json.dumps(args)
         cmd = (f"{cmdDesc} -j {signStr} sysio.roa addpolicy  '{argsStr}' -p {issuer.name}@active")
         trans=self.processClioCmd(cmd, cmdDesc, silentErrors=False, exitOnError=exitOnError)
         self.trackCmdTransaction(trans)
 
         return self.waitForTransBlockIfNeeded(trans, waitForTransBlock, exitOnError=exitOnError)
+
+    def finiteLimitsAction(self, owner):
+        """Return sysio's ``setalimits`` action giving ``owner`` finite limits, or None when every limit is finite or
+        the account cannot be read.
+
+        Each unlimited (-1) limit becomes 0, and sysio accounts keep unlimited NET and CPU. Accounts created while
+        ``sysio`` runs sysio.bios start unlimited, and sysio.roa refuses a policy for an owner with an unlimited
+        limit; in production sysio.system's newaccount makes every account finite.
+        """
+        account = self.getSysioAccount(owner.name)
+        if account is None:
+            return None
+        ram, net, cpu = int(account["ram_quota"]), int(account["net_weight"]), int(account["cpu_weight"])
+        # The chain's name prefix: everything before the last dot, without the dots that end it.
+        sysioAccount = owner.name.rsplit(".", 1)[0].rstrip(".") == Transactions.sysio_account_prefix
+        if ram >= 0 and (sysioAccount or (net >= 0 and cpu >= 0)):
+            return None
+        return {"account": "sysio", "name": "setalimits",
+                "authorization": [{"actor": "sysio", "permission": "active"}],
+                "data": {"account": owner.name, "ram_bytes": max(ram, 0),
+                         "net_weight": net if sysioAccount else max(net, 0),
+                         "cpu_weight": cpu if sysioAccount else max(cpu, 0)}}
 
     def regproducer(self, producer, url, location, waitForTransBlock=False, silentErrors=True, exitOnError=False, sign=False, retry_num_blocks=None):
         signStr = NodeopQueries.sign_str(sign, [ producer.activePublicKey ])
