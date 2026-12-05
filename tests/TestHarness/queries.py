@@ -470,8 +470,8 @@ class NodeopQueries:
 
         return balances
 
-    # Gets subjective bill info for an account
     def getAccountSubjectiveInfo(self, account):
+        """The account's subjective CPU bill: `used` microseconds and the node's `max` allowance."""
         acct = self.getSysioAccount(account)
         return acct["subjective_cpu_bill_limit"]
 
