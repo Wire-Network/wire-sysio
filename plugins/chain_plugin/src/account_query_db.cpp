@@ -148,11 +148,11 @@ namespace sysio::chain_apis {
             add_to_bimaps(*pi, po);
          }
 
-         // Chain state keeps what its reversible blocks deleted in its undo history, and a fork away from those blocks
-         // may bring it back. Each is recorded at the head block, the latest of those blocks.
-         for (const chain::permission_object& po : permissions.removed_values()) {
-            removed_by_block.emplace(head_num, chain::permission_level{po.owner, po.name});
-         }
+         // Chain state keeps what its reversible blocks deleted in its undo history, one session per block whose
+         // revision is the block number, and a fork away from those blocks may bring it back.
+         permissions.for_each_removed_value([this](uint64_t revision, const chain::permission_object& po) {
+            removed_by_block.emplace(static_cast<uint32_t>(revision), chain::permission_level{po.owner, po.name});
+         });
          auto duration = fc::time_point::now() - start;
          ilog("Finished building account query DB in {}", (duration.count() / 1'000'000.0 ));
       }

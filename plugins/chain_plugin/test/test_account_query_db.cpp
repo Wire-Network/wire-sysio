@@ -335,27 +335,45 @@ BOOST_AUTO_TEST_CASE(fork_restores_permission_deleted_on_two_branches_test) { tr
 
 } FC_LOG_AND_RETHROW() }
 
-// The index loads while the block that deleted the permission is still reversible, so it has no record of the
-// deletion, as after a restart. A fork away from that block still brings the permission back.
+// The index loads at a later head while the block that deleted the permission is still reversible, so it has no
+// trace of the deletion, as after a restart. A fork after that block keeps the deletion, and a second fork that
+// replaces the block brings the permission back.
 BOOST_AUTO_TEST_CASE(fork_restores_permission_deleted_before_load_test) { try {
    tester node_a(setup_policy::preactivate_feature_only);
    tester node_b(setup_policy::preactivate_feature_only);
+   tester node_c(setup_policy::preactivate_feature_only);
 
    add_role(node_a);
    for (int i = 0; i < 10; i++) {
-      node_b.push_block(node_a.produce_block());
+      const auto block = node_a.produce_block();
+      node_b.push_block(block);
+      node_c.push_block(block);
    }
+
+   // Node A deletes it in a block node B sees and node C does not, then moves on alone.
    delete_role(node_a);
+   node_b.push_block(node_a.produce_block());
    node_a.produce_block();
-   BOOST_TEST_REQUIRE(node_a.control->fork_db_root().block_num() < node_a.head().block_num());
+   node_a.produce_block();
+   BOOST_TEST_REQUIRE(node_a.control->fork_db_root().block_num() < node_b.head().block_num());
 
    auto aq_db = account_query_db(*node_a.control);
    aq_db_feed feed(node_a, aq_db);
    BOOST_TEST_REQUIRE(!role_found(node_a, aq_db));
 
+   // Node B overtakes from the deleting block, which stays on the chain.
    node_a.push_block(node_b.produce_block(fc::milliseconds(chain::config::block_interval_ms * 100)));
    node_a.push_block(node_b.produce_block());
+   node_a.push_block(node_b.produce_block());
    BOOST_TEST_REQUIRE(node_a.head().id() == node_b.head().id());
+   BOOST_TEST_REQUIRE(!role_found(node_a, aq_db));
+
+   // Node C overtakes from before the deleting block.
+   node_a.push_block(node_c.produce_block(fc::milliseconds(chain::config::block_interval_ms * 200)));
+   for (int i = 0; i < 4; i++) {
+      node_a.push_block(node_c.produce_block());
+   }
+   BOOST_TEST_REQUIRE(node_a.head().id() == node_c.head().id());
    BOOST_TEST_REQUIRE(role_found(node_a, aq_db));
 
 } FC_LOG_AND_RETHROW() }

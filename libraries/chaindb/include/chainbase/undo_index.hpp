@@ -678,12 +678,19 @@ namespace chainbase {
                   { _removed_values.begin(), get_removed_values_end(_undo_stack.back()) } };
       }
 
-      /// The objects that the sessions on the undo stack removed, most recent removal first. An object a session
-      /// both created and removed is not among them.
-      boost::iterator_range<typename list_base<node, index0_type>::const_iterator> removed_values() const {
-         if(_undo_stack.empty())
-            return { _removed_values.end(), _removed_values.end() };
-         return { _removed_values.begin(), get_removed_values_end(_undo_stack.front()) };
+      /// Calls `f(revision, object)` for each object a session on the undo stack removed, where `revision` is the
+      /// revision that session produced, most recent removal first. An object a session both created and removed is
+      /// not among them.
+      template<typename F>
+      void for_each_removed_value(F&& f) const {
+         auto     begin    = _removed_values.begin();
+         uint64_t revision = _revision;
+         for(auto session = _undo_stack.rbegin(); session != _undo_stack.rend(); ++session, --revision) {
+            const auto end = get_removed_values_end(*session);
+            for(auto removed = begin; removed != end; ++removed)
+               f(revision, *removed);
+            begin = end;
+         }
       }
 
       auto begin() const { return get<0>().begin(); }

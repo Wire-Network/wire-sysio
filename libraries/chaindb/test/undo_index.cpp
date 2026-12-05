@@ -1,6 +1,7 @@
 #include <chainbase/undo_index.hpp>
 #include <chainbase/chainbase.hpp>
 #include <filesystem>
+#include <utility>
 #include <vector>
 
 #include <boost/multi_index/member.hpp>
@@ -611,7 +612,7 @@ EXCEPTION_TEST_CASE(test_modify_modify_squash) {
    fs::remove_all( temp );
 }
 
-EXCEPTION_TEST_CASE(test_removed_values) {
+EXCEPTION_TEST_CASE(test_for_each_removed_value) {
    fs::path temp = fs::temp_directory_path() / "pinnable_mapped_file";
    try {
       chainbase::pinnable_mapped_file db(temp, true, 1024 * 1024, false, chainbase::pinnable_mapped_file::map_mode::mapped);
@@ -619,29 +620,36 @@ EXCEPTION_TEST_CASE(test_removed_values) {
       undo_index_in_segment<test_element_t, test_allocator<test_element_t>,
                             boost::multi_index::ordered_unique<key<&test_element_t::id>>,
                             boost::multi_index::ordered_unique<key<&test_element_t::secondary>>> i0(alloc);
+      using removal = std::pair<uint64_t, int>; // revision, secondary
       const auto removed = [&]() {
-         std::vector<int> secondaries;
-         for(const test_element_t& elem : i0->removed_values())
-            secondaries.push_back(elem.secondary);
-         return secondaries;
+         std::vector<removal> removals;
+         i0->for_each_removed_value([&](uint64_t revision, const test_element_t& elem) {
+            removals.emplace_back(revision, elem.secondary);
+         });
+         return removals;
       };
       i0->emplace([](test_element_t& elem) { elem.secondary = 10; });
       i0->emplace([](test_element_t& elem) { elem.secondary = 11; });
+      i0->emplace([](test_element_t& elem) { elem.secondary = 12; });
       BOOST_TEST(removed().empty());
 
       i0->start_undo_session(true).push();
       i0->remove(*i0->find(0));
+      // A session that removes nothing.
+      i0->start_undo_session(true).push();
       i0->start_undo_session(true).push();
       i0->remove(*i0->find(1));
+      i0->remove(*i0->find(2));
       // Created and removed by the same session, so the undo stack keeps no copy of it.
-      i0->remove(i0->emplace([](test_element_t& elem) { elem.secondary = 12; }));
-      BOOST_TEST(removed() == (std::vector<int>{11, 10}), boost::test_tools::per_element());
+      i0->remove(i0->emplace([](test_element_t& elem) { elem.secondary = 13; }));
+      BOOST_TEST(i0->revision() == 3);
+      BOOST_TEST((removed() == std::vector<removal>{{3, 12}, {3, 11}, {1, 10}}));
 
-      // Committing the older session drops what it removed.
-      i0->commit(i0->revision() - 1);
-      BOOST_TEST(removed() == std::vector<int>{11}, boost::test_tools::per_element());
+      // Committing the oldest session drops what it removed.
+      i0->commit(1);
+      BOOST_TEST((removed() == std::vector<removal>{{3, 12}, {3, 11}}));
 
-      // Undoing the newer session puts back what it removed.
+      // Undoing the newest session puts back what it removed.
       i0->undo();
       BOOST_TEST(removed().empty());
       BOOST_TEST(i0->find(1)->secondary == 11);
