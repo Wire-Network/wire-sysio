@@ -2,6 +2,7 @@
 #include <sysio/state_history/serialization.hpp>
 
 #include <algorithm>
+#include <map>
 #include <tuple>
 #include <vector>
 
@@ -173,6 +174,29 @@ row_deltas<chain::account_object> collect_account_deltas(const chainbase::databa
    return deltas;
 }
 
+/// The name of each permission the block removed, by id.
+using removed_permission_names = std::map<chain::permission_object::id_type, chain::permission_name>;
+
+removed_permission_names collect_removed_permission_names(const chainbase::database& db) {
+   removed_permission_names names;
+   for (const auto& removed : db.get_index<chain::permission_index>().last_undo_session().removed_values)
+      names.emplace(removed.id, removed.name);
+   return names;
+}
+
+/// The name of the parent of `row`, empty for `owner`. The block may have removed the parent along with `row`, as
+/// retireacct removes `owner` with `active`.
+chain::permission_name parent_name(const chainbase::database& db, const removed_permission_names& removed,
+                                   const chain::permission_object& row) {
+   if (row.parent._id == 0)
+      return {};
+   if (const chain::permission_object* parent = db.find<chain::permission_object>(row.parent))
+      return parent->name;
+   const auto it = removed.find(row.parent);
+   SYS_ASSERT(it != removed.end(), chain::plugin_exception, "can not find parent of permission_object");
+   return it->second;
+}
+
 } // namespace
 
 void pack_deltas(boost::iostreams::filtering_ostreambuf& obuf, const chainbase::database& db, const chain::kv_store& kv,
@@ -188,6 +212,11 @@ void pack_deltas(boost::iostreams::filtering_ostreambuf& obuf, const chainbase::
    };
    const auto pack_resource_usage_row = [&db](auto& out, const auto& row) {
       fc::raw::pack(out, make_history_serial_wrapper(db, row, history_serial_wrapper_enum_t::resource_usage));
+   };
+   const removed_permission_names removed_permissions =
+       full_snapshot ? removed_permission_names{} : collect_removed_permission_names(db);
+   const auto pack_permission_row = [&db, &removed_permissions](auto& out, const chain::permission_object& row) {
+      fc::raw::pack(out, history_permission_row{row, parent_name(db, removed_permissions, row), db});
    };
 
    // The rows of `index` the block changed, or none for a full snapshot, which packs every row of the table instead.
@@ -259,7 +288,7 @@ void pack_deltas(boost::iostreams::filtering_ostreambuf& obuf, const chainbase::
                 &kv_store::index_entry_deltas),
        chainbase_table("global_property", global_property, block_deltas(global_property), pack_row),
        chainbase_table("protocol_state", protocol_state, block_deltas(protocol_state), pack_row),
-       chainbase_table("permission", permission, block_deltas(permission), pack_row),
+       chainbase_table("permission", permission, block_deltas(permission), pack_permission_row),
        chainbase_table("permission_link", permission_link, block_deltas(permission_link), pack_row),
        chainbase_table("resource_limits", resource, block_deltas(resource, resource_limits_changed),
                        pack_resource_limits_row),

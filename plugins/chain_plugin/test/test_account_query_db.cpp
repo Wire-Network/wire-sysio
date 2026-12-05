@@ -66,6 +66,41 @@ BOOST_FIXTURE_TEST_CASE(newaccount_test, account_query_db_tester) { try {
 
 } FC_LOG_AND_RETHROW() }
 
+BOOST_FIXTURE_TEST_CASE(retireacct_test, account_query_db_tester) { try {
+   auto aq_db = account_query_db(*control);
+   auto c = control->accepted_block().connect([&](const block_signal_params& t) {
+      const auto& [ block, id ] = t;
+      aq_db.commit_block( block );
+   });
+
+   auto found = [&](account_name account) {
+      params pars;
+      pars.keys.emplace_back(get_public_key(account, "owner"));
+      pars.keys.emplace_back(get_public_key(account, "active"));
+      return find_account_name(aq_db.get_accounts_by_authorizers(pars), account);
+   };
+
+   const auto alice = "alice"_n;
+   aq_db.cache_transaction_trace(create_account(alice));
+   produce_block();
+   BOOST_TEST_REQUIRE(found(alice));
+
+   aq_db.cache_transaction_trace(retire_account(alice));
+   produce_block();
+   BOOST_TEST_REQUIRE(!found(alice));
+
+   // Created and retired in one block, ahead of an account that stays.
+   const auto bob   = "bob"_n;
+   const auto carol = "carol"_n;
+   aq_db.cache_transaction_trace(create_account(bob));
+   aq_db.cache_transaction_trace(create_account(carol));
+   aq_db.cache_transaction_trace(retire_account(bob));
+   produce_block();
+   BOOST_TEST_REQUIRE(!found(bob));
+   BOOST_TEST_REQUIRE(found(carol));
+
+} FC_LOG_AND_RETHROW() }
+
 BOOST_FIXTURE_TEST_CASE(updateauth_test, account_query_db_tester) { try {
 
     // instantiate an account_query_db

@@ -315,7 +315,7 @@ namespace sysio::chain_apis {
          permission_set_t deleted;
 
          /**
-          * process traces to find `updateauth` and `deleteauth` calls maintaining a final set of
+          * process traces to find `updateauth`, `deleteauth` and `retireacct` calls maintaining a final set of
           * permissions to either update or delete.  Intra-block changes are discarded
           */
          auto process_trace = [&](const chain::transaction_trace_ptr& trace) {
@@ -336,6 +336,12 @@ namespace sysio::chain_apis {
                   auto data = at.act.data_as<chain::newaccount>();
                   updated.emplace(chain::permission_level{data.name, "owner"_n});
                   updated.emplace(chain::permission_level{data.name, "active"_n});
+               } else if (at.act.name == chain::retireacct::get_name()) {
+                  const chain::retireacct data = at.act.data_as<chain::retireacct>();
+                  for (const chain::name permission : {chain::config::owner_name, chain::config::active_name}) {
+                     auto itr = deleted.emplace(chain::permission_level{data.account, permission}).first;
+                     updated.erase(*itr);
+                  }
                }
             }
          };
