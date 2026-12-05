@@ -350,6 +350,9 @@ class Transactions(NodeopQueries):
         assert(isinstance(issuer, Account))
         signStr = NodeopQueries.sign_str(sign, [issuer.activePublicKey])
         cmdDesc="push action"
+        limitsSet = self.makeLimitsFinite(owner, exitOnError=exitOnError)
+        if limitsSet is None:
+            return None
         time_block = self.getHeadBlockNum()
         # sysio.roa::addpolicy requires every weight in the core SYS symbol (4-precision); a bare
         # "{net} SYS" renders as a 0-precision asset and is rejected ("policy weights must be
@@ -359,65 +362,45 @@ class Transactions(NodeopQueries):
         netStr = NodeopQueries.currencyIntToStr(net, CORE_SYMBOL)
         cpuStr = NodeopQueries.currencyIntToStr(cpu, CORE_SYMBOL)
         ramStr = NodeopQueries.currencyIntToStr(ram, CORE_SYMBOL)
-        args = {"issuer": issuer.name, "owner": owner.name, "net_weight": netStr, "cpu_weight": cpuStr,
-                "ram_weight": ramStr, "time_block": time_block, "network_gen": 0}
-
-        setLimits = self.finiteLimitsAction(owner)
-        if setLimits is not None:
-            # In the grant's transaction: an unlimited RAM limit set to 0 on its own fails the RAM check.
-            addPolicy = {"account": "sysio.roa", "name": "addpolicy",
-                         "authorization": [{"actor": issuer.name, "permission": "active"}], "data": args}
-            trx = {"actions": [setLimits, addPolicy]}
-            opts = ""
-            if sign:
-                # Of the unlocked wallets' keys, only those the chain requires (the issuer, and sysio for setalimits),
-                # as clio selects keys itself.
-                opts = "--sign-with " + json.dumps(self.requiredKeys(trx, self.walletKeys()), separators=(",", ":"))
-            executed, trans = self.pushTransaction(trx, opts=opts)
-            if not executed:
-                if exitOnError:
-                    Utils.errorExit(f"addpolicy for {owner.name} failed: {trans}")
-                return None
-            return self.waitForTransBlockIfNeeded(trans, waitForTransBlock, exitOnError=exitOnError)
-
-        argsStr = json.dumps(args)
+        argsStr = "{" + f'"issuer":"{issuer.name}", "owner":"{owner.name}", "net_weight":"{netStr}", "cpu_weight":"{cpuStr}", "ram_weight":"{ramStr}", "time_block":{time_block}, "network_gen":0' + "}"
         cmd = (f"{cmdDesc} -j {signStr} sysio.roa addpolicy  '{argsStr}' -p {issuer.name}@active")
         trans=self.processClioCmd(cmd, cmdDesc, silentErrors=False, exitOnError=exitOnError)
         self.trackCmdTransaction(trans)
-
-        return self.waitForTransBlockIfNeeded(trans, waitForTransBlock, exitOnError=exitOnError)
-
-    def requiredKeys(self, trx, availableKeys):
-        """Return the subset of ``availableKeys`` the chain requires to sign ``trx`` (``get_required_keys``)."""
-        payload = {"transaction": trx, "available_keys": list(dict.fromkeys(availableKeys))}
-        result = self.processUrllibRequest("chain", "get_required_keys", payload, exitOnError=True)
-        return result["payload"]["required_keys"]
-
-    def walletKeys(self):
-        """Return the public keys of every unlocked wallet (``clio wallet keys``)."""
-        return self.processClioCmd("wallet keys", "wallet keys", silentErrors=False, exitOnError=True)
-
-    def finiteLimitsAction(self, owner):
-        """Return sysio's ``setalimits`` action giving ``owner`` finite limits, or None when every limit is finite or
-        the account cannot be read.
-
-        Each unlimited (-1) limit becomes 0, and sysio accounts keep unlimited NET and CPU. Accounts created while
-        ``sysio`` runs sysio.bios start unlimited, and sysio.roa refuses a policy for an owner with an unlimited
-        limit; in production sysio.system's newaccount makes every account finite.
-        """
-        account = self.getSysioAccount(owner.name)
-        if account is None:
+        if trans is None:
             return None
+
+        # After new limits the policy is in a block too before returning: on a node that did not produce it, the
+        # caller's next transaction could otherwise run before the policy is reapplied.
+        return self.waitForTransBlockIfNeeded(trans, waitForTransBlock or limitsSet, exitOnError=exitOnError)
+
+    def makeLimitsFinite(self, owner, exitOnError=False):
+        """Give ``owner`` finite limits with sysio's ``setalimits`` when any is unlimited (-1).
+
+        Accounts created while ``sysio`` runs sysio.bios start unlimited, and sysio.roa refuses a policy for an owner
+        with an unlimited limit. RAM becomes the account's current usage, which a transaction of its own allows, and
+        NET and CPU become 0; sysio accounts keep unlimited NET and CPU. The change is in a block before this returns,
+        so the policy that follows sees it. Returns True when it set limits, False when none was unlimited, and None
+        when setting them failed.
+        """
+        account = self.getSysioAccount(owner.name, exitOnError=exitOnError)
+        if account is None:
+            return False  # addpolicy reports the missing owner
         ram, net, cpu = int(account["ram_quota"]), int(account["net_weight"]), int(account["cpu_weight"])
         # The chain's name prefix: everything before the last dot, without the dots that end it.
         sysioAccount = owner.name.rsplit(".", 1)[0].rstrip(".") == Transactions.sysio_account_prefix
         if ram >= 0 and (sysioAccount or (net >= 0 and cpu >= 0)):
+            return False
+        data = json.dumps({"account": owner.name, "ram_bytes": ram if ram >= 0 else int(account["ram_usage"]),
+                           "net_weight": net if sysioAccount else max(net, 0),
+                           "cpu_weight": cpu if sysioAccount else max(cpu, 0)})
+        executed, trans = self.pushMessage("sysio", "setalimits", data, "-p sysio@active", silentErrors=False)
+        if executed:
+            executed = self.waitForTransactionInBlock(NodeopQueries.getTransId(trans), exitOnError=exitOnError)
+        if not executed:
+            if exitOnError:
+                Utils.errorExit(f"setalimits for {owner.name} failed: {trans}")
             return None
-        return {"account": "sysio", "name": "setalimits",
-                "authorization": [{"actor": "sysio", "permission": "active"}],
-                "data": {"account": owner.name, "ram_bytes": max(ram, 0),
-                         "net_weight": net if sysioAccount else max(net, 0),
-                         "cpu_weight": cpu if sysioAccount else max(cpu, 0)}}
+        return True
 
     def regproducer(self, producer, url, location, waitForTransBlock=False, silentErrors=True, exitOnError=False, sign=False, retry_num_blocks=None):
         signStr = NodeopQueries.sign_str(sign, [ producer.activePublicKey ])

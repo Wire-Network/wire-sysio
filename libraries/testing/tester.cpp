@@ -16,7 +16,6 @@
 #include <array>
 #include <cstdlib>
 #include <ranges>
-#include <set>
 #include <filesystem>
 #include <string_view>
 
@@ -42,22 +41,6 @@ namespace {
    /// covers 40 of them, fewer than many tests issue with the default account policy.
    constexpr std::string_view node_daddy_self_funded_ram = "0.1000 SYS";
    constexpr std::string_view zero_sys                   = "0.0000 SYS";
-
-   /// The policy create_account has NODE_DADDY issue: NET and CPU weight each, and RAM weight, which covers the
-   /// wasm tests' contracts.
-   constexpr std::string_view account_policy_bandwidth_weight = "0.0010 SYS";
-   constexpr std::string_view account_policy_ram_weight       = "10.0000 SYS";
-
-   /// Sign `trx` with the active key of each of `signers`, once per distinct key.
-   void sign_with_active_keys(signed_transaction& trx, const vector<account_name>& signers,
-                              const chain_id_type& chain_id) {
-      std::set<public_key_type> signed_keys;
-      for (const account_name& signer : signers) {
-         const private_key_type key = base_tester::get_private_key(signer, "active");
-         if (signed_keys.insert(key.get_public_key()).second)
-            trx.sign(key, chain_id);
-      }
-   }
 
 } // namespace
 
@@ -682,48 +665,37 @@ namespace {
                                    .active   = active_auth,
                                 });
 
-      // The code on sysio: setalimits is on sysio.bios and sysio.system; setacctram marks sysio.system, whose
-      // newaccount gives a new account newaccount_ram and zero NET and CPU. Under sysio.bios it starts unlimited.
+      // A policy comes only with the RAM gift, which gives the account finite limits: sysio.roa refuses a policy for an
+      // unlimited owner.
+      FC_ASSERT(!include_roa_policy || include_ram_gift, "create_account issues a ROA policy only with the RAM gift");
+
       const bool under_roa = has_roa && !sysio::chain::config::is_system_account(a);
       bool sysio_sets_limits = false;
-      bool newaccount_sets_limits = false;
       if (under_roa) {
          const auto* acnt = control->find_account_metadata(sysio::chain::config::system_account_name);
          FC_ASSERT(acnt != nullptr, "system account metadata not found");
-         const abi_def abi = acnt->get_abi();
-         const auto has_action = [&](action_name name) {
-            return std::ranges::any_of(abi.actions, [&](const auto& action) { return action.name == name; });
-         };
-         sysio_sets_limits = has_action("setalimits"_n);
-         newaccount_sets_limits = has_action("setacctram"_n);
+         sysio_sets_limits = std::ranges::any_of(acnt->get_abi().actions,
+                                                 [](const auto& action) { return action.name == "setalimits"_n; });
       }
-      // Without setalimits on sysio the new account keeps unlimited limits, so it gets no policy: sysio.roa refuses
-      // a policy for an unlimited owner.
-      include_roa_policy &= under_roa && sysio_sets_limits;
+      // Without setalimits on sysio the new account keeps unlimited limits, so it gets neither the gift nor a policy.
       include_ram_gift &= under_roa && sysio_sets_limits;
+      include_roa_policy &= include_ram_gift;
 
-      bool sets_limits = false;
-      const auto set_limits = [&](int64_t ram_bytes, int64_t bandwidth_weight) {
-         sets_limits = true;
+      if (include_ram_gift) {
+         // provide ram for the account, similar to what the sysio.system contract does; NET and CPU stay unlimited
+         // unless a policy follows
+         const int64_t bandwidth_weight = include_roa_policy ? 0 : -1;
          trx.actions.emplace_back(get_action(sysio::chain::config::system_account_name, "setalimits"_n,
                                              vector<permission_level>{{sysio::chain::config::system_account_name, sysio::chain::config::active_name}},
                                              fc::mutable_variant_object()
                                              ("account", a)
-                                             ("ram_bytes", ram_bytes)
+                                             ("ram_bytes", newaccount_ram) // matches newaccount_ram of system contract
                                              ("net_weight", bandwidth_weight)
                                              ("cpu_weight", bandwidth_weight)));
-      };
-      // The limits are set in the policy's transaction, so a failed grant leaves no account behind.
-      if (include_ram_gift) {
-         // provide ram for the account, similar to what the sysio.system contract does; NET and CPU stay unlimited
-         // unless a policy follows
-         set_limits(static_cast<int64_t>(newaccount_ram), include_roa_policy ? 0 : -1);
-      } else if (include_roa_policy && !newaccount_sets_limits) {
-         // unlimited under sysio.bios: the policy supplies all of its limits
-         set_limits(0, 0);
       }
 
       if( include_roa_policy ) {
+         // ramWeight of 4 SYS needed to cover wasmtest contract use
          trx.actions.emplace_back(get_action(config::roa_account_name, "addpolicy"_n,
                                              vector<permission_level>{
                                                 {NODE_DADDY, sysio::chain::config::active_name},
@@ -731,22 +703,19 @@ namespace {
                                              mutable_variant_object()
                                              ("owner", a)
                                              ("issuer", NODE_DADDY)
-                                             ("net_weight", std::string(account_policy_bandwidth_weight))
-                                             ("cpu_weight", std::string(account_policy_bandwidth_weight))
-                                             ("ram_weight", std::string(account_policy_ram_weight))
+                                             ("net_weight", "0.0010 SYS")
+                                             ("cpu_weight", "0.0010 SYS")
+                                             ("ram_weight", "10.0000 SYS")
                                              ("network_gen", 0)
                                              ("time_block", 0)
          ));
       }
 
       set_transaction_headers(trx);
-      // the creator, sysio for setalimits, and NODE_DADDY for the policy
-      vector<account_name> signers{creator};
-      if (sets_limits)
-         signers.push_back(sysio::chain::config::system_account_name);
-      if (include_roa_policy)
-         signers.push_back(NODE_DADDY);
-      sign_with_active_keys(trx, signers, control->get_chain_id());
+      trx.sign( get_private_key( creator, "active" ), control->get_chain_id()  );
+      if (include_roa_policy) {
+         trx.sign( get_private_key( NODE_DADDY, "active" ), control->get_chain_id() );
+      }
       return push_transaction( trx );
    }
 
@@ -814,10 +783,9 @@ namespace {
       ));
 
       set_transaction_headers(trx);
-      vector<account_name> signers{issuer};
-      if (sets_limits)
-         signers.push_back(sysio::chain::config::system_account_name);
-      sign_with_active_keys(trx, signers, control->get_chain_id());
+      trx.sign(get_private_key(issuer, "active"), control->get_chain_id());
+      if (sets_limits && issuer != sysio::chain::config::system_account_name)
+         trx.sign(get_private_key(sysio::chain::config::system_account_name, "active"), control->get_chain_id());
       return push_transaction(trx);
    }
 
