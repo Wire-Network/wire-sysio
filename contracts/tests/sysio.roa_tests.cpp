@@ -445,6 +445,33 @@ public:
        );
    }
 
+   /// Push addpolicy as is: add_roa_policy first gives an owner with an unlimited limit finite limits.
+   action_result push_addpolicy( account_name issuer, account_name owner, const string& net, const string& cpu,
+                                 const string& ram ) {
+      return push_action(issuer, "addpolicy"_n, mvo()
+           ("owner", owner)
+           ("issuer", issuer)
+           ("net_weight", net)
+           ("cpu_weight", cpu)
+           ("ram_weight", ram)
+           ("time_block", 0)
+           ("network_gen", 0)
+      );
+   }
+
+   /// Push expandpolicy on network generation 0.
+   action_result push_expandpolicy( account_name issuer, account_name owner, const string& net, const string& cpu,
+                                    const string& ram ) {
+      return push_action(issuer, "expandpolicy"_n, mvo()
+           ("owner", owner)
+           ("issuer", issuer)
+           ("net_weight", net)
+           ("cpu_weight", cpu)
+           ("ram_weight", ram)
+           ("network_gen", 0)
+      );
+   }
+
    abi_serializer abi_ser;
    abi_serializer sys_abi_ser;
 };
@@ -1945,6 +1972,114 @@ BOOST_FIXTURE_TEST_CASE( expandpolicy_sysio_no_bw, sysio_roa_full_tester ) try {
       expand_roa_policy(node_owners[2], "sysio.test3"_n, "1.0000 SYS", "0.0000 SYS", "0.0000 SYS", 0),
       sysio_assert_message_exception,
       sysio_assert_message_is("Cannot allocate CPU/NET to sysio accounts."));
+} FC_LOG_AND_RETHROW()
+
+// ===== 2b. owners with an unlimited limit =====
+
+// addpolicy refuses an owner holding any unlimited limit, including one for a resource the grant leaves out, and
+// leaves its limits as they were.
+BOOST_FIXTURE_TEST_CASE( addpolicy_rejects_unlimited_owner, sysio_roa_full_tester ) try {
+   const auto issuer = node_owners[2];
+   const auto user = create_newuser(issuer);
+   produce_block();
+   const account_limits finite = get_limits(user);
+   BOOST_REQUIRE(finite.ram >= 0 && finite.net >= 0 && finite.cpu >= 0);
+
+   struct unlimited_case {
+      account_limits limits;
+      string         net, cpu, ram;
+      string         message;
+   };
+   const account_limits net_unlimited{.ram = finite.ram, .net = -1, .cpu = finite.cpu};
+   const account_limits cpu_unlimited{.ram = finite.ram, .net = finite.net, .cpu = -1};
+   const account_limits ram_unlimited{.ram = -1, .net = finite.net, .cpu = finite.cpu};
+   const std::vector<unlimited_case> cases = {
+      // the grant leaves the unlimited resource out
+      {net_unlimited, "0.0000 SYS", "0.0000 SYS", "1.0000 SYS", "owner has unlimited NET"},
+      {cpu_unlimited, "0.0000 SYS", "0.0000 SYS", "1.0000 SYS", "owner has unlimited CPU"},
+      {ram_unlimited, "1.0000 SYS", "1.0000 SYS", "0.0000 SYS", "owner has unlimited RAM"},
+      // the grant includes it
+      {net_unlimited, "1.0000 SYS", "0.0000 SYS", "0.0000 SYS", "owner has unlimited NET"},
+      {cpu_unlimited, "0.0000 SYS", "1.0000 SYS", "0.0000 SYS", "owner has unlimited CPU"},
+      {ram_unlimited, "0.0000 SYS", "0.0000 SYS", "1.0000 SYS", "owner has unlimited RAM"},
+   };
+   for (const auto& c : cases) {
+      BOOST_TEST_CONTEXT(c.message) {
+         set_limits(user, c.limits);
+         BOOST_REQUIRE_EQUAL(wasm_assert_msg(c.message), push_addpolicy(issuer, user, c.net, c.cpu, c.ram));
+         BOOST_REQUIRE(get_limits(user) == c.limits);
+         BOOST_REQUIRE(get_policy(user, issuer).is_null());
+      }
+      produce_block(); // cases repeat the same set_limits transaction
+   }
+
+   // Back to finite limits, the same grant is accepted.
+   set_limits(user, finite);
+   BOOST_REQUIRE_EQUAL(success(), push_addpolicy(issuer, user, "1.0000 SYS", "1.0000 SYS", "1.0000 SYS"));
+} FC_LOG_AND_RETHROW()
+
+// expandpolicy refuses an owner that became unlimited after its policy was issued, and leaves the policy as it was.
+BOOST_FIXTURE_TEST_CASE( expandpolicy_rejects_unlimited_owner, sysio_roa_full_tester ) try {
+   const auto issuer = node_owners[2];
+   const auto user = create_newuser(issuer);
+   produce_block();
+   BOOST_REQUIRE_EQUAL(success(), push_addpolicy(issuer, user, "1.0000 SYS", "1.0000 SYS", "1.0000 SYS"));
+   const account_limits granted = get_limits(user);
+   const auto weights = [&] {
+      const fc::variant p = get_policy(user, issuer);
+      return std::array{p["net_weight"].as_string(), p["cpu_weight"].as_string(), p["ram_weight"].as_string()};
+   };
+   const auto policy = weights();
+
+   set_limits(user, {.ram = granted.ram, .net = -1, .cpu = granted.cpu});
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("owner has unlimited NET"),
+                       push_expandpolicy(issuer, user, "0.0000 SYS", "0.0000 SYS", "1.0000 SYS"));
+
+   set_limits(user, {.ram = granted.ram, .net = granted.net, .cpu = -1});
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("owner has unlimited CPU"),
+                       push_expandpolicy(issuer, user, "0.0000 SYS", "1.0000 SYS", "0.0000 SYS"));
+
+   set_limits(user, {.ram = -1, .net = granted.net, .cpu = granted.cpu});
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("owner has unlimited RAM"),
+                       push_expandpolicy(issuer, user, "1.0000 SYS", "0.0000 SYS", "0.0000 SYS"));
+   BOOST_REQUIRE(weights() == policy);
+} FC_LOG_AND_RETHROW()
+
+// A sysio account keeps unlimited NET and CPU and still takes a RAM-only policy; an unlimited RAM limit is refused
+// there too, as on the genesis account sysio.null.
+BOOST_FIXTURE_TEST_CASE( sysio_owner_unlimited_limits, sysio_roa_full_tester ) try {
+   const auto issuer = node_owners[2];
+   const auto sysio_owner = "sysio.test4"_n;
+   create_accounts({sysio_owner}, false, false, false, false);
+   produce_block();
+   const int64_t ram = get_limits(sysio_owner).ram;
+   BOOST_REQUIRE(ram >= 0);
+
+   set_limits(sysio_owner, {.ram = ram, .net = -1, .cpu = -1});
+   BOOST_REQUIRE_EQUAL(success(), push_addpolicy(issuer, sysio_owner, "0.0000 SYS", "0.0000 SYS", "1.0000 SYS"));
+   BOOST_REQUIRE(get_limits(sysio_owner) == (account_limits{.ram = ram + 10000 * 104, .net = -1, .cpu = -1}));
+
+   BOOST_REQUIRE_LT(get_limits(config::null_account_name).ram, 0);
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("owner has unlimited RAM"),
+                       push_addpolicy(issuer, config::null_account_name, "0.0000 SYS", "0.0000 SYS", "1.0000 SYS"));
+} FC_LOG_AND_RETHROW()
+
+// The tester's add_roa_policy gives an unlimited owner finite limits in the policy's transaction: each unlimited limit
+// counts from 0, and a sysio account keeps unlimited NET and CPU.
+BOOST_FIXTURE_TEST_CASE( add_roa_policy_makes_unlimited_owner_finite, sysio_roa_full_tester ) try {
+   const auto issuer = node_owners[2];
+   const auto user = create_newuser(issuer);
+   const auto sysio_owner = "sysio.test5"_n;
+   create_accounts({sysio_owner}, false, false, false, false);
+   produce_block();
+
+   set_limits(user, {.ram = -1, .net = -1, .cpu = -1});
+   add_roa_policy(issuer, user, "1.0000 SYS", "2.0000 SYS", "3.0000 SYS", 0, 0);
+   BOOST_REQUIRE(get_limits(user) == (account_limits{.ram = 30000 * 104, .net = 10000, .cpu = 20000}));
+
+   set_limits(sysio_owner, {.ram = -1, .net = -1, .cpu = -1});
+   add_roa_policy(issuer, sysio_owner, "0.0000 SYS", "0.0000 SYS", "1.0000 SYS", 0, 0);
+   BOOST_REQUIRE(get_limits(sysio_owner) == (account_limits{.ram = 10000 * 104, .net = -1, .cpu = -1}));
 } FC_LOG_AND_RETHROW()
 
 // ===== 3. reducepolicy validation =====

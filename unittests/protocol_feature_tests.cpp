@@ -1724,6 +1724,11 @@ BOOST_AUTO_TEST_CASE( get_parameters_packed_test ) { try {
 
    c.produce_block();
 
+   // created while sysio still runs the bios, which gives it the finite limits its ROA policy needs
+   const auto alice_account = account_name("alice");
+   c.create_accounts( {alice_account} );
+   c.produce_block();
+
    // ensure get_parameters_packed resolves
    c.set_code( config::system_account_name, import_get_parameters_packed_wast );
 
@@ -1737,10 +1742,6 @@ BOOST_AUTO_TEST_CASE( get_parameters_packed_test ) { try {
                               {} );
    BOOST_REQUIRE_EQUAL(c.push_action(std::move(action_priv), config::system_account_name.to_uint64_t()), c.success());
 
-   c.produce_block();
-
-   const auto alice_account = account_name("alice");
-   c.create_accounts( {alice_account} );
    c.produce_block();
 
    c.set_code( alice_account, import_get_parameters_packed_wast );
@@ -1775,6 +1776,11 @@ static const char import_set_parameters_packed_wast[] = R"=====(
 BOOST_AUTO_TEST_CASE( set_parameters_packed_test ) { try {
    tester c( setup_policy::preactivate_feature_and_new_bios );
 
+   // created while sysio still runs the bios, which gives it the finite limits its ROA policy needs
+   const auto alice_account = account_name("alice");
+   c.create_accounts( {alice_account} );
+   c.produce_block();
+
    // ensure set_parameters_packed resolves
    c.set_code( config::system_account_name, import_set_parameters_packed_wast );
 
@@ -1788,10 +1794,6 @@ BOOST_AUTO_TEST_CASE( set_parameters_packed_test ) { try {
                               {} );
    BOOST_REQUIRE_EQUAL(c.push_action(std::move(action_priv), config::system_account_name.to_uint64_t()), c.success());
 
-   c.produce_block();
-
-   const auto alice_account = account_name("alice");
-   c.create_accounts( {alice_account} );
    c.produce_block();
 
    c.set_code( alice_account, import_set_parameters_packed_wast );

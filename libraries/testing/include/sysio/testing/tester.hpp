@@ -291,6 +291,7 @@ namespace sysio::testing {
          void  set_transaction_headers( transaction& trx,
                                         uint32_t expiration = DEFAULT_EXPIRATION_DELTA )const;
 
+         /// Create each of `names` with create_account. `include_roa_policy` requires `include_ram_gift`.
          vector<transaction_trace_ptr>  create_accounts( const vector<account_name>& names,
                                                          bool multisig = false,
                                                          bool include_code = true,
@@ -372,6 +373,13 @@ namespace sysio::testing {
          void delete_authority( account_name account, permission_name perm,  const vector<permission_level>& auths, const vector<private_key_type>& keys );
          void delete_authority( account_name account, permission_name perm );
 
+         /**
+          * Create `name`, signed by `creator`. With ROA active and a non-sysio name: `include_ram_gift` gives it
+          * newaccount_ram (NET and CPU 0 when a policy follows, else unlimited) with sysio's `setalimits`, and
+          * `include_roa_policy` has NODE_DADDY issue it a policy in the same transaction. A policy requires the RAM
+          * gift, which makes the account's limits finite (sysio.roa refuses a policy for an unlimited owner): asking
+          * for one without the gift fails. When the code on sysio has no `setalimits`, the account gets neither.
+          */
          transaction_trace_ptr create_account( account_name name,
                                                account_name creator = sysio::chain::config::system_account_name,
                                                bool multisig = false,
@@ -381,6 +389,19 @@ namespace sysio::testing {
                                              );
 
          transaction_trace_ptr register_node_owner( account_name account, uint32_t tier );
+
+         /**
+          * sysio's `setalimits` giving `account` finite limits, each unlimited limit set to 0, or nothing when every
+          * limit is finite or the account does not exist. sysio accounts keep unlimited NET and CPU. Accounts made
+          * under sysio.bios start unlimited, and sysio.roa refuses a policy for an owner with an unlimited limit; in
+          * production sysio.system's newaccount makes every account finite.
+          */
+         std::optional<action> finite_limits_action( account_name account ) const;
+
+         /**
+          * Issue a policy to `owner`, first giving it finite limits (finite_limits_action) in the same transaction.
+          * For an unlimited owner the code on `sysio` must have `setalimits`, signed with sysio's default test key.
+          */
          transaction_trace_ptr add_roa_policy( account_name issuer, account_name owner,
             string net_weight, string cpu_weight, string ram_weight, uint32_t time_block, int64_t network_gen );
          transaction_trace_ptr expand_roa_policy( account_name issuer, account_name owner,
