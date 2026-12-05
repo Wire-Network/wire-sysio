@@ -291,6 +291,7 @@ namespace sysio::testing {
          void  set_transaction_headers( transaction& trx,
                                         uint32_t expiration = DEFAULT_EXPIRATION_DELTA )const;
 
+         /// Create each of `names` with create_account. `include_roa_policy` requires `include_ram_gift`.
          vector<transaction_trace_ptr>  create_accounts( const vector<account_name>& names,
                                                          bool multisig = false,
                                                          bool include_code = true,
@@ -372,6 +373,13 @@ namespace sysio::testing {
          void delete_authority( account_name account, permission_name perm,  const vector<permission_level>& auths, const vector<private_key_type>& keys );
          void delete_authority( account_name account, permission_name perm );
 
+         /**
+          * Create `name`, signed by `creator`. With ROA active and a non-sysio name: `include_ram_gift` gives it
+          * newaccount_ram (NET and CPU 0 when a policy follows, else unlimited) with sysio's `setalimits`, and
+          * `include_roa_policy` has NODE_DADDY issue it a policy in the same transaction. A policy requires the RAM
+          * gift, which makes the account's limits finite (sysio.roa refuses a policy for an unlimited owner): asking
+          * for one without the gift fails. When the code on sysio has no `setalimits`, the account gets neither.
+          */
          transaction_trace_ptr create_account( account_name name,
                                                account_name creator = sysio::chain::config::system_account_name,
                                                bool multisig = false,

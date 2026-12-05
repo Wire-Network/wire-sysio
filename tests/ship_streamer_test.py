@@ -113,7 +113,9 @@ try:
     jumboAcc = Account("itsjumbotime")
     jumboAcc.ownerPublicKey = "SYS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV"
     jumboAcc.activePublicKey = "SYS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV"
-    nonProdNode.createInitializeAccount(jumboAcc, cluster.sysioAccount, nodeOwner=cluster.carlAccount, stakedDeposit=0, waitForTransBlock=False, stakeNet=10000, stakeCPU=10000, buyRAM=2000000, exitOnError=True)
+    # sysio runs sysio.bios on this cluster, so the account starts with unlimited resources and takes no ROA policy.
+    trans = nonProdNode.createInitializeAccount(jumboAcc, cluster.sysioAccount, stakedDeposit=0, waitForTransBlock=False, exitOnError=True)
+    assert nonProdNode.waitForTransactionInBlock(nonProdNode.getTransId(trans)), "Failed to create the jumbo account"
 
     contract = "jumborow"
     contractDir = "unittests/system-test-contracts/%s" % (contract)
