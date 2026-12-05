@@ -39,12 +39,14 @@ curl -s -X POST http://127.0.0.1:8889/v1/producer/get_subjective_bills -d '{"lim
 
 Every bill in a response is read at the same time. There is no paging: bills decay and grow between requests, so pages
 of a ranking would not add up to one. Ranking reads every billed account but keeps only the bills it returns, so its
-time grows with the number of billed accounts, whatever `limit`, and its memory with `limit`. The node processes no
-transactions while it ranks: in a Release build, ranking took about 1.4 ms for 100,000 billed accounts and 30 ms for
-1,000,000. A ranking always finishes, since one cut off part way would return the wrong bills and a smaller `limit`
-would take as long; one that runs past `http-max-response-time-ms` logs a warning with how long it took. `limit` is
-capped because the bills returned are sorted, and converted for the response, before the node returns to processing
-transactions. Since no setting bounds how long a request takes, keep `producer_ro` off untrusted networks too.
+time grows with the number of billed accounts, whatever `limit`, and its memory with `limit`. `limit` is capped because
+the bills returned are sorted, and converted for the response, before the node returns to processing transactions.
+
+> **Warning:** ranking runs on the main thread with no deadline, so the node processes no transactions until it
+> finishes: in a Release build, about 1.4 ms for 100,000 billed accounts and 30 ms for 1,000,000. It is not bounded by
+> `http-max-response-time-ms`, since a ranking cut off part way would return the wrong bills and a smaller `limit` would
+> take as long; one that runs past it logs a warning with how long it took. On a producer that bills many accounts (a
+> response's `total`), call it when needed rather than on a schedule, and keep `producer_ro` off untrusted networks.
 
 ## Network Exposure
 
