@@ -2,6 +2,7 @@
 
 #include <sysio/chain_plugin/chain_plugin.hpp>
 #include <sysio/chain/snapshot_scheduler.hpp>
+#include <sysio/producer_plugin/subjective_bills.hpp>
 #include <sysio/signature_provider_manager_plugin/signature_provider_manager_plugin.hpp>
 
 #include <sysio/chain/application.hpp>
@@ -146,6 +147,18 @@ public:
    };
 
    get_unapplied_transactions_result get_unapplied_transactions( const get_unapplied_transactions_params& params, const fc::time_point& deadline ) const;
+
+   /**
+    * The accounts this node bills most subjective CPU, as their bills stand now: see subjective_bills::rank.
+    * Call from the main thread or from the read-only window, where subjective billing does not change.
+    *
+    * The ranking always finishes, since ranking reads every billed account whatever the limit: one cut off at
+    * `deadline` would return the wrong bills, and a retry with a smaller limit would take as long. A ranking that
+    * runs past `deadline` logs a warning with how long it took and how many accounts it read.
+    * @throws chain::invalid_http_request if `params.limit` is above subjective_bills::max_limit
+    */
+   subjective_bills::ranking get_subjective_bills( const subjective_bills::params& params,
+                                                   const fc::time_point& deadline ) const;
 
 
    void log_failed_transaction(const transaction_id_type& trx_id, const chain::packed_transaction_ptr& packed_trx_ptr, const char* reason) const;

@@ -2367,6 +2367,19 @@ producer_plugin::get_unapplied_transactions_result producer_plugin::get_unapplie
    return my->get_unapplied_transactions(p, deadline);
 }
 
+subjective_bills::ranking producer_plugin::get_subjective_bills(const subjective_bills::params& params,
+                                                                const fc::time_point& deadline) const {
+   const chain::subjective_billing& billing = my->chain_plug->chain().get_subjective_billing();
+   const fc::time_point             start   = fc::time_point::now();
+   subjective_bills::ranking        result  = subjective_bills::rank(billing, params, start);
+   const fc::time_point             end     = fc::time_point::now();
+   if (end > deadline) {
+      fc_wlog(_log, "get_subjective_bills ranked {} bills of {} cached accounts in {} us, {} us past its deadline",
+              result.total, billing.get_account_cache_size(), (end - start).count(), (end - deadline).count());
+   }
+   return result;
+}
+
 block_timestamp_type producer_plugin_impl::calculate_pending_block_time() const {
    const chain::controller& chain = chain_plug->chain();
    // on speculative nodes, always use next block time. On producers, honor current clock time
