@@ -297,6 +297,32 @@ try:
     assert not results[0]
     assert "Authorized account account3 exceeded subjective NET limit" in str(results[1]), results[1]
 
+    Print("Verifying get_subjective_bills ranks node 2's bills, most CPU first...")
+    ranking = wlnode.getSubjectiveBills()
+    Print(ranking)
+    assert ranking["disabled"] is False, ranking
+    assert int(ranking["cpu_allowed_us"]) == SUBJECTIVE_CPU_ALLOWED_US, ranking
+    assert int(netNode.getSubjectiveBills()["net_allowed_bytes"]) == SUBJECTIVE_NET_ALLOWED_BYTES
+    # Node 2 bills only a few accounts, all within the default limit.
+    assert int(ranking["total"]) == len(ranking["bills"]), ranking
+    billed = {b["account"]: b for b in ranking["bills"]}
+    assert len(billed) == len(ranking["bills"]), ranking
+    assert "account1" not in billed, ranking # node 2 exempts account1
+    cpus = [int(b["cpu_us"]) for b in ranking["bills"]]
+    assert cpus == sorted(cpus, reverse=True), ranking
+    # Each bill is what get_account reports for the account, give or take the decay between the two calls.
+    for account in ("account2", "account3"):
+        assert account in billed, ranking
+        cpu, used = int(billed[account]["cpu_us"]), subjectiveUsed(wlnode, account)
+        assert DECAY_TOLERANCE * cpu <= used <= cpu / DECAY_TOLERANCE, f"{account}: {cpu} vs {used}"
+    net, usedNet = int(billed["account3"]["net_bytes"]), subjectiveNetUsed(wlnode, "account3")
+    assert DECAY_TOLERANCE * net <= usedNet <= net / DECAY_TOLERANCE, f"account3: {net} vs {usedNet}"
+    # A limit keeps the largest bills: the one bill of limit 1 is one the full ranking had in first place.
+    top = wlnode.getSubjectiveBills(limit=1)
+    assert int(top["total"]) == int(ranking["total"]), top
+    assert len(top["bills"]) == 1, top
+    assert int(billed[top["bills"][0]["account"]]["cpu_us"]) == cpus[0], f"{top} vs {ranking}"
+
 
     time.sleep(FAST_DECAY_WAIT_SEC)
 
@@ -326,6 +352,8 @@ try:
     results = wlnode.pushTransaction(transfer("account3", "account1", "exempt"), silentErrors=True)
     assert results[0], results[1]
     assert subjectiveUsed(wlnode, "account3") == 0
+    exemptRanking = wlnode.getSubjectiveBills()
+    assert "account3" not in [b["account"] for b in exemptRanking["bills"]], exemptRanking
 
     testSuccessful = True
 finally:

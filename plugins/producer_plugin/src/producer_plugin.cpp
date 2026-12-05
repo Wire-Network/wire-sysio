@@ -2367,6 +2367,12 @@ producer_plugin::get_unapplied_transactions_result producer_plugin::get_unapplie
    return my->get_unapplied_transactions(p, deadline);
 }
 
+subjective_bills::ranking producer_plugin::get_subjective_bills(const subjective_bills::params& params,
+                                                                const fc::time_point& deadline) const {
+   return subjective_bills::rank(my->chain_plug->chain().get_subjective_billing(), params, fc::time_point::now(),
+                                 deadline);
+}
+
 block_timestamp_type producer_plugin_impl::calculate_pending_block_time() const {
    const chain::controller& chain = chain_plug->chain();
    // on speculative nodes, always use next block time. On producers, honor current clock time

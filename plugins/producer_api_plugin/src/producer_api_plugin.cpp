@@ -107,6 +107,8 @@ void producer_api_plugin::plugin_startup() {
                                  producer_plugin::get_supported_protocol_features_params), 201),
        CALL_WITH_400(producer, producer_ro, producer, get_unapplied_transactions,
                      INVOKE_R_R_D(producer, get_unapplied_transactions, producer_plugin::get_unapplied_transactions_params), 200),
+       CALL_WITH_400(producer, producer_ro, producer, get_subjective_bills,
+                     INVOKE_R_R_D(producer, get_subjective_bills, subjective_bills::params), 200),
        CALL_WITH_400(producer, producer_ro, producer, get_snapshot_requests,
                      INVOKE_R_V(producer, get_snapshot_requests), 201),
    }, appbase::exec_queue::read_only, appbase::priority::medium_high);
