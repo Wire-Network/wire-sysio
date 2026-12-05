@@ -397,6 +397,8 @@ namespace sysio { namespace chain {
                      "Cannot link sysio::linkauth to a minimum permission" );
          SYS_ASSERT( link.type != unlinkauth::get_name(),  action_validate_exception,
                      "Cannot link sysio::unlinkauth to a minimum permission" );
+         SYS_ASSERT( link.type != retireacct::get_name(),  action_validate_exception,
+                     "Cannot link sysio::retireacct to a minimum permission" );
       }
 
       const auto linked_permission_name = lookup_minimum_permission(link.account, link.code, link.type);

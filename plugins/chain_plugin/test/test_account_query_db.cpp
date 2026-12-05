@@ -66,6 +66,41 @@ BOOST_FIXTURE_TEST_CASE(newaccount_test, account_query_db_tester) { try {
 
 } FC_LOG_AND_RETHROW() }
 
+BOOST_FIXTURE_TEST_CASE(retireacct_test, account_query_db_tester) { try {
+   auto aq_db = account_query_db(*control);
+   auto c = control->accepted_block().connect([&](const block_signal_params& t) {
+      const auto& [ block, id ] = t;
+      aq_db.commit_block( block );
+   });
+
+   auto found = [&](account_name account) {
+      params pars;
+      pars.keys.emplace_back(get_public_key(account, "owner"));
+      pars.keys.emplace_back(get_public_key(account, "active"));
+      return find_account_name(aq_db.get_accounts_by_authorizers(pars), account);
+   };
+
+   const auto alice = "alice"_n;
+   aq_db.cache_transaction_trace(create_account(alice));
+   produce_block();
+   BOOST_TEST_REQUIRE(found(alice));
+
+   aq_db.cache_transaction_trace(retire_account(alice));
+   produce_block();
+   BOOST_TEST_REQUIRE(!found(alice));
+
+   // Created and retired in one block, ahead of an account that stays.
+   const auto bob   = "bob"_n;
+   const auto carol = "carol"_n;
+   aq_db.cache_transaction_trace(create_account(bob));
+   aq_db.cache_transaction_trace(create_account(carol));
+   aq_db.cache_transaction_trace(retire_account(bob));
+   produce_block();
+   BOOST_TEST_REQUIRE(!found(bob));
+   BOOST_TEST_REQUIRE(found(carol));
+
+} FC_LOG_AND_RETHROW() }
+
 BOOST_FIXTURE_TEST_CASE(updateauth_test, account_query_db_tester) { try {
 
     // instantiate an account_query_db
@@ -198,6 +233,52 @@ BOOST_AUTO_TEST_CASE(future_fork_test) { try {
    // ensure the account was forked away
    const auto post_results = aq_db.get_accounts_by_authorizers(pars);
    BOOST_TEST_REQUIRE(post_results.accounts.size() == 0u);
+
+} FC_LOG_AND_RETHROW() }
+
+// A deleteauth in a block the chain then switches away from leaves the permission in chain state.
+BOOST_AUTO_TEST_CASE(fork_restores_deleted_permission_test) { try {
+   tester node_a(setup_policy::preactivate_feature_only);
+   tester node_b(setup_policy::preactivate_feature_only);
+
+   auto aq_db = account_query_db(*node_a.control);
+   auto c = node_a.control->accepted_block().connect([&](const block_signal_params& t) {
+      const auto& [ block, id ] = t;
+      aq_db.commit_block( block );
+   });
+
+   // Both nodes have an account with a `role` permission.
+   const auto tester_account = "tester"_n;
+   const string role = "first";
+   aq_db.cache_transaction_trace(node_a.create_account(tester_account));
+   aq_db.cache_transaction_trace(node_a.push_action(sysio::chain::config::system_account_name, updateauth::get_name(),
+                                                    tester_account, fc::mutable_variant_object()
+         ("account", tester_account)
+         ("permission", "role"_n)
+         ("parent", "active")
+         ("auth",  authority(node_a.get_public_key(tester_account, role)))
+   ));
+   for (int i = 0; i < 10; i++) {
+      node_b.push_block(node_a.produce_block());
+   }
+
+   params pars;
+   pars.keys.emplace_back(node_a.get_public_key(tester_account, role));
+   BOOST_TEST_REQUIRE(find_account_auth(aq_db.get_accounts_by_authorizers(pars), tester_account, "role"_n) == true);
+
+   // Node A deletes the permission in a block node B never sees.
+   aq_db.cache_transaction_trace(node_a.push_action(sysio::chain::config::system_account_name, deleteauth::get_name(),
+                                                    tester_account, fc::mutable_variant_object()
+         ("account", tester_account)
+         ("permission", "role"_n)
+   ));
+   node_a.produce_block();
+   BOOST_TEST_REQUIRE(find_account_auth(aq_db.get_accounts_by_authorizers(pars), tester_account, "role"_n) == false);
+
+   // Node B overtakes from the common head, so node A switches to the branch where the permission still exists.
+   node_a.push_block(node_b.produce_block(fc::milliseconds(chain::config::block_interval_ms * 100)));
+   node_a.push_block(node_b.produce_block());
+   BOOST_TEST_REQUIRE(find_account_auth(aq_db.get_accounts_by_authorizers(pars), tester_account, "role"_n) == true);
 
 } FC_LOG_AND_RETHROW() }
 

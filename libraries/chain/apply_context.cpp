@@ -353,6 +353,10 @@ void apply_context::require_recipient( account_name recipient ) {
    }
 }
 
+bool apply_context::is_released_account( account_name account ) const {
+   return !control.get_resource_limits_manager().has_account_resources( account ) && is_account( account );
+}
+
 
 /**
  *  This will execute an action after checking the authorization. Inline transactions are

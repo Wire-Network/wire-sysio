@@ -25,6 +25,7 @@
 #include <boost/iostreams/copy.hpp>
 
 #include <limits>
+#include <map>
 
 using namespace sysio::chain;
 using namespace sysio::testing;
@@ -435,6 +436,39 @@ BOOST_AUTO_TEST_CASE(test_deltas_account_permission_creation_and_deletion) {
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["owner"].get_string(), "newacc");
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["name"].get_string(), "mypermission");
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["parent"].get_string(), "active");
+}
+
+/// retireacct removes `active` and its parent `owner` in one block, and each removed row still names its parent. The
+/// account's resource row goes too.
+BOOST_AUTO_TEST_CASE(test_deltas_retired_account) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   // The system contract refuses the actions it does not declare, which includes retireacct.
+   chain.set_code(config::system_account_name, std::vector<uint8_t>{});
+   chain.produce_block();
+
+   chain.retire_account("newacc"_n);
+
+   auto [found, it] = chain.find_table_delta("permission");
+   BOOST_REQUIRE(found);
+   BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+   const variants permissions = chain.deserialize_data(it, "permission_v0", "permission");
+   std::map<std::string, std::string> parents;
+   for (size_t i = 0; i < permissions.size(); ++i) {
+      BOOST_REQUIRE(!it->rows.obj[i].first);
+      BOOST_REQUIRE_EQUAL(permissions[i]["owner"].get_string(), "newacc");
+      parents.emplace(std::string(permissions[i]["name"].get_string()),
+                      std::string(permissions[i]["parent"].get_string()));
+   }
+   BOOST_REQUIRE_EQUAL(parents.at("owner"), "");
+   BOOST_REQUIRE_EQUAL(parents.at("active"), "owner");
+
+   auto [found_limits, limits_it] = chain.find_table_delta("resource_limits");
+   BOOST_REQUIRE(found_limits);
+   BOOST_REQUIRE_EQUAL(limits_it->rows.obj.size(), 1u);
+   BOOST_REQUIRE(!limits_it->rows.obj[0].first);
+   const variants limits = chain.deserialize_data(limits_it, "resource_limits_v0", "resource_limits");
+   BOOST_REQUIRE_EQUAL(limits[0]["owner"].get_string(), "newacc");
 }
 
 

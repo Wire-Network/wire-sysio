@@ -38,7 +38,8 @@ namespace webassembly {
          void set_resource_limits(account_name account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight);
 
          /**
-          * Get the resource limits of an account
+          * Get the resource limits of an account. They are all zero for a retired account whose resources the
+          * retireacct action released.
           *
           * @ingroup privileged
           *
@@ -592,7 +593,8 @@ namespace webassembly {
          * Get the ram usage of an account
          *
          * @param account - name of the account whose ram usage to get.
-         * @return number of bytes currently used by the account.
+         * @return number of bytes currently used by the account; 0 for a retired account whose resources the
+         *         retireacct action released.
         */
         int64_t get_ram_usage(account_name account) const;
 

@@ -186,6 +186,11 @@ namespace sysio::chain_apis {
          const auto bnum = block->block_num();
          const auto& index = permission_info_index.get<by_last_updated_height>();
 
+         // A permission dropped at or after this block may exist again on the branch the chain switched to.
+         if (!removed_by_block.empty() && removed_by_block.rbegin()->first >= bnum) {
+            return true;
+         }
+
          if (index.empty()) {
             return false;
          } else {
@@ -213,12 +218,19 @@ namespace sysio::chain_apis {
          return last_updated_height;
       }
 
+      /// The height to record for `po` while committing `block`.
+      uint32_t last_updated_height_at( const chain::permission_object& po, const chain::signed_block_ptr& block ) {
+         return chain::block_timestamp_type(po.last_updated) == block->timestamp
+                   ? block->block_num()
+                   : last_updated_time_to_height(po.last_updated);
+      }
+
       /**
        * Given a block number, remove all permissions that were last updated at or after that block number
        * this will effectively roll back the database to just before the incoming block
        *
        * For each removed entry, this will create a new entry if there exists an equivalent {owner, name} permission
-       * at the HEAD state of the chain.
+       * at the HEAD state of the chain. A permission this index dropped in those blocks is added back the same way.
        * @param block - the block to rollback before
        */
       void rollback_to_before( const chain::signed_block_ptr& block ) {
@@ -253,8 +265,7 @@ namespace sysio::chain_apis {
             } else {
                const auto& po = *itr;
 
-               uint32_t last_updated_height = chain::block_timestamp_type(po.last_updated) == block->timestamp ?
-                  bnum : last_updated_time_to_height(po.last_updated);
+               uint32_t last_updated_height = last_updated_height_at(po, block);
 
                index.modify(index.iterator_to(pi), [&po, last_updated_height](auto& mutable_pi) {
                   mutable_pi.last_updated_height = last_updated_height;
@@ -263,6 +274,19 @@ namespace sysio::chain_apis {
                add_to_bimaps(pi, po);
                ++curr_iter;
             }
+         }
+
+         auto& by_name = permission_info_index.get<by_owner_name>();
+         for (auto r = removed_by_block.lower_bound(bnum); r != removed_by_block.end(); r = removed_by_block.erase(r)) {
+            const auto key = std::make_tuple(r->second.actor, r->second.permission);
+            const auto source_itr = permission_by_owner.find(key);
+            if (source_itr == permission_by_owner.end() || by_name.find(key) != by_name.end()) {
+               continue;
+            }
+            const auto& po     = *source_itr;
+            const auto  height = last_updated_height_at(po, block);
+            const auto& pi     = *by_name.emplace(permission_info{po.owner, po.name, height, po.auth.threshold}).first;
+            add_to_bimaps(pi, po);
          }
       }
 
@@ -291,7 +315,7 @@ namespace sysio::chain_apis {
          permission_set_t deleted;
 
          /**
-          * process traces to find `updateauth` and `deleteauth` calls maintaining a final set of
+          * process traces to find `updateauth`, `deleteauth` and `retireacct` calls maintaining a final set of
           * permissions to either update or delete.  Intra-block changes are discarded
           */
          auto process_trace = [&](const chain::transaction_trace_ptr& trace) {
@@ -312,6 +336,12 @@ namespace sysio::chain_apis {
                   auto data = at.act.data_as<chain::newaccount>();
                   updated.emplace(chain::permission_level{data.name, "owner"_n});
                   updated.emplace(chain::permission_level{data.name, "active"_n});
+               } else if (at.act.name == chain::retireacct::get_name()) {
+                  const chain::retireacct data = at.act.data_as<chain::retireacct>();
+                  for (const chain::name permission : {chain::config::owner_name, chain::config::active_name}) {
+                     auto itr = deleted.emplace(chain::permission_level{data.account, permission}).first;
+                     updated.erase(*itr);
+                  }
                }
             }
          };
@@ -383,9 +413,14 @@ namespace sysio::chain_apis {
                if (itr != index.end()) {
                   remove_from_bimaps(*itr);
                   index.erase(itr);
+                  removed_by_block.emplace(bnum, dp);
                }
             }
          }
+
+         // No fork can switch away from a block at or below the fork database root.
+         removed_by_block.erase(removed_by_block.begin(),
+                                removed_by_block.upper_bound(controller.fork_db_root().block_num()));
 
          // drop any unprocessed cached traces
          cached_trace_map.clear();
@@ -465,6 +500,10 @@ namespace sysio::chain_apis {
 
       using time_map_t = std::map<fc::time_point, uint32_t>;
       time_map_t                 time_to_block_num;
+
+      /// Permissions this index dropped, by the block that dropped them, until that block is irreversible. A fork that
+      /// switches away from the block may bring them back.
+      std::multimap<uint32_t, chain::permission_level> removed_by_block;
 
 
 

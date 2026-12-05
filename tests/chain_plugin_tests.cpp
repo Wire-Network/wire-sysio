@@ -456,6 +456,49 @@ BOOST_FIXTURE_TEST_CASE( get_account, validating_tester ) try {
    }
 } FC_LOG_AND_RETHROW() /// get_account
 
+BOOST_FIXTURE_TEST_CASE( get_account_of_a_retired_account, validating_tester ) try {
+   const auto contract = "sysio.dtest"_n;
+   const auto released = "released"_n;
+   const auto kept     = "kept"_n;
+   create_account(contract);
+   set_code(contract, test_contracts::retire_account_test_wasm());
+   set_abi(contract, test_contracts::retire_account_test_abi());
+   set_privileged(contract);
+   create_accounts({released, kept});
+   // The system contract refuses the actions it does not declare, which includes retireacct.
+   set_code(config::system_account_name, std::vector<uint8_t>{});
+   produce_block();
+
+   // kept still pays for a row in the contract, so it keeps its resource row.
+   push_action(contract, "store"_n, contract, mutable_variant_object()("id", 1)("payer", kept));
+   retire_account(released);
+   retire_account(kept);
+   produce_block();
+
+   std::optional<sysio::chain_apis::tracked_votes> _tracked_votes;
+   chain_apis::read_only plugin(*(this->control), {}, {}, _tracked_votes, fc::microseconds::maximum(),
+                                fc::microseconds::maximum(), nullptr);
+
+   chain_apis::read_only::get_account_params p{released};
+   auto result = get_account_full(plugin, p, fc::time_point::maximum());
+   BOOST_REQUIRE(result.retired);
+   BOOST_REQUIRE(result.permissions.empty());
+   BOOST_REQUIRE_EQUAL(result.ram_usage, 0);
+   BOOST_REQUIRE_EQUAL(result.ram_quota, 0);
+   BOOST_REQUIRE_EQUAL(result.net_weight, 0);
+   BOOST_REQUIRE_EQUAL(result.cpu_weight, 0);
+
+   p.account_name = kept;
+   result = get_account_full(plugin, p, fc::time_point::maximum());
+   BOOST_REQUIRE(result.retired);
+   BOOST_REQUIRE(result.permissions.empty());
+   BOOST_REQUIRE_GT(result.ram_usage, 0);
+   BOOST_REQUIRE_EQUAL(result.ram_usage, control->get_resource_limits_manager().get_account_ram_usage(kept));
+
+   p.account_name = contract;
+   BOOST_REQUIRE(!get_account_full(plugin, p, fc::time_point::maximum()).retired);
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE( key_alone_satisfies_follows_the_authority_checker, validating_tester ) try {
    produce_block();
    create_accounts({"alice"_n, "bob"_n, "carol"_n}, false, false);
