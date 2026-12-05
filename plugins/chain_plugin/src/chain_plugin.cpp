@@ -4247,6 +4247,7 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
    const auto  bill     = sub_bill.get_subjective_bill( result.account_name, fc::time_point::now() );
    sysio::chain::resource_limits::account_resource_limit subjective_cpu_bill_limit;
    subjective_cpu_bill_limit.used = bill.cpu.count();
+   subjective_cpu_bill_limit.max = sub_bill.get_subjective_account_cpu_allowed().count();
    result.subjective_cpu_bill_limit = subjective_cpu_bill_limit;
    sysio::chain::resource_limits::account_resource_limit subjective_net_bill_limit;
    subjective_net_bill_limit.used = bill.net_bytes;

@@ -285,6 +285,7 @@ try:
     assert subjectiveNetUsed(fdnode, "account3") > 0
     assert subjectiveNetUsed(keepOffNode, "account3") == 0
     assert netNode.getAccountSubjectiveNetInfo("account3")["max"] == SUBJECTIVE_NET_ALLOWED_BYTES
+    assert wlnode.getAccountSubjectiveInfo("account3")["max"] == SUBJECTIVE_CPU_ALLOWED_US
 
     Print("Verifying an authorizer over budget is rejected, though its transfers are already in blocks...")
     results = wlnode.pushTransaction(transfer("account3", "account1", "over-budget"), silentErrors=True)

@@ -2243,8 +2243,12 @@ void get_account( const string& accountName, const string& coresym, bool json_fo
       std::cout << std::endl;
 
       if( res.subjective_cpu_bill_limit ) {
+         const auto& cpu_bill = *res.subjective_cpu_bill_limit;
          std::cout << "subjective cpu bandwidth:" << std::endl;
-         std::cout << indent << std::left << std::setw(11) << "used:"      << std::right << std::setw(18) << to_pretty_time( (res.subjective_cpu_bill_limit)->used ) << "\n";
+         std::cout << indent << std::left << std::setw(11) << "used:"
+                   << std::right << std::setw(18) << to_pretty_time( cpu_bill.used ) << "\n";
+         std::cout << indent << std::left << std::setw(11) << "allowed:"
+                   << std::right << std::setw(18) << to_pretty_time( cpu_bill.max ) << "\n";
          std::cout << std::endl;
       }
 
