@@ -26,9 +26,6 @@ namespace {
 /// The time of every charge and every ranking, so that nothing decays between them. Any time after the epoch would do.
 const fc::time_point now{fc::days(1)};
 
-/// A deadline no test reaches.
-const fc::time_point no_deadline = fc::time_point::maximum();
-
 /// Charges `account` a failed transaction of `cpu_us` and `net_bytes` at `now`.
 void charge(subjective_billing& billing, account_name account, int64_t cpu_us, uint64_t net_bytes) {
    billing.subjective_bill_failure({}, {{account, {.cpu = fc::microseconds{cpu_us}, .net_bytes = net_bytes}}}, now);
@@ -36,7 +33,7 @@ void charge(subjective_billing& billing, account_name account, int64_t cpu_us, u
 
 /// The `limit` largest bills of `billing` at `now`.
 subjective_bills::ranking rank(const subjective_billing& billing, uint32_t limit) {
-   return subjective_bills::rank(billing, {.limit = limit}, now, no_deadline);
+   return subjective_bills::rank(billing, {.limit = limit}, now);
 }
 
 /// The accounts of `bills`, in order.
@@ -121,7 +118,7 @@ BOOST_AUTO_TEST_CASE(an_unset_limit_is_the_default_limit) {
    subjective_billing billing;
    for (uint64_t i = 1; i <= subjective_bills::default_limit + 1; ++i)
       charge(billing, account_name{i}, static_cast<int64_t>(i), i);
-   const auto result = subjective_bills::rank(billing, {}, now, no_deadline);
+   const auto result = subjective_bills::rank(billing, {}, now);
    BOOST_TEST(result.total == subjective_bills::default_limit + 1u);
    BOOST_TEST(result.bills.size() == subjective_bills::default_limit);
 
@@ -140,9 +137,28 @@ BOOST_FIXTURE_TEST_CASE(limit_zero_returns_only_the_totals, ranked_billing) {
 }
 
 BOOST_FIXTURE_TEST_CASE(the_largest_limit_returns_every_bill, ranked_billing) {
-   const auto result = rank(billing, std::numeric_limits<uint32_t>::max());
+   const auto result = rank(billing, subjective_bills::max_limit);
    BOOST_TEST(result.total == ranking.size());
    BOOST_TEST(accounts_of(result.bills) == ranking, boost::test_tools::per_element());
+}
+
+BOOST_FIXTURE_TEST_CASE(a_limit_above_the_maximum_is_rejected, ranked_billing) {
+   for (const uint32_t limit : {subjective_bills::max_limit + 1, std::numeric_limits<uint32_t>::max()})
+      BOOST_CHECK_THROW(rank(billing, limit), invalid_http_request);
+}
+
+BOOST_AUTO_TEST_CASE(more_bills_than_the_maximum_limit_rank_in_full) {
+   // Every billed account is read, however many there are: the limit bounds the bills returned, not the bills ranked.
+   constexpr uint64_t accounts = subjective_bills::max_limit * 2;
+   subjective_billing billing;
+   for (uint64_t i = 1; i <= accounts; ++i)
+      charge(billing, account_name{i}, static_cast<int64_t>(i), i);
+   const auto result = rank(billing, subjective_bills::max_limit);
+   BOOST_TEST(result.total == accounts);
+   BOOST_REQUIRE(result.bills.size() == subjective_bills::max_limit);
+   // The largest bills are those of the accounts charged last, the largest first.
+   BOOST_TEST(result.bills.front().account == account_name{accounts});
+   BOOST_TEST(result.bills.back().account == account_name{accounts - subjective_bills::max_limit + 1});
 }
 
 BOOST_FIXTURE_TEST_CASE(exempt_accounts_and_disabled_billing_have_no_bills, ranked_billing) {
@@ -158,15 +174,6 @@ BOOST_FIXTURE_TEST_CASE(exempt_accounts_and_disabled_billing_have_no_bills, rank
    BOOST_TEST(result.total == 0u);
    BOOST_TEST(result.bills.empty());
    BOOST_TEST(result.cpu_allowed_us == config::default_subjective_cpu_us);
-}
-
-BOOST_AUTO_TEST_CASE(a_passed_deadline_stops_ranking) {
-   subjective_billing billing;
-   for (uint64_t i = 1; i <= subjective_bills::deadline_check_interval; ++i)
-      charge(billing, account_name{i}, static_cast<int64_t>(i), i);
-   BOOST_CHECK_THROW(subjective_bills::rank(billing, {}, now, fc::time_point{}), deadline_exception);
-   const auto result = subjective_bills::rank(billing, {}, now, no_deadline);
-   BOOST_TEST(result.total == subjective_bills::deadline_check_interval);
 }
 
 BOOST_AUTO_TEST_CASE(every_limit_returns_the_top_of_an_independent_sort) {

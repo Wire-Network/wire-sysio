@@ -21,12 +21,16 @@ namespace sysio::subjective_bills {
 /// Bills a ranking holds when the request names no limit.
 inline constexpr uint32_t default_limit = 100;
 
-/// Bills rank() reads between checks of its deadline: reading the clock for every bill costs about as much as the bill.
-inline constexpr uint64_t deadline_check_interval = 1024;
+/// The largest limit a request may name. Ranking reads every billed account whatever the limit, but the bills it keeps
+/// are sorted, and converted for the response, on the thread that ranks them, so a limit of every account would add a
+/// sort and a conversion of every bill to the time the node spends not processing transactions.
+inline constexpr uint32_t max_limit = 1000;
+static_assert(default_limit <= max_limit, "a request naming no limit must be one rank() accepts");
 
 /// A request for the accounts a node bills most subjective CPU.
 struct params {
-   /// The most bills to return: default_limit when unset or null. 0 returns an empty `bills`, the other fields filled.
+   /// The most bills to return, at most max_limit: default_limit when unset or null. 0 returns an empty `bills`, the
+   /// other fields filled.
    std::optional<uint32_t> limit;
 };
 
@@ -52,12 +56,11 @@ struct ranking {
  * subjective_billing::for_each_subjective_bill visits, ranked most CPU first and, among equal CPU, by account name.
  *
  * Ranking reads every billed account, so its time grows with their number, not with `p.limit`; it keeps only the bills
- * it returns.
- * @throws chain::deadline_exception if `deadline` has passed at one of the checks made every deadline_check_interval
- *         bills read
+ * it returns. It has no deadline: stopping part way would return the wrong bills, and a smaller limit would take as
+ * long.
+ * @throws chain::invalid_http_request if `p.limit` is above max_limit
  */
-ranking rank(const chain::subjective_billing& billing, const params& p, const fc::time_point& now,
-             const fc::time_point& deadline);
+ranking rank(const chain::subjective_billing& billing, const params& p, const fc::time_point& now);
 
 } // namespace sysio::subjective_bills
 

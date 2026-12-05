@@ -482,8 +482,8 @@ class NodeopQueries:
 
     # Require producer_api_plugin
     def getSubjectiveBills(self, limit=None):
-        """The `limit` (100 by default) largest subjective bills of the node, most CPU first, with the node's
-        allowances and the `total` number of billed accounts."""
+        """The `limit` (100 by default, 1000 at most) largest subjective bills of the node, most CPU first, with the
+        node's allowances and the `total` number of billed accounts."""
         payload = {} if limit is None else {"limit": limit}
         return self.processUrllibRequest("producer", "get_subjective_bills", payload, exitOnError=True)["payload"]
 

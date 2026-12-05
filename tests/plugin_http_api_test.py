@@ -15,6 +15,9 @@ from pathlib import Path
 
 from TestHarness import Account, Node, TestHelper, Utils, WalletMgr, ReturnType
 
+# The largest limit get_subjective_bills accepts: subjective_bills::max_limit in producer_plugin.
+SUBJECTIVE_BILLS_MAX_LIMIT = 1000
+
 class HttpCategoryConfig:
     categories = ["chain_ro", "chain_rw", "db_size", "net_ro", "net_rw", "producer_ro",
                   "producer_rw", "snapshot", "trace_api", "prometheus", "test_control"]
@@ -1127,6 +1130,14 @@ class PluginHttpTest(unittest.TestCase):
         payload = {"limit":None}
         ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
         self.assertIn("bills", ret_json["payload"])
+        # get_subjective_bills with the largest limit, and with one above it
+        payload = {"limit":SUBJECTIVE_BILLS_MAX_LIMIT}
+        ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
+        self.assertIn("bills", ret_json["payload"])
+        payload = {"limit":SUBJECTIVE_BILLS_MAX_LIMIT + 1}
+        ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
+        self.assertEqual(ret_json["code"], 400)
+        self.assertEqual(ret_json["error"]["code"], 3200006)
 
         # place pause and resume tests at the end such that they are not impacted
         # by update_runtime_options

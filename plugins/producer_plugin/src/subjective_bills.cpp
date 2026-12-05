@@ -16,8 +16,11 @@ bool ranks_before(const account_bill& a, const account_bill& b) {
 
 } // namespace
 
-ranking rank(const chain::subjective_billing& billing, const params& p, const fc::time_point& now,
-             const fc::time_point& deadline) {
+ranking rank(const chain::subjective_billing& billing, const params& p, const fc::time_point& now) {
+   const uint32_t limit = p.limit.value_or(default_limit);
+   SYS_ASSERT(limit <= max_limit, chain::invalid_http_request, "get_subjective_bills limit {} is above the maximum {}",
+              limit, max_limit);
+
    ranking result;
    result.disabled          = billing.is_disabled();
    result.cpu_allowed_us    = billing.get_subjective_account_cpu_allowed().count();
@@ -31,13 +34,10 @@ ranking rank(const chain::subjective_billing& billing, const params& p, const fc
    //
    // The best bills so far, at most `limit` of them, in a heap with the one ranked last on top, so memory follows the
    // limit rather than the number of billed accounts.
-   const uint32_t             limit = p.limit.value_or(default_limit);
-   std::vector<account_bill>& best  = result.bills;
+   std::vector<account_bill>& best = result.bills;
+   best.reserve(std::min<size_t>(limit, billing.get_account_cache_size()));
    billing.for_each_subjective_bill(now, [&](const chain::account_name& account, const chain::cpu_net_bill& bill) {
-      if (++result.total % deadline_check_interval == 0) {
-         SYS_ASSERT(fc::time_point::now() < deadline, chain::deadline_exception,
-                    "get_subjective_bills exceeded its deadline {} after reading {} bills", deadline, result.total);
-      }
+      ++result.total;
       const account_bill entry{.account = account, .cpu_us = bill.cpu.count(), .net_bytes = bill.net_bytes};
       if (best.size() < limit) {
          best.push_back(entry);
