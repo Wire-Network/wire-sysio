@@ -678,6 +678,14 @@ namespace chainbase {
                   { _removed_values.begin(), get_removed_values_end(_undo_stack.back()) } };
       }
 
+      /// The objects that the sessions on the undo stack removed, most recent removal first. An object a session
+      /// both created and removed is not among them.
+      boost::iterator_range<typename list_base<node, index0_type>::const_iterator> removed_values() const {
+         if(_undo_stack.empty())
+            return { _removed_values.end(), _removed_values.end() };
+         return { _removed_values.begin(), get_removed_values_end(_undo_stack.front()) };
+      }
+
       auto begin() const { return get<0>().begin(); }
       auto end() const { return get<0>().end(); }
 
