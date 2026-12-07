@@ -9,6 +9,7 @@ add_executable( test_producer_plugin
         test_mockable_timers.cpp
         test_received_block.cpp
         test_round_block_status.cpp
+        test_subjective_bills.cpp
         main.cpp
         )
 target_link_libraries( test_producer_plugin producer_plugin sysio_testing sysio_chain_wrap )

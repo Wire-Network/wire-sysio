@@ -129,7 +129,8 @@ namespace sysio::chain_apis {
 
          ilog("Building account query DB");
          auto start = fc::time_point::now();
-         const auto& index = controller.db().get_index<chain::permission_index>().indices().get<by_id>();
+         const auto& permissions = controller.db().get_index<chain::permission_index>();
+         const auto& index = permissions.indices().get<by_id>();
 
          // build an initial time to block number map
          const auto fork_db_root_num = controller.fork_db_root().block_num();
@@ -146,6 +147,12 @@ namespace sysio::chain_apis {
             const auto& pi = permission_info_index.emplace( permission_info{ po.owner, po.name, last_updated_height, po.auth.threshold } ).first;
             add_to_bimaps(*pi, po);
          }
+
+         // Chain state keeps what its reversible blocks deleted in its undo history, one session per block whose
+         // revision is the block number, and a fork away from those blocks may bring it back.
+         permissions.for_each_removed_value([this](uint64_t revision, const chain::permission_object& po) {
+            removed_by_block.emplace(static_cast<uint32_t>(revision), chain::permission_level{po.owner, po.name});
+         });
          auto duration = fc::time_point::now() - start;
          ilog("Finished building account query DB in {}", (duration.count() / 1'000'000.0 ));
       }
@@ -407,13 +414,15 @@ namespace sysio::chain_apis {
             }
 
             // for all deleted permissions, process their removal from the account query DB
+            // Recorded even when the index no longer holds the permission, as when a block on the branch the chain
+            // switched away from dropped it too.
             for (const auto& dp: deleted) {
+               removed_by_block.emplace(bnum, dp);
                auto key = std::make_tuple(dp.actor, dp.permission);
                auto itr = index.find(key);
                if (itr != index.end()) {
                   remove_from_bimaps(*itr);
                   index.erase(itr);
-                  removed_by_block.emplace(bnum, dp);
                }
             }
          }

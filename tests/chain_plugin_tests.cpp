@@ -6,6 +6,7 @@
 #include <sysio/chain/authorization_manager.hpp>
 #include <sysio/chain/wasm_sysio_constraints.hpp>
 #include <sysio/chain/resource_limits.hpp>
+#include <sysio/chain/subjective_billing.hpp>
 #include <sysio/chain/exceptions.hpp>
 #include <sysio/chain/wast_to_wasm.hpp>
 #include <sysio/chain/global_property_object.hpp>
@@ -498,6 +499,78 @@ BOOST_FIXTURE_TEST_CASE( get_account_of_a_retired_account, validating_tester ) t
    p.account_name = contract;
    BOOST_REQUIRE(!get_account_full(plugin, p, fc::time_point::maximum()).retired);
 } FC_LOG_AND_RETHROW()
+
+/// get_account reports the node's subjective CPU and NET allowances as the `max` of the account's subjective bills,
+/// whatever the account has been billed and whether or not the node exempts it.
+BOOST_FIXTURE_TEST_CASE( get_account_reports_subjective_allowances, validating_tester ) try {
+   constexpr account_name     account = "alice"_n;
+   // Allowances other than the defaults, so a reported value can only have come from the configured one.
+   constexpr fc::microseconds cpu_allowed{config::default_subjective_cpu_us / 2};
+   constexpr uint32_t         net_allowed = config::default_subjective_net_bytes / 2;
+   // A failed transaction's charges, well under the allowances.
+   constexpr fc::microseconds billed_cpu{config::default_min_transaction_cpu_usage};
+   constexpr uint32_t         billed_net = config::minimal_transfer_net_usage;
+   static_assert(cpu_allowed != fc::microseconds{config::default_subjective_cpu_us});
+   static_assert(net_allowed != config::default_subjective_net_bytes);
+   static_assert(billed_cpu < cpu_allowed && billed_net < net_allowed);
+
+   produce_block();
+   create_accounts({account}, false, false);
+   produce_block();
+
+   std::optional<sysio::chain_apis::tracked_votes> tracked_votes;
+   chain_apis::read_only plugin(*control, {}, {}, tracked_votes, fc::microseconds::maximum(),
+                                fc::microseconds::maximum(), nullptr);
+   chain_apis::read_only::get_account_params params{account};
+
+   /// The account's subjective CPU and NET bills, both of which get_account always reports.
+   struct subjective_bills {
+      resource_limits::account_resource_limit cpu;
+      resource_limits::account_resource_limit net;
+   };
+   const auto get_subjective_bills = [&]() {
+      const auto result = get_account_full(plugin, params, fc::time_point::maximum());
+      BOOST_REQUIRE(result.subjective_cpu_bill_limit.has_value());
+      BOOST_REQUIRE(result.subjective_net_bill_limit.has_value());
+      return subjective_bills{*result.subjective_cpu_bill_limit, *result.subjective_net_bill_limit};
+   };
+
+   // Nothing billed yet, and the allowances are the defaults.
+   auto bills = get_subjective_bills();
+   BOOST_TEST(bills.cpu.used == 0);
+   BOOST_TEST(bills.cpu.max == config::default_subjective_cpu_us);
+   BOOST_TEST(bills.net.used == 0);
+   BOOST_TEST(bills.net.max == config::default_subjective_net_bytes);
+
+   subjective_billing& sub_bill = control->get_mutable_subjective_billing();
+   sub_bill.set_subjective_account_cpu_allowed(cpu_allowed);
+   sub_bill.set_subjective_account_net_allowed(net_allowed);
+   bills = get_subjective_bills();
+   BOOST_TEST(bills.cpu.used == 0);
+   BOOST_TEST(bills.cpu.max == cpu_allowed.count());
+   BOOST_TEST(bills.net.used == 0);
+   BOOST_TEST(bills.net.max == net_allowed);
+
+   // A charge raises `used` and leaves `max`. It decays from the time it is made, so by the time get_account reads it
+   // it may have lost a little.
+   sub_bill.subjective_bill_failure({}, {{account, {.cpu = billed_cpu, .net_bytes = billed_net}}},
+                                    fc::time_point::now());
+   bills = get_subjective_bills();
+   BOOST_TEST(bills.cpu.used > 0);
+   BOOST_TEST(bills.cpu.used <= billed_cpu.count());
+   BOOST_TEST(bills.cpu.max == cpu_allowed.count());
+   BOOST_TEST(bills.net.used > 0);
+   BOOST_TEST(bills.net.used <= billed_net);
+   BOOST_TEST(bills.net.max == net_allowed);
+
+   // An exempt account is billed nothing, and the node's allowances are still reported.
+   sub_bill.disable_account(account);
+   bills = get_subjective_bills();
+   BOOST_TEST(bills.cpu.used == 0);
+   BOOST_TEST(bills.cpu.max == cpu_allowed.count());
+   BOOST_TEST(bills.net.used == 0);
+   BOOST_TEST(bills.net.max == net_allowed);
+} FC_LOG_AND_RETHROW() /// get_account_reports_subjective_allowances
 
 BOOST_FIXTURE_TEST_CASE( key_alone_satisfies_follows_the_authority_checker, validating_tester ) try {
    produce_block();

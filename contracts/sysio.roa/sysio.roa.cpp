@@ -278,6 +278,19 @@ namespace sysio {
         }
     }
 
+    /// Refuse a policy grant to an owner holding a limit the grant would make finite: an unlimited RAM limit, or an
+    /// unlimited NET or CPU limit outside the sysio accounts, which keep unlimited NET and CPU. Every limit counts,
+    /// including resources the grant leaves out.
+    static void check_policy_owner_limited(const name& owner) {
+        int64_t ram = 0, net = 0, cpu = 0;
+        get_resource_limits(owner, ram, net, cpu);
+        check(ram >= 0, "owner has unlimited RAM");
+        if (!is_sysio_account(owner)) {
+            check(net >= 0, "owner has unlimited NET");
+            check(cpu >= 0, "owner has unlimited CPU");
+        }
+    }
+
     void roa::giftram(const name& account, int64_t usage_before) {
         // Authorized by sysio.roa itself (setsyscode/setsysabi inline-call it; a follow-on PR
         // drives it for per-contract RAM gifting). createlink no longer calls giftram -- it
@@ -402,6 +415,7 @@ namespace sysio {
 
         // Owner must exist before its resource limits are raised.
         check(is_account(owner), "owner account does not exist");
+        check_policy_owner_limited(owner);
 
         // Validate weights (symbol first, then sign).
         check_core_symbol(state.total_sys.symbol, net_weight, cpu_weight, ram_weight);
@@ -476,6 +490,7 @@ namespace sysio {
         policies_t policies(get_self(), issuer.value);
         auto pol_key = policy_key{owner.value};
         auto pol = policies.get(pol_key, "You have no policy for this owner.");
+        check_policy_owner_limited(owner);
 
         // Validate weights (zero increments allowed; symbol must be core SYS).
         check_core_symbol(state.total_sys.symbol, net_weight, cpu_weight, ram_weight);

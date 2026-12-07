@@ -68,6 +68,7 @@ Options:
 #include <array>
 #include <bit>
 #include <cctype>
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -2185,27 +2186,25 @@ void get_account( const string& accountName, const string& coresym, bool json_fo
 
       std::cout << "net bandwidth: " << std::endl;
 
-      auto to_pretty_time = []( int64_t nmicro, uint8_t width_for_units = 5 ) {
-         if(nmicro == -1) {
-             // special case. Treat it as unlimited
-             return std::string("unlimited");
-         }
+      /// A signed duration of `nmicro` microseconds, in the largest unit its magnitude exceeds one of.
+      auto to_pretty_duration = []( int64_t nmicro, uint8_t width_for_units = 5 ) {
          string unit = "us";
          double micro = static_cast<double>(nmicro);
+         const double magnitude = std::abs( micro );
 
-         if( micro > 1000000*60*60ll ) {
+         if( magnitude > 1000000*60*60ll ) {
             micro /= 1000000*60*60ll;
             unit = "hr";
          }
-         else if( micro > 1000000*60 ) {
+         else if( magnitude > 1000000*60 ) {
             micro /= 1000000*60;
             unit = "min";
          }
-         else if( micro > 1000000 ) {
+         else if( magnitude > 1000000 ) {
             micro /= 1000000;
             unit = "sec";
          }
-         else if( micro > 1000 ) {
+         else if( magnitude > 1000 ) {
             micro /= 1000;
             unit = "ms";
          }
@@ -2216,6 +2215,15 @@ void get_account( const string& accountName, const string& coresym, bool json_fo
             ss << std::left << setw( width_for_units );
          ss << unit;
          return ss.str();
+      };
+
+      /// A CPU amount or limit of `nmicro` microseconds, where -1 means unlimited.
+      auto to_pretty_time = [&to_pretty_duration]( int64_t nmicro, uint8_t width_for_units = 5 ) {
+         if(nmicro == -1) {
+            // special case. Treat it as unlimited
+            return std::string("unlimited");
+         }
+         return to_pretty_duration( nmicro, width_for_units );
       };
 
       std::cout << std::fixed << setprecision(3);
@@ -2243,8 +2251,14 @@ void get_account( const string& accountName, const string& coresym, bool json_fo
       std::cout << std::endl;
 
       if( res.subjective_cpu_bill_limit ) {
+         const auto& cpu_bill = *res.subjective_cpu_bill_limit;
          std::cout << "subjective cpu bandwidth:" << std::endl;
-         std::cout << indent << std::left << std::setw(11) << "used:"      << std::right << std::setw(18) << to_pretty_time( (res.subjective_cpu_bill_limit)->used ) << "\n";
+         std::cout << indent << std::left << std::setw(11) << "used:"
+                   << std::right << std::setw(18) << to_pretty_time( cpu_bill.used ) << "\n";
+         // The allowance is a signed adjustment the node adds to an account's objective CPU, so -1 is 1 us less,
+         // not unlimited.
+         std::cout << indent << std::left << std::setw(11) << "allowed:"
+                   << std::right << std::setw(18) << to_pretty_duration( cpu_bill.max ) << "\n";
          std::cout << std::endl;
       }
 

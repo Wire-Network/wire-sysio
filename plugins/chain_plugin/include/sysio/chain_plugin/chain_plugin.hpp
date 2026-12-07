@@ -430,7 +430,15 @@ public:
       /// core symbol, an unlimited weight as 0) and `ram_bytes`. Null when the RAM limit is unlimited.
       fc::variant                total_resources;
 
+      /// This node's subjective CPU bill of the account, in microseconds. `used` is the CPU charged to the account,
+      /// pending plus still decaying. `max` is this node's `subjective-account-cpu-allowed-us`: the CPU, above the
+      /// account's own CPU, that it may use as an authorizer per decay window.
+      ///
+      /// If this node exempts the account from subjective billing, or has subjective billing turned off, `used` is 0
+      /// and `max` does not apply.
       std::optional<sysio::chain::resource_limits::account_resource_limit> subjective_cpu_bill_limit;
+      /// This node's subjective NET bill of the account, as `subjective_cpu_bill_limit` but in bytes, with `max` from
+      /// `subjective-account-net-allowed-bytes`.
       std::optional<sysio::chain::resource_limits::account_resource_limit> subjective_net_bill_limit;
       std::vector<linked_action> sysio_any_linked_actions;
    };

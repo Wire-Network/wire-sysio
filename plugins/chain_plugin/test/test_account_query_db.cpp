@@ -282,6 +282,137 @@ BOOST_AUTO_TEST_CASE(fork_restores_deleted_permission_test) { try {
 
 } FC_LOG_AND_RETHROW() }
 
+namespace {
+   /// The account the fork tests below give a `role` permission.
+   constexpr auto role_account = "tester"_n;
+   constexpr auto role_name    = "role"_n;
+   /// The key name `role` is created with.
+   const std::string role_key = "first";
+
+   /// Creates `role_account` with a `role` permission on `node`.
+   void add_role(tester& node) {
+      node.create_account(role_account);
+      node.push_action(sysio::chain::config::system_account_name, updateauth::get_name(), role_account,
+                       fc::mutable_variant_object()
+         ("account", role_account)
+         ("permission", role_name)
+         ("parent", "active")
+         ("auth",  authority(node.get_public_key(role_account, role_key))));
+   }
+
+   /// Deletes the `role` permission on `node`.
+   void delete_role(tester& node) {
+      node.push_action(sysio::chain::config::system_account_name, deleteauth::get_name(), role_account,
+                       fc::mutable_variant_object()
+         ("account", role_account)
+         ("permission", role_name));
+   }
+
+   /// Feeds `aq_db` every trace and block `node` applies, as the chain plugin does.
+   struct aq_db_feed {
+      aq_db_feed(tester& node, account_query_db& aq_db)
+      : traces(node.control->applied_transaction().connect(
+           [&aq_db](std::tuple<const transaction_trace_ptr&, const packed_transaction_ptr&> t) {
+              aq_db.cache_transaction_trace(std::get<0>(t));
+           }))
+      , blocks(node.control->accepted_block().connect([&aq_db](const block_signal_params& t) {
+           const auto& [ block, id ] = t;
+           aq_db.commit_block( block );
+        }))
+      {}
+
+      boost::signals2::scoped_connection traces;
+      boost::signals2::scoped_connection blocks;
+   };
+
+   /// Whether `aq_db` finds the `role` permission by its key.
+   bool role_found(tester& node, const account_query_db& aq_db) {
+      params pars;
+      pars.keys.emplace_back(node.get_public_key(role_account, role_key));
+      return find_account_auth(aq_db.get_accounts_by_authorizers(pars), role_account, role_name);
+   }
+}
+
+// The branch the chain switches to deletes the permission again, then a third branch that keeps it wins.
+BOOST_AUTO_TEST_CASE(fork_restores_permission_deleted_on_two_branches_test) { try {
+   tester node_a(setup_policy::preactivate_feature_only);
+   tester node_b(setup_policy::preactivate_feature_only);
+   tester node_c(setup_policy::preactivate_feature_only);
+
+   auto aq_db = account_query_db(*node_a.control);
+   aq_db_feed feed(node_a, aq_db);
+
+   add_role(node_a);
+   for (int i = 0; i < 10; i++) {
+      const auto block = node_a.produce_block();
+      node_b.push_block(block);
+      node_c.push_block(block);
+   }
+   BOOST_TEST_REQUIRE(role_found(node_a, aq_db));
+
+   delete_role(node_a);
+   node_a.produce_block();
+   BOOST_TEST_REQUIRE(!role_found(node_a, aq_db));
+
+   // Node B deletes it too, in a block of its own, and overtakes.
+   delete_role(node_b);
+   node_a.push_block(node_b.produce_block(fc::milliseconds(chain::config::block_interval_ms * 4)));
+   node_a.push_block(node_b.produce_block());
+   BOOST_TEST_REQUIRE(node_a.head().id() == node_b.head().id());
+   BOOST_TEST_REQUIRE(!role_found(node_a, aq_db));
+
+   // Node C keeps it, and overtakes both.
+   node_a.push_block(node_c.produce_block(fc::milliseconds(chain::config::block_interval_ms * 200)));
+   node_a.push_block(node_c.produce_block());
+   node_a.push_block(node_c.produce_block());
+   BOOST_TEST_REQUIRE(node_a.head().id() == node_c.head().id());
+   BOOST_TEST_REQUIRE(role_found(node_a, aq_db));
+
+} FC_LOG_AND_RETHROW() }
+
+// The index loads at a later head while the block that deleted the permission is still reversible, so it has no
+// trace of the deletion, as after a restart. A fork after that block keeps the deletion, and a second fork that
+// replaces the block brings the permission back.
+BOOST_AUTO_TEST_CASE(fork_restores_permission_deleted_before_load_test) { try {
+   tester node_a(setup_policy::preactivate_feature_only);
+   tester node_b(setup_policy::preactivate_feature_only);
+   tester node_c(setup_policy::preactivate_feature_only);
+
+   add_role(node_a);
+   for (int i = 0; i < 10; i++) {
+      const auto block = node_a.produce_block();
+      node_b.push_block(block);
+      node_c.push_block(block);
+   }
+
+   // Node A deletes it in a block node B sees and node C does not, then moves on alone.
+   delete_role(node_a);
+   node_b.push_block(node_a.produce_block());
+   node_a.produce_block();
+   node_a.produce_block();
+   BOOST_TEST_REQUIRE(node_a.control->fork_db_root().block_num() < node_b.head().block_num());
+
+   auto aq_db = account_query_db(*node_a.control);
+   aq_db_feed feed(node_a, aq_db);
+   BOOST_TEST_REQUIRE(!role_found(node_a, aq_db));
+
+   // Node B overtakes from the deleting block, which stays on the chain.
+   node_a.push_block(node_b.produce_block(fc::milliseconds(chain::config::block_interval_ms * 100)));
+   node_a.push_block(node_b.produce_block());
+   node_a.push_block(node_b.produce_block());
+   BOOST_TEST_REQUIRE(node_a.head().id() == node_b.head().id());
+   BOOST_TEST_REQUIRE(!role_found(node_a, aq_db));
+
+   // Node C overtakes from before the deleting block.
+   node_a.push_block(node_c.produce_block(fc::milliseconds(chain::config::block_interval_ms * 200)));
+   for (int i = 0; i < 4; i++) {
+      node_a.push_block(node_c.produce_block());
+   }
+   BOOST_TEST_REQUIRE(node_a.head().id() == node_c.head().id());
+   BOOST_TEST_REQUIRE(role_found(node_a, aq_db));
+
+} FC_LOG_AND_RETHROW() }
+
 BOOST_AUTO_TEST_CASE(fork_test) { try {
       tester node_a(setup_policy::preactivate_feature_only);
       tester node_b(setup_policy::preactivate_feature_only);

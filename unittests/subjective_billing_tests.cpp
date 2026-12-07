@@ -6,6 +6,8 @@
 #include <test_contracts.hpp>
 #include <fc/time.hpp>
 
+#include <map>
+
 namespace {
 
 using namespace sysio;
@@ -1075,6 +1077,66 @@ BOOST_AUTO_TEST_CASE( prune_decayed_accounts_test ) {
    sub_bill.on_block( log, make_block( endtime, {} ), endtime );
    BOOST_TEST( sub_bill.get_account_cache_size() == 1u );
    BOOST_TEST( sub_bill.get_subjective_bill( bob, endtime ).cpu.count() == 50 );
+}
+
+BOOST_AUTO_TEST_CASE( for_each_subjective_bill_test ) {
+   const account_name alice = "alice"_n; // CPU and NET, pending and failed
+   const account_name bob   = "bob"_n;   // NET only
+   const account_name carol = "carol"_n; // exempt
+   const account_name dave  = "dave"_n;  // a failure only, which decays away
+   const auto now = sysio_paid_now;
+   const transaction_id_type pending_id = sha256::hash( "pending" );
+
+   subjective_billing sub_bill;
+   const auto endtime = now + decay_window( sub_bill );
+
+   /// The bills for_each_subjective_bill visits at `at`, checking that it visits each account once, with what
+   /// get_subjective_bill returns for it.
+   const auto visit = [&]( const fc::time_point& at ) {
+      std::map<account_name, cpu_net_bill> visited;
+      sub_bill.for_each_subjective_bill( at, [&]( const account_name& a, const cpu_net_bill& bill ) {
+         BOOST_TEST( visited.emplace( a, bill ).second );
+         const cpu_net_bill expected = sub_bill.get_subjective_bill( a, at );
+         BOOST_TEST( bill.cpu.count() == expected.cpu.count() );
+         BOOST_TEST( bill.net_bytes == expected.net_bytes );
+      } );
+      return visited;
+   };
+
+   BOOST_TEST( visit( now ).empty() );
+
+   sub_bill.disable_account( carol );
+   sub_bill.subjective_bill( pending_id, fc::time_point_sec{endtime + fc::days( 1 )}, {},
+                             {{alice, {.cpu = fc::microseconds( 50 ), .net_bytes = 100}},
+                              {carol, {.cpu = fc::microseconds( 50 ), .net_bytes = 100}}} );
+   sub_bill.subjective_bill_failure( {},
+                                     {{alice, {.cpu = fc::microseconds( 70 ), .net_bytes = 30}},
+                                      {bob, {.net_bytes = 200}},
+                                      {carol, {.cpu = fc::microseconds( 70 ), .net_bytes = 30}},
+                                      {dave, {.cpu = fc::microseconds( 90 )}}},
+                                     now );
+   auto visited = visit( now );
+   BOOST_TEST( visited.size() == 3u );
+   BOOST_TEST( visited.contains( alice ) );
+   BOOST_TEST( visited.contains( bob ) );
+   BOOST_TEST( visited.contains( dave ) );
+   BOOST_TEST( visited[alice].cpu.count() == 50 + 70 );
+   BOOST_TEST( visited[alice].net_bytes == 100u + 30u );
+   BOOST_TEST( visited[bob].cpu.count() == 0 );
+   BOOST_TEST( visited[bob].net_bytes == 200u );
+   BOOST_TEST( visited[dave].cpu.count() == 90 );
+   BOOST_TEST( visited[dave].net_bytes == 0u );
+
+   // The failures have decayed away; alice's pending charge has not. bob and dave, now billed nothing, are skipped
+   // though nothing has pruned them yet.
+   visited = visit( endtime );
+   BOOST_TEST( visited.size() == 1u );
+   BOOST_TEST( visited[alice].cpu.count() == 50 );
+   BOOST_TEST( visited[alice].net_bytes == 100u );
+   BOOST_TEST( sub_bill.get_account_cache_size() == 3u );
+
+   sub_bill.set_disabled( true );
+   BOOST_TEST( visit( now ).empty() );
 }
 
 BOOST_AUTO_TEST_CASE( sysio_paid_authorizer_billing_integration_test ) {
