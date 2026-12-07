@@ -70,6 +70,10 @@ class apply_context {
        */
       bool has_recipient(account_name account)const;
 
+      /// Whether `account` is a retired account whose resource row the retireacct action released. Its RAM usage and
+      /// limits read as zero.
+      bool is_released_account(account_name account) const;
+
    /// Console methods:
    public:
 

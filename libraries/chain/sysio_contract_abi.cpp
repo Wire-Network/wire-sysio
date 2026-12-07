@@ -186,6 +186,12 @@ abi_def sysio_contract_abi(const abi_def& sysio_system_abi)
    });
 
    sys_abi.structs.emplace_back( struct_def {
+      "retireacct", "", {
+         {"account", "account_name"},
+      }
+   });
+
+   sys_abi.structs.emplace_back( struct_def {
          "onblock", "", {
             {"header", "block_header"}
       }
@@ -199,6 +205,7 @@ abi_def sysio_contract_abi(const abi_def& sysio_system_abi)
    sys_abi.actions.push_back( action_def{name("deleteauth"), "deleteauth",""} );
    sys_abi.actions.push_back( action_def{name("linkauth"), "linkauth",""} );
    sys_abi.actions.push_back( action_def{name("unlinkauth"), "unlinkauth",""} );
+   sys_abi.actions.push_back( action_def{name("retireacct"), "retireacct",""} );
    sys_abi.actions.push_back( action_def{name("onblock"), "onblock",""} );
 
    return sys_abi;

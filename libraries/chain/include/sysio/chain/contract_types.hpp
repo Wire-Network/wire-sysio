@@ -131,6 +131,24 @@ struct unlinkauth {
    }
 };
 
+/**
+ * Retires `account`: removes its `owner` and `active` permissions and its code/ABI record, and keeps its account record,
+ * so the name stays taken and the account can never act again. The privileged account that authorizes the action takes
+ * over the RAM of the account record. Once only the account's own resource rows are billed to it, the action also
+ * releases them; until then, sending it again releases them. apply_sysio_retireacct lists every refusal.
+ */
+struct retireacct {
+   account_name account;
+
+   static account_name get_account() {
+      return sysio::chain::config::system_account_name;
+   }
+
+   static action_name get_name() {
+      return "retireacct"_n;
+   }
+};
+
 } } /// namespace sysio::chain
 
 FC_REFLECT( sysio::chain::newaccount                       , (creator)(name)(owner)(active) )
@@ -140,3 +158,4 @@ FC_REFLECT( sysio::chain::updateauth                       , (account)(permissio
 FC_REFLECT( sysio::chain::deleteauth                       , (account)(permission)(authorized_by) )
 FC_REFLECT( sysio::chain::linkauth                         , (account)(code)(type)(requirement)(authorized_by) )
 FC_REFLECT( sysio::chain::unlinkauth                       , (account)(code)(type)(authorized_by) )
+FC_REFLECT( sysio::chain::retireacct                       , (account) )

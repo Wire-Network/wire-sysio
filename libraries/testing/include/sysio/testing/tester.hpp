@@ -373,6 +373,10 @@ namespace sysio::testing {
          void delete_authority( account_name account, permission_name perm,  const vector<permission_level>& auths, const vector<private_key_type>& keys );
          void delete_authority( account_name account, permission_name perm );
 
+         /// Pushes the native `sysio::retireacct` action for `account`, authorized by `authorizer`'s active permission.
+         transaction_trace_ptr retire_account( account_name account,
+                                               account_name authorizer = sysio::chain::config::system_account_name );
+
          /**
           * Create `name`, signed by `creator`. With ROA active and a non-sysio name: `include_ram_gift` gives it
           * newaccount_ram (NET and CPU 0 when a policy follows, else unlimited) with sysio's `setalimits`, and

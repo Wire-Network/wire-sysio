@@ -16,6 +16,7 @@ namespace sysio { namespace chain {
    void apply_sysio_deleteauth(apply_context&);
    void apply_sysio_linkauth(apply_context&);
    void apply_sysio_unlinkauth(apply_context&);
+   void apply_sysio_retireacct(apply_context&);
 
    void apply_sysio_setcode(apply_context&);
    void apply_sysio_setabi(apply_context&);

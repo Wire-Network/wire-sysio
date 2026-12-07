@@ -4,6 +4,8 @@
 #include <sysio/chain/types.hpp>
 #include <sysio/chain_plugin/account_query_db.hpp>
 #include <fc/thread_utils.hpp>
+#include <fc/variant_object.hpp>
+#include <test_contracts.hpp>
 
 using namespace sysio;
 using namespace sysio::chain;
@@ -63,6 +65,41 @@ BOOST_FIXTURE_TEST_CASE(newaccount_test, account_query_db_tester) { try {
    const auto results = aq_db.get_accounts_by_authorizers(pars);
 
    BOOST_TEST_REQUIRE(find_account_name(results, tester_account) == true);
+
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(retireacct_test, account_query_db_tester) { try {
+   auto aq_db = account_query_db(*control);
+   auto c = control->accepted_block().connect([&](const block_signal_params& t) {
+      const auto& [ block, id ] = t;
+      aq_db.commit_block( block );
+   });
+
+   auto found = [&](account_name account) {
+      params pars;
+      pars.keys.emplace_back(get_public_key(account, "owner"));
+      pars.keys.emplace_back(get_public_key(account, "active"));
+      return find_account_name(aq_db.get_accounts_by_authorizers(pars), account);
+   };
+
+   const auto alice = "alice"_n;
+   aq_db.cache_transaction_trace(create_account(alice));
+   produce_block();
+   BOOST_TEST_REQUIRE(found(alice));
+
+   aq_db.cache_transaction_trace(retire_account(alice));
+   produce_block();
+   BOOST_TEST_REQUIRE(!found(alice));
+
+   // Created and retired in one block, ahead of an account that stays.
+   const auto bob   = "bob"_n;
+   const auto carol = "carol"_n;
+   aq_db.cache_transaction_trace(create_account(bob));
+   aq_db.cache_transaction_trace(create_account(carol));
+   aq_db.cache_transaction_trace(retire_account(bob));
+   produce_block();
+   BOOST_TEST_REQUIRE(!found(bob));
+   BOOST_TEST_REQUIRE(found(carol));
 
 } FC_LOG_AND_RETHROW() }
 
@@ -275,7 +312,7 @@ namespace {
 
    /// Feeds `aq_db` every trace and block `node` applies, as the chain plugin does.
    struct aq_db_feed {
-      aq_db_feed(tester& node, account_query_db& aq_db)
+      aq_db_feed(base_tester& node, account_query_db& aq_db)
       : traces(node.control->applied_transaction().connect(
            [&aq_db](std::tuple<const transaction_trace_ptr&, const packed_transaction_ptr&> t) {
               aq_db.cache_transaction_trace(std::get<0>(t));
@@ -375,6 +412,47 @@ BOOST_AUTO_TEST_CASE(fork_restores_permission_deleted_before_load_test) { try {
    }
    BOOST_TEST_REQUIRE(node_a.head().id() == node_c.head().id());
    BOOST_TEST_REQUIRE(role_found(node_a, aq_db));
+
+} FC_LOG_AND_RETHROW() }
+
+// Traces list an inline action after the top-level actions that follow the one that sent it, so an inline
+// newaccount reads as coming after a top-level retireacct that ran later.
+BOOST_FIXTURE_TEST_CASE(inline_create_then_retire_test, validating_tester) { try {
+   const auto contract = "sysio.dtest"_n;
+   create_account(contract);
+   set_code(contract, test_contracts::retire_account_test_wasm());
+   set_abi(contract, test_contracts::retire_account_test_abi());
+   set_privileged(contract);
+   // The system contract refuses the actions it does not declare, which includes retireacct.
+   set_code(config::system_account_name, std::vector<uint8_t>{});
+   produce_block();
+
+   // Built after the setup, from the chain's current permissions.
+   auto aq_db = account_query_db(*control);
+   aq_db_feed feed(*this, aq_db);
+
+   // bob is created and retired in one transaction; zed, created later in the block, comes after bob in the index.
+   const auto bob = "bob"_n;
+   const auto zed = "zed"_n;
+   signed_transaction trx;
+   trx.actions.emplace_back(get_action(contract, "mkaccount"_n, {{contract, config::active_name}},
+                                       fc::mutable_variant_object()("account", bob)));
+   trx.actions.emplace_back(std::vector<permission_level>{{config::system_account_name, config::active_name}},
+                            retireacct{.account = bob});
+   set_transaction_headers(trx);
+   trx.sign(get_private_key(contract, "active"), control->get_chain_id());
+   trx.sign(get_private_key(config::system_account_name, "active"), control->get_chain_id());
+   push_transaction(trx);
+   create_account(zed, config::system_account_name, false, true, false, false);
+   produce_block();
+
+   params by_contract;
+   by_contract.accounts.push_back({{contract, config::active_name}});
+   BOOST_TEST_REQUIRE(!find_account_name(aq_db.get_accounts_by_authorizers(by_contract), bob));
+
+   params by_key;
+   by_key.keys.emplace_back(get_public_key(zed, "owner"));
+   BOOST_TEST_REQUIRE(find_account_name(aq_db.get_accounts_by_authorizers(by_key), zed));
 
 } FC_LOG_AND_RETHROW() }
 

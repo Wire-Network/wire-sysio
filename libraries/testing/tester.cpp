@@ -1177,6 +1177,15 @@ namespace {
       delete_authority(account, perm, { permission_level{ account, config::owner_name } }, { get_private_key( account, "owner" ) });
    }
 
+   transaction_trace_ptr base_tester::retire_account( account_name account, account_name authorizer ) {
+      signed_transaction trx;
+      trx.actions.emplace_back( vector<permission_level>{{authorizer, config::active_name}},
+                                retireacct{ .account = account } );
+      set_transaction_headers(trx);
+      trx.sign( get_private_key( authorizer, "active" ), control->get_chain_id() );
+      return push_transaction( trx );
+   }
+
    void base_tester::set_contract( account_name account, const vector<uint8_t>& wasm, const std::string& abi_json ) {
       auto abi = fc::json::from_string(abi_json).template as<abi_def>();
 

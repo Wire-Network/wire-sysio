@@ -318,12 +318,12 @@ namespace sysio::chain_apis {
        * @param block
        */
       auto commit_block_prelock( const chain::signed_block_ptr& block ) const {
-         permission_set_t updated;
-         permission_set_t deleted;
+         permission_set_t touched;
 
          /**
-          * process traces to find `updateauth` and `deleteauth` calls maintaining a final set of
-          * permissions to either update or delete.  Intra-block changes are discarded
+          * process traces to find the permissions that `newaccount`, `updateauth`, `deleteauth` and `retireacct` calls
+          * touched. Traces list inline actions after the actions that ran before them, so commit_block reads what each
+          * permission became from chain state rather than from the order of the calls.
           */
          auto process_trace = [&](const chain::transaction_trace_ptr& trace) {
             for( const auto& at : trace->action_traces ) {
@@ -333,16 +333,18 @@ namespace sysio::chain_apis {
 
                if (at.act.name == chain::updateauth::get_name()) {
                   auto data = at.act.data_as<chain::updateauth>();
-                  auto itr = updated.emplace(chain::permission_level{data.account, data.permission}).first;
-                  deleted.erase(*itr);
+                  touched.emplace(chain::permission_level{data.account, data.permission});
                } else if (at.act.name == chain::deleteauth::get_name()) {
                   auto data = at.act.data_as<chain::deleteauth>();
-                  auto itr = deleted.emplace(chain::permission_level{data.account, data.permission}).first;
-                  updated.erase(*itr);
+                  touched.emplace(chain::permission_level{data.account, data.permission});
                } else if (at.act.name == chain::newaccount::get_name()) {
                   auto data = at.act.data_as<chain::newaccount>();
-                  updated.emplace(chain::permission_level{data.name, "owner"_n});
-                  updated.emplace(chain::permission_level{data.name, "active"_n});
+                  touched.emplace(chain::permission_level{data.name, chain::config::owner_name});
+                  touched.emplace(chain::permission_level{data.name, chain::config::active_name});
+               } else if (at.act.name == chain::retireacct::get_name()) {
+                  const chain::retireacct data = at.act.data_as<chain::retireacct>();
+                  touched.emplace(chain::permission_level{data.account, chain::config::owner_name});
+                  touched.emplace(chain::permission_level{data.account, chain::config::active_name});
                }
             }
          };
@@ -358,7 +360,7 @@ namespace sysio::chain_apis {
             }
          }
 
-         return std::make_tuple(std::move(updated), std::move(deleted), is_rollback_required(block));
+         return std::make_tuple(std::move(touched), is_rollback_required(block));
       }
 
       /**
@@ -367,14 +369,13 @@ namespace sysio::chain_apis {
        * @param block
        */
       void commit_block(const chain::signed_block_ptr& block) {
-         permission_set_t updated;
-         permission_set_t deleted;
+         permission_set_t touched;
          bool rollback_required = false;
 
-         std::tie(updated, deleted, rollback_required) = commit_block_prelock(block);
+         std::tie(touched, rollback_required) = commit_block_prelock(block);
 
          // optimistic skip of locking section if there is nothing to do
-         if (!updated.empty() || !deleted.empty() || rollback_required) {
+         if (!touched.empty() || rollback_required) {
             std::unique_lock write_lock(rw_mutex);
             auto block_num = block->block_num();
 
@@ -387,12 +388,23 @@ namespace sysio::chain_apis {
             auto& index = permission_info_index.get<by_owner_name>();
             const auto& permission_by_owner = controller.db().get_index<chain::permission_index>().indices().get<chain::by_owner>();
 
-            // for each updated permission, find the new values and update the account query db
-            for (const auto& up: updated) {
-               auto key = std::make_tuple(up.actor, up.permission);
+            // each touched permission takes the values chain state has for it, or leaves the index when chain state
+            // has none
+            for (const auto& level: touched) {
+               auto key = std::make_tuple(level.actor, level.permission);
                auto source_itr = permission_by_owner.find(key);
-               SYS_ASSERT(source_itr != permission_by_owner.end(), chain::plugin_exception, "chain data is missing");
                auto itr = index.find(key);
+               if (source_itr == permission_by_owner.end()) {
+                  // Recorded even when the index no longer holds the permission, as when a block on the branch the
+                  // chain switched away from dropped it too.
+                  removed_by_block.emplace(bnum, level);
+                  if (itr != index.end()) {
+                     remove_from_bimaps(*itr);
+                     index.erase(itr);
+                  }
+                  continue;
+               }
+
                if (itr == index.end()) {
                   const auto& po = *source_itr;
                   itr = index.emplace(permission_info{ po.owner, po.name, bnum, po.auth.threshold }).first;
@@ -405,19 +417,6 @@ namespace sysio::chain_apis {
                }
 
                add_to_bimaps(*itr, *source_itr);
-            }
-
-            // for all deleted permissions, process their removal from the account query DB
-            // Recorded even when the index no longer holds the permission, as when a block on the branch the chain
-            // switched away from dropped it too.
-            for (const auto& dp: deleted) {
-               removed_by_block.emplace(bnum, dp);
-               auto key = std::make_tuple(dp.actor, dp.permission);
-               auto itr = index.find(key);
-               if (itr != index.end()) {
-                  remove_from_bimaps(*itr);
-                  index.erase(itr);
-               }
             }
          }
 
