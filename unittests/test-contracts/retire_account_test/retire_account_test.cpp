@@ -1,6 +1,7 @@
 #include "retire_account_test.hpp"
 
 #include <sysio/action.hpp>
+#include <sysio/crypto.hpp>
 #include <sysio/privileged.hpp>
 #include <sysio/system.hpp>
 
@@ -9,6 +10,24 @@
 using namespace sysio;
 
 namespace {
+/// The chain's `key_weight`, `permission_level_weight` and `authority`, as `sysio::newaccount` reads them.
+struct key_weight {
+   public_key key;
+   uint16_t   weight;
+   SYSLIB_SERIALIZE(key_weight, (key)(weight))
+};
+struct permission_level_weight {
+   permission_level permission;
+   uint16_t         weight;
+   SYSLIB_SERIALIZE(permission_level_weight, (permission)(weight))
+};
+struct authority {
+   uint32_t                             threshold;
+   std::vector<key_weight>              keys;
+   std::vector<permission_level_weight> accounts;
+   SYSLIB_SERIALIZE(authority, (threshold)(keys)(accounts))
+};
+
 /// Queues `sysio::retireacct` for `account`, authorized by the privileged contract `self`.
 void send_retire(name self, name account) {
    action(permission_level{self, "active"_n}, "sysio"_n, "retireacct"_n, std::make_tuple(account)).send();
@@ -27,6 +46,13 @@ void retire_account_test::retiremany(const std::vector<name>& accounts) {
 void retire_account_test::retirethen(name account) {
    send_retire(get_self(), account);
    action(permission_level{account, "active"_n}, get_self(), "ping"_n, std::make_tuple(account)).send();
+}
+
+void retire_account_test::mkaccount(name account) {
+   const authority auth{1, {}, {{permission_level{get_self(), "active"_n}, 1}}};
+   action(permission_level{get_self(), "active"_n}, "sysio"_n, "newaccount"_n,
+          std::make_tuple(get_self(), account, auth, auth))
+      .send();
 }
 
 void retire_account_test::setlimits(name account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight) {

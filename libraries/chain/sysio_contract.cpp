@@ -87,14 +87,15 @@ void apply_sysio_newaccount(apply_context& context) {
       });
       ram_delta += config::billable_size_v<account_object>;
 
+      const auto& owner_permission  = authorization.create_permission( create.name, config::owner_name, 0,
+                                                                       create.owner, context.trx_context.is_transient() );
+      const auto& active_permission = authorization.create_permission( create.name, sysio::chain::config::active_name, owner_permission.id,
+                                                                       create.active, context.trx_context.is_transient() );
+
+      // Checked once both exist, so either may name the other.
       for (const auto& auth : { create.owner, create.active }) {
          validate_authority_precondition(context, auth);
       }
-
-      const auto& owner_permission  = authorization.create_permission( create.name, config::owner_name, 0,
-                                                                       std::move(create.owner), context.trx_context.is_transient() );
-      const auto& active_permission = authorization.create_permission( create.name, sysio::chain::config::active_name, owner_permission.id,
-                                                                       std::move(create.active), context.trx_context.is_transient() );
 
       ram_delta += billable_ram_size(owner_permission) + billable_ram_size(active_permission);
 

@@ -40,6 +40,16 @@
             ]
         },
         {
+            "name": "mkaccount",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                }
+            ]
+        },
+        {
             "name": "ping",
             "base": "",
             "fields": [
@@ -145,6 +155,11 @@
         {
             "name": "erase",
             "type": "erase",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "mkaccount",
+            "type": "mkaccount",
             "ricardian_contract": ""
         },
         {

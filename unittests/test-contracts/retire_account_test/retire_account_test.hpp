@@ -21,6 +21,8 @@ public:
    [[sysio::action]] void retiremany(const std::vector<sysio::name>& accounts);
    /// Queue the retirement of an account, then an action the account authorizes.
    [[sysio::action]] void retirethen(sysio::name account);
+   /// Create `account` through an inline `sysio::newaccount` whose `owner` and `active` are this contract's `active`.
+   [[sysio::action]] void mkaccount(sysio::name account);
    /// Set an account's resource limits.
    [[sysio::action]] void setlimits(sysio::name account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight);
    /// Check an account's RAM usage and resource limits as a contract reads them.

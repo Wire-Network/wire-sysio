@@ -375,7 +375,8 @@ BOOST_FIXTURE_TEST_CASE(only_a_privileged_account_authorizes_it, retire_account_
                                                        {privileged_account, config::active_name}};
    BOOST_REQUIRE_EXCEPTION(push_actions({action(two_authorizers, retireacct{.account = alice})},
                                         {pool, privileged_account}),
-                           action_validate_exception, fc_exception_message_contains("exactly one authorization"));
+                           irrelevant_auth_exception,
+                           fc_exception_message_contains("should only have one declared authorization"));
    BOOST_REQUIRE(!is_retired(alice));
 
    // An account cannot lower the permission that authorizes it.
@@ -398,6 +399,56 @@ BOOST_FIXTURE_TEST_CASE(only_a_privileged_account_authorizes_it, retire_account_
    BOOST_REQUIRE(is_retired(alice));
    BOOST_REQUIRE_EQUAL(ram_delta(trace, privileged_account), record_ram);
    BOOST_REQUIRE_EQUAL(ram_delta(trace, pool), 0);
+   produce_block();
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE(a_link_for_every_system_action_does_not_lower_its_permission, retire_account_tester) try {
+   const auto alice = "alice"_n;
+   const auto low   = "low"_n;
+   create_account(alice);
+   // The privileged account links a permission below `active` to every action of the system account.
+   set_authority(privileged_account, low, authority(get_public_key(privileged_account, low.to_string())),
+                 config::active_name);
+   link_authority(privileged_account, config::system_account_name, low);
+   produce_block();
+
+   signed_transaction trx;
+   trx.actions.emplace_back(std::vector<permission_level>{{privileged_account, low}}, retireacct{.account = alice});
+   set_transaction_headers(trx);
+   trx.sign(get_private_key(privileged_account, low.to_string()), control->get_chain_id());
+   BOOST_REQUIRE_EXCEPTION(push_transaction(trx), irrelevant_auth_exception,
+                           fc_exception_message_contains("minimum authority is"));
+   BOOST_REQUIRE(!is_retired(alice));
+
+   retire_account(alice, privileged_account);
+   BOOST_REQUIRE(is_retired(alice));
+   produce_block();
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE(a_new_account_may_name_its_own_permissions, validating_tester) try {
+   const auto self_named = "selfnamed"_n;
+   const auto push_newaccount = [&](name account, const authority& active) {
+      signed_transaction trx;
+      trx.actions.emplace_back(std::vector<permission_level>{{config::system_account_name, config::active_name}},
+                               newaccount{.creator = config::system_account_name,
+                                          .name    = account,
+                                          .owner   = authority(get_public_key(account, "owner")),
+                                          .active  = active});
+      set_transaction_headers(trx);
+      trx.sign(get_private_key(config::system_account_name, "active"), control->get_chain_id());
+      return push_transaction(trx);
+   };
+
+   // Its `active` names its own `owner`, which newaccount creates in the same action.
+   push_newaccount(self_named, authority(1, {}, {permission_level_weight{{self_named, config::owner_name}, 1}}));
+   BOOST_REQUIRE(control->find_account(self_named) != nullptr);
+
+   // A permission of another account must still exist.
+   const auto other = "other"_n;
+   BOOST_REQUIRE_EXCEPTION(
+      push_newaccount(other, authority(1, {}, {permission_level_weight{{config::system_account_name, "nosuch"_n}, 1}})),
+      action_validate_exception, fc_exception_message_contains("does not exist"));
+   BOOST_REQUIRE(control->find_account(other) == nullptr);
    produce_block();
 } FC_LOG_AND_RETHROW()
 

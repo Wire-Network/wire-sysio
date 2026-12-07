@@ -316,7 +316,8 @@ namespace sysio { namespace chain {
           SYS_ASSERT( act_name != updateauth::get_name() &&
                      act_name != deleteauth::get_name() &&
                      act_name != linkauth::get_name() &&
-                     act_name != unlinkauth::get_name(),
+                     act_name != unlinkauth::get_name() &&
+                     act_name != retireacct::get_name(),
                      unlinkable_min_permission_action,
                      "cannot call lookup_minimum_permission on native actions that are not allowed to be linked to minimum permissions" );
       }
@@ -438,6 +439,17 @@ namespace sysio { namespace chain {
                   auth, permission_level{unlink.account, *unlinked_permission_name} );
    }
 
+   void authorization_manager::check_retireacct_authorization( const vector<permission_level>& auths )const
+   {
+      SYS_ASSERT( auths.size() == 1, irrelevant_auth_exception,
+                  "retireacct action should only have one declared authorization" );
+      const auto& auth = auths[0];
+      const permission_level active{auth.actor, config::active_name};
+      SYS_ASSERT( get_permission(auth).satisfies( get_permission(active), _db.get_index<permission_index>().indices() ),
+                  irrelevant_auth_exception,
+                  "retireacct action declares irrelevant authority '{}'; minimum authority is {}", auth, active );
+   }
+
    void noop_checktime() {}
 
    std::function<void()> authorization_manager::_noop_checktime{&noop_checktime};
@@ -482,6 +494,8 @@ namespace sysio { namespace chain {
                check_linkauth_authorization( act.data_as<linkauth>(), act.authorization );
             } else if( act.name == unlinkauth::get_name() ) {
                check_unlinkauth_authorization( act.data_as<unlinkauth>(), act.authorization );
+            } else if( act.name == retireacct::get_name() ) {
+               check_retireacct_authorization( act.authorization );
             } else {
                special_case = false;
             }
