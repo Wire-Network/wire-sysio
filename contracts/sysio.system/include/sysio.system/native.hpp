@@ -299,6 +299,17 @@ namespace sysiosystem {
             record_code(get_self(), account);
          }
 
+         /**
+          * Retire account action, which the chain carries out itself. It is not enabled: this handler refuses it, so
+          * the chain's retirement of the account rolls back.
+          *
+          * @param account - the account to retire.
+          */
+         [[sysio::action]]
+         void retireacct( const name& account ) {
+            sysio::check( false, "retireacct is not enabled" );
+         }
+
          using newaccount_action = sysio::action_wrapper<"newaccount"_n, &native::newaccount>;
          using updateauth_action = sysio::action_wrapper<"updateauth"_n, &native::updateauth>;
          using deleteauth_action = sysio::action_wrapper<"deleteauth"_n, &native::deleteauth>;
@@ -306,5 +317,6 @@ namespace sysiosystem {
          using unlinkauth_action = sysio::action_wrapper<"unlinkauth"_n, &native::unlinkauth>;
          using setcode_action = sysio::action_wrapper<"setcode"_n, &native::setcode>;
          using setabi_action = sysio::action_wrapper<"setabi"_n, &native::setabi>;
+         using retireacct_action = sysio::action_wrapper<"retireacct"_n, &native::retireacct>;
    };
 }

@@ -1358,6 +1358,16 @@
             ]
         },
         {
+            "name": "retireacct",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                }
+            ]
+        },
+        {
             "name": "rmvproducer",
             "base": "",
             "fields": [
@@ -2236,6 +2246,11 @@
         {
             "name": "regproducer2",
             "type": "regproducer2",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "retireacct",
+            "type": "retireacct",
             "ricardian_contract": ""
         },
         {
