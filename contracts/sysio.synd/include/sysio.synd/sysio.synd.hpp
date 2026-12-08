@@ -269,7 +269,8 @@ namespace sysio {
          PENDING,    ///< not seen terminal yet: the request row is read on every step
          APPROVED,   ///< the challenge window passed with no hold
          VALID,      ///< a judge ruled the statement true
-         INVALID     ///< a judge ruled the statement false
+         INVALID,    ///< a judge ruled the statement false
+         WITHDRAWAL_PENDING ///< the returned escrow is being settled before requesting a replacement
       };
 
       /// Which flow a leaky bucket limits.
@@ -360,6 +361,10 @@ namespace sysio {
       /// Permissionless; safe while frozen and independent of FIFO release.
       [[sysio::action]] void syncenv(sysio::slug_name chain_code, sysio::slug_name token_code,
                                    uint32_t epoch_index);
+      /// Verify and credit the withdrawn request's returned bounty before retiring its ID. Self inline only.
+      [[sysio::action]] void returnbounty(sysio::slug_name chain_code, sysio::slug_name token_code,
+                                           uint32_t epoch_index);
+
 
       /// Synchronize at most `limit` envelopes, clamped to MAX_CRANK_LIMIT, from a persistent cursor,
       /// including DONE envelopes still awaiting a ruling. Permissionless; no recipient code or funds

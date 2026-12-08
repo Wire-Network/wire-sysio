@@ -1352,13 +1352,42 @@ BOOST_AUTO_TEST_CASE(owed_yield_is_claimed_after_the_principal) {
    BOOST_CHECK(out.forfeit_claims.empty());
 }
 
-BOOST_AUTO_TEST_CASE(only_approved_valid_and_invalid_are_terminal) {
+/// A withdrawn custody request decodes with its stake and the pass returns the stake under ordinary claim rules.
+BOOST_AUTO_TEST_CASE(withdrawn_non_envelope_bond_is_claimed_until_settled) {
+   const auto request_row = mvo()
+      ("id", 42)("issuer", "sysio.cust")("schema", "tokendeposit")("statement", std::vector<char>{})
+      ("token_code", "LIQSOL")("covered", 300)("bonded", 100)("window_sec", 60)
+      ("state", "WITHDRAWN")("bonded_at", "2026-10-07T00:00:00.000")("outcome_acknowledged", true);
+   const auto withdrawn = decode_request(request_row, symbols);
+   BOOST_REQUIRE(withdrawn);
+   BOOST_CHECK(withdrawn->state == request_state::WITHDRAWN);
+   BOOST_CHECK(!is_envelope_request(*withdrawn));
+   auto in = eth_inputs();
+   in.requests = {*withdrawn};
+   auto bond_row = mvo()("request_id", 42)("underwriter", underwriter_account.to_string())
+      ("amount", 100)("paid", false)("yield", mvo()("owed_wire", 0));
+   const auto position = decode_bond(bond_row, underwriter_account, in.requests);
+   BOOST_REQUIRE(position);
+   in.bonds.emplace(position->request_id, *position);
+   const auto plan = plan_actions(in);
+   BOOST_CHECK((plan.claims == std::vector<uint64_t>{withdrawn->id}));
+   BOOST_CHECK(plan.accepts.empty());
+   BOOST_CHECK(plan.forfeited.empty());
+   in.frozen = true;
+   BOOST_CHECK(plan_actions(in).claims.empty());
+   in.frozen = false;
+   in.bonds.at(position->request_id).paid = true;
+   BOOST_CHECK(plan_actions(in).claims.empty());
+}
+
+BOOST_AUTO_TEST_CASE(only_approved_valid_invalid_and_withdrawn_are_terminal) {
    BOOST_CHECK(!is_terminal(request_state::OPEN));
    BOOST_CHECK(!is_terminal(request_state::BONDED));
    BOOST_CHECK(!is_terminal(request_state::HELD));
    BOOST_CHECK(is_terminal(request_state::APPROVED));
    BOOST_CHECK(is_terminal(request_state::VALID));
    BOOST_CHECK(is_terminal(request_state::INVALID));
+   BOOST_CHECK(is_terminal(request_state::WITHDRAWN));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

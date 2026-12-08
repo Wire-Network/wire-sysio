@@ -3350,6 +3350,63 @@ BOOST_FIXTURE_TEST_CASE(a_pruned_request_keeps_its_pair_releasing, sysio_synd_te
    BOOST_REQUIRE_EQUAL(STATE_DONE, envelope_row(SOLANA, LIQSOL, 1)["state"].as_string());
 } FC_LOG_AND_RETHROW()
 
+/// Issuer withdrawal settles the old request and leaves the envelope waiting for new underwriting.
+BOOST_FIXTURE_TEST_CASE(withdrawn_request_is_acknowledged_and_replaced_after_pruning, sysio_synd_tester) try {
+   const auto signer = ed_signer();
+   const auto pubkey = ed_bytes(signer.get_public_key());
+   constexpr uint32_t fee_basis_points = 1000;
+   constexpr uint64_t bounty = UNIT / 2;
+   constexpr uint64_t fee = UNIT;
+   constexpr uint32_t target_epoch = 2;
+   BOOST_REQUIRE_EQUAL(success(), link_svm("alice"_n, signer));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.synd_fee_bps = fee_basis_points, .bounty = bounty}));
+   syndicate_and_close(1, 1, pubkey, LIQSOL, 10 * UNIT);
+   underwrite_envelope(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_REQUIRE_EQUAL(fee, feepot_balance(LIQSOL));
+   const auto credited = liq_balance("alice"_n);
+
+   syndicate_and_close(target_epoch, target_epoch, pubkey, LIQSOL, UNIT);
+   const auto id = envelope_row(SOLANA, LIQSOL, target_epoch)["request_id"].as_uint64();
+   BOOST_REQUIRE_EQUAL(bounty, bond_request(id)["bounty"].as_uint64());
+   BOOST_REQUIRE_EQUAL(fee - bounty, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(success(), underwrite("dave"_n, id, UNIT / 2, LIQSOL));
+   BOOST_REQUIRE_EQUAL(success(), push(BOND_ACCOUNT, bond_abi_ser, SYND_ACCOUNT, "withdraw"_n,
+                                      mvo()("request_id", id)));
+   const auto before_settlement = liq_balance(SYND_ACCOUNT);
+   set_code(LIQ_ACCOUNT, std::vector<uint8_t>{});
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_CHECK_EQUAL(envelope_row(SOLANA, LIQSOL, target_epoch)["request_id"].as_uint64(), id);
+   BOOST_CHECK(!bond_request(id)["outcome_acknowledged"].as_bool());
+   BOOST_CHECK_EQUAL(feepot_balance(LIQSOL), fee - bounty);
+   BOOST_CHECK_EQUAL(liq_balance(SYND_ACCOUNT), before_settlement);
+   set_code(LIQ_ACCOUNT, contracts::liq_wasm());
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_CHECK_EQUAL(envelope_row(SOLANA, LIQSOL, target_epoch)["state"].as_string(), STATE_WAITING);
+   BOOST_CHECK_EQUAL(envelope_row(SOLANA, LIQSOL, target_epoch)["outcome"].as_string(), "PENDING");
+   BOOST_CHECK(bond_request(id)["outcome_acknowledged"].as_bool());
+   BOOST_CHECK_EQUAL(liq_balance("alice"_n), credited);
+   BOOST_CHECK_EQUAL(liq_balance(SYND_ACCOUNT), before_settlement + static_cast<int64_t>(bounty));
+   BOOST_CHECK_EQUAL(feepot_balance(LIQSOL), fee);
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_CHECK_EQUAL(feepot_balance(LIQSOL), fee);
+
+   BOOST_REQUIRE_EQUAL(success(), bond_claim(id, "dave"_n));
+   produce_block(fc::seconds(PRUNE_RETENTION_SEC + 1));
+   BOOST_REQUIRE_EQUAL(success(), bond_prune(id, 1));
+   BOOST_REQUIRE(bond_request(id).is_null());
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   const auto replacement = envelope_row(SOLANA, LIQSOL, target_epoch);
+   BOOST_CHECK_EQUAL(replacement["state"].as_string(), STATE_REQUESTED);
+   const auto replacement_id = replacement["request_id"].as_uint64();
+   BOOST_CHECK_GT(replacement_id, id);
+   BOOST_CHECK_EQUAL(bond_request(replacement_id)["bounty"].as_uint64(), bounty);
+   BOOST_CHECK_EQUAL(feepot_balance(LIQSOL), fee - bounty);
+   BOOST_CHECK_EQUAL(liq_balance("alice"_n), credited);
+} FC_LOG_AND_RETHROW()
+
 /// A DONE envelope still consumes a later ruling; a fully paid bond cannot prune that ruling before
 /// targeted synchronization, even after the ordinary retention deadline.
 BOOST_FIXTURE_TEST_CASE(done_envelope_durably_consumes_late_outcome, sysio_synd_tester) try {

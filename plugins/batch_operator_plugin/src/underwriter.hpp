@@ -122,7 +122,7 @@ inline chain::asset asset_of(uint64_t units, chain::symbol sym) {
 }
 
 /// `sysio.bond`'s request lifecycle, member for member: the chain renders the enum by these names.
-enum class request_state : uint8_t { OPEN, BONDED, APPROVED, HELD, VALID, INVALID };
+enum class request_state : uint8_t { OPEN, BONDED, APPROVED, HELD, VALID, INVALID, WITHDRAWN };
 
 /// A `sysio.bond::requests` row id. `sysio.bond` assigns them in increasing order and never reuses one.
 using request_id_t = uint64_t;
@@ -150,7 +150,8 @@ inline bool is_envelope_request(const request& r) {
 
 /// Whether no action moves a request out of `state`.
 inline bool is_terminal(request_state state) {
-   return state == request_state::APPROVED || state == request_state::VALID || state == request_state::INVALID;
+   return state == request_state::APPROVED || state == request_state::VALID || state == request_state::INVALID ||
+          state == request_state::WITHDRAWN;
 }
 
 /// Decode a `requests` row (`values_only`), its amounts in the symbol `symbols` names for its token, or nullopt when
@@ -583,7 +584,9 @@ inline plan plan_actions(const plan_inputs& in) {
 
    std::vector<const request*> ordered;
    for (const request& r : in.requests) {
-      if (is_envelope_request(r)) ordered.push_back(&r);
+      // We only accept envelope requests. Return our stake on a withdrawn request of any issuer.
+      if (is_envelope_request(r) || (r.state == request_state::WITHDRAWN && in.bonds.contains(r.id)))
+         ordered.push_back(&r);
    }
    std::ranges::sort(ordered, {}, &request::id);
 
@@ -656,6 +659,7 @@ inline plan plan_actions(const plan_inputs& in) {
          break;
       case request_state::APPROVED:
       case request_state::VALID:
+      case request_state::WITHDRAWN:
          if (!in.frozen && unsettled) out.claims.push_back(r->id);
          break;
       case request_state::INVALID:   // reported through `forfeited`

@@ -98,6 +98,7 @@
  * last, not on the position whose flooring created it.
  */
 
+#include <sysio.opp.common/contract_code.hpp>
 #include <sysio/action.hpp>
 #include <sysio/asset.hpp>
 #include <sysio/kv_scoped_table.hpp>
@@ -248,6 +249,7 @@ inline uint64_t pull(yield_pool& pool, name liq_account, name custodian, symbol_
    if (owed_now == 0) return 0;
    const u128 index = live_index(liq_account, sym);
    if (index == pool.pulled_index && owed_now == pool.pulled_owed) return 0;
+   require_token_code(liq_account);
    record_pull(pool, owed_now, index);
    claim_action(custodian, liq_account, sym).send();
    return owed_now;

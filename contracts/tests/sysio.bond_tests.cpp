@@ -2842,6 +2842,77 @@ BOOST_FIXTURE_TEST_CASE(prune_keeps_a_ruling_for_the_retention_period, sysio_bon
    BOOST_REQUIRE(request_row_of(1).is_null());
 } FC_LOG_AND_RETHROW()
 
+/// An issuer can close an unfunded request or recover an OPEN request's bounty and partial stake.
+BOOST_FIXTURE_TEST_CASE(withdraw_returns_open_request_escrow_and_remains_durable, sysio_bond_tester) try {
+   constexpr auto issuer = "issuer"_n;
+   constexpr auto underwriter = "alice"_n;
+   constexpr uint64_t covered = 10 * UNIT;
+   constexpr uint64_t bounty = UNIT;
+   constexpr uint64_t stake = 4 * UNIT;
+   const auto issuer_balance = liq_balance(issuer);
+   const auto underwriter_balance = liq_balance(underwriter);
+   const auto withdraw_request = [&](uint64_t id, name signer = "issuer"_n) {
+      return push_bond(signer, "withdraw"_n, mvo()("request_id", id));
+   };
+   BOOST_REQUIRE_EQUAL(success(), push_bond(issuer, "requestkeep"_n, mvo()
+      ("issuer", issuer)("schema", "oppenvelope"_n)("statement", bytes(32, 'w'))
+      ("token_code", codename_mvo(LIQSOL))("covered", covered)("bounty", bounty)("window_sec", WINDOW_SEC)));
+   BOOST_REQUIRE_EQUAL(success(), accept(underwriter, 1, stake));
+   BOOST_CHECK_NE(success(), withdraw_request(1, underwriter));
+   BOOST_REQUIRE_EQUAL(success(), withdraw_request(1));
+   BOOST_CHECK_EQUAL(request_state_of(1), "WITHDRAWN");
+   BOOST_CHECK_NE(success(), withdraw_request(1));
+   set_code(LIQ_ACCOUNT, std::vector<uint8_t>{});
+   produce_blocks();
+   const auto unavailable = wasm_assert_msg("depot token contract has no code");
+   BOOST_CHECK_EQUAL(unavailable, claim(1, underwriter));
+   BOOST_CHECK_EQUAL(unavailable, claim(1, issuer));
+   BOOST_CHECK(!raw_bond_of(1, underwriter).paid);
+   BOOST_CHECK_EQUAL(raw_escrow_of(1, KIND_BOUNTY_BYTE).payout, bounty);
+   set_code(LIQ_ACCOUNT, contracts::liq_wasm());
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), claim(1, underwriter));
+   BOOST_CHECK_EQUAL(liq_balance(underwriter), underwriter_balance);
+   BOOST_CHECK_EQUAL(liq_balance(issuer), issuer_balance - bounty);
+   BOOST_REQUIRE_EQUAL(success(), claim(1, issuer));
+   BOOST_CHECK_EQUAL(liq_balance(issuer), issuer_balance);
+
+   open_request('u');
+   BOOST_REQUIRE_EQUAL(success(), withdraw_request(2));
+   BOOST_CHECK_EQUAL(request_state_of(2), "WITHDRAWN");
+   bonded_request(3, 'b');
+   BOOST_CHECK_NE(success(), withdraw_request(3));
+   BOOST_REQUIRE_EQUAL(success(), hold(issuer, 3, "carol"_n));
+   BOOST_CHECK_NE(success(), withdraw_request(3));
+   pass_retention();
+   BOOST_REQUIRE_EQUAL(success(), prune(0, 10));
+   BOOST_CHECK(!request_row_of(1).is_null());
+   BOOST_CHECK(request_row_of(2).is_null());
+   BOOST_REQUIRE_EQUAL(success(), push_bond(issuer, "ack"_n, mvo()("request_id", 1)));
+   BOOST_REQUIRE_EQUAL(success(), prune(0, 10));
+   BOOST_CHECK(request_row_of(1).is_null());
+} FC_LOG_AND_RETHROW()
+
+/// An undeployed native token leaves a withdrawn WIRE stake available to claim later.
+BOOST_FIXTURE_TEST_CASE(withdrawn_wire_claim_waits_for_token_code, sysio_bond_tester) try {
+   constexpr auto issuer = "issuer"_n;
+   constexpr auto underwriter = "alice"_n;
+   constexpr uint64_t stake = UNIT;
+   const auto balance = wire_balance(underwriter);
+   BOOST_REQUIRE_EQUAL(success(), request(issuer, "oppenvelope"_n, bytes(32, 'w'), WIRE, 2 * UNIT, 0));
+   BOOST_REQUIRE_EQUAL(success(), accept(underwriter, 1, stake));
+   BOOST_REQUIRE_EQUAL(success(), push_bond(issuer, "withdraw"_n, mvo()("request_id", 1)));
+   set_code(TOKEN_ACCOUNT, std::vector<uint8_t>{});
+   produce_blocks();
+   BOOST_CHECK_EQUAL(wasm_assert_msg("depot token contract has no code"), claim(1, underwriter));
+   BOOST_CHECK(!raw_bond_of(1, underwriter).paid);
+   BOOST_CHECK_EQUAL(wire_balance(underwriter), balance - stake);
+   set_code(TOKEN_ACCOUNT, contracts::token_wasm());
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(), claim(1, underwriter));
+   BOOST_CHECK_EQUAL(wire_balance(underwriter), balance);
+} FC_LOG_AND_RETHROW()
+
 /// Durable results survive a fully paid settlement and arbitrary delay until the authenticated issuer
 /// acknowledges; acknowledgement itself neither settles a request nor blocks independent claims.
 BOOST_FIXTURE_TEST_CASE(durable_outcome_requires_issuer_acknowledgement, sysio_bond_tester) try {

@@ -502,6 +502,16 @@
             ]
         },
         {
+            "name": "withdraw",
+            "base": "",
+            "fields": [
+                {
+                    "name": "request_id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "yield_pool",
             "base": "",
             "fields": [
@@ -593,6 +603,11 @@
         {
             "name": "sweepyield",
             "type": "sweepyield",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "withdraw",
+            "type": "withdraw",
             "ricardian_contract": ""
         }
     ],
@@ -706,6 +721,10 @@
                 {
                     "name": "INVALID",
                     "value": 5
+                },
+                {
+                    "name": "WITHDRAWN",
+                    "value": 6
                 }
             ]
         }

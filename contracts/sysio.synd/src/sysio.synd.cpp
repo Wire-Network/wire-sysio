@@ -1,3 +1,4 @@
+#include <sysio.opp.common/contract_code.hpp>
 #include <sysio.synd/sysio.synd.hpp>
 #include <sysio.andon/sysio.andon.hpp>
 
@@ -38,6 +39,10 @@ constexpr name ack_action = "ack"_n;
 constexpr name settle_action = "settle"_n;
 constexpr name requestkeep_action = "requestkeep"_n;
 constexpr name syncenv_action = "syncenv"_n;
+constexpr name settle_withdrawal_action = "returnbounty"_n;
+constexpr std::string_view token_code_unavailable_reason = "the custody token contract has no code";
+constexpr auto withdrawal_settlement_missing = "syndication bond withdrawal has not settled";
+constexpr auto withdrawal_settlement_sender = "syndication bond withdrawal requires a self inline action";
 constexpr name logintake_action = "logintake"_n;
 constexpr name logrelease_action = "logrelease"_n;
 constexpr name logparked_action = "logparked"_n;
@@ -388,9 +393,6 @@ void credit_owed(name self, name account, symbol_code sym, uint64_t wire) {
    action(active_of(self), synd::LIQ_ACCOUNT, creditowed_action, std::make_tuple(account, sym, wire)).send();
 }
 
-/// True iff `account` exists and has contract code. Never throws.
-bool has_code(name account) { return is_account(account) && get_code_hash(account) != checksum256{}; }
-
 /// Whether parked principal came from a receipted live release or a launch import.
 enum class principal_source {
    RELEASE, ///< principal joined to a live intake receipt
@@ -545,6 +547,14 @@ std::optional<bond::request_row> find_request(name self, const synd::envelope_ro
    return bond::find_request(synd::BOND_ACCOUNT, self, opp::envelope_statement::schema, statement_of(row));
 }
 
+/// Whether the issuer still has a bounty escrow payment to claim on a withdrawn OPEN request.
+bool withdrawal_claim_due(name self, uint64_t request_id) {
+   const auto escrow = bond::escrows_t(synd::BOND_ACCOUNT).try_get(
+      bond::escrow_key_of(request_id, bond::escrow_kind::BOUNTY));
+   return (escrow && escrow->funder == self && escrow->yield.owed_wire > 0) ||
+          bond::settlement_due(synd::BOND_ACCOUNT, request_id, self) > 0;
+}
+
 /// Snapshot a terminal outcome before acknowledging it. This function moves no funds and includes
 /// DONE envelopes whose release finished before challenge finality. A ruling on an envelope the release walk
 /// may be past -- finished before an INVALID ruling, or held -- rewinds the pair's `queue_epoch` to it.
@@ -558,6 +568,18 @@ bool synchronize(name self, synd::envelope_row& row) {
    row.request_id = req->id;
    using state = bond::request_state;
    using outcome = synd::request_outcome;
+   if (req->state == state::WITHDRAWN) {
+      // Leave the ID attached until the returned bounty is credited, even if another account claimed it.
+      if (!opp::has_code(synd::BOND_ACCOUNT) || !opp::has_code(synd::LIQ_ACCOUNT)) return identified;
+      if (withdrawal_claim_due(self, req->id)) {
+         if (andon::pulled(andon::ANDON_ACCOUNT)) return identified;
+         action(active_of(self), synd::BOND_ACCOUNT, claim_action, std::make_tuple(req->id, self)).send();
+      }
+      row.outcome = outcome::WITHDRAWAL_PENDING;
+      action(active_of(self), self, settle_withdrawal_action,
+             std::make_tuple(row.chain_code, row.token_code, row.epoch_index)).send();
+      return true;
+   }
    if (req->state == state::APPROVED) row.outcome = outcome::APPROVED;
    else if (req->state == state::VALID) row.outcome = outcome::VALID;
    else if (req->state == state::INVALID) {
@@ -782,11 +804,15 @@ private:
    /// the request is neither bonded nor ruled -- OPEN, or HELD before it was fully bonded, which `challenge`
    /// never does -- when no request row is found for an envelope with no recorded outcome, while an
    /// INVALID envelope's burn is unfinished, and on any state it does not know, where the items are left
-   /// untouched.
+   /// untouched. WITHDRAWN blocks release until its escrow is settled, then waits for a replacement.
    void refresh(synd::envelope_row& row, bool& unbonded, const liq::currency_stats& st) {
       using request_state = bond::request_state;
       using outcome       = synd::request_outcome;
       synchronize(self_, row);
+      if (row.outcome == outcome::WITHDRAWAL_PENDING) {
+         unbonded = true;
+         return;
+      }
       if (row.outcome == outcome::INVALID) {
          if (!underwriting_) invalidate(row, st, unbonded);
          return;
@@ -802,7 +828,9 @@ private:
          return;
       }
       row.request_id = req->id;
-      if (req->state == request_state::OPEN) {
+      if (req->state == request_state::WITHDRAWN) {
+         unbonded = true;
+      } else if (req->state == request_state::OPEN) {
          row.state = synd::envelope_state::REQUESTED;
          unbonded  = true;
       } else if (req->state == request_state::BONDED) {
@@ -830,8 +858,11 @@ private:
    void invalidate(synd::envelope_row& row, const liq::currency_stats& st, bool& unbonded) {
       // Burns and the claim that pulls the forfeit wait for the cord to clear; the outcome and its snapshot
       // are already recorded, so nothing is lost if sysio.bond prunes the request meanwhile.
-      if (frozen_) {
-         note(row.chain_code, row.token_code, row.epoch_index, frozen_burn_reason);
+      if (frozen_ || !opp::has_code(synd::LIQ_ACCOUNT) ||
+          (!opp::has_code(synd::BOND_ACCOUNT) && bond::settlement_due(synd::BOND_ACCOUNT, row.request_id, self_) > 0)) {
+         const auto reason = frozen_ ? frozen_burn_reason :
+            (opp::has_code(synd::LIQ_ACCOUNT) ? no_bond_reason : token_code_unavailable_reason);
+         note(row.chain_code, row.token_code, row.epoch_index, reason);
          unbonded = true;
          return;
       }
@@ -889,7 +920,7 @@ private:
    /// verified first, so the inline action cannot fail; on a failure the envelope stays WAITING and the
    /// reason is printed. The queued `syncenv` resolves the assigned id after request creation using the stable statement identity.
    void issue_request(synd::envelope_row& row, const std::optional<synd::synd_config>& config) {
-      if (!has_code(synd::BOND_ACCOUNT)) {
+      if (!opp::has_code(synd::BOND_ACCOUNT)) {
          note(row.chain_code, row.token_code, row.epoch_index, no_bond_reason);
          return;
       }
@@ -898,6 +929,10 @@ private:
       const auto increment = custody_token ? bond::increment_of(custody_token->sym) : std::nullopt;
       if (!increment) {
          note(row.chain_code, row.token_code, row.epoch_index, bond_token_reason);
+         return;
+      }
+      if (!opp::has_code(custody_token->contract)) {
+         note(row.chain_code, row.token_code, row.epoch_index, token_code_unavailable_reason);
          return;
       }
       const auto covered =
@@ -1304,6 +1339,30 @@ void synd::syncenv(sysio::slug_name chain_code, sysio::slug_name token_code, uin
    auto row = envelopes.try_get(key);
    if (!row) return;
    if (synchronize(get_self(), *row)) envelopes.set(ram_payer, key, *row);
+}
+
+void synd::returnbounty(sysio::slug_name chain_code, sysio::slug_name token_code, uint32_t epoch_index) {
+   const auto self = get_self();
+   require_auth(self);
+   check(get_sender() == self, withdrawal_settlement_sender);
+   envelopes_t envelopes(self);
+   const auto key = envelope_key_of(chain_code, token_code, epoch_index);
+   auto row = envelopes.get(key, no_envelope_message.data());
+   const auto request = find_request(self, row);
+   check(row.outcome == request_outcome::WITHDRAWAL_PENDING && request && request->id == row.request_id &&
+         request->state == bond::request_state::WITHDRAWN && opp::has_code(BOND_ACCOUNT),
+         withdrawal_settlement_missing);
+   row.outcome = request_outcome::PENDING;
+   if (!withdrawal_claim_due(self, request->id)) {
+      const auto token = opp::custody::resolve_depot_native_token(LIQ_ACCOUNT, TOKEN_ACCOUNT, token_code);
+      check(token.has_value(), no_symbol_message.data());
+      opp::require_token_code(token->contract);
+      add_to_feepot(self, token_code, token->sym.code(), request->bounty);
+      row.state = envelope_state::WAITING;
+      row.request_id = 0;
+      action(active_of(self), BOND_ACCOUNT, ack_action, std::make_tuple(request->id)).send();
+   }
+   envelopes.set(ram_payer, key, row);
 }
 
 void synd::sync(uint32_t limit) {
