@@ -44,6 +44,8 @@ namespace {
 
 constexpr std::string_view counter_anchor_idl_fixture = "solana-idl-counter-anchor.json";
 constexpr std::string_view opp_outpost_idl_fixture = "solana-idl-opp-outpost-stub.json";
+/// liqsol_core's tuple-variant types, copied verbatim from its `anchor idl build` output.
+constexpr std::string_view liqsol_core_tuple_variants_idl_fixture = "solana-idl-liqsol-core-tuple-variants.json";
 constexpr std::string_view startup_test_rpc_url = "http://127.0.0.1:1";
 
 /** Build a named Solana signature-provider spec from the canonical fixture. */
@@ -464,6 +466,25 @@ BOOST_AUTO_TEST_CASE(can_load_opp_outpost_idl) try {
    }
    BOOST_CHECK(has_epoch_in);
    BOOST_CHECK(has_emit);
+} FC_LOG_AND_RETHROW();
+BOOST_AUTO_TEST_CASE(can_load_liqsol_core_tuple_variants_idl) try {
+   auto prog = load_idl_fixture(liqsol_core_tuple_variants_idl_fixture);
+   BOOST_CHECK_EQUAL(prog.name, "liqsol_core");
+
+   const auto* state = prog.find_type("SplCustodyDesyndicationState");
+   BOOST_REQUIRE(state && state->is_enum());
+   const auto& payable = state->enum_variants->front();
+   BOOST_CHECK_EQUAL(payable.name, "Payable");
+   BOOST_REQUIRE(payable.fields && payable.fields->size() == 1);
+   BOOST_CHECK_EQUAL(payable.fields->front().name, "0");
+   BOOST_CHECK_EQUAL(payable.fields->front().type.get_defined_name(), "SplCustodyPendingReason");
+
+   const auto* incident = prog.find_type("CustodyIncidentState");
+   BOOST_REQUIRE(incident && incident->is_enum());
+   const auto& pending = (*incident->enum_variants)[1];
+   BOOST_CHECK_EQUAL(pending.name, "Pending");
+   BOOST_REQUIRE(pending.fields && pending.fields->size() == 1);
+   BOOST_CHECK_EQUAL(pending.fields->front().type.get_defined_name(), "IncidentObservation");
 } FC_LOG_AND_RETHROW();
 BOOST_AUTO_TEST_CASE(filter_outpost_program_idls_selects_configured_name) try {
    std::vector<std::pair<std::filesystem::path, std::vector<idl::program>>> idl_files;

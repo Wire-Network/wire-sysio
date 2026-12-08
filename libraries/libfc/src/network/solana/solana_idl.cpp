@@ -355,6 +355,22 @@ field parse_field(const fc::variant& v) {
    return f;
 }
 
+/// Parse Anchor's defined fields: named fields are `{"name", "type"}` objects; tuple fields are
+/// bare types (a string or a type object such as `{"defined": {...}}`, which never has a "name"
+/// key) and take their position as their name.
+std::vector<field> parse_defined_fields(const fc::variant& v) {
+   const auto& arr = v.get_array();
+   std::vector<field> fields;
+   fields.reserve(arr.size());
+   for (size_t i = 0; i < arr.size(); ++i) {
+      if (arr[i].is_object() && arr[i].get_object().contains("name"))
+         fields.push_back(parse_field(arr[i]));
+      else
+         fields.push_back(field{std::to_string(i), idl_type::from_variant(arr[i])});
+   }
+   return fields;
+}
+
 account parse_account(const fc::variant& v) {
    account acct;
    auto obj = v.get_object();
@@ -376,9 +392,7 @@ account parse_account(const fc::variant& v) {
    if (obj.contains("type") && obj["type"].is_object()) {
       auto type_obj = obj["type"].get_object();
       if (type_obj.contains("fields")) {
-         for (const auto& f : type_obj["fields"].get_array()) {
-            acct.fields.push_back(parse_field(f));
-         }
+         acct.fields = parse_defined_fields(type_obj["fields"]);
       }
    }
 
@@ -419,11 +433,7 @@ enum_variant parse_enum_variant(const fc::variant& v) {
    variant.name = obj["name"].as_string();
 
    if (obj.contains("fields") && !obj["fields"].is_null()) {
-      std::vector<field> fields;
-      for (const auto& f : obj["fields"].get_array()) {
-         fields.push_back(parse_field(f));
-      }
-      variant.fields = std::move(fields);
+      variant.fields = parse_defined_fields(obj["fields"]);
    }
 
    return variant;
@@ -442,10 +452,8 @@ type_def parse_type_def(const fc::variant& v) {
          std::string kind = type_obj["kind"].as_string();
          if (kind == "struct") {
             std::vector<field> fields;
-            if (type_obj.contains("fields")) {
-               for (const auto& f : type_obj["fields"].get_array()) {
-                  fields.push_back(parse_field(f));
-               }
+            if (type_obj.contains("fields") && !type_obj["fields"].is_null()) {
+               fields = parse_defined_fields(type_obj["fields"]);
             }
             def.struct_fields = std::move(fields);
          } else if (kind == "enum") {

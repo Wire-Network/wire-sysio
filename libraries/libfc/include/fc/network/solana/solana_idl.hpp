@@ -257,7 +257,11 @@ struct instruction {
 };
 
 /**
- * @brief Field definition for accounts and structs
+ * @brief Field definition for accounts, structs and enum variants
+ *
+ * Anchor's IDL gives a struct or an enum variant either named fields (`{"name", "type"}`) or
+ * tuple fields (bare types). A tuple field is named by its position ("0", "1", ...), the key
+ * Anchor's TypeScript coder uses for it.
  */
 struct field {
    std::string name;
@@ -304,7 +308,7 @@ struct error_def {
  */
 struct enum_variant {
    std::string name;
-   // Optional fields for tuple variants
+   // Named or tuple fields; absent for a unit variant
    std::optional<std::vector<field>> fields;
 };
 
