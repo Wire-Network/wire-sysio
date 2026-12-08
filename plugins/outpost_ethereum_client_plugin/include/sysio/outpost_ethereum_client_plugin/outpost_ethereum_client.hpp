@@ -703,7 +703,8 @@ private:
    /// lock held:
    ///  - forget every submission whose nonce is used at the read confirmation,
    ///    refreshing first an `epochIn` not yet seen landed, so a finalizing
-   ///    call is noted however late its receipt turned up;
+   ///    call is noted however late its receipt turned up (best effort: a
+   ///    receipt that does not read is logged and the call forgotten anyway);
    ///  - check every other one against the head, so a call a reorg put back in
    ///    the mempool is pending again;
    ///  - replace a pending one at its nonce when the market priced it out,

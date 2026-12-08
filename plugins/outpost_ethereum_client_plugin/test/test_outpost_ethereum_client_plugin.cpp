@@ -4490,6 +4490,25 @@ BOOST_AUTO_TEST_CASE(a_finalizing_epoch_in_found_late_keeps_the_publication) try
    }
 } FC_LOG_AND_RETHROW();
 
+/// The last look at a settled call's receipt is best effort: its nonce is used either way, so a receipt that does
+/// not parse is logged and the journal forgets the call all the same, and the signer is not held on it.
+BOOST_AUTO_TEST_CASE(a_settled_epoch_in_whose_late_receipt_does_not_read_is_forgotten) try {
+   constexpr auto malformed_block_quantity = "not-a-quantity";
+   auto           fixture                  = create_whole_envelope_delivery_fixture();
+   const auto     envelope                 = script_finalizing_delivery(*fixture);
+   fixture->unconfirmed_calls              = {1};
+   BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+
+   const auto hash = fixture->only_submission().attempts.front().tx_hash;
+   fixture->rpc->land(hash, 0, test_head_block + 1);
+   fixture->rpc->receipts[hash] = fc::mutable_variant_object("status", "0x1")("blockNumber", malformed_block_quantity)(
+      "logs", fixture->receipt_logs.front());
+   fixture->rpc->settled_nonce = 1;
+
+   BOOST_CHECK_NO_THROW(deliver_tick(*fixture, envelope));
+   BOOST_CHECK(fixture->outpost->submissions().empty());
+} FC_LOG_AND_RETHROW();
+
 /// A call still pending at a price the market includes is waited for, not
 /// replaced; while it is pending nothing else is sent.
 BOOST_AUTO_TEST_CASE(a_pending_epoch_in_at_a_fair_price_is_waited_for) try {

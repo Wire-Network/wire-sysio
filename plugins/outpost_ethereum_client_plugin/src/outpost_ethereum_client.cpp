@@ -1255,11 +1255,23 @@ std::optional<fc::uint256> outpost_ethereum_client::settle_submissions(fc::time_
    // undoes it.
    const auto settled_count = client->get_transaction_count(signer, read_settled_block());
    // An `epochIn` no refresh has seen land yet is refreshed before it is forgotten, so a call that finalized its
-   // epoch is noted however late its receipt turned up.
+   // epoch is noted however late its receipt turned up. Best effort: its nonce is used either way, so a receipt that
+   // does not read is logged and the call forgotten all the same; its epoch's publication then falls to the grace.
    for (auto& submission : journal.submissions) {
-      if (submission.transaction.nonce < settled_count && submission.purpose == submission_purpose::epoch_in &&
-          submission.state != submission_state::landed) {
+      if (submission.transaction.nonce >= settled_count || submission.purpose != submission_purpose::epoch_in ||
+          submission.state == submission_state::landed) {
+         continue;
+      }
+      try {
          refresh_submission(submission, settled_count);
+      } catch (const fc::exception& e) {
+         wlog("outpost_ethereum_client[{}]: {} is settled at the read confirmation, but its receipt did not read; "
+              "forgetting it: {}",
+              to_string(), describe_submission(submission), e.to_detail_string());
+      } catch (const std::exception& e) {
+         wlog("outpost_ethereum_client[{}]: {} is settled at the read confirmation, but its receipt did not read; "
+              "forgetting it: {}",
+              to_string(), describe_submission(submission), e.what());
       }
    }
    std::erase_if(journal.submissions, [&](const ethereum_submission& submission) {
