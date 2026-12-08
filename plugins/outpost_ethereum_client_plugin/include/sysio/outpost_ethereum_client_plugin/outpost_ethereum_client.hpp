@@ -474,6 +474,37 @@ bool envelope_matches_finalized(const std::vector<char>& envelope, uint32_t epoc
                                 const finalized_outbound& finalized, const outbound_chain_point& start,
                                 const std::optional<fc::sha256>& previous_checksum);
 
+/// Whether `settled`, an epoch's finalization record at the read confirmation, is the finalization `noted` reports:
+/// the same end on the outbound chain and the same timestamp. A record that differs was finalized again after a
+/// reorg undid the call `noted` came from.
+bool same_finalization(const finalized_epoch_event& noted, const finalized_outbound& settled);
+
+/**
+ * Blocks a relay that did not finalize an outbound epoch leaves its publication to the relay that did, counted from
+ * the head at which it first found the epoch settled and unpublished.
+ *
+ * Every member of the group reads the epoch once its finalization settles at its own read confirmation, and the
+ * relay whose call finalized it publishes it as soon as it settles at that relay's. Where the group reads at the same
+ * confirmation depth, that publication normally lands inside this window and the rest of the group sends nothing:
+ * the outpost answers a repeat with a no-op that still pays for its calldata. A member reading shallower than the
+ * finalizing relay may still publish a repeat, which costs gas and nothing else. Past the window any member
+ * publishes, so an epoch whose finalizing relay does not publish waits at most this many blocks, plus one poll,
+ * longer. The window covers the finalizing relay's poll, its send, and a block or two of inclusion at Ethereum's
+ * block time.
+ */
+inline constexpr uint64_t PUBLICATION_FALLBACK_GRACE_BLOCKS = 3;
+
+/// The outbound epoch a relay found waiting for publication, and the head at which it first found it waiting.
+struct waiting_publication_sighting {
+   uint32_t epoch_index     = 0;
+   uint64_t first_seen_head = 0;
+};
+
+/// Whether a relay that did not finalize the waiting epoch publishes it at `head`: once `head` is at least
+/// `PUBLICATION_FALLBACK_GRACE_BLOCKS` past `first_seen_head`. A head below the first sighting, from a node behind
+/// the one read before, is not past it. Never overflows.
+bool publication_fallback_due(uint64_t first_seen_head, uint64_t head);
+
 } // namespace outpost_ethereum_client_detail
 
 /**
@@ -557,14 +588,17 @@ public:
    /// read confirmation. A publication at the head only is read from its block and delivered once it matches the
    /// settled finalization and the previous epoch's settled checksum (`envelope_matches_finalized`).
    ///
-   /// Publishing is part of reading. While the epoch is finalized but unpublished at the head, this relay
-   /// publishes it. It is the only envelope that can be waiting: the outpost takes in no epoch, and so finalizes
-   /// none, while one is. The followed messages (or, missing those, the `OutboundMessage` logs from the envelope's
-   /// first-message block on), re-chained here against the finalized end before anything is paid for, are handed
-   /// to `OPP.publishOutboundEnvelope` through the signer's journal.
+   /// Publishing is part of reading. While the epoch is finalized but unpublished at the head, the relay whose call
+   /// finalized it publishes it at once; any other relay publishes it only once it is still unpublished
+   /// `PUBLICATION_FALLBACK_GRACE_BLOCKS` after this relay first found it waiting (`publishes_waiting_epoch`), so
+   /// the group pays for one publication rather than one each. It is the only envelope that can be waiting: the
+   /// outpost takes in no epoch, and so finalizes none, while one is. The followed messages (or, missing those, the
+   /// `OutboundMessage` logs from the envelope's first-message block on), re-chained here against the finalized end
+   /// before anything is paid for, are handed to `OPP.publishOutboundEnvelope` through the signer's journal.
    /// The call then returns empty and the next poll reads the publication. It publishes nothing while a delivery
-   /// holds the signer. Anyone may publish, and the outpost refuses every list but the finalized one, so relays
-   /// racing to publish cost at most a no-op.
+   /// holds the signer. Anyone may publish, and the outpost refuses every list but the finalized one; a publication
+   /// that lands after another relay's is a no-op that still pays for its calldata. Every relay checks the bytes it
+   /// delivers against the settled record whoever published them.
    ///
    /// @return The envelope bytes, or empty while the epoch's finalization is not settled, no publication of it
    ///         is readable yet, no publication read matches what is settled, or its record has left the
@@ -823,10 +857,22 @@ private:
    void note_finalizing_call(uint32_t epoch_index, const epoch_in_receipt& receipt);
 
    /// Publish `epoch_index` if this relay's call finalized it and that finalization is now settled, i.e. the
-   /// record at the read confirmation is the one the call's receipt reported. A record not yet settled keeps the
-   /// note for a later tick; one that differs (a reorg undid the call) or a publication that fails drops it, and
-   /// the read path publishes the epoch. Never throws. Caller holds the signer journal's mutex.
+   /// record at the read confirmation is the one the call's receipt reported. The note is kept until a publication
+   /// of the epoch is settled or this relay's lands, so a record not yet settled, or a tick that could send nothing
+   /// (the head does not hold the record yet, or the messages are not in hand), leaves it for a later tick or read.
+   /// One that differs (a reorg undid the call) or a publication that fails drops it, and the read path publishes
+   /// the epoch after the grace. Never throws. Caller holds the signer journal's mutex.
    void publish_settled_finalization(uint32_t epoch_index, fc::time_point deadline_abs);
+
+   /// Whether the read path publishes `epoch_index`, the epoch waiting for publication at `head` whose finalization
+   /// is `settled` at the read confirmation. Yes at once when this relay's call finalized it (`_finalized_here`
+   /// holds that same finalization). Otherwise the publication is left to the relay that did: the head at which this
+   /// relay first found the epoch waiting is recorded in `_waiting_publication`, and it publishes only once the epoch
+   /// still waits `PUBLICATION_FALLBACK_GRACE_BLOCKS` later. An epoch older than the one already found waiting is
+   /// never published here: it was published before the later one finalized, and only a node behind reports it
+   /// waiting. Logs its decision. Caller holds the signer journal's mutex.
+   bool publishes_waiting_epoch(uint32_t epoch_index, const outpost_ethereum_client_detail::finalized_outbound& settled,
+                                uint64_t head);
 
    /// The block the reads of what the outpost emitted are made at, from the
    /// client's `read_confirmation`. Across a reorg deeper than the shallower of
@@ -861,6 +907,10 @@ private:
    /// The epochs this relay's calls finalized and has yet to publish, with what each call's receipt reported.
    /// Guarded by the signer journal's mutex, which every delivery holds.
    std::map<uint32_t, outpost_ethereum_client_detail::finalized_epoch_event> _finalized_here;
+   /// The epoch the read path last found waiting for a publication it leaves to the relay that finalized it, and
+   /// the head it first found it at. One slot: the outpost finalizes no epoch while one waits. Guarded by the signer
+   /// journal's mutex, which the read path holds whenever it decides to publish.
+   std::optional<outpost_ethereum_client_detail::waiting_publication_sighting> _waiting_publication;
    /// Serializes the followed-message cache between the follow job and the delivery and read paths.
    std::mutex                                             _follow_mutex;
    /// The outbound messages followed past the published cursor; see `follow_outpost`.

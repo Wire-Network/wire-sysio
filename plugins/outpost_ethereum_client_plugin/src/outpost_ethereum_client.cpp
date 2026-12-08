@@ -764,6 +764,16 @@ bool envelope_matches_finalized(const std::vector<char>& envelope, uint32_t epoc
    return outbound_chain_hash(start.chain_hash, messages) == finalized.end.chain_hash;
 }
 
+bool same_finalization(const finalized_epoch_event& noted, const finalized_outbound& settled) {
+   return settled.end.chain_hash == noted.end.chain_hash && settled.end.message_end == noted.end.message_end &&
+          settled.timestamp_ms == noted.timestamp_ms;
+}
+
+bool publication_fallback_due(uint64_t first_seen_head, uint64_t head) {
+   if (head < first_seen_head) return false;
+   return head - first_seen_head >= PUBLICATION_FALLBACK_GRACE_BLOCKS;
+}
+
 std::optional<realize_yield_refusal> classify_realize_yield_revert(std::string_view revert_data) {
    const auto data = strip_hex_prefix(revert_data);
    if (data.size() < EVM_SELECTOR_HEX_CHARS) return std::nullopt;
@@ -2187,8 +2197,7 @@ void outpost_ethereum_client::publish_settled_finalization(uint32_t epoch_index,
          return;
       }
       const auto& mine = noted->second;
-      if (settled->end.chain_hash != mine.end.chain_hash || settled->end.message_end != mine.end.message_end ||
-          settled->timestamp_ms != mine.timestamp_ms) {
+      if (!detail::same_finalization(mine, *settled)) {
          // A reorg undid this relay's call and the epoch was finalized again:
          // what is settled is another envelope, and the read path publishes it.
          wlog("outpost_ethereum_client[{}]: outbound epoch {} settled at message {} ({}, timestamp {}), not where "
@@ -2197,11 +2206,19 @@ void outpost_ethereum_client::publish_settled_finalization(uint32_t epoch_index,
          _finalized_here.erase(noted);
          return;
       }
-      _finalized_here.erase(noted);
-      if (settled->published_block != 0) return;
-      // Published at the head already, by another relay or by the tip itself, and nothing is sent.
+      if (settled->published_block != 0) {
+         _finalized_here.erase(noted);
+         return;
+      }
+      // Published at the head already, by another relay or by the tip itself, and nothing is sent. The note stays
+      // until a publication is settled or this relay's lands, so a tick that could send nothing (the head did not
+      // hold the record yet, or the messages were not in hand) leaves this relay publishing the epoch at once, from
+      // either path, when it can.
       const auto head = _entry->client->get_block_number();
-      if (waiting_outbound_epoch(pinned(head)) == epoch_index) publish_outbound_epoch(epoch_index, head, deadline_abs);
+      if (waiting_outbound_epoch(pinned(head)) == epoch_index &&
+          publish_outbound_epoch(epoch_index, head, deadline_abs)) {
+         _finalized_here.erase(epoch_index);
+      }
    } catch (const fc::exception& e) {
       _finalized_here.erase(epoch_index);
       wlog("outpost_ethereum_client[{}]: publishing outbound epoch {} once its finalization settled failed; the "
@@ -2292,10 +2309,11 @@ std::vector<char> outpost_ethereum_client::read_inbound_envelope(
       return envelope;
    }
 
-   // Unpublished at the head: publish it. It is the one envelope that can be
-   // waiting, since the outpost takes in no epoch while one is. A delivery holds
-   // the signer for its whole run, and may itself publish the epoch it
-   // finalizes; publishing waits for the next poll rather than for it.
+   // Unpublished at the head: the relay whose call finalized it publishes it, and the rest of the group only once it
+   // has stayed unpublished for `PUBLICATION_FALLBACK_GRACE_BLOCKS` (`publishes_waiting_epoch`). It is the one
+   // envelope that can be waiting, since the outpost takes in no epoch while one is. A delivery holds the signer for
+   // its whole run, and may itself publish the epoch it finalizes; publishing waits for the next poll rather than
+   // for it.
    std::unique_lock journal_lock(_entry->submissions->mutex, std::try_to_lock);
    if (!journal_lock.owns_lock()) {
       dlog("outpost_ethereum_client[{}]: a delivery holds the signer; publishing outbound epoch {} next poll",
@@ -2309,8 +2327,42 @@ std::vector<char> outpost_ethereum_client::read_inbound_envelope(
            to_string(), epoch_index, head.str(), waiting ? std::to_string(*waiting) : "none");
       return {};
    }
+   if (!publishes_waiting_epoch(epoch_index, *finalized, head.convert_to<uint64_t>())) return {};
    publish_outbound_epoch(epoch_index, head, deadline_abs);
    return {};
+}
+
+bool outpost_ethereum_client::publishes_waiting_epoch(uint32_t epoch_index, const detail::finalized_outbound& settled,
+                                                      uint64_t head) {
+   if (const auto noted = _finalized_here.find(epoch_index);
+       noted != _finalized_here.end() && detail::same_finalization(noted->second, settled)) {
+      dlog("outpost_ethereum_client[{}]: outbound epoch {} waits for publication and this relay's call finalized it; "
+           "publishing it",
+           to_string(), epoch_index);
+      return true;
+   }
+   if (_waiting_publication && epoch_index < _waiting_publication->epoch_index) {
+      // A later epoch was already found waiting, so this one was published before it: a node behind the one read
+      // before reports it waiting. Nothing is paid for that view, and the later epoch's grace runs on.
+      dlog("outpost_ethereum_client[{}]: outbound epoch {} reads as waiting at block {}, but epoch {} was already "
+           "found waiting; not publishing from a node behind",
+           to_string(), epoch_index, head, _waiting_publication->epoch_index);
+      return false;
+   }
+   if (!_waiting_publication || _waiting_publication->epoch_index != epoch_index) {
+      _waiting_publication = detail::waiting_publication_sighting{.epoch_index = epoch_index, .first_seen_head = head};
+   }
+   const uint64_t first_seen = _waiting_publication->first_seen_head;
+   if (!detail::publication_fallback_due(first_seen, head)) {
+      dlog("outpost_ethereum_client[{}]: outbound epoch {} waits for publication, first found waiting at block {}; "
+           "the relay that finalized it publishes it, and this relay does once it still waits {} blocks later",
+           to_string(), epoch_index, first_seen, detail::PUBLICATION_FALLBACK_GRACE_BLOCKS);
+      return false;
+   }
+   ilog("outpost_ethereum_client[{}]: outbound epoch {} still waits for publication at block {}, first found waiting "
+        "at block {}; publishing it",
+        to_string(), epoch_index, head, first_seen);
+   return true;
 }
 
 std::optional<fc::sha256> outpost_ethereum_client::read_emitted_envelope_digest(uint32_t         epoch_index,

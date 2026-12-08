@@ -235,6 +235,8 @@ constexpr uint64_t test_cursor_message_end   = 3;
 constexpr uint64_t test_first_message_block  = 60;
 constexpr uint64_t test_published_block      = 70;
 constexpr uint64_t test_finalized_timestamp  = 1'700'000'000'000;
+/// Blocks a relay that did not finalize an epoch leaves its publication to the relay that did.
+constexpr uint64_t publication_grace_blocks = sysio::outpost_ethereum_client_detail::PUBLICATION_FALLBACK_GRACE_BLOCKS;
 
 // ── Whole-envelope `epochIn` fixtures ────────────────────────────────────
 constexpr std::string_view test_opp_inbound_address = "e7f1725E7734CE288F8367e1Bb143E90bb3F0512";
@@ -1973,6 +1975,60 @@ BOOST_AUTO_TEST_CASE(envelope_matches_only_the_finalized_envelope) try {
       !matches_first(published_envelope(test_wire_epoch, test_finalized_timestamp, previous, {first, second})));
 } FC_LOG_AND_RETHROW();
 
+/// A finalizing call's note matches a settled record only on the same end hash, end message and timestamp; the
+/// block the epoch was published in is not part of its finalization.
+BOOST_AUTO_TEST_CASE(same_finalization_requires_the_same_end_and_timestamp) try {
+   namespace detail = sysio::outpost_ethereum_client_detail;
+   const detail::finalized_epoch_event noted{
+      .epoch_index   = test_wire_epoch,
+      .first_message = test_cursor_message_end,
+      .end = {.chain_hash = std::string(chain_after_second_sample), .message_end = test_cursor_message_end + 2},
+      .timestamp_ms  = test_finalized_timestamp,
+   };
+   const detail::finalized_outbound settled{
+      .end                 = noted.end,
+      .timestamp_ms        = test_finalized_timestamp,
+      .first_message_block = test_first_message_block,
+      .published_block     = 0,
+   };
+   BOOST_CHECK(detail::same_finalization(noted, settled));
+
+   auto published            = settled;
+   published.published_block = test_published_block;
+   BOOST_CHECK(detail::same_finalization(noted, published));
+
+   auto other_hash           = settled;
+   other_hash.end.chain_hash = std::string(chain_after_first_sample);
+   BOOST_CHECK(!detail::same_finalization(noted, other_hash));
+
+   auto other_end            = settled;
+   other_end.end.message_end = test_cursor_message_end + 1;
+   BOOST_CHECK(!detail::same_finalization(noted, other_end));
+
+   auto other_time         = settled;
+   other_time.timestamp_ms = test_finalized_timestamp + 1;
+   BOOST_CHECK(!detail::same_finalization(noted, other_time));
+} FC_LOG_AND_RETHROW();
+
+/// The grace counts blocks from the first sighting, is never past for a head behind it, and never overflows at the
+/// top of the block range.
+BOOST_AUTO_TEST_CASE(publication_fallback_due_counts_blocks_from_the_first_sighting) try {
+   namespace detail = sysio::outpost_ethereum_client_detail;
+   constexpr uint64_t first_seen = test_head_block;
+   constexpr uint64_t last_block = std::numeric_limits<uint64_t>::max();
+
+   BOOST_CHECK(!detail::publication_fallback_due(first_seen, first_seen));
+   BOOST_CHECK(!detail::publication_fallback_due(first_seen, first_seen + publication_grace_blocks - 1));
+   BOOST_CHECK(detail::publication_fallback_due(first_seen, first_seen + publication_grace_blocks));
+   BOOST_CHECK(detail::publication_fallback_due(first_seen, first_seen + publication_grace_blocks + 1));
+   BOOST_CHECK(!detail::publication_fallback_due(first_seen, first_seen - 1));
+   BOOST_CHECK(!detail::publication_fallback_due(first_seen, 0));
+
+   BOOST_CHECK(!detail::publication_fallback_due(last_block, last_block));
+   BOOST_CHECK(!detail::publication_fallback_due(last_block - publication_grace_blocks + 1, last_block));
+   BOOST_CHECK(detail::publication_fallback_due(last_block - publication_grace_blocks, last_block));
+} FC_LOG_AND_RETHROW();
+
 namespace {
 
 /// An outpost reading OPP's outbound side, with the typed views stubbed per epoch and the logs scripted on the
@@ -1984,6 +2040,16 @@ struct outbound_read_fixture : scripted_opp {
 
    std::vector<char> read(uint32_t epoch) {
       return outpost->read_inbound_envelope(epoch, fc::seconds(test_rpc_deadline_seconds));
+   }
+   /// Read `epoch` as a relay that did not finalize it: the first read only notes that the epoch waits for
+   /// publication and publishes nothing, and the read `PUBLICATION_FALLBACK_GRACE_BLOCKS` later publishes it if it
+   /// still waits. Returns what the second read returned.
+   std::vector<char> read_past_publication_grace(uint32_t epoch) {
+      const auto published_before = publications.size();
+      BOOST_CHECK(read(epoch).empty());
+      BOOST_CHECK_EQUAL(publications.size(), published_before);
+      stack.rpc->head_block += publication_grace_blocks;
+      return read(epoch);
    }
    void follow() { outpost->follow_outpost(fc::seconds(test_rpc_deadline_seconds)); }
 };
@@ -2027,14 +2093,14 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_waits_for_the_finalized_epoch) try {
 
 /// A finalized, unpublished epoch that is next in line is published from its `OutboundMessage` logs, read from
 /// the envelope's first-message block to the head (nothing was followed), re-chained against the finalized end
-/// first.
+/// first, by a relay that did not finalize it once it still waits past the grace.
 BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_the_next_finalized_epoch) try {
    auto fixture = create_outbound_read_fixture();
    fixture->settled_latest_published = test_stale_wire_epoch;
    fixture->head_latest_published    = test_stale_wire_epoch;
    script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
 
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->read_past_publication_grace(test_wire_epoch).empty());
 
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
    BOOST_CHECK_EQUAL(fixture->publications.front().first, test_wire_epoch);
@@ -2044,7 +2110,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_the_next_finalized_epoch) t
    BOOST_REQUIRE_EQUAL(fixture->stack.rpc->log_filters.size(), 1u);
    const auto& filter = fixture->stack.rpc->log_filters.front();
    BOOST_CHECK_EQUAL(filter["fromBlock"].as_string(), pinned_block_hex(test_first_message_block));
-   BOOST_CHECK_EQUAL(filter["toBlock"].as_string(), pinned_block_hex(test_head_block));
+   BOOST_CHECK_EQUAL(filter["toBlock"].as_string(), pinned_block_hex(test_head_block + publication_grace_blocks));
 } FC_LOG_AND_RETHROW();
 
 /// An epoch with no messages publishes with an empty list, and reads no logs to do it.
@@ -2055,7 +2121,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_an_empty_epoch_without_read
    fixture->cursor = encode_outbound_cursor_result(chain_after_first_sample, test_cursor_message_end);
    fixture->finalize(test_wire_epoch, chain_after_first_sample, test_cursor_message_end);
 
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->read_past_publication_grace(test_wire_epoch).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
    BOOST_CHECK(fixture->publications.front().second.empty());
    BOOST_CHECK(fixture->stack.rpc->log_filters.empty());
@@ -2077,7 +2143,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_from_the_logs_only_as_far_a
          rpc.log_queries_before_outage = 1;
          rpc.log_outage                = outage;
 
-         BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+         BOOST_CHECK(fixture->read_past_publication_grace(test_wire_epoch).empty());
          BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
          BOOST_CHECK_EQUAL(fixture->publications.front().second.size(), 2u);
          BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 1u);
@@ -2096,7 +2162,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       fixture->head_latest_published    = test_stale_wire_epoch;
       script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
       fixture->stack.rpc->logs.pop_back();
-      BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+      BOOST_CHECK(fixture->read_past_publication_grace(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
    }
    {
@@ -2105,7 +2171,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       fixture->head_latest_published    = test_stale_wire_epoch;
       script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
       fixture->finalize(test_wire_epoch, chain_after_first_sample, test_cursor_message_end + 2);
-      BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+      BOOST_CHECK(fixture->read_past_publication_grace(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
    }
    {
@@ -2113,9 +2179,93 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       fixture->settled_latest_published = test_stale_wire_epoch;
       fixture->head_latest_published    = test_wire_epoch;
       script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
-      BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+      BOOST_CHECK(fixture->read_past_publication_grace(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
    }
+} FC_LOG_AND_RETHROW();
+
+/// A relay that did not finalize the waiting epoch leaves its publication to the relay that did for
+/// `PUBLICATION_FALLBACK_GRACE_BLOCKS`, counted from the head at which it first found the epoch waiting. It sends
+/// nothing, and reads no logs, before then; a head behind the first sighting (a node behind the one read before) is
+/// not past it. Once the grace has passed it publishes the epoch, once.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_leaves_the_publication_to_the_finalizing_relay_for_the_grace) try {
+   constexpr uint64_t behind_the_first_sighting = 1;
+   auto fixture = create_outbound_read_fixture();
+   fixture->settled_latest_published = test_stale_wire_epoch;
+   fixture->head_latest_published    = test_stale_wire_epoch;
+   script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
+   auto& rpc = *fixture->stack.rpc;
+
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());   // First found waiting at the test head.
+   rpc.head_block = fc::uint256{test_head_block - behind_the_first_sighting};
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   rpc.head_block = fc::uint256{test_head_block + publication_grace_blocks - 1};
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->publications.empty());
+   BOOST_CHECK(rpc.log_filters.empty());
+
+   rpc.head_block = fc::uint256{test_head_block + publication_grace_blocks};
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_wire_epoch);
+   BOOST_CHECK_EQUAL(fixture->publications.front().second.size(), 2u);
+
+   // Published: a later read sends nothing more.
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK_EQUAL(fixture->publications.size(), 1u);
+} FC_LOG_AND_RETHROW();
+
+/// The grace is counted for each waiting epoch from the head at which the relay first found THAT epoch waiting. A
+/// relay that found an earlier epoch waiting, which another relay then published, gives the next epoch the whole
+/// grace again rather than publishing it the moment it waits.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_counts_the_grace_from_each_epochs_first_sighting) try {
+   auto fixture = create_outbound_read_fixture();
+   fixture->settled_latest_published = test_stale_wire_epoch;
+   fixture->head_latest_published    = test_stale_wire_epoch;
+   script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
+   auto& rpc = *fixture->stack.rpc;
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());   // First found waiting at the test head.
+
+   // Another relay published it, and the outpost finalized the next epoch.
+   fixture->settled_latest_published = test_wire_epoch;
+   fixture->head_latest_published    = test_wire_epoch;
+   script_two_message_epoch(*fixture, rpc, test_different_wire_epoch);
+   const uint64_t next_first_sighting = test_head_block + publication_grace_blocks;
+   rpc.head_block                     = fc::uint256{next_first_sighting};
+   BOOST_CHECK(fixture->read(test_different_wire_epoch).empty());
+   rpc.head_block = fc::uint256{next_first_sighting + publication_grace_blocks - 1};
+   BOOST_CHECK(fixture->read(test_different_wire_epoch).empty());
+   BOOST_CHECK(fixture->publications.empty());
+
+   rpc.head_block = fc::uint256{next_first_sighting + publication_grace_blocks};
+   BOOST_CHECK(fixture->read(test_different_wire_epoch).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_different_wire_epoch);
+} FC_LOG_AND_RETHROW();
+
+/// A relay never publishes an epoch older than one it already found waiting: the older one was published before the
+/// later one finalized, so only a node behind reports it waiting. The later epoch's grace runs on regardless.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_never_publishes_an_epoch_older_than_one_found_waiting) try {
+   auto fixture = create_outbound_read_fixture();
+   auto& rpc    = *fixture->stack.rpc;
+   script_two_message_epoch(*fixture, rpc, test_wire_epoch);
+   script_two_message_epoch(*fixture, rpc, test_different_wire_epoch);
+   fixture->settled_latest_published = test_wire_epoch;
+   fixture->head_latest_published    = test_wire_epoch;
+   BOOST_CHECK(fixture->read(test_different_wire_epoch).empty());   // First found waiting at the test head.
+
+   // A node behind reports the older epoch waiting, past the grace too.
+   fixture->head_latest_published = test_stale_wire_epoch;
+   rpc.head_block                 = fc::uint256{test_head_block + 1};
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   rpc.head_block = fc::uint256{test_head_block + publication_grace_blocks};
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->publications.empty());
+
+   fixture->head_latest_published = test_wire_epoch;
+   BOOST_CHECK(fixture->read(test_different_wire_epoch).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_different_wire_epoch);
 } FC_LOG_AND_RETHROW();
 
 /// A published epoch is read from the `OPPEnvelope` logs of the block the outpost recorded, picking this epoch's
@@ -2355,7 +2505,7 @@ BOOST_AUTO_TEST_CASE(follow_outpost_reads_every_block_from_the_first_unpublished
    fixture->follow();   // No new block: nothing read.
    BOOST_CHECK_EQUAL(rpc.log_filters.size(), 2u);
 
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->read_past_publication_grace(test_wire_epoch).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
    BOOST_REQUIRE_EQUAL(fixture->publications.front().second.size(), 2u);
    BOOST_CHECK_EQUAL(fc::to_lower(fixture->publications.front().second[0]), "01");
@@ -2383,7 +2533,7 @@ BOOST_AUTO_TEST_CASE(follow_outpost_forgets_what_the_outpost_published) try {
    BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 2u);
 
    fixture->cursor = cursor;
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->read_past_publication_grace(test_wire_epoch).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
    BOOST_CHECK_EQUAL(fixture->publications.front().second.size(), 2u);
    BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 3u);
@@ -3220,6 +3370,11 @@ std::string deliver_tick(whole_envelope_delivery_fixture& fixture, const std::ve
    return fixture.outpost->deliver_outbound_envelope(test_wire_epoch, envelope, fc::seconds(test_rpc_deadline_seconds));
 }
 
+/// One read of the outpost's envelope for `test_wire_epoch`, as the inbound job makes it.
+std::vector<char> read_tick(whole_envelope_delivery_fixture& fixture) {
+   return fixture.outpost->read_inbound_envelope(test_wire_epoch, fc::seconds(test_rpc_deadline_seconds));
+}
+
 } // namespace
 
 /// The relay whose call finalized the epoch publishes the envelope that call closed once the finalization is
@@ -3275,6 +3430,67 @@ BOOST_AUTO_TEST_CASE(delivery_leaves_a_finalization_a_reorg_replaced_to_the_read
    settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2);
    deliver_tick(*fixture, envelope);
    BOOST_CHECK(fixture->opp_script.publications.empty());
+} FC_LOG_AND_RETHROW();
+
+/// The relay whose call finalized the epoch publishes it from the read path at once, without the grace the rest of
+/// the group waits: its read can come before its next delivery tick, and its delivery job does not run while a
+/// dispute pauses the chain. The delivery tick after it finds the epoch published and sends nothing more.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_at_once_an_epoch_its_relay_finalized) try {
+   auto        fixture      = create_whole_envelope_delivery_fixture();
+   const auto  envelope     = script_finalizing_delivery(*fixture);
+   const auto& publications = fixture->opp_script.publications;
+   BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
+   settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2);
+
+   BOOST_CHECK(read_tick(*fixture).empty());
+   BOOST_REQUIRE_EQUAL(publications.size(), 1u);
+   BOOST_CHECK_EQUAL(publications.front().first, test_wire_epoch);
+   BOOST_REQUIRE_EQUAL(publications.front().second.size(), 2u);
+   BOOST_CHECK_EQUAL(fc::to_lower(publications.front().second[0]), "01");
+   BOOST_CHECK_EQUAL(fc::to_lower(publications.front().second[1]), "0203");
+
+   deliver_tick(*fixture, envelope);
+   BOOST_CHECK_EQUAL(publications.size(), 1u);
+} FC_LOG_AND_RETHROW();
+
+/// A finalizing relay whose settled-finalization tick could send nothing (the head it read did not hold the record
+/// yet) keeps its claim on the epoch: its next read publishes it at once, without the grace.
+BOOST_AUTO_TEST_CASE(delivery_keeps_its_finalization_until_it_publishes) try {
+   auto        fixture      = create_whole_envelope_delivery_fixture();
+   const auto  envelope     = script_finalizing_delivery(*fixture);
+   const auto& publications = fixture->opp_script.publications;
+   deliver_tick(*fixture, envelope);
+   settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2);
+
+   fixture->opp_script.head_finalized[test_wire_epoch] = encode_unfinalized_outbound_result();
+   deliver_tick(*fixture, envelope);
+   BOOST_CHECK(publications.empty());
+
+   fixture->opp_script.head_finalized.erase(test_wire_epoch);
+   BOOST_CHECK(read_tick(*fixture).empty());
+   BOOST_REQUIRE_EQUAL(publications.size(), 1u);
+   BOOST_CHECK_EQUAL(publications.front().first, test_wire_epoch);
+} FC_LOG_AND_RETHROW();
+
+/// A finalization this relay's call reported but that settled elsewhere (a reorg undid the call and the epoch was
+/// finalized again, with another timestamp) is not this relay's: the read path leaves its publication to the relay
+/// that finalized it for the grace, as any other member of the group does, and publishes it after.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_waits_the_grace_for_a_finalization_a_reorg_replaced) try {
+   constexpr uint64_t refinalized_later_ms = 12'000;
+   auto        fixture      = create_whole_envelope_delivery_fixture();
+   const auto  envelope     = script_finalizing_delivery(*fixture);
+   const auto& publications = fixture->opp_script.publications;
+   deliver_tick(*fixture, envelope);
+   settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2,
+                       test_finalized_timestamp + refinalized_later_ms);
+
+   BOOST_CHECK(read_tick(*fixture).empty());
+   BOOST_CHECK(publications.empty());
+
+   fixture->rpc->head_block += publication_grace_blocks;
+   BOOST_CHECK(read_tick(*fixture).empty());
+   BOOST_REQUIRE_EQUAL(publications.size(), 1u);
+   BOOST_CHECK_EQUAL(publications.front().first, test_wire_epoch);
 } FC_LOG_AND_RETHROW();
 
 /// Only the relay whose call finalized the epoch publishes from the delivery path. One that found the epoch
