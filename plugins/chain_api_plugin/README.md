@@ -124,7 +124,7 @@ Every endpoint takes a JSON body by POST. "Params" below names the fields of the
 
 | URL | Params | Code | Purpose |
 |---|---|---|---|
-| `/v1/chain/get_account` | `account_name`, `expected_core_symbol` (optional) | 200 | Account state: privilege, last code update, core liquid balance, RAM quota and usage, NET/CPU weights and limits, permissions, and linked actions. |
+| `/v1/chain/get_account` | `account_name`, `expected_core_symbol` (optional) | 200 | Account state: privilege, last code update, core liquid balance, RAM quota and usage, NET/CPU weights and limits, permissions, and linked actions. `subjective_cpu_bill_limit` and `subjective_net_bill_limit` give the answering node's subjective bill of the account (`used`) and that node's allowance above the account's own CPU or NET (`max`, from `subjective-account-cpu-allowed-us` and `subjective-account-net-allowed-bytes`). |
 | `/v1/chain/get_code` | `account_name`, `code_as_wasm` | 200 | Deployed contract code, its hash, and ABI. |
 | `/v1/chain/get_code_hash` | `account_name` | 200 | Just the deployed code hash. |
 | `/v1/chain/get_abi` | `account_name` | 200 | The account's ABI as JSON. |

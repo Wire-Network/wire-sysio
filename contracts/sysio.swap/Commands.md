@@ -37,7 +37,7 @@ Set a yield pool's tick parameters, signed by its fee authority: the horizon (se
 
     cleos push action evolutiondex setyield '["SHDEOS", 86400, 3, 1000]' -p sysio
 
-Settle the yield the pool is owed on the shadow it holds into its other leg, minting nothing. This also runs by itself before every addliquidity and remliquidity; anyone may call it in between:
+Settle the yield the pool is owed on the shadow it holds into its other leg, minting nothing. This also runs by itself before every exchange, addliquidity and remliquidity; anyone may call it in between:
 
     cleos push action evolutiondex accrueyield '["SHDEOS"]' -p YOUR_ACCOUNT
 

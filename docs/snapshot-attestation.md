@@ -194,10 +194,9 @@ clio set account permission myproducer1 <delegate> null -p myproducer1@active
 clio set action permission myproducer1 sysio votesnaphash snapshot -p myproducer1@active
 ```
 
-The permission and its link are billed to the producer's own RAM (432 bytes for one fixed-size key).
-A collateral-backed producer receives `regproducer_ram` (4,576 bytes) from sysio's pool the first time
-`regproducer` creates its producer row, which covers this and the other permissions producers typically
-add. Producer rows are never erased, so the grant reaches each account once.
+The chain bills the permission and its link to the producer (432 bytes for one fixed-size key), and
+sysio's system contract moves the same bytes from sysio's pool, as for up to 10 permissions and 10
+links of any account.
 
 ### Voting and quorum
 

@@ -23,7 +23,6 @@ wire-sysio/
 │   ├── cranker-example
 │   ├── kiod
 │   ├── nodeop
-│   ├── outpost_ethereum_client_tool
 │   ├── outpost_solana_client_tool
 │   ├── sys-util
 │   └── trace_api_util
@@ -48,8 +47,8 @@ integration files; nothing is registered by extracting the tarball.
 ### `wire-sysio` (base, runtime)
 
 ```
-/usr/bin/{clio,cranker-example,kiod,nodeop,outpost_ethereum_client_tool,
-          outpost_solana_client_tool,sys-util,trace_api_util}
+/usr/bin/{clio,cranker-example,kiod,nodeop,outpost_solana_client_tool,
+          sys-util,trace_api_util}
 /usr/lib/systemd/system/wire-sysio-nodeop.service
 /usr/lib/tmpfiles.d/wire-sysio.conf
 /usr/share/licenses/sysio/*

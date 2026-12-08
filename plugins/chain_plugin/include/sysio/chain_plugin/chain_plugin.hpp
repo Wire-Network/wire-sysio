@@ -409,6 +409,9 @@ public:
       fc::time_point             head_block_time;
 
       bool                       privileged = false;
+      /// Retired by the retireacct action: the account has no permissions and can never sign, and its name stays taken. Its
+      /// limits and usage read as zero once its resources are released.
+      bool                       retired = false;
       fc::time_point             last_code_update;
 
       std::optional<asset>       core_liquid_balance;
@@ -427,7 +430,15 @@ public:
       /// core symbol, an unlimited weight as 0) and `ram_bytes`. Null when the RAM limit is unlimited.
       fc::variant                total_resources;
 
+      /// This node's subjective CPU bill of the account, in microseconds. `used` is the CPU charged to the account,
+      /// pending plus still decaying. `max` is this node's `subjective-account-cpu-allowed-us`: the CPU, above the
+      /// account's own CPU, that it may use as an authorizer per decay window.
+      ///
+      /// If this node exempts the account from subjective billing, or has subjective billing turned off, `used` is 0
+      /// and `max` does not apply.
       std::optional<sysio::chain::resource_limits::account_resource_limit> subjective_cpu_bill_limit;
+      /// This node's subjective NET bill of the account, as `subjective_cpu_bill_limit` but in bytes, with `max` from
+      /// `subjective-account-net-allowed-bytes`.
       std::optional<sysio::chain::resource_limits::account_resource_limit> subjective_net_bill_limit;
       std::vector<linked_action> sysio_any_linked_actions;
    };
@@ -990,7 +1001,7 @@ FC_REFLECT( sysio::chain_apis::read_only::get_producer_schedule_result, (active)
 
 FC_REFLECT( sysio::chain_apis::read_only::account_resource_info, (used)(available)(max)(last_usage_update_time)(current_used) )
 FC_REFLECT( sysio::chain_apis::read_only::get_account_results,
-            (account_name)(head_block_num)(head_block_time)(privileged)(last_code_update)
+            (account_name)(head_block_num)(head_block_time)(privileged)(retired)(last_code_update)
             (core_liquid_balance)(ram_quota)(net_weight)(cpu_weight)(net_limit)(cpu_limit)(ram_usage)(permissions)
             (total_resources)
             (subjective_cpu_bill_limit) (subjective_net_bill_limit) (sysio_any_linked_actions) )

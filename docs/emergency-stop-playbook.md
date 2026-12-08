@@ -162,8 +162,8 @@ the outpost have diverged. The relay skips the yield report of a frozen or pause
 | `LiqEthToken` | every liqETH transfer, mint and burn | views |
 | `StakingModule` | `batchDeposit`, `topUpValidator` | the rest |
 
-The relay reads `EnforcedPause` from `realizeYield` as expected and logs it at info every epoch until
-the pool is unpaused. A `DESYNDICATE_LIQ` with request id 0, or with a request id already stored, is
+The relay reads `EnforcedPause` from `realizeYield` as expected and logs it at info on every crank, at most
+once per chain minimum, until the pool is unpaused. A `DESYNDICATE_LIQ` with request id 0, or with a request id already stored, is
 dropped (`DesyndicationDropped`). While the pool is paused a release is stored with no solvency
 comparison (wire-ethereum `contracts/outpost/SyndicationPool.sol:620-627` at d4fbb8f8).
 
@@ -365,7 +365,7 @@ clio -u "$DEPOT_URL" get account sysio.bond
 ### Recording the state of each chain
 
 ```bash
-# Depot: head and LIB, the epoch, the last envelopes accepted per outpost, the cord
+# Depot: head and LIB, each chain's epoch, the last envelopes accepted per outpost, the cord
 clio -u "$DEPOT_URL" get info
 clio -u "$DEPOT_URL" get table sysio.epoch epochstate -S sysio.epoch
 clio -u "$DEPOT_URL" get table sysio.msgch envlog -S sysio.msgch -r -l 20

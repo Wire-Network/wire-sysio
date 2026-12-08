@@ -31,6 +31,7 @@ constexpr auto request_is_not_resolved_msg = "request is not resolved";
 
 using opp::custody::depot_native_token;
 using opp::custody::pull_depot_native;
+using opp::custody::pull_depot_native_linked;
 using opp::custody::transfer_depot_native;
 using opp::shadow::u128;
 
@@ -547,7 +548,9 @@ void bond::accept(name underwriter, uint64_t request_id, uint64_t amount) {
       }
    });
 
-   pull_depot_native(get_self(), underwriter, *custody, bonded_amount, accept_memo);
+   // batch_operator_plugin's underwriter signs `accept` with a dedicated permission linked to it, so that
+   // permission pulls the bond; the bond lands in this contract's custody and nowhere else.
+   pull_depot_native_linked(get_self(), underwriter, *custody, bonded_amount, accept_memo);
 
    // Only a system contract's request exempts its underwriters: anyone may issue a request and bond it.
    if (!existing && req->issuer.prefix() == SYSTEM_ACCOUNT) exempt_from_subjective_billing(get_self(), underwriter);
@@ -795,7 +798,7 @@ void bond::claim(uint64_t request_id, name account) {
          action(permission_level{get_self(), active_permission}, LIQ_ACCOUNT, settle_action,
                 std::make_tuple(get_self(), account, asset{static_cast<int64_t>(amount), custody_token->sym})).send();
       } else {
-         transfer_depot_native(get_self(), account, *custody_token, amount, memo);
+         transfer_depot_native(account, *custody_token, amount, memo);
       }
    };
    pay(forfeit_out, forfeit_memo);
@@ -826,7 +829,7 @@ void bond::claimwire(name account, name issuer) {
       balance->amount = 0;
       claims.set(same_payer, key, *balance);
    }
-   transfer_depot_native(get_self(), account, wire_custody(), amount, claim_yield_memo);
+   transfer_depot_native(account, wire_custody(), amount, claim_yield_memo);
 }
 
 // prune - erase terminal requests nothing is owed on, with their rows, and paid bond rows.

@@ -69,7 +69,7 @@ The fee authority is the account whose authorization the changefee action requir
 
 The pair token supply minted is the square root of the product of the two initial pool amounts, rounded downward. Of it, {{locked_shares}} are held by no account and can never be redeemed, so the pools always retain the value those shares represent; the remainder is credited to {{user}}. {{locked_shares}} must be less than the amount minted.
 
-If {{yield_leg}} is given it must be the first leg, and the pair becomes a yield pool on that shadow token: the yield the contract is owed on the shadow it holds is settled into the second leg without minting, before every addliquidity and remliquidity and on accrueyield. Without {{yield_leg}} the pair is a plain pool.
+If {{yield_leg}} is given it must be the first leg, and the pair becomes a yield pool on that shadow token: the yield the contract is owed on the shadow it holds is settled into the second leg without minting, before every exchange, addliquidity and remliquidity and on accrueyield. Without {{yield_leg}} the pair is a plain pool.
 
 The RAM of the necessary records is billed to sysio.
 Authorization of {{user}} and of the contract is required.
@@ -91,7 +91,7 @@ The first asset to be paid by {{user}} is computed as x + y, where
 x = pool1 * {{to_buy}} / supply, up to the precision of the symbol of pool1 rounded upward.
 y = x / 10000, up to the same precision as x, again rounded upward.
 The variables pool1 and supply denote the values pool1 and supply associated to 
-the token {{asset_to_symbol_code to_buy}} respectively, at the moment of operation.
+the token {{asset_to_symbol_code to_buy}} respectively, at the moment of operation, after any yield owed to a yield pool has been settled as in accrueyield.
 
 The second asset to be paid by {{user}} is computed analogously.
 
@@ -115,7 +115,7 @@ The first asset to be received by {{user}} is computed as
 
 pool1 * {{to_sell}} / supply, up to the precision of the symbol of pool1 rounded downward.
 
-The variables pool1 and supply denote the parameters pool1 and supply associated to the token {{asset_to_symbol_code to_sell}} respectively, at the moment of operation.
+The variables pool1 and supply denote the parameters pool1 and supply associated to the token {{asset_to_symbol_code to_sell}} respectively, at the moment of operation, after any yield owed to a yield pool has been settled as in accrueyield.
 
 The second asset to be received by {{user}} is computed analogously. 
 
@@ -140,7 +140,7 @@ x = pool_out * {{ext_asset_in}} / (pool_in + {{ext_asset_in}}), up to the precis
 y = x * fee / 10000, up to the same precision as x, again rounded downward, but never less than one unit of that precision when both x and fee are positive. The fee y remains in the pools.
 
 The variable pool_in denotes the corresponding extended asset pool1 or pool2 associated to the token {{pair_token}}; namely, the one whose extended symbol matches that of {{ext_asset_in}}. The variable pool_out is the extended asset pool1 or pool2, the one that is not pool_in. The variable fee is the integer fee associated to the token {{pair_token}}.
-The values of these three variables must be taken at the moment of operation.
+The values of these three variables must be taken at the moment of operation, after any yield owed to a yield pool has been settled as in accrueyield.
 
 Authorization of {{user}} is required.
 The operation is executed only if the extended asset to be added to {{user}} is at least
@@ -181,7 +181,7 @@ summary: 'Settle the yield owed to the pool of {{nowrap pair_token}}'
 
 The token {{pair_token}} must be a yield pool. The WIRE the contract is owed by the pool's shadow token, computed from that token's public distribution state, is credited to the pool's other leg with no pair tokens minted, and the shadow token's claim action is called to deliver it. The delivery must match the credited amount exactly within the same transaction; otherwise the transaction fails. When nothing is owed the pools are not modified.
 
-The same settlement is performed immediately before every addliquidity and remliquidity on {{pair_token}}. No authorization is required.
+The same settlement is performed immediately before every exchange, addliquidity and remliquidity on {{pair_token}}. No authorization is required.
 
 
 <h1 class="contract">fundyield</h1>

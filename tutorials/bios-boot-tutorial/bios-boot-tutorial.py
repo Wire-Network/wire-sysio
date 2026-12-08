@@ -14,7 +14,6 @@ args = None
 logFile = None
 
 unlockTimeout = 999999999
-fastUnstakeSystem = './fast.refund/sysio.system/sysio.system.wasm'
 
 systemAccounts = [
     'sysio.bpay',
@@ -166,7 +165,7 @@ def createAccounts(b, e):
         print('#' * 80)
         print('# %d/%d %s' % (i, e, a['name']))
         print('#' * 80)
-        retry(args.clio + 'system newaccount sysio %s %s ' %
+        retry(args.clio + 'create account sysio %s %s ' %
             (a['name'], a['pub']))
 
 def regProducers(b, e):
@@ -174,6 +173,7 @@ def regProducers(b, e):
         'terminate_prune_delay_ms': 600000,
         'terminate_max_consecutive_misses': 5,
         'terminate_max_pct_misses_24h': 5,
+        'terminate_min_pct_samples': 20,
         'terminate_window_ms': 86400000,
         'req_prod_collat': [],
         'req_batchop_collat': [],
@@ -197,13 +197,14 @@ def regProducers(b, e):
 def listProducers():
     run(args.clio + 'system listproducers')
 
-def claimRewards():
-    table = getJsonOutput(args.clio + 'get table sysio sysio producers -l 100')
+def claimPay():
+    table = getJsonOutput(args.clio + 'get table sysio payclaims -l 100')
     times = []
     for row in table['rows']:
-        if row['unpaid_blocks'] and not row['last_claim_time']:
-            times.append(getJsonOutput(args.clio + 'system claimrewards -j ' + row['owner'])['processed']['elapsed'])
-    print('Elapsed time for claimrewards:', times)
+        claim = row['value']
+        if int(claim['balance']):
+            times.append(getJsonOutput(args.clio + 'system claimpay -j ' + claim['account_name'])['processed']['elapsed'])
+    print('Elapsed time for claimpay:', times)
 
 def updateAuth(account, permission, parent, controller):
     run(args.clio + 'push action sysio updateauth' + jsonArg({
@@ -232,25 +233,6 @@ def randomTransfer(b, e):
         while dest == src:
             dest = accounts[random.randint(b, e - 1)]['name']
         run(args.clio + 'transfer -f ' + src + ' ' + dest + ' "0.0001 ' + args.symbol + '"' + ' || true')
-
-def msigProposeReplaceSystem(proposer, proposalName):
-    requestedPermissions = []
-    for i in range(firstProducer, firstProducer + numProducers):
-        requestedPermissions.append({'actor': accounts[i]['name'], 'permission': 'active'})
-    trxPermissions = [{'actor': 'sysio', 'permission': 'active'}]
-    with open(fastUnstakeSystem, mode='rb') as f:
-        setcode = {'account': 'sysio', 'vmtype': 0, 'vmversion': 0, 'code': f.read().hex()}
-    run(args.clio + 'multisig propose ' + proposalName + jsonArg(requestedPermissions) +
-        jsonArg(trxPermissions) + 'sysio setcode' + jsonArg(setcode) + ' -p ' + proposer)
-
-def msigApproveReplaceSystem(proposer, proposalName):
-    for i in range(firstProducer, firstProducer + numProducers):
-        run(args.clio + 'multisig approve ' + proposer + ' ' + proposalName +
-            jsonArg({'actor': accounts[i]['name'], 'permission': 'active'}) +
-            '-p ' + accounts[i]['name'])
-
-def msigExecReplaceSystem(proposer, proposalName):
-    retry(args.clio + 'multisig exec ' + proposer + ' ' + proposalName + ' -p ' + proposer)
 
 def produceNewAccounts():
     with open('newusers', 'w') as f:
@@ -355,7 +337,7 @@ commands = [
     ('T', 'stake',              stepCreateAccounts,         True,    "Create accounts"),
     ('p', 'reg-prod',           stepRegProducers,           True,    "Register producers"),
     ('P', 'start-prod',         stepStartProducers,         True,    "Start producers"),
-    ('R', 'claim',              claimRewards,               True,    "Claim rewards"),
+    ('R', 'claim',              claimPay,                   True,    "Claim epoch pay"),
     ('q', 'resign',             stepResign,                 True,    "Resign sysio"),
     ('X', 'xfer',               stepTransfer,               False,   "Random transfer tokens (infinite loop)"),
     ('l', 'log',                stepLog,                    True,    "Show tail of node's log"),

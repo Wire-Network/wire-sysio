@@ -23,7 +23,7 @@ token transfers.
 8. [Operations](#operations)
    - [Maintenance and retention](#maintenance-and-retention)
    - [Startup continuity check](#startup-continuity-check)
-   - [Plugin variants](#plugin-variants)
+   - [Running on a query node](#running-on-a-query-node)
 9. [Implementation details](#implementation-details)
    - [On-disk layout](#on-disk-layout)
    - [ABI capture mechanics](#abi-capture-mechanics)
@@ -90,10 +90,11 @@ default).
 plugin = sysio::trace_api_plugin
 trace-dir = /var/lib/nodeop/traces
 trace-slice-stride = 10000
-# Keep 2 weeks of uncompressed data (~2M blocks/day = ~28M blocks)
-trace-minimum-uncompressed-irreversible-history-blocks = 28000000
-# Keep 1 year total (compressed)
-trace-minimum-irreversible-history-blocks = 365000000
+# 0.5 s blocks = 172,800 blocks/day
+# Keep 2 weeks uncompressed (14 * 172,800 = 2,419,200 blocks)
+trace-minimum-uncompressed-irreversible-history-blocks = 2419200
+# Keep 1 year total (365 * 172,800 = 63,072,000 blocks)
+trace-minimum-irreversible-history-blocks = 63072000
 # Widen per-request scan window for private/trusted nodes
 trace-max-block-range = 5000
 ```
@@ -204,8 +205,14 @@ Retrieve the trace for a single transaction by its ID.
 { "id": "abcd1234ef567890abcd1234ef567890abcd1234ef567890abcd1234ef567890" }
 ```
 
-The block number is resolved via the per-slice `trx_id` index (O(1)); no
-block scanning is performed.
+The API resolves the block number from exact IDs in unindexed slices and from
+the mapped indexes of finalized slices. Lookups probe retained indexes in
+memory and skip older slices once a newer match is known. A candidate whose
+full ID cannot be confirmed from the canonical trace can require reading that
+slice's transaction ID log.
+
+The ID of a block's implicit `onblock` transaction resolves like any other
+transaction ID.
 
 **Response (200):** A single transaction object in the same shape as one
 element of `transactions` in the `get_block` response (`id`, `block_num`,
@@ -217,7 +224,7 @@ element of `transactions` in the `get_block` response (`id`, `block_num`,
 | Code | Condition |
 |------|-----------|
 | 400 | `id` missing or malformed |
-| 404 | Transaction not found in index, or block trace not found |
+| 404 | Transaction or block trace not found |
 | 500 | Internal error reading the trace store |
 
 ---
@@ -313,10 +320,9 @@ for the cursor pattern.
 `block_num_start` and `block_num_end` on the response reflect the actual
 range scanned (after clamping), so a client can detect a clamp and
 resume pagination from `block_num_end + 1`.  The reported `block_num_end`
-is also reduced when a response reaches the `max_actions_per_response`
-ceiling (see the [Pagination guide](#pagination-guide)); the resume rule
-is identical.  Because the server also clamps to its last recorded block,
-resuming at `block_num_end + 1` can never skip blocks that had not been
+is also reduced when a page reaches the action-count or raw-byte ceiling
+(see the [Pagination guide](#pagination-guide)). Because the server also
+clamps to its last recorded block, resuming at `block_num_end + 1` can never skip blocks that had not been
 produced (or recorded) at the time of the request.  When nothing in the
 requested window has been recorded yet, the response carries
 `block_num_end == block_num_start - 1`
@@ -327,8 +333,8 @@ requested window has been recorded yet, the response carries
 | Field | Description |
 |-------|-------------|
 | `block_num_start` | First block number actually scanned. |
-| `block_num_end` | Last block number actually scanned. Reduced below the requested end by the `trace-max-block-range` window, the last recorded block, or the `max_actions_per_response` (10,000) action ceiling — whichever stops the scan first. Resume the next page at `block_num_end + 1`. |
-| `actions` | Array of matching action objects, ordered by `(block_num, global_sequence)`. Capped per response by `max_actions_per_response` (see the Pagination guide). |
+| `block_num_end` | Last block number scanned. The block window, last recorded block, action-count ceiling, or raw-byte ceiling can shorten the range. Resume at `block_num_end + 1`. |
+| `actions` | Array of matching action objects, ordered by `(block_num, global_sequence)`. See the Pagination guide for page limits. |
 
 **Action object fields:**
 
@@ -470,10 +476,9 @@ just as much as general action consumers. See the `get_actions` field
 table above for its semantics, including the irreversible-mode operator
 note.
 
-Pagination is identical to `get_actions`: the same `trace-max-block-range`
-window and `max_actions_per_response` (10,000) ceiling apply, with matched
-transfers counted toward the ceiling, and the response's `block_num_end`
-drives the `block_num_end + 1` resume cursor.  See the
+Pagination is identical to `get_actions`. The same block window, action-count
+ceiling, and raw-byte ceiling apply to matching transfers. The response's
+`block_num_end` drives the `block_num_end + 1` resume cursor. See the
 [Pagination guide](#pagination-guide).
 
 **Error responses:**
@@ -493,32 +498,15 @@ clamped to `block_num_start + trace-max-block-range - 1` if the client asks
 for more. The response always includes the actual `block_num_start` and
 `block_num_end` scanned so the client can page reliably.
 
-Within that window the number of actions returned in one response is
-bounded by a hard ceiling, `max_actions_per_response` (10,000). This
-complements the block-window cap: the window bounds how many blocks are
-scanned, the action ceiling bounds how many matching actions are decoded,
-serialized, and held in memory, so a broad or unfiltered query over a
-busy range cannot materialize an unbounded result set. The ceiling is a
-hard-coded constant, not a nodeop setting — it cannot be raised or
-disabled, so the bound holds on every node.
+Within that window, a page stops after the block that brings the running
+total to either `max_actions_per_response` (10,000 matching actions) or
+`max_action_bytes_per_response` (1 MiB of raw action and return data from
+matching actions). Both ceilings are fixed constants.
 
-The ceiling is enforced at block boundaries: the scan stops once a fully
-scanned block brings the running action total to the ceiling, and the
-response's `block_num_end` is set to that last fully-scanned block. A
-response is never split in the middle of a block, so it may exceed the
-ceiling by at most one block's worth of matching actions (itself bounded
-by consensus block limits). Resume at `block_num_end + 1` exactly as for
-the block-window clamp — block-boundary truncation means resuming neither
-skips nor duplicates actions.
-
-The server therefore reduces the reported `block_num_end` below the
-requested end for any of three reasons: the `trace-max-block-range`
-window, the last block it has actually recorded, or the
-`max_actions_per_response` ceiling.  Resuming at `block_num_end + 1` is
-safe in all three cases: blocks that had not been produced (or had not
-reached this node) when you asked are never reported as scanned, so they
-cannot be skipped, and a truncated block is always reported either as
-fully scanned or not at all.
+The page includes all matching actions from the final block, even if that
+block takes the page over a ceiling or exceeds the byte ceiling by itself.
+The response reports the final scanned block as `block_num_end`. Resuming
+at `block_num_end + 1` avoids skipping or repeating matching actions.
 
 To page across a wide range, advance `block_num_start` to the response's
 `block_num_end + 1` each call:
@@ -553,12 +541,6 @@ Notes:
 - The maximum supported `trace-max-block-range` is 10,000. Raise it via
   `config.ini` on private/trusted nodes; public nodes should typically
   leave it at the default.
-- A response carries at most `max_actions_per_response` (10,000) matching
-  actions plus the overflow from the final block, then stops at that
-  block boundary (reported via `block_num_end`).  This caps result volume
-  independently of the block-window cap, so a busy receiver over a wide
-  window is paged across multiple responses instead of returned all at
-  once.
 - Retention pruning (`trace-minimum-irreversible-history-blocks`) deletes
   old slices.  A query into a pruned range returns an empty result
   indistinguishable from "no matches" — indexers backfilling history must
@@ -755,16 +737,12 @@ so recovery actions take effect on the next startup.
 
 ---
 
-### Plugin variants
+### Running on a query node
 
-Two plugin classes are registered:
-
-| Class | Purpose |
-|-------|---------|
-| `trace_api_plugin` | Full plugin: captures trace data AND exposes HTTP endpoints. Use this in production. |
-| `trace_api_rpc_plugin` | HTTP-only: exposes endpoints against a trace directory written by another node. Use when separating the writer node from the query node. |
-
-Both accept the same configuration options.
+Enable `sysio::trace_api_plugin` on each node that serves Trace API
+requests. The plugin captures traces as that node applies blocks, writes
+them to its local `trace-dir`, and serves HTTP queries from the same
+store. Configure storage and retention on each query node.
 
 ---
 
@@ -849,12 +827,29 @@ a transaction SHA-256 to the block number containing that transaction.
 - **Buckets** (16 bytes each): `prefix64 (u64)` + `block_num (u32)` +
   `reserved (u32)`. Empty slots have `block_num == 0`.
 
-On hash hit, the candidate block is scanned for a full trx_id match to
-defeat 64-bit prefix collisions (a miss on the full compare re-probes
-the hash table). The index is built once per slice when the slice's
-last block becomes irreversible. Queries against
-`/v1/trace_api/get_transaction_trace` use this index for O(1)
-`trx_id → block_num` resolution.
+The store discovers the retained slices at startup and keeps their finalized
+indexes mapped. It restores exact IDs for slices that still need an index from
+their transaction ID logs. If startup encounters an incomplete log record, it
+logs the error and keeps the complete records it already read from that slice.
+New records update the live index when written, and a fork replacement at the
+same height replaces that block's IDs.
+
+The live index stores exact IDs in sorted vectors by block and uses a flat
+hash table to find candidate blocks by the 64-bit prefix. It retains every
+candidate when a prefix occurs in multiple blocks and confirms matches
+against the full ID.
+
+When maintenance builds a finalized index, it publishes the mapped reader and
+releases the slice's live entries together. Retention pruning removes lookup
+entries when it deletes a transaction ID log. A request can keep using its
+captured mapping while maintenance publishes the next snapshot.
+
+Each retained transaction ID index with a bucket array uses one memory mapping. With the default
+10,000-block slice stride and 500 ms blocks, that is about 6,300 mappings per
+year of retained history. Shorter strides use more mappings. On Linux,
+`vm.max_map_count` limits all mappings in the node process. Allow room for
+the node's other mappings and account for page-table memory as index pages
+are touched.
 
 #### Receiver bloom sidecar
 

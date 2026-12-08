@@ -13,6 +13,7 @@
 #include <sysio/chain/permission_link_object.hpp>
 #include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/contract_types.hpp>
+#include <sysio/chain/kv_store.hpp>
 
 #include <sysio/chain/wasm_interface.hpp>
 #include <sysio/chain/abi_serializer.hpp>
@@ -23,21 +24,6 @@
 
 namespace sysio::chain {
 
-namespace {
-
-/**
- * Bills `ram_delta` bytes to `account` and, when the account grows, requires it to be within its RAM quota right
- * away, with the same check and exception as the end-of-transaction check. The new code, ABI or authority has to fit
- * when it is written; RAM freed later in the transaction does not count. A shrink always passes.
- */
-void add_ram_usage_within_quota( apply_context& context, account_name account, int64_t ram_delta ) {
-   context.add_ram_usage( account, ram_delta );
-   if( ram_delta > 0 )
-      context.control.get_resource_limits_manager().verify_account_ram_usage( account );
-}
-
-} // anonymous namespace
-
 void validate_authority_precondition( const apply_context& context, const authority& auth ) {
    for(const auto& a : auth.accounts) {
       auto* acct = context.db.find<account_object, by_name>(a.permission.actor);
@@ -45,9 +31,6 @@ void validate_authority_precondition( const apply_context& context, const author
                   "account '{}' does not exist",
                   a.permission.actor
                 );
-
-      if( a.permission.permission == config::owner_name || a.permission.permission == sysio::chain::config::active_name )
-         continue; // account was already checked to exist, so its owner and active permissions should exist
 
       if( a.permission.permission == config::sysio_code_name || a.permission.permission == config::sysio_payer_name )
          continue; // virtual sysio.code permission does not really exist but is allowed
@@ -104,18 +87,17 @@ void apply_sysio_newaccount(apply_context& context) {
       });
       ram_delta += config::billable_size_v<account_object>;
 
+      const auto& owner_permission  = authorization.create_permission( create.name, config::owner_name, 0,
+                                                                       create.owner, context.trx_context.is_transient() );
+      const auto& active_permission = authorization.create_permission( create.name, sysio::chain::config::active_name, owner_permission.id,
+                                                                       create.active, context.trx_context.is_transient() );
+
+      // Checked once both exist, so either may name the other.
       for (const auto& auth : { create.owner, create.active }) {
          validate_authority_precondition(context, auth);
       }
 
-      const auto& owner_permission  = authorization.create_permission( create.name, config::owner_name, 0,
-                                                                       std::move(create.owner), context.trx_context.is_transient() );
-      const auto& active_permission = authorization.create_permission( create.name, sysio::chain::config::active_name, owner_permission.id,
-                                                                       std::move(create.active), context.trx_context.is_transient() );
-
-      ram_delta += 2 * config::billable_size_v<permission_object>;
-      ram_delta += owner_permission.auth.get_billable_size();
-      ram_delta += active_permission.auth.get_billable_size();
+      ram_delta += billable_ram_size(owner_permission) + billable_ram_size(active_permission);
 
       ram_delta += context.control.get_mutable_resource_limits_manager().initialize_account(create.name, context.trx_context.is_transient());
 
@@ -221,7 +203,7 @@ void apply_sysio_setcode(apply_context& context) {
          dm_logger->on_ram_trace(RAM_EVENT_ID("${account}", ("account", act.account)), "code", operation, "setcode");
       }
 
-      add_ram_usage_within_quota( context, act.account, new_size - old_size + metadata_ram_delta );
+      context.add_ram_usage( act.account, new_size - old_size + metadata_ram_delta );
    }
 }
 
@@ -232,6 +214,8 @@ void apply_sysio_setabi(apply_context& context) {
 
    context.require_authorization(act.account);
 
+   SYS_ASSERT( context.control.find_account(act.account) != nullptr, account_query_exception,
+               "Account not found {}", act.account );
    const auto* account_metadata = db.find<account_metadata_object,by_name>(act.account);
    int64_t metadata_ram_delta  = 0;
    if(account_metadata == nullptr){
@@ -250,9 +234,6 @@ void apply_sysio_setabi(apply_context& context) {
       a.abi_sequence += 1;
       a.abi.assign(act.abi.data(), abi_size);
    });
-   db.modify(db.get<account_object,by_name>(act.account), []( auto& ) {
-      // flag as modified so state_history will export abi of account_metadata as part of account
-   });
 
    if (new_size != old_size || metadata_ram_delta > 0) {
       if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
@@ -266,7 +247,7 @@ void apply_sysio_setabi(apply_context& context) {
          dm_logger->on_ram_trace(RAM_EVENT_ID("${account}", ("account", act.account)), "abi", operation, "setabi");
       }
 
-      add_ram_usage_within_quota( context, act.account, new_size - old_size + metadata_ram_delta );
+      context.add_ram_usage( act.account, new_size - old_size + metadata_ram_delta );
    }
 }
 
@@ -314,27 +295,27 @@ void apply_sysio_updateauth(apply_context& context) {
                  "Changing parent authority is not currently supported");
 
 
-      int64_t old_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+      int64_t old_size = billable_ram_size(*permission);
 
       authorization.modify_permission( *permission, update.auth, context.trx_context.is_transient() );
 
-      int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + permission->auth.get_billable_size());
+      int64_t new_size = billable_ram_size(*permission);
 
       if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
          dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", permission->id)), "auth", "update", "updateauth_update");
       }
 
-      add_ram_usage_within_quota( context, permission->owner, new_size - old_size );
+      context.add_ram_usage( permission->owner, new_size - old_size );
    } else {
       const auto& p = authorization.create_permission( update.account, update.permission, parent_id, update.auth, context.trx_context.is_transient() );
 
-      int64_t new_size = (int64_t)(config::billable_size_v<permission_object> + p.auth.get_billable_size());
+      int64_t new_size = billable_ram_size(p);
 
       if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
          dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", p.id)), "auth", "add", "updateauth_create");
       }
 
-      add_ram_usage_within_quota( context, update.account, new_size );
+      context.add_ram_usage( update.account, new_size );
    }
 }
 
@@ -361,7 +342,7 @@ void apply_sysio_deleteauth(apply_context& context) {
    }
 
    const auto& permission = authorization.get_permission({remove.account, remove.permission});
-   int64_t old_size = config::billable_size_v<permission_object> + permission.auth.get_billable_size();
+   int64_t old_size = billable_ram_size(permission);
 
    if (auto dm_logger = context.control.get_deep_mind_logger(context.trx_context.is_transient())) {
       dm_logger->on_ram_trace(RAM_EVENT_ID("${id}", ("id", permission.id)), "auth", "remove", "deleteauth");
@@ -455,6 +436,113 @@ void apply_sysio_unlinkauth(apply_context& context) {
    );
 
    db.remove(*link);
+}
+
+
+namespace {
+   /// Whether `code` holds any row or secondary index entry in its own tables.
+   bool has_table_state( const kv_store& kv, account_name code ) {
+      const kv_position first_of_code{ .code = code };
+      kv_row row;
+      if( kv.open_row_cursor()->seek_lower( first_of_code, row ) && row.code == code )
+         return true;
+      kv_index_entry entry;
+      return kv.open_index_cursor()->seek_lower( first_of_code, entry ) && entry.code == code;
+   }
+}
+
+void apply_sysio_retireacct(apply_context& context) {
+   SYS_ASSERT( !context.trx_context.is_read_only(), action_validate_exception,
+               "retireacct not allowed in read-only transaction" );
+
+   auto& db = context.db;
+   const retireacct retire = context.get_action().data_as<retireacct>();
+   const account_name account = retire.account;
+
+   const std::vector<permission_level>& declared = context.get_action().authorization;
+   SYS_ASSERT( declared.size() == 1, action_validate_exception, "retireacct takes exactly one authorization" );
+   const account_name authorizer = declared.front().actor;
+   context.require_authorization( authorizer ); // only here to mark the single authority on this action as used
+   const account_metadata_object* authorizer_metadata = db.find<account_metadata_object, by_name>( authorizer );
+   SYS_ASSERT( authorizer_metadata != nullptr && authorizer_metadata->is_privileged(), action_validate_exception,
+               "Only a privileged account can retire an account" );
+
+   SYS_ASSERT( context.is_account( account ), action_validate_exception, "Account {} does not exist", account );
+   // An action's authorizations are checked when it is scheduled, so a queued action could otherwise run as the
+   // account after it is retired. Paying for an action takes authorizing it as `sysio.payer`, so this covers that too.
+   for( const action_trace& scheduled : context.trx_context.trace->action_traces ) {
+      for( const permission_level& auth : scheduled.act.authorization ) {
+         SYS_ASSERT( auth.actor != account, action_validate_exception,
+                     "Cannot retire {}, which authorizes an action in this transaction", account );
+      }
+   }
+
+   resource_limits::resource_limits_manager& rl = context.control.get_mutable_resource_limits_manager();
+   authorization_manager& authorization = context.control.get_mutable_authorization_manager();
+   const bool transient = context.trx_context.is_transient();
+   deep_mind_handler* dm_logger = context.control.get_deep_mind_logger( transient );
+
+   if( const permission_object* owner = authorization.find_permission( {account, config::owner_name} ) ) {
+      SYS_ASSERT( !config::is_system_account( account ), action_validate_exception,
+                  "Cannot retire system account {}", account );
+      const account_metadata_object* metadata = db.find<account_metadata_object, by_name>( account );
+      SYS_ASSERT( metadata == nullptr || !metadata->is_privileged(), action_validate_exception,
+                  "Cannot retire privileged account {}", account );
+      SYS_ASSERT( metadata == nullptr || metadata->code_hash == digest_type(), action_validate_exception,
+                  "Cannot retire {}, which has code", account );
+      SYS_ASSERT( !has_table_state( context.kv, account ), action_validate_exception,
+                  "Cannot retire {}, which has rows in its own tables", account );
+
+      const auto& links = db.get_index<permission_link_index, by_action_name>();
+      const auto  link  = links.lower_bound( boost::make_tuple( account ) );
+      SYS_ASSERT( link == links.end() || link->account != account, action_validate_exception,
+                  "Cannot retire {}, which links {}::{} to a permission", account, link->code, link->message_type );
+
+      const auto& permissions = db.get_index<permission_index, by_owner>();
+      for( auto p = permissions.lower_bound( boost::make_tuple( account ) );
+           p != permissions.end() && p->owner == account; ++p ) {
+         SYS_ASSERT( p->name == config::owner_name || p->name == config::active_name, action_validate_exception,
+                     "Cannot retire {}, which has permission {}", account, p->name );
+      }
+
+      const permission_object& active = authorization.get_permission( {account, config::active_name} );
+      int64_t freed = billable_ram_size( active ) + billable_ram_size( *owner );
+      authorization.remove_permission( active, transient );
+      authorization.remove_permission( *owner, transient );
+
+      if( metadata != nullptr ) {
+         freed += static_cast<int64_t>( config::billable_size_v<account_metadata_object> + metadata->abi.size() );
+         db.remove( *metadata );
+      }
+
+      // The account record stays, to keep the name taken, and the authorizer takes over its RAM.
+      constexpr int64_t record_ram = config::billable_size_v<account_object>;
+      if( dm_logger ) {
+         dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "remove", "retireacct" );
+      }
+      context.add_ram_usage( account, -(freed + record_ram) );
+      if( dm_logger ) {
+         dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "add",
+                                  "retireacct_authorizer" );
+      }
+      context.add_ram_usage( authorizer, record_ram );
+   } else {
+      SYS_ASSERT( rl.has_account_resources( account ), action_validate_exception,
+                  "Account {} was already retired", account );
+   }
+
+   // Rows the account pays for in other contracts keep its resource row, so their contracts can still bill it.
+   const int64_t remaining = rl.get_account_ram_usage( account );
+   if( remaining != resource_limits::resource_limits_manager::account_resources_billable_size() )
+      return;
+
+   if( dm_logger ) {
+      dm_logger->on_ram_trace( RAM_EVENT_ID( "${name}", ("name", account) ), "account", "remove",
+                               "retireacct_release" );
+   }
+   context.add_ram_usage( account, -remaining );
+   rl.remove_account( account, transient );
+   context.trx_context.validate_ram_usage.erase( account );
 }
 
 } // namespace sysio::chain

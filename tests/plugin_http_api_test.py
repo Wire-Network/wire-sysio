@@ -15,6 +15,9 @@ from pathlib import Path
 
 from TestHarness import Account, Node, TestHelper, Utils, WalletMgr, ReturnType
 
+# The largest limit get_subjective_bills accepts: subjective_bills::max_limit in producer_plugin.
+SUBJECTIVE_BILLS_MAX_LIMIT = 1000
+
 class HttpCategoryConfig:
     categories = ["chain_ro", "chain_rw", "db_size", "net_ro", "net_rw", "producer_ro",
                   "producer_rw", "snapshot", "trace_api", "prometheus", "test_control"]
@@ -1101,6 +1104,40 @@ class PluginHttpTest(unittest.TestCase):
         ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
         self.assertIn("unapplied_trxs", ret_json["payload"])
         self.assertIn("queued_trxs", ret_json["payload"])
+
+        # get_subjective_bills with empty parameter
+        command = "get_subjective_bills"
+        ret_json = self.nodeop.processUrllibRequest(resource, command, endpoint=endpoint)
+        self.assertIn("disabled", ret_json["payload"])
+        self.assertIn("cpu_allowed_us", ret_json["payload"])
+        self.assertIn("net_allowed_bytes", ret_json["payload"])
+        self.assertIn("total", ret_json["payload"])
+        self.assertIn("bills", ret_json["payload"])
+        # get_subjective_bills with empty content parameter
+        ret_json = self.nodeop.processUrllibRequest(resource, command, self.empty_content_dict, endpoint=endpoint)
+        self.assertIn("total", ret_json["payload"])
+        self.assertIn("bills", ret_json["payload"])
+        # get_subjective_bills with invalid parameter
+        ret_json = self.nodeop.processUrllibRequest(resource, command, self.http_post_invalid_param, endpoint=endpoint)
+        self.assertEqual(ret_json["code"], 400)
+        self.assertEqual(ret_json["error"]["code"], 3200006)
+        # get_subjective_bills with valid parameter
+        payload = {"limit":1}
+        ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
+        self.assertIn("bills", ret_json["payload"])
+        self.assertLessEqual(len(ret_json["payload"]["bills"]), 1)
+        # get_subjective_bills with a null limit, which is the default limit
+        payload = {"limit":None}
+        ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
+        self.assertIn("bills", ret_json["payload"])
+        # get_subjective_bills with the largest limit, and with one above it
+        payload = {"limit":SUBJECTIVE_BILLS_MAX_LIMIT}
+        ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
+        self.assertIn("bills", ret_json["payload"])
+        payload = {"limit":SUBJECTIVE_BILLS_MAX_LIMIT + 1}
+        ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
+        self.assertEqual(ret_json["code"], 400)
+        self.assertEqual(ret_json["error"]["code"], 3200006)
 
         # place pause and resume tests at the end such that they are not impacted
         # by update_runtime_options

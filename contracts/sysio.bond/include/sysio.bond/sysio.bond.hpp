@@ -24,7 +24,8 @@
  * transfer into this contract.
  *
  * Privileged: an action signed by an account pulls that account's tokens by an inline `transfer`
- * under its `active` authority. RAM is paid by whoever causes it:
+ * under its `active` authority, which the action must carry itself; `accept` also takes a permission
+ * the underwriter linked to it. RAM is paid by whoever causes it:
  *   - The issuer pays for its underwriting: its `requests` row, its bounty escrow, each
  *     underwriter's `bonds` row, and the `wireclaims` rows that hold the WIRE its requests' bonds and
  *     escrows earn. A privileged issuer -- a system contract, as `sysio.synd` is when it issues for
@@ -170,7 +171,8 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
       /// `token_code` (a positive multiple of the token's increment), with a challenge window of
       /// `window_sec` seconds once fully bonded. Pulls `bounty` of the token from `issuer` into
       /// escrow. For a shadow token, also reserves the issuer's `wireclaims` row for the WIRE its
-      /// escrows earn. One request per issuer and statement. Auth=issuer.
+      /// escrows earn. One request per issuer and statement. Auth=issuer; `issuer@active` for a
+      /// positive `bounty`.
       [[sysio::action]] void request(name issuer, name schema, std::vector<char> statement,
                                      sysio::slug_name token_code, uint64_t covered, uint64_t bounty,
                                      uint32_t window_sec);
@@ -185,7 +187,7 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
       [[sysio::action]] void ack(uint64_t request_id);
 
       /// Raise the bounty of request `request_id`, not yet terminal, by `amount`, pulled from the
-      /// issuer. Auth=issuer.
+      /// issuer. Auth=`issuer@active`.
       [[sysio::action]] void addbounty(uint64_t request_id, uint64_t amount);
 
       /// Bond `amount` of request `request_id`'s token (a positive multiple of the increment) as
@@ -194,14 +196,14 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
       /// multiple. The request becomes BONDED when bonded reaches covered. The `bonds` row bills the
       /// request's issuer, or the `sysio` RAM pool for a privileged issuer, never the underwriter; so
       /// does the underwriter's `wireclaims` row for this issuer, reserved at its first bond on a
-      /// shadow-token request. Auth=underwriter.
+      /// shadow-token request. Auth=underwriter, any permission, including one it linked to `accept`.
       [[sysio::action]] void accept(name underwriter, uint64_t request_id, uint64_t amount);
 
       /// Hold request `request_id`, OPEN or BONDED, naming `beneficiary`, an existing account other
       /// than this contract, for a forfeit: pulls `covered * hold_bps / BPS_DENOMINATOR` from the
       /// issuer. The request becomes HELD. The hold-bond escrow row bills the beneficiary (the
       /// `sysio` RAM pool for a privileged one), which therefore signs too. Auth=issuer and
-      /// beneficiary.
+      /// beneficiary; `issuer@active` for a positive hold bond.
       [[sysio::action]] void hold(uint64_t request_id, name beneficiary);
 
       /// Approve request `request_id`, BONDED with its window passed: a state change only, with no

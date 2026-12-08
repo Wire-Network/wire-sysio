@@ -6,6 +6,11 @@
 #include <fc/variant_object.hpp>
 #include <fc/log/logger_config.hpp>
 
+#include <algorithm>
+#include <initializer_list>
+#include <iterator>
+#include <new>
+
 namespace {
       static constexpr uint32_t _current_version = 1;
       static constexpr const char* _trace_prefix = "trace_";
@@ -52,6 +57,28 @@ namespace {
 }
 
 namespace sysio::trace_api {
+   namespace {
+      constexpr auto unexpected_trx_id_entry = "Unexpected transaction ID log entry";
+      constexpr auto trx_id_index_recovery = "trace_api: restoring transaction IDs from '{}' after index error: {}";
+      constexpr auto trx_id_replay_stopped = "trace_api: stopped replaying transaction IDs from '{}': {}";
+
+      /// Visit complete block records in append order, including fork replacements.
+      void visit_trx_id_blocks(fc::cfile& file, const auto& visit, const yield_function& yield = {}) {
+         file.seek_end(0);
+         const auto end = file.tellp();
+         file.seek(0);
+         while (file.tellp() < end) {
+            yield();
+            const auto entry = extract_store<metadata_log_entry>(file);
+            if (const auto* block = std::get_if<block_trxs_entry>(&entry)) {
+               visit(*block);
+            } else {
+               FC_ASSERT(std::holds_alternative<lib_entry_v0>(entry), "{}", unexpected_trx_id_entry);
+            }
+         }
+      }
+   }
+
       store_provider::store_provider(const std::filesystem::path& slice_dir, uint32_t stride_width, std::optional<uint32_t> minimum_irreversible_history_blocks,
                                   std::optional<uint32_t> minimum_uncompressed_irreversible_history_blocks, size_t compression_seek_point_stride)
    : _slice_directory(slice_dir, stride_width, minimum_irreversible_history_blocks, minimum_uncompressed_irreversible_history_blocks, compression_seek_point_stride)
@@ -106,6 +133,7 @@ namespace sysio::trace_api {
       _slice_directory.find_or_create_trx_id_slice(slice_number, open_state::write, trx_id_file);
       auto entry = metadata_log_entry { std::move(tt) };
       append_store(entry, trx_id_file);
+      _slice_directory.note_trx_ids(std::get<block_trxs_entry>(std::move(entry)));
    }
 
    bloom_reader store_provider::get_bloom(uint32_t slice_number) const {
@@ -115,14 +143,26 @@ namespace sysio::trace_api {
       return bloom_reader{path};
    }
 
+   std::optional<data_log_entry> store_provider::read_block_from_sidecar(uint32_t block_num) {
+      try {
+         if (const auto offset = _slice_directory.lookup_block_offset(block_num)) {
+            auto entry = read_data_log(block_num, *offset);
+            if (entry && std::visit([block_num](const auto& trace) { return trace.number == block_num; }, *entry)) {
+               return entry;
+            }
+         }
+      } catch (...) {
+         // The offset is advisory. Let the caller retry through its log.
+      }
+      return std::nullopt;
+   }
+
    get_block_t store_provider::get_block(uint32_t block_height, const yield_function& yield) {
       // Fast path: O(1) random-access lookup of the trace offset via the block-offset sidecar.
-      std::optional<uint64_t> trace_offset = _slice_directory.lookup_block_offset(block_height);
-
-      if (!trace_offset) {
-         // Fallback: scan the metadata log.  Covers slices without a sidecar (e.g. corruption,
-         // missing sidecar file) or the rare case where a block exists in the metadata log but
-         // the sidecar write was interrupted.
+      auto entry = read_block_from_sidecar(block_height);
+      if (!entry) {
+         // Keep the latest matching offset so fork rewrites win in the metadata log.
+         std::optional<uint64_t> trace_offset;
          scan_metadata_log_from(block_height, 0, [&block_height, &trace_offset](const metadata_log_entry& e) -> bool {
             if (std::holds_alternative<block_entry_v0>(e)) {
                const auto& block = std::get<block_entry_v0>(e);
@@ -132,151 +172,57 @@ namespace sysio::trace_api {
             }
             return true;
          }, yield);
+         if (trace_offset) {
+            entry = read_data_log(block_height, *trace_offset);
+         }
       }
 
-      if (!trace_offset) {
-         return get_block_t{};
-      }
-
-      const bool irreversible = block_height <= _slice_directory.best_known_lib();
-
-      std::optional<data_log_entry> entry = read_data_log(block_height, *trace_offset);
       if (!entry) {
          return get_block_t{};
       }
-      return std::make_tuple( entry.value(), irreversible );
+      const bool irreversible = block_height <= _slice_directory.best_known_lib();
+      return std::make_tuple(std::move(*entry), irreversible);
    }
 
    get_block_n store_provider::get_trx_block_number(const chain::transaction_id_type& trx_id, const yield_function& yield) {
-      // Fast path: probe the per-slice hash index for each slice newest-to-oldest.
-      // The index covers only irreversible slices; reversible blocks fall through to
-      // the linear scan below.
-      std::set<uint32_t> trx_block_nums;
-
-      _slice_directory.for_each_trx_id_slice([&](fc::cfile& trx_id_file) -> bool {
+      const auto [live_block, indexes] = _slice_directory.get_trx_id_lookup(trx_id);
+      const auto live_slice = live_block ? slice_number(*live_block) : 0;
+      for (auto it = indexes->rbegin(); it != indexes->rend(); ++it) {
+         if (live_block && it->number <= live_slice)
+            break;
          yield();
+         const auto block_num = it->reader->lookup(trx_id);
+         if (!block_num)
+            continue;
+         if (slice_number(*block_num) == it->number && confirm_trx_in_block(*block_num, trx_id))
+            return block_num;
 
-         // Derive the slice number from the file path and try the index first.
-         // If the filename can't be parsed (slice_number_from_path returns nullopt),
-         // fall through to the linear scan below.
-         const std::optional<uint32_t> slice_number =
-            _slice_directory.slice_number_from_path(trx_id_file.get_file_path());
-         if (slice_number) {
-            if (auto reader = _slice_directory.find_trx_id_index_slice(*slice_number)) {
-               if (auto block_num = reader->lookup(trx_id)) {
-                  // Confirm the hit with a full trx_id match.  A naked 64-bit
-                  // prefix collision (extremely rare with natural sha256 ids,
-                  // but findable in ~2^32 GPU work adversarially) would otherwise
-                  // return the wrong block_num and the downstream get_block
-                  // scan would 404 the real trx.  On confirm failure, reset the
-                  // file to offset 0 and fall through to the linear scan below.
-                  bool confirmed = false;
-                  if (const std::optional<bool> fast = confirm_trx_in_block(*block_num, trx_id)) {
-                     // O(1) path: one block-trace read via the block-offset sidecar instead of
-                     // parsing the trx_id log up to the candidate block.  A `false` here can also
-                     // mean the trx has ids-only coverage (recorded in block_trxs_entry but its
-                     // trace was never cached); the collision fall-through below still finds those
-                     // through the trx_id-log scan, so the fast path never loses results.
-                     confirmed = *fast;
-                  } else {
-                     // Block-offset sidecar or trace data couldn't resolve the candidate block:
-                     // confirm by scanning this slice's trx_id log for the block's entry.
-                     metadata_log_entry entry;
-                     auto ds = trx_id_file.create_datastream();
-                     const uint64_t end = file_size(trx_id_file.get_file_path());
-                     while (trx_id_file.tellp() < end) {
-                        yield();
-                        fc::raw::unpack(ds, entry);
-                        if (!std::holds_alternative<block_trxs_entry>(entry)) continue;
-                        const auto& te = std::get<block_trxs_entry>(entry);
-                        if (te.block_num != *block_num) continue;
-                        for (const auto& id : te.ids) {
-                           if (id == trx_id) { confirmed = true; break; }
-                        }
-                        if (confirmed) break;
-                     }
-                  }
-                  if (confirmed) {
-                     trx_block_nums.insert(*block_num);
-                     return false; // found in an irreversible slice; stop
-                  }
-                  // Prefix collision: reset the file so the linear scan starts
-                  // from offset 0 -- the target trx may still be in a DIFFERENT
-                  // block whose trxs entry we passed over during confirmation.
-                  trx_id_file.seek(0);
-                  // fall through to linear scan
-               } else {
-                  return true; // not in this indexed slice; continue to next
-               }
-            }
-         }
-
-         // No index for this slice (reversible window or index not yet built):
-         // fall back to linear scan.
-         metadata_log_entry entry;
-         auto ds = trx_id_file.create_datastream();
-         const uint64_t end = file_size(trx_id_file.get_file_path());
-         uint64_t offset = trx_id_file.tellp();
-         while (offset < end) {
-            yield();
-            fc::raw::unpack(ds, entry);
-            if (std::holds_alternative<block_trxs_entry>(entry)) {
-               const auto& trxs_entry = std::get<block_trxs_entry>(entry);
-               bool found_in_block = false;
-               for (auto i = 0U; i < trxs_entry.ids.size(); ++i) {
-                  if (trxs_entry.ids[i] == trx_id) {
-                     trx_block_nums.insert(trxs_entry.block_num);
-                     found_in_block = true;
-                     break;
-                  }
-               }
-               // block can be seen again when a fork happens, if not in the new block remove it from blocks that have the trx
-               if (!found_in_block)
-                  trx_block_nums.erase(trxs_entry.block_num);
-            } else if (std::holds_alternative<lib_entry_v0>(entry)) {
-               auto lib = std::get<lib_entry_v0>(entry).lib;
-               if (!trx_block_nums.empty() && lib >= *(--trx_block_nums.end())) {
-                  return false; // *(--trx_block_nums.end()) is the block with highest block number which is final
-               }
-            } else {
-               FC_ASSERT( false, "unpacked data should be a block_trxs_entry or a lib_entry_v0" );
-            }
-            offset = trx_id_file.tellp();
-         }
-         // if empty() keep searching
-         // if not empty() then we have found the trx and since traversing in reverse order this should be the latest
-         return trx_block_nums.empty();
-      });
-
-      if (!trx_block_nums.empty())
-         return *(--trx_block_nums.end());
-
-      return {};
+         // The disk index stores prefixes. A full-ID mismatch or an unavailable block trace
+         // (including an IDs-only record) needs confirmation in this specific slice's log.
+         auto trx_id_file = _slice_directory.open_trx_id_log(it->number);
+         if (!trx_id_file)
+            continue;
+         std::set<uint32_t> matches;
+         visit_trx_id_blocks(*trx_id_file, [&](const block_trxs_entry& block) {
+            if (std::ranges::find(block.ids, trx_id) != block.ids.end())
+               matches.insert(block.block_num);
+            else
+               matches.erase(block.block_num);
+         }, yield);
+         if (!matches.empty())
+            return *matches.rbegin();
+      }
+      return live_block;
    }
 
-   std::optional<bool> store_provider::confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id) {
-      // Resolve the block's canonical trace via the block-offset sidecar (fork re-writes overwrite the
-      // slot, so the offset always names the post-fork-resolution copy) and compare full transaction ids.
-      std::optional<bool> result;
-      try {
-         const std::optional<uint64_t> offset = _slice_directory.lookup_block_offset(block_num);
-         if (!offset)
-            return result;
-         std::optional<data_log_entry> entry = read_data_log(block_num, *offset);
-         if (!entry)
-            return result;
-         result = std::visit([&trx_id](const auto& bt) {
-            for (const auto& trx : bt.transactions) {
-               if (trx.id == trx_id)
-                  return true;
-            }
-            return false;
-         }, *entry);
-      } catch (...) {
-         // Unreadable trace data: stay disengaged so the caller falls back to the trx_id-log scan.
-         result.reset();
-      }
-      return result;
+   bool store_provider::confirm_trx_in_block(uint32_t block_num, const chain::transaction_id_type& trx_id) {
+      const auto entry = read_block_from_sidecar(block_num);
+      if (!entry)
+         return false;
+
+      return std::visit([&trx_id](const auto& block) {
+         return std::ranges::find(block.transactions, trx_id, &transaction_trace_v0::id) != block.transactions.end();
+      }, *entry);
    }
 
    slice_directory::slice_directory(const std::filesystem::path& slice_dir, uint32_t width, std::optional<uint32_t> minimum_irreversible_history_blocks, std::optional<uint32_t> minimum_uncompressed_irreversible_history_blocks, size_t compression_seek_point_stride)
@@ -290,6 +236,7 @@ namespace sysio::trace_api {
          std::filesystem::create_directories(slice_dir);
       }
       seed_watermarks_from_disk();
+      seed_trx_id_lookup();
    }
 
    bool slice_directory::find_or_create_index_slice(uint32_t slice_number, open_state state, fc::cfile& index_file) const {
@@ -425,46 +372,6 @@ namespace sysio::trace_api {
       return true;
    }
 
-   void slice_directory::for_each_trx_id_slice(std::function<bool(fc::cfile&)> callback) const {
-      namespace fs = std::filesystem;
-      std::vector<fs::directory_entry> trx_id_files;
-      for (const auto& entry : fs::directory_iterator(_slice_dir)) {
-         if (entry.is_regular_file()) {
-            // Prefix + extension match (not substring) so stray files - editor backups, a .tmp left by a
-            // crashed rename - are never picked up and fed to the scan's FC_ASSERT.
-            const std::string name = entry.path().filename().string();
-            if (name.rfind(_trace_trx_id_prefix, 0) == 0 && entry.path().extension() == _trace_ext) {
-               trx_id_files.push_back(entry);
-            }
-         }
-      }
-      // the trace_trx_id_ files naturally sort via their file names, e.g. trace_trx_id_0211960000-0211970000.log
-      // std::filesystem::path is lexicographically compared
-      std::sort(trx_id_files.begin(), trx_id_files.end(),
-                [&](const fs::directory_entry& a, const fs::directory_entry& b) {
-                   return a.path() > b.path();
-                });
-      fc::cfile slice_file;
-      for (const auto& entry : trx_id_files) {
-         std::error_code ec;
-         if (!entry.exists(ec))
-            continue;
-         slice_file.set_file_path(entry.path());
-         try {
-            slice_file.open(fc::cfile::read_only_mode);
-         } catch (const std::exception& e) {
-            // The maintenance thread can prune the file between the existence check and the open;
-            // skip it rather than surface a transient 500 to the query path.
-            fc_wlog(_log, "trace_api: cannot open trx id slice '{}': {}", entry.path().string(), e.what());
-            continue;
-         }
-         slice_file.seek(0);
-         if (!callback(slice_file))
-            return;
-         slice_file.close();
-      }
-   }
-
    namespace {
       // Parse the zero-padded slice start block out of "<prefix><start>-<end><ext>" and convert it to a
       // slice number.  Returns nullopt when the filename does not parse (callers should fall back to a
@@ -481,14 +388,15 @@ namespace sysio::trace_api {
          }
       }
 
-      // Collect and sort all trace_index_*.log paths; ascending=true gives lowest slice first.
-      std::vector<std::filesystem::path> collect_index_paths(const std::filesystem::path& slice_dir, bool ascending) {
+      /// Collect and sort log paths with the requested prefix. Ascending order gives the lowest slice first.
+      std::vector<std::filesystem::path> collect_slice_paths(const std::filesystem::path& slice_dir, const char* prefix,
+                                                            bool ascending) {
          namespace fs = std::filesystem;
          std::vector<fs::path> paths;
          for (const auto& entry : fs::directory_iterator(slice_dir)) {
             if (!entry.is_regular_file()) continue;
             const auto name = entry.path().filename().string();
-            if (name.rfind(_trace_index_prefix, 0) == 0 && entry.path().extension() == _trace_ext)
+            if (name.rfind(prefix, 0) == 0 && entry.path().extension() == _trace_ext)
                paths.push_back(entry.path());
          }
          if (ascending) {
@@ -549,7 +457,7 @@ namespace sysio::trace_api {
       // see a consistent view -- either both values are present or neither is.
       std::optional<std::pair<uint32_t,uint32_t>> result;
 
-      const auto paths = collect_index_paths(_slice_dir, /*ascending=*/true);
+      const auto paths = collect_slice_paths(_slice_dir, _trace_index_prefix, /*ascending=*/true);
       std::optional<uint32_t> first_block;
       for (const auto& path : paths) {
          if (const auto r = scan_index_slice(path, _current_version); r && r->lo_block) {
@@ -587,7 +495,7 @@ namespace sysio::trace_api {
       // before the maintenance thread or any signal handler exists, so unsynchronized writes are safe.
       std::optional<uint32_t> max_block;
       std::optional<uint32_t> max_lib;
-      for (const auto& path : collect_index_paths(_slice_dir, /*ascending=*/false)) {
+      for (const auto& path : collect_slice_paths(_slice_dir, _trace_index_prefix, /*ascending=*/false)) {
          if (max_block && max_lib)
             break;
          if (const auto r = scan_index_slice(path, _current_version)) {
@@ -623,7 +531,7 @@ namespace sysio::trace_api {
       // first/last range check cannot see.
       std::optional<std::pair<uint32_t,uint32_t>> result;
       std::vector<uint32_t> slice_numbers;
-      for (const auto& path : collect_index_paths(_slice_dir, /*ascending=*/true)) {
+      for (const auto& path : collect_slice_paths(_slice_dir, _trace_index_prefix, /*ascending=*/true)) {
          if (const auto n = parse_slice_number(path, _trace_index_prefix, _width))
             slice_numbers.push_back(*n);
       }
@@ -664,12 +572,6 @@ namespace sysio::trace_api {
       return _abi_log.has_entry(account);
    }
 
-   std::optional<uint32_t> slice_directory::slice_number_from_path(const std::filesystem::path& trx_id_path) const {
-      // Filename format: trace_trx_id_XXXXXXXXXX-YYYYYYYYYY.log
-      // Parse the start block number (XXXXXXXXXX) and divide by _width.
-      return parse_slice_number(trx_id_path, _trace_trx_id_prefix, _width);
-   }
-
    std::optional<trx_id_index_reader> slice_directory::find_trx_id_index_slice(uint32_t slice_number) const {
       auto filename = make_filename(_trace_trx_id_index_prefix, _trace_ext, slice_number, _width);
       const auto path = _slice_dir / filename;
@@ -681,48 +583,225 @@ namespace sysio::trace_api {
       return reader;
    }
 
-   void slice_directory::build_trx_id_index(uint32_t slice_number, const log_handler& log) {
-      auto idx_filename = make_filename(_trace_trx_id_index_prefix, _trace_ext, slice_number, _width);
-      const auto idx_path = _slice_dir / idx_filename;
-      if (std::filesystem::exists(idx_path))
-         return; // already built
+   void slice_directory::seed_trx_id_lookup() {
+      auto indexes = std::make_shared<trx_id_index_snapshot>();
+      const auto lib_slice = slice_number(_best_known_lib);
+      const auto prune_through = _minimum_irreversible_history_blocks
+         ? last_irreversible_slice(_best_known_lib, *_minimum_irreversible_history_blocks)
+         : std::nullopt;
+      for (const auto& path : collect_slice_paths(_slice_dir, _trace_trx_id_prefix, true)) {
+         const auto slice = parse_slice_number(path, _trace_trx_id_prefix, _width);
+         if (slice && path.filename() == make_filename(_trace_trx_id_prefix, _trace_ext, *slice, _width)) {
+            if (prune_through && *slice <= *prune_through)
+               continue;
+            try {
+               if (auto reader = load_trx_id_index(*slice, *slice < lib_slice, {})) {
+                  indexes->push_back({*slice, std::make_shared<trx_id_index_reader>(std::move(*reader))});
+                  continue;
+               }
+            } catch (const std::bad_alloc&) {
+               throw;
+            } catch (const std::exception& e) {
+               fc_wlog(_log, trx_id_index_recovery, path.string(), e.what());
+            }
+         }
 
-      fc::cfile trx_id_file;
-      if (!find_trx_id_slice(slice_number, open_state::read, trx_id_file))
-         return; // no source data
-
-      log(std::string("Building trx_id index for slice: ") + std::to_string(slice_number));
-
-      // Dedup pass: the trx_id log can hold MULTIPLE block_trxs_entry records
-      // with the same block_num when the chain forks at that height (each
-      // accepted block, including forked-out ones, writes one entry).  The
-      // last entry for each block_num reflects the canonical post-fork-
-      // resolution state, matching the semantics of the linear-scan path in
-      // get_trx_block_number which uses trx_block_nums.erase to drop forked-
-      // out entries.  Build a canonical map first, then feed it to the
-      // writer (which itself does last-write-wins per prefix).
-      std::map<uint32_t /*block_num*/, std::vector<chain::transaction_id_type>> canonical;
-      const uint64_t end = file_size(trx_id_file.get_file_path());
-      while (trx_id_file.tellp() < end) {
-         metadata_log_entry entry;
-         auto ds = trx_id_file.create_datastream();
-         fc::raw::unpack(ds, entry);
-         if (std::holds_alternative<block_trxs_entry>(entry)) {
-            const auto& te = std::get<block_trxs_entry>(entry);
-            canonical[te.block_num] = te.ids; // last entry per block_num wins
+         try {
+            fc::cfile trx_id_file;
+            trx_id_file.set_file_path(path);
+            trx_id_file.open(fc::cfile::read_only_mode);
+            visit_trx_id_blocks(trx_id_file, [this](const block_trxs_entry& block) { note_trx_ids(block); });
+         } catch (const std::bad_alloc&) {
+            throw;
+         } catch (const std::exception& e) {
+            // An interrupted write can leave a partial record. Keep complete records and restore other slices.
+            fc_wlog(_log, trx_id_replay_stopped, path.string(), e.what());
          }
       }
+      _trx_id_indexes = std::move(indexes);
+   }
+
+   void slice_directory::note_trx_ids(block_trxs_entry block) {
+      const auto slice = slice_number(block.block_num);
+      std::ranges::sort(block.ids);
+      std::scoped_lock lock(_trx_id_lookup_mtx);
+      const auto index = lower_bound_trx_id_index(*_trx_id_indexes, slice);
+      if (index == _trx_id_indexes->end() || index->number != slice)
+         _live_trx_ids[slice].replace_block(std::move(block));
+   }
+
+   slice_directory::trx_id_index_snapshot::const_iterator
+   slice_directory::lower_bound_trx_id_index(const trx_id_index_snapshot& indexes, uint32_t slice) {
+      return std::ranges::lower_bound(indexes, slice, {}, &indexed_trx_id_slice::number);
+   }
+
+   void slice_directory::live_trx_id_index::replace_block(block_trxs_entry block) {
+      erase_block(block.block_num);
+      if (block.ids.empty())
+         return;
+
+      const auto stored = _ids_by_block.try_emplace(block.block_num, std::move(block.ids)).first;
+      try {
+         for (const auto& id : stored->second)
+            insert_prefix(trx_id_prefix(id), block.block_num);
+      } catch (...) {
+         erase_block(block.block_num);
+         throw;
+      }
+   }
+
+   void slice_directory::live_trx_id_index::erase_block(uint32_t block_num) {
+      const auto existing = _ids_by_block.find(block_num);
+      if (existing == _ids_by_block.end())
+         return;
+      for (const auto& id : existing->second)
+         erase_prefix(trx_id_prefix(id), block_num);
+      _ids_by_block.erase(existing);
+   }
+
+   void slice_directory::live_trx_id_index::insert_prefix(uint64_t prefix, uint32_t block_num) {
+      const auto [latest, inserted] = _latest_block_by_prefix.try_emplace(prefix, block_num);
+      if (inserted || latest->second == block_num)
+         return;
+
+      auto [shared, newly_shared] = _blocks_by_shared_prefix.try_emplace(
+         prefix, std::initializer_list<uint32_t>{std::min(latest->second, block_num),
+                                                  std::max(latest->second, block_num)});
+      auto& heights = shared->second;
+      if (!newly_shared) {
+         const auto position = std::ranges::lower_bound(heights, block_num);
+         if (position == heights.end() || *position != block_num)
+            heights.insert(position, block_num);
+      }
+      latest->second = heights.back();
+   }
+
+   void slice_directory::live_trx_id_index::erase_prefix(uint64_t prefix, uint32_t block_num) {
+      const auto latest = _latest_block_by_prefix.find(prefix);
+      if (latest == _latest_block_by_prefix.end())
+         return;
+      if (const auto shared = _blocks_by_shared_prefix.find(prefix); shared != _blocks_by_shared_prefix.end()) {
+         auto& heights = shared->second;
+         std::erase(heights, block_num);
+         latest->second = heights.back();
+         if (heights.size() == 1)
+            _blocks_by_shared_prefix.erase(shared);
+      } else if (latest->second == block_num) {
+         _latest_block_by_prefix.erase(latest);
+      }
+   }
+
+   get_block_n slice_directory::live_trx_id_index::lookup(const chain::transaction_id_type& trx_id) const {
+      const auto prefix = trx_id_prefix(trx_id);
+      const auto latest = _latest_block_by_prefix.find(prefix);
+      if (latest == _latest_block_by_prefix.end())
+         return std::nullopt;
+
+      const auto contains_id = [&](uint32_t height) {
+         return std::ranges::binary_search(_ids_by_block.at(height), trx_id);
+      };
+      if (contains_id(latest->second))
+         return latest->second;
+
+      if (const auto shared = _blocks_by_shared_prefix.find(prefix); shared != _blocks_by_shared_prefix.end()) {
+         const auto& heights = shared->second;
+         for (auto it = std::next(heights.rbegin()); it != heights.rend(); ++it) {
+            if (contains_id(*it))
+               return *it;
+         }
+      }
+      return std::nullopt;
+   }
+
+   std::pair<get_block_n, std::shared_ptr<const slice_directory::trx_id_index_snapshot>>
+   slice_directory::get_trx_id_lookup(const chain::transaction_id_type& trx_id) const {
+      std::scoped_lock lock(_trx_id_lookup_mtx);
+      for (auto it = _live_trx_ids.rbegin(); it != _live_trx_ids.rend(); ++it) {
+         if (const auto block = it->second.lookup(trx_id))
+            return {block, _trx_id_indexes};
+      }
+      return {std::nullopt, _trx_id_indexes};
+   }
+
+   void slice_directory::set_trx_id_index(uint32_t slice, std::shared_ptr<const trx_id_index_reader> reader) {
+      // Maintenance is the sole publisher. Prepare the replacement without holding the request mutex.
+      std::unique_lock lock(_trx_id_lookup_mtx);
+      auto previous = _trx_id_indexes;
+      lock.unlock();
+      const auto position = lower_bound_trx_id_index(*previous, slice);
+      const bool found = position != previous->end() && position->number == slice;
+      std::shared_ptr<trx_id_index_snapshot> updated;
+      if (reader || found) {
+         updated = std::make_shared<trx_id_index_snapshot>(*previous);
+         const auto entry = updated->begin() + std::distance(previous->begin(), position);
+         if (reader) {
+            if (found)
+               entry->reader = std::move(reader);
+            else
+               updated->insert(entry, {slice, std::move(reader)});
+         } else {
+            updated->erase(entry);
+         }
+      }
+
+      lock.lock();
+      if (updated)
+         _trx_id_indexes = std::move(updated);
+      auto retired = _live_trx_ids.extract(slice);
+      lock.unlock();
+      // Retire the old live index outside the mutex, which may free many transaction entries.
+   }
+
+   std::optional<fc::cfile> slice_directory::open_trx_id_log(uint32_t slice) const {
+      fc::cfile trx_id_file;
+      if (!find_trx_id_slice(slice, open_state::read, trx_id_file, false))
+         return std::nullopt;
+      try {
+         trx_id_file.open(fc::cfile::read_only_mode);
+      } catch (const std::ios_base::failure&) {
+         if (!std::filesystem::exists(trx_id_file.get_file_path()))
+            return std::nullopt;
+         throw;
+      }
+      return trx_id_file;
+   }
+
+   std::optional<trx_id_index_reader>
+   slice_directory::load_trx_id_index(uint32_t slice, bool build_if_missing, const log_handler& log) const {
+      auto reader = find_trx_id_index_slice(slice);
+      if (reader || !build_if_missing)
+         return reader;
+
+      auto trx_id_file = open_trx_id_log(slice);
+      if (!trx_id_file)
+         return std::nullopt;
+      log(std::string("Building trx_id index for slice: ") + std::to_string(slice));
+      std::map<uint32_t, std::vector<chain::transaction_id_type>> canonical;
+      visit_trx_id_blocks(*trx_id_file, [&](const block_trxs_entry& block) {
+         canonical[block.block_num] = block.ids;
+      });
 
       trx_id_index_writer writer;
       for (const auto& [block_num, ids] : canonical) {
          for (const auto& id : ids)
             writer.add(id, block_num);
       }
-
-      // The writer publishes a fresh complete index atomically, ignoring stale temporary files.
-      writer.write(idx_path);
-      log(std::string("Built trx_id index for slice: ") + std::to_string(slice_number) +
+      auto idx_filename = make_filename(_trace_trx_id_index_prefix, _trace_ext, slice, _width);
+      writer.write(_slice_dir / idx_filename);
+      log(std::string("Built trx_id index for slice: ") + std::to_string(slice) +
           " (" + std::to_string(writer.entry_count()) + " entries)");
+      return find_trx_id_index_slice(slice);
+   }
+
+   void slice_directory::build_trx_id_index(uint32_t slice_number, const log_handler& log) {
+      {
+         std::scoped_lock lock(_trx_id_lookup_mtx);
+         const auto index = lower_bound_trx_id_index(*_trx_id_indexes, slice_number);
+         if (index != _trx_id_indexes->end() && index->number == slice_number)
+            return;
+      }
+      if (auto reader = load_trx_id_index(slice_number, true, log))
+         set_trx_id_index(slice_number, std::make_shared<trx_id_index_reader>(std::move(*reader)));
    }
 
    void slice_directory::build_recv_bloom(uint32_t slice_number, const log_handler& log) {
@@ -950,19 +1029,21 @@ namespace sysio::trace_api {
       _maintenance_thread.join();
    }
 
-   template<typename F>
-   void slice_directory::process_irreversible_slice_range(uint32_t lib, uint32_t min_irreversible, std::optional<uint32_t>& lower_bound_slice, F&& f) {
-      const uint32_t lib_slice_number = slice_number( lib );
-      if (lib_slice_number < 1 || (lower_bound_slice && *lower_bound_slice >= lib_slice_number - 1))
-         return;
+   std::optional<uint32_t> slice_directory::last_irreversible_slice(uint32_t lib, uint32_t retained_blocks) const {
+      const uint64_t margin = uint64_t{retained_blocks} + _width;
+      if (lib < margin)
+         return std::nullopt;
+      return slice_number(static_cast<uint32_t>(lib - margin));
+   }
 
-      const int64_t upper_bound_block_number = static_cast<int64_t>(lib) - static_cast<int64_t>(min_irreversible) - _width;
-      if (upper_bound_block_number >= 0) {
-         uint32_t upper_bound_slice_num = slice_number(static_cast<uint32_t>(upper_bound_block_number));
-         while (!lower_bound_slice || *lower_bound_slice < upper_bound_slice_num) {
-            const uint32_t slice_to_process = lower_bound_slice ? *lower_bound_slice + 1 : 0;
-            f(slice_to_process);
-            lower_bound_slice = slice_to_process;
+   template<typename F>
+   void slice_directory::process_irreversible_slice_range(uint32_t lib, uint32_t min_irreversible,
+                                                          std::optional<uint32_t>& lower_bound_slice, F&& f) {
+      if (const auto upper_bound = last_irreversible_slice(lib, min_irreversible)) {
+         while (!lower_bound_slice || *lower_bound_slice < *upper_bound) {
+            const uint32_t slice = lower_bound_slice ? *lower_bound_slice + 1 : 0;
+            f(slice);
+            lower_bound_slice = slice;
          }
       }
    }
@@ -997,6 +1078,7 @@ namespace sysio::trace_api {
                log(std::string("Removing: ") + trx_id.get_file_path().generic_string());
                std::filesystem::remove(trx_id.get_file_path());
             }
+            set_trx_id_index(slice_to_clean, nullptr);
             auto idx_filename = make_filename(_trace_trx_id_index_prefix, _trace_ext, slice_to_clean, _width);
             const auto idx_path = _slice_dir / idx_filename;
             if (std::filesystem::exists(idx_path)) {

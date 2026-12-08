@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sysio.system/account_changes.hpp>
+#include <sysio.system/auth_sponsor.hpp>
 
 #include <sysio/action.hpp>
 #include <sysio/binary_extension.hpp>
@@ -26,6 +27,13 @@ namespace sysiosystem {
 
    /// Move `bytes` of RAM quota from `from` to `to`; asserts that `from` holds that much.
    void transfer_ram( const name& from, const name& to, uint64_t bytes );
+
+   /// Require `account` to be within its RAM quota now, not only once the transaction ends. An unlimited quota
+   /// (negative) always passes.
+   void check_ram_within_quota( const name& account );
+
+   /// The RAM limit of `account`; negative when unlimited.
+   int64_t ram_limit( const name& account );
 
    /**
     * A weighted permission.
@@ -145,6 +153,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
+          * 5. sysio sponsors the permission's RAM, up to a per-account count (auth_sponsor.hpp).
           *
           * @param account - the account for which the permission is updated
           * @param permission - the permission name which is updated
@@ -159,6 +168,8 @@ namespace sysiosystem {
                           authority              auth,
                           binary_extension<name> authorized_by ) {
             check_auth_change(get_self(), account, authorized_by);
+            sponsor_permission(get_self(), account, permission,
+                               auth_sponsor::permission_gift(auth.keys.size(), auth.accounts.size()));
          }
 
          /**
@@ -174,6 +185,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
+          * 5. RAM sysio sponsored for the permission returns to sysio.
           *
           * @param account - the account for which the permission authorization is deleted,
           * @param permission - the permission name been deleted.
@@ -184,6 +196,7 @@ namespace sysiosystem {
                           name                   permission,
                           binary_extension<name> authorized_by ) {
            check_auth_change(get_self(), account, authorized_by);
+           reclaim_permission(get_self(), account, permission);
          }
 
          /**
@@ -206,6 +219,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
+          * 5. sysio sponsors the link's RAM, up to a per-account count (auth_sponsor.hpp).
           *
           * @param account - the permission's owner to be linked and the payer of the RAM needed to store this link,
           * @param code - the owner of the action to be linked,
@@ -220,6 +234,7 @@ namespace sysiosystem {
                         name                   requirement,
                         binary_extension<name> authorized_by ) {
             check_auth_change(get_self(), account, authorized_by);
+            sponsor_link(get_self(), account, code, type);
          }
 
          /**
@@ -235,6 +250,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
+          * 5. RAM sysio sponsored for the link returns to sysio.
           *
           * @param account - the owner of the permission to be unlinked and the receiver of the freed RAM,
           * @param code - the owner of the action to be unlinked,
@@ -247,10 +263,14 @@ namespace sysiosystem {
                           name                   type,
                           binary_extension<name> authorized_by ) {
             check_auth_change(get_self(), account, authorized_by);
+            reclaim_link(get_self(), account, code, type);
          }
 
          /**
           * Set abi action sets the contract abi for an account.
+          *
+          * The account must be within its RAM quota once the chain has stored the abi: RAM freed later in the
+          * transaction does not count.
           *
           * @param account - the account for which to set the contract abi.
           * @param abi - the abi content to be set, in the form of a blob binary.
@@ -262,6 +282,9 @@ namespace sysiosystem {
          /**
           * Set code action sets the contract code for an account.
           *
+          * The account must be within its RAM quota once the chain has stored the code: RAM freed later in the
+          * transaction does not count, so code cannot be deployed, run and cleared without the RAM to hold it.
+          *
           * @param account - the account for which to set the contract code.
           * @param vmtype - reserved, set it to zero.
           * @param vmversion - reserved, set it to zero.
@@ -272,7 +295,19 @@ namespace sysiosystem {
          [[sysio::action]]
          void setcode( const name& account, uint8_t vmtype, uint8_t vmversion, ignore<std::vector<char>> code,
                        ignore<binary_extension<std::string>> memo ) {
+            check_ram_within_quota(account);
             record_code(get_self(), account);
+         }
+
+         /**
+          * Retire account action, which the chain carries out itself. It is not enabled: this handler refuses it, so
+          * the chain's retirement of the account rolls back.
+          *
+          * @param account - the account to retire.
+          */
+         [[sysio::action]]
+         void retireacct( const name& account ) {
+            sysio::check( false, "retireacct is not enabled" );
          }
 
          using newaccount_action = sysio::action_wrapper<"newaccount"_n, &native::newaccount>;
@@ -282,5 +317,6 @@ namespace sysiosystem {
          using unlinkauth_action = sysio::action_wrapper<"unlinkauth"_n, &native::unlinkauth>;
          using setcode_action = sysio::action_wrapper<"setcode"_n, &native::setcode>;
          using setabi_action = sysio::action_wrapper<"setabi"_n, &native::setabi>;
+         using retireacct_action = sysio::action_wrapper<"retireacct"_n, &native::retireacct>;
    };
 }

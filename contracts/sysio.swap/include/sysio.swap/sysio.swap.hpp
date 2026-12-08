@@ -114,8 +114,11 @@ namespace sysio {
          /// Settle the WIRE yield a yield pool is owed on the shadow it holds into the
          /// pool's other leg, minting nothing: the pool is credited now and the token's
          /// `claim` delivers the same amount in the same transaction (a mismatch fails
-         /// it). Runs implicitly before every mint and burn; this call lets anyone
-         /// settle between them. No authorization is required.
+         /// it). Runs implicitly before every exchange, mint and burn, which are priced
+         /// against the settled pool, so a client quoting `min_expected`, `max_asset*`
+         /// or `min_asset*` adds the owed yield (see `owed_yield`) to the other leg
+         /// first. This call lets anyone settle between them. No authorization is
+         /// required.
          [[sysio::action]] void accrueyield(symbol_code pair_token);
          /// Announce that `from` is about to transfer exactly `quantity` of the pair's
          /// shadow to this contract as queued yield for the pool: the transfer, when it
@@ -320,8 +323,9 @@ namespace sysio {
          void restart_tick_clock(const pair_key& key);
          /// The WIRE this contract is owed right now on the shadow it holds, from the
          /// token's public state: `shadow::owed` over the contract's row and the current
-         /// index. Zero when the token has never distributed (no index row), so a
-         /// plain token in a yield leg reads as owing nothing.
+         /// index. Zero when the token has no index row or a zero index (it has never
+         /// distributed, so a plain token in a yield leg owes nothing), or when the
+         /// contract has no row in it.
          uint64_t owed_yield(const extended_symbol& shadow) const;
          /// Settle the owed yield of a yield pool into its other leg without minting:
          /// credit the pool, record the receipt keyed by the shadow contract, and call
@@ -378,7 +382,9 @@ namespace sysio {
          /// the time since the last update. Must run BEFORE the pools change, so the
          /// interval is weighted at the price that actually held during it.
          void update_price_accumulators(const currency_stats& token);
-         void placeindex(name user, symbol evo_symbol, extended_asset pool1, extended_asset pool2 );
+         /// Index the pair `evo_symbol` by its two legs, billed to `sysio`. Fails if those two legs, in
+         /// either order, already form a pair.
+         void placeindex(symbol evo_symbol, const extended_asset& pool1, const extended_asset& pool2);
          /// Credit `value` to `owner`'s pair-token balance, creating the row; billed to `sysio`.
          void add_balance( const name& owner, const asset& value );
          /// Debit `value` from `owner`'s pair-token balance; billed to `sysio`.

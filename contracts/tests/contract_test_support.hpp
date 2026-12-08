@@ -54,6 +54,22 @@ void write_kv_row(Tester& tester, name code, name table, uint64_t id, const std:
    else store.insert_row(code, table_id, config::system_account_name, key_view, value);
 }
 
+/// Every row of `code`'s `table`, decoded as `abi_type`, in primary-key order across every scope.
+template <typename Tester>
+std::vector<fc::variant> table_rows(Tester& tester, name code, name table, const abi_serializer& abi,
+                                    const char* abi_type) {
+   const auto               table_id = compute_table_id(table.to_uint64_t());
+   std::vector<fc::variant> rows;
+   auto                     cursor = tester.control->kv().open_row_cursor();
+   kv_row                   row;
+   for (bool more = cursor->seek_lower({code, table_id}, row);
+        more && row.code == code && row.table_id == table_id; more = cursor->next(row)) {
+      const std::vector<char> raw(row.value.begin(), row.value.end());
+      rows.push_back(abi.binary_to_variant(abi_type, raw, Tester::fixture_abi_yield_function()));
+   }
+   return rows;
+}
+
 /// The authorization an action needs when an unprivileged contract bills RAM to `signer`
 /// (a deposit row emplaced for a user, say): the signer's `sysio.payer` beside `active`.
 /// The active key satisfies both.
@@ -134,6 +150,50 @@ typename Tester::action_result push_contract_action_and_produce_block(
    transaction_trace_ptr trace;
    return push_contract_action_and_produce_block(tester, contract, serializer, signer, action_name, data, trace,
                                                  std::move(authorization));
+}
+
+// ---------------------------------------------------------------------------
+//  Permissions beneath `active`
+//
+//  An account can link a contract's action, or every action of the contract, to a permission beneath
+//  `active`. A system contract that moves the account's tokens on its behalf requires `active` itself
+//  (`opp::forwarded_authority`); these push an action under such a permission.
+// ---------------------------------------------------------------------------
+
+/// The refusal of an action that lacks `account@active` itself, as `require_auth` of that level words it.
+inline std::string missing_active_authority_msg(name account) {
+   return "missing authority of " + account.to_string() + "/" + config::active_name.to_string();
+}
+
+/// Add `account@permission` beneath `active`, satisfied by `get_private_key(account, permission)`, and
+/// link `code`'s `action_name` to it, or every action of `code` when `action_name` is empty.
+template <typename Tester>
+void add_linked_permission(Tester& tester, name account, name permission, name code, name action_name = {}) {
+   tester.set_authority(account, permission, authority(tester.get_public_key(account, permission.to_string())),
+                        config::active_name);
+   tester.link_authority(account, code, permission, action_name);
+   tester.produce_block();
+}
+
+/// Push one ABI-encoded action declared by `authorizations`, each signed with its own permission's key,
+/// in its own block.
+template <typename Tester>
+typename Tester::action_result push_contract_action_signed_as(Tester& tester, name contract, abi_serializer& serializer,
+                                                              const std::vector<permission_level>& authorizations,
+                                                              name action_name, const fc::variant_object& data) {
+   BOOST_REQUIRE(!authorizations.empty());
+   try {
+      signed_transaction trx = create_contract_action_transaction(
+         tester, contract, serializer, authorizations.front().actor, action_name, data, authorizations);
+      trx.signatures.clear();
+      for (const permission_level& auth : authorizations)
+         trx.sign(tester.get_private_key(auth.actor, auth.permission.to_string()), tester.control->get_chain_id());
+      tester.push_transaction(trx);
+      tester.produce_block();
+      return Tester::success();
+   } catch (const fc::exception& ex) {
+      return Tester::error(ex.top_message());
+   }
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +336,232 @@ inline fc::crypto::signature sign_createlink(const fc::crypto::private_key& priv
    return sysio::opp::depot::authex_link::sign(priv, account, chain_kind, nonce);
 }
 
+// ---------------------------------------------------------------------------
+//  Served chains: the sysio.authex links and sysio.opreg memberships a batch operator needs before
+//  a chain's schedule seats it
+// ---------------------------------------------------------------------------
+
+namespace served_chains {
+
+inline constexpr auto authex_account     = "sysio.authex"_n;
+inline constexpr auto opreg_account      = "sysio.opreg"_n;
+inline constexpr auto createlink_action  = "createlink"_n;
+inline constexpr auto joinchain_action   = "joinchain"_n;
+inline constexpr auto leavechain_action  = "leavechain"_n;
+inline constexpr auto membership_table   = "servchains"_n;
+inline constexpr auto membership_type    = "served_chain";
+
+/// `sysio.opreg`'s `chain_service_status` names, as a decoded `servchains` row spells them.
+namespace status {
+inline constexpr std::string_view serving = "SERVING";
+inline constexpr std::string_view left    = "LEFT";
+inline constexpr std::string_view evicted = "EVICTED";
+} // namespace status
+
+/// Link `account` to a freshly generated key of `kind`'s curve (EM for EVM, ED for SVM) through its own
+/// signed `sysio.authex::createlink`. Needs sysio.authex and a privileged sysio.dclaim deployed.
+template <typename Tester>
+void link_fresh_key(Tester& tester, name account, sysio::opp::types::ChainKind kind) {
+   const fc::crypto::private_key priv = fc::crypto::private_key::generate(
+      kind == sysio::opp::types::ChainKind::CHAIN_KIND_SVM ? fc::crypto::private_key::key_type::ed
+                                                           : fc::crypto::private_key::key_type::em);
+   const uint64_t nonce = tester.control->head().block_time().time_since_epoch().count() / 1000;
+   tester.push_action(authex_account, createlink_action, account, fc::mutable_variant_object()
+      ("chain_kind", kind)
+      ("account",    account)
+      ("sig",        sign_createlink(priv, account.to_string(), kind, nonce))
+      ("pub_key",    priv.get_public_key())
+      ("nonce",      nonce));
+}
+
+/// Push `sysio.opreg::joinchain(account, chain_code)` signed by `signer`: `sysio.opreg` (the bootstrap
+/// path, the default) or the operator itself.
+template <typename Tester>
+typename Tester::action_result join(Tester& tester, name account, std::string_view chain_code,
+                                    name signer = opreg_account) {
+   try {
+      tester.push_action(opreg_account, joinchain_action, signer, fc::mutable_variant_object()
+         ("account", account)("chain_code", chain_code));
+      return Tester::success();
+   } catch (const fc::exception& ex) {
+      return Tester::error(ex.top_message());
+   }
+}
+
+/// Push `sysio.opreg::leavechain(account, chain_code)` signed by the operator.
+template <typename Tester>
+typename Tester::action_result leave(Tester& tester, name account, std::string_view chain_code) {
+   try {
+      tester.push_action(opreg_account, leavechain_action, account, fc::mutable_variant_object()
+         ("account", account)("chain_code", chain_code));
+      return Tester::success();
+   } catch (const fc::exception& ex) {
+      return Tester::error(ex.top_message());
+   }
+}
+
+/// One outpost a fixture's batch operators serve: its `sysio.chains` code and chain family.
+struct outpost {
+   std::string_view                   code;
+   sysio::opp::types::ChainKind       kind;
+};
+
+/// Link each of `accounts` to a fresh key of every distinct kind among `outposts`, then join each to
+/// every outpost: the state a bootstrap leaves its batch operators in before `schbatchgps`.
+template <typename Tester>
+void serve(Tester& tester, const std::vector<name>& accounts, const std::vector<outpost>& outposts) {
+   std::vector<sysio::opp::types::ChainKind> kinds;
+   for (const outpost& chain : outposts) {
+      if (std::find(kinds.begin(), kinds.end(), chain.kind) == kinds.end()) kinds.push_back(chain.kind);
+   }
+   for (const name account : accounts) {
+      for (const sysio::opp::types::ChainKind kind : kinds) link_fresh_key(tester, account, kind);
+      for (const outpost& chain : outposts) {
+         BOOST_REQUIRE_EQUAL(Tester::success(), join(tester, account, chain.code));
+      }
+   }
+}
+
+/// `account`'s decoded `servchains` row on `chain_code`, or null when it has none. `opreg_abi` holds
+/// sysio.opreg's ABI. The row key is (chain, account), the `[scope][id]` layout `get_row_by_id` reads.
+template <typename Tester>
+fc::variant membership(Tester& tester, abi_serializer& opreg_abi, name account, std::string_view chain_code) {
+   const auto data = tester.get_row_by_id(opreg_account, name{fc::slug_name{chain_code}.value}, membership_table,
+                                          account.to_uint64_t());
+   return data.empty() ? fc::variant()
+                       : opreg_abi.binary_to_variant(membership_type, data, Tester::fixture_abi_yield_function());
+}
+
+} // namespace served_chains
+
+// ---------------------------------------------------------------------------
+//  Epoch state written directly, for fixtures that run no batch operators, no outpost or no economic crank
+// ---------------------------------------------------------------------------
+
+namespace epoch_state {
+
+inline constexpr auto epoch_account = "sysio.epoch"_n;
+inline constexpr auto state_table   = "epochstate"_n;
+inline constexpr auto state_type    = "epoch_state";
+inline constexpr auto genesis_table = "netgenesis"_n;
+inline constexpr auto genesis_type  = "network_genesis";
+inline constexpr auto economy_table = "economystate"_n;
+inline constexpr auto economy_type  = "economic_state";
+/// sysio.msgch, the one account that records a chain's traffic.
+inline constexpr auto msgch_account = "sysio.msgch"_n;
+/// `sysio.epoch::notetraffic`, through which sysio.msgch records a chain's traffic.
+inline constexpr auto note_traffic_action = "notetraffic"_n;
+
+/// Field names of an `epochstate` / `netgenesis` / `economystate` row, and of the `notetraffic` arguments.
+namespace field {
+inline constexpr auto chain_code             = "chain_code";
+inline constexpr auto current_epoch_index    = "current_epoch_index";
+inline constexpr auto current_epoch_start    = "current_epoch_start";
+inline constexpr auto next_epoch_start       = "next_epoch_start";
+inline constexpr auto caught_up              = "caught_up";
+inline constexpr auto traffic_since          = "traffic_since";
+inline constexpr auto due_at                 = "due_at";
+inline constexpr auto since                  = "since";
+inline constexpr auto current_batch_op_group = "current_batch_op_group";
+inline constexpr auto batch_op_groups        = "batch_op_groups";
+inline constexpr auto is_paused              = "is_paused";
+inline constexpr auto previous_group         = "previous_group";
+inline constexpr auto next_group             = "next_group";
+inline constexpr auto genesis_at             = "genesis_at";
+} // namespace field
+
+/// `chain`'s `epochstate` row decoded with `epoch_abi`, or the row a chain starts from (index 0, no window).
+template <typename Tester>
+fc::mutable_variant_object state_of(Tester& tester, const abi_serializer& epoch_abi, std::string_view chain) {
+   const uint64_t chain_code = fc::slug_name{chain}.value;
+   const auto     data       = tester.get_row_by_id(epoch_account, epoch_account, state_table, chain_code);
+   if (!data.empty()) {
+      return fc::mutable_variant_object(
+         epoch_abi.binary_to_variant(state_type, data, Tester::fixture_abi_yield_function()).get_object());
+   }
+   return fc::mutable_variant_object()
+      (field::chain_code, chain_code)
+      (field::current_epoch_index, 0u)
+      (field::current_epoch_start, fc::time_point())
+      (field::traffic_since, fc::time_point())
+      (field::due_at, fc::time_point())
+      (field::current_batch_op_group, 0u)
+      (field::batch_op_groups, std::vector<std::vector<name>>{})
+      (field::is_paused, false)
+      (field::previous_group, std::vector<name>{})
+      (field::next_group, std::vector<name>{});
+}
+
+/// Store `state` as its chain's `epochstate` row.
+template <typename Tester>
+void write_state(Tester& tester, const abi_serializer& epoch_abi, const fc::mutable_variant_object& state) {
+   write_kv_row(tester, epoch_account, state_table, state[field::chain_code].as_uint64(),
+                epoch_abi.variant_to_binary(state_type, state, Tester::fixture_abi_yield_function()));
+}
+
+/// Seat `groups` as `chain`'s schedule window, front group on duty, as `schbatchgps` would from that many serving
+/// batch operators, for a fixture that registers none. The chain's index and timing are left as they are.
+template <typename Tester>
+void seat_window(Tester& tester, const abi_serializer& epoch_abi, std::string_view chain,
+                 const std::vector<std::vector<name>>& groups) {
+   fc::mutable_variant_object state = state_of(tester, epoch_abi, chain);
+   state(field::batch_op_groups, groups)(field::current_batch_op_group, 0u);
+   write_state(tester, epoch_abi, state);
+}
+
+/// Leave the state a network genesis leaves, for a fixture that runs no outpost (a genesis advance needs an active
+/// outpost with a seated window): `chain` at its epoch 1 from the head block, idle, and the `netgenesis` marker.
+template <typename Tester>
+void start_network(Tester& tester, const abi_serializer& epoch_abi, std::string_view chain) {
+   const fc::time_point       now   = tester.control->head().block_time();
+   fc::mutable_variant_object state = state_of(tester, epoch_abi, chain);
+   state(field::current_epoch_index, 1u)
+        (field::current_epoch_start, now)
+        (field::traffic_since, fc::time_point())
+        (field::due_at, fc::time_point());
+   write_state(tester, epoch_abi, state);
+   write_kv_row(tester, epoch_account, genesis_table, genesis_table.to_uint64_t(),
+                epoch_abi.variant_to_binary(genesis_type, fc::mutable_variant_object()(field::genesis_at, now),
+                                            Tester::fixture_abi_yield_function()));
+}
+
+/// Leave economic epoch `index` open as `tickeconomy` leaves it before sending the epoch's accrual, for a fixture that
+/// accrues directly. The epoch starts at the head block and lasts `duration_sec`, so the clock reads as current. A
+/// clock already at or past `index` is left as it is.
+template <typename Tester>
+void open_economic_epoch(Tester& tester, const abi_serializer& epoch_abi, uint32_t index, uint32_t duration_sec) {
+   const auto data = tester.get_row_by_id(epoch_account, epoch_account, economy_table, economy_table.to_uint64_t());
+   if (!data.empty()) {
+      const fc::variant current = epoch_abi.binary_to_variant(economy_type, data, Tester::fixture_abi_yield_function());
+      if (current[field::current_epoch_index].as<uint32_t>() >= index) return;
+   }
+   const fc::time_point now = tester.control->head().block_time();
+   const fc::mutable_variant_object state = fc::mutable_variant_object()
+      (field::current_epoch_index, index)
+      (field::current_epoch_start, now)
+      (field::next_epoch_start, now + fc::seconds(duration_sec))
+      (field::caught_up, true);
+   write_kv_row(tester, epoch_account, economy_table, economy_table.to_uint64_t(),
+                epoch_abi.variant_to_binary(economy_type, state, Tester::fixture_abi_yield_function()));
+}
+
+/// Record traffic on `chain` since its current epoch started, through `sysio.epoch::notetraffic` pushed as sysio.msgch,
+/// as an outbound attestation queued for the chain would. The chain is then due its epoch start plus its minimum
+/// duration, so a fixture that advances on that cadence keeps advancing. Pushes nothing before the chain's genesis
+/// advance, or when traffic since the epoch start is already recorded.
+template <typename Tester>
+void mark_traffic(Tester& tester, const abi_serializer& epoch_abi, std::string_view chain) {
+   const fc::mutable_variant_object state = state_of(tester, epoch_abi, chain);
+   if (state[field::current_epoch_index].as<uint32_t>() == 0) return;
+   const fc::time_point start         = state[field::current_epoch_start].as<fc::time_point>();
+   const fc::time_point traffic_since = state[field::traffic_since].as<fc::time_point>();
+   if (traffic_since != fc::time_point() && traffic_since <= start) return;
+   tester.push_action(epoch_account, note_traffic_action, msgch_account,
+                      fc::mutable_variant_object()(field::chain_code, chain)(field::since, start));
+}
+
+} // namespace epoch_state
+
 /// Mirrors of sysio.roa's `nodeownerreg` audit values (`reg_status` / `reject_reason` in sysio.roa.hpp).
 namespace nodeownerreg {
 inline constexpr uint64_t status_confirmed            = 0;
@@ -333,6 +619,19 @@ void fill_tier1(Tester& tester, abi_serializer& serializer, uint32_t occupancy =
    BOOST_REQUIRE_EQUAL(count(tester, serializer, tier1), occupancy);
 }
 } // namespace nodeowners
+
+// ---------------------------------------------------------------------------
+//  sysio.msgch's envelope limits, mirrored for the host: contract headers are not host-compilable
+// ---------------------------------------------------------------------------
+
+namespace envelope_limits {
+/// Mirrors `sysio.msgch::MAX_ENVELOPE_BYTES`: the cap on an envelope's encoded size in either direction,
+/// shared with the Ethereum and Solana outposts.
+inline constexpr size_t MAX_ENVELOPE_BYTES = 32'768;
+/// Mirrors `sysio.msgch::MAX_ENVELOPE_ATTESTATIONS`: the most attestations `buildenv` packs into one
+/// envelope, and the Ethereum outpost's ceiling on its own (`OPP.MAX_OUTBOUND_ATTESTATIONS`).
+inline constexpr size_t MAX_ENVELOPE_ATTESTATIONS = 64;
+} // namespace envelope_limits
 
 // ---------------------------------------------------------------------------
 //  sysio.andon: the depot's emergency stop, for the suites of the contracts it freezes

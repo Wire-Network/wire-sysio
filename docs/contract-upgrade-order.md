@@ -1,8 +1,9 @@
 # System-contract upgrade order
 
 The system contracts are not independent deployables. `sysio.epoch::advance`
-inlines actions into four other contracts, and the emissions gate reads two
-contracts' tables, so a release's contract builds are only correct **as a set**.
+and `sysio.epoch::tickeconomy` inline actions into four other contracts, and the
+emissions gate reads two contracts' tables, so a release's contract builds are
+only correct **as a set**.
 Upgrading them one at a time creates windows in which a new caller meets an old
 callee.
 
@@ -108,26 +109,39 @@ does:
 
 ## The cross-contract edges
 
-Everything `sysio.epoch::advance` inlines, directly:
+Everything the two `sysio.epoch` clocks inline, directly:
 
-| Callee | Actions |
-|---|---|
-| `sysio.opreg` | `recorddel`, `termcheck`, `flushwtdw` |
-| `sysio.chalg` | `slashop` |
-| `sysio.msgch` | `queueout`, `buildenv` |
-| `sysio` | `accrueepoch`, `rcrdbatch`, `payepoch` |
+| Caller | Callee | Actions |
+|---|---|---|
+| `advance` (consensus epoch) | `sysio.opreg` | `recorddel`, `termcheck` |
+| `advance` | `sysio.msgch` | `queueout`, `buildenv` |
+| `advance` | `sysio` | `rcrdduty` |
+| `tickeconomy` (economic clock) | `sysio.opreg` | `flushwtdw` |
+| `tickeconomy` | `sysio` | `accrueepoch`, `payepoch`, `settleduty` |
 
-Those callees inline further (`slashop` → `sysio.opreg::slash`, `termcheck` → the
-`sysio.opreg` termination path that credits `remitclaims`, `payepoch` →
-`sysio.token::transfer` for the pushed capex and governance buckets), so the
-transitive subtree — not just the table above — sits inside `advance`'s abort
-surface. `advance` itself is inlined by `sysio.msgch::chkcons` (and by
-`sysio.msgch::bootstrap` at epoch 0), so `sysio.msgch` is both a caller and a
-callee of `sysio.epoch`.
+Those callees inline further (`termcheck` →
+`sysio::forfeitduty` on an eviction, `payepoch` → `sysio.token::transfer` for
+the pushed capex and governance buckets), so the transitive subtree — not just
+the table above — sits inside each clock's abort surface. `advance(chain)`
+itself is inlined by `sysio.msgch::chkcons(chain)` (and by
+`sysio.msgch::bootstrap` / `bootchain` at a chain's epoch 0), so `sysio.msgch`
+is both a caller and a callee of `sysio.epoch`; inside `advance`, `sysio.msgch::buildenv` also inlines
+`sysio.epoch::notetraffic` when general-lane rows stay queued. Outside the clocks, `sysio.msgch::reportqueue`
+inlines `notetraffic` once a strict majority of a chain's group seats reports an outbound backlog,
+`sysio.msgch::resolvedisp` inlines it when a dispute resolves,
+`sysio.msgch::queueout`
+notifies `sysio.epoch` (`onqueueout`) when a chain's general-lane queue goes from empty to non-empty, and
+`sysio.msgch`'s
+acceptance of an epoch's winner (`evalcons` inside `deliver` and `chkcons`, and
+`resolvedisp` inside `sysio.chalg::chkdispute`) inlines `sysio.chalg::slashop` →
+`sysio.opreg::slash` for each non-canonical deliverer.
 
 Independently of inlines, the emissions readiness gate in `sysio.epoch` **reads**
 `sysio.system`'s `emitcfg`, `t5state` and `payclaimtot`, and `sysio.token`'s
-`accounts`. `sysio.kicker::kick` reads the same four tables to size the treasury
+`accounts`. `sysio.opreg::flushwtdw` (inline from `tickeconomy`) reads
+`sysio.epoch`'s `epochstate`, `sysio.msgch`'s `outpcons` and `sysio.chalg`'s
+`disputes` to judge each withdrawal's consensus waits, so a layout change to any
+of those tables needs `sysio.opreg` rebuilt and deployed with it. `sysio.kicker::kick` reads the same four tables to size the treasury
 reserve it never draws into, plus `sysio.swap`'s `stat` and `priceaccum` and
 `sysio.liq`'s `stat` to price and size each gift.
 
@@ -149,7 +163,7 @@ WIRE-352 adds separate inline edges whose failure behavior depends on the caller
 | Andon custody readers: swap, liq, bond, synd, kicker | Three-field `cord` row | Deploy all six from the same revision on a fresh deployment; configure native pull/clear permissions. | Existing cord rows use an incompatible layout; no in-place migration is supplied. |
 | Syndication custody shortfall | Andon `pull(reason)` with `sysio.andon@active` | Deploy Andon before syndication carries traffic. Privileged syndication needs no custom pull permission. | Missing account/permission or incompatible code fails the transaction atomically. |
 | `sysio.synd` reading its own `mismatch` rows | its own table: `mismatch` is new | Deploy this `sysio.synd` fresh, as the row below requires. | One latest incident per chain/token; a new shortfall overwrites it. Snapshot evidence externally before governance reconciliation erases it. |
-| Syndication envelope and bucket rows | Current ABI layouts | Deploy fresh without rows from earlier layouts. | Buckets now store level and last epoch only; no frozen-epoch marker or migration is included. |
+| Syndication envelope and bucket rows | Current ABI layouts | Deploy fresh without rows from earlier layouts. | Buckets now store level and last refill time only; no frozen marker or migration is included. |
 
 Production deployment through `sysio.roa::setsyscode` privileges `sysio.dclaim`
 as part of the deploy, so there is no separate privilege step. The durable
@@ -159,7 +173,7 @@ On a fresh deployment, finish the DClaim import before the first `createlink` or
 `recordlink`: fund `sysio.dclaim` with the total of the credits, push every
 `importseed` batch, reconcile the `unmapped` rows against the export, and only
 then seal the import with `importdone`. The LCO import in the cluster bootstrap
-(`LcoImportSteps` in wire-tools-ts) runs these steps in the epoch-0 window and
+(`LcoImportSteps` in wire-tools-ts) runs these steps in the bootstrap window and
 stops before the seal when a row differs. A link sweeps only the credits already
 in `unmapped`, and its holder cannot trigger the sweep again: `createlink`
 accepts one link per account and chain, and only `sysio.authex` may send
@@ -193,36 +207,84 @@ This sequence keeps DClaim ready before either link path and prevents every
 old/new pairing of the two changed inline payloads from becoming externally
 observable.
 
-### WIRE-343 pre-launch activation
+### Economic clock activation
 
-Activate WIRE-343 in one quiesced maintenance window, with no
-`sysio.epoch::advance` between contract deployments. This remains the normal
-pre-launch procedure because a complete immutable roster history is required
-to credit the batch-operator payout:
+The economic clock moves emissions, withdrawal maturity and batch-operator pay off the consensus
+epoch, and changes the inline signatures of `finishadv`, `accrueepoch`, `payepoch` and `flushwtdw`,
+the layouts of `t5state`, `epochlog`, `blocklog`, `wtdwqueue` and `buckets`, and `initt5`'s
+arguments. No migration is supplied: deploy `sysio.epoch`, `sysio`, `sysio.opreg`, `sysio.msgch` and
+`sysio.synd` together on a fresh chain, then `sysio.epoch::seteconomy` before `sysio.system::initt5`
+and before `sysio.msgch::bootstrap` (which refuses to start without it). `batch_operator_plugin` adds
+`sysio.epoch::tickeconomy` to the relay's actions, so an operator whose `@active` has been restricted
+by a `linkauth` must let it authorize that action too, or the plugin refuses to start.
 
-1. Set `pay_cadence_epochs` to a value in `[1, 10]` that also satisfies
-   `pay_cadence_epochs * operators_per_epoch <= 100` before the window. Groups are
-   at most 7 operators, so any cadence up to 10 qualifies. An older stored value
-   outside the accepted bounds is read with an effective clamp until rewritten.
-2. Prefer a completed payment period and verify that `t5state` has
-   `pending_emission_amount == 0`, all `batch_group_epochs` counters are zero,
-   and `batchepochs` is empty.
-3. Quiesce epoch advancement and deploy the new `sysio.system` and
-   `sysio.epoch` contracts together before allowing the next `advance`.
+### Per-chain consensus epochs
 
-The deployed contracts also have a bounded recovery path for an accidental
-mixed or mid-period deployment. `rcrdbatch` prunes the exact oldest retained
-roster, and `payepoch` removes at most 20 history rows per payment, so even a
-malformed gapped table cannot turn cleanup into an unbounded `advance`.
-If `payepoch` sees missing, stale, non-contiguous, or over-cap history, it
-retains that period's batch-emission slice in the treasury, records the retained
-emission and incomplete-history status in `epochlog`, and drains stale history
-monotonically before resuming batch payouts. Producer, capex, and governance
-processing still completes. The runtime also shortens a legacy cadence when
-necessary to keep batch credits at or below 100 per payout. This is a recovery
-path, not a replacement for the normal quiesced deployment. Do not downgrade
-while `batchepochs` is non-empty. T5 must also be initialized before its first
-successful epoch advance.
+Each outpost chain runs its own consensus epoch. `sysio.epoch`'s `epochcfg` and `epochstate` become
+tables keyed by chain, and `setconfig`, `schbatchgps`, `advance`, `finishadv`, `pause`, `unpause`,
+`sysio.msgch::chkcons`, `sysio.opreg::recorddel` / `termcheck` and `sysio::rcrdduty` take the chain.
+`sysio.opreg` adds `servchains` and keys `dellog` and the `wtdwqueue` consensus waits by chain,
+`sysio.chalg` drops its dispute counter and `byepoch` index, `batchduty` / `dutystate` count
+seat-seconds with one `batchduty` row per (operator, chain), and `termcheck` sends the new
+`sysio::forfeitduty` when it evicts, as `regoperator` does for each chain an account registering
+again still holds duty on. `sysio.opreg::setconfig` takes the new
+`terminate_min_pct_samples`, kept on `opconfig`, and each `servchains` row carries
+the duty tally `termcheck` reads. No migration is supplied: deploy
+`sysio.epoch`, `sysio`, `sysio.opreg`, `sysio.msgch`, `sysio.chalg`, `sysio.chains`, `sysio.tokens`,
+`sysio.liq` and `sysio.synd` together on a fresh chain with the matching `batch_operator_plugin`.
+Before `sysio.msgch::bootstrap`, configure each active outpost with
+`sysio.epoch::setconfig(chain, ...)`, have each batch operator `joinchain` the chains it serves, and
+seat each chain's group with `schbatchgps(chain)`.
+
+### Late deliveries and an epoch's books one advance later
+
+`sysio.epoch::advance` closes an epoch's books (`sysio.opreg::recorddel` and `termcheck`, then
+`sysio::rcrdduty`) at the advance after it, for the group it keeps on `epochstate` as `previous_group`, and
+`sysio.msgch::deliver` accepts a late delivery for the previous epoch only byte-identical to that epoch's
+winner, which each acceptance shifts into `outpcons`'s new `previous_epoch_index` and
+`previous_winning_checksum`. Both rows gain their fields after the existing ones, so a reader built against
+the shorter row still decodes the fields it knows, but a reader built against the new row cannot decode one
+written in the shorter layout. Every reader is rebuilt: `sysio.msgch` and `sysio.opreg` read `epochstate`,
+and `sysio.opreg` (`flushwtdw`) and `sysio.synd` read `outpcons`. `sysio.opreg::regoperator` and
+`joinchain` treat a member of `previous_group` as still seated. No migration is supplied: deploy
+`sysio.epoch`, `sysio.msgch`, `sysio.opreg` and `sysio.synd` together on a fresh chain.
+
+### Depot-paced epochs
+
+A chain advances only once it is due: `epochstate` drops `next_epoch_start` and gains `traffic_since` and
+`due_at`, both zero while the chain is idle, and each advance opens the next epoch at its own time. Traffic is
+recorded by the new `sysio.epoch::notetraffic` (auth `sysio.msgch`, inlined by `buildenv` for rows an envelope
+leaves behind, by the new `sysio.msgch::reportqueue` once a strict majority of the seats of the chain's group
+reports an outbound backlog on the outpost, and by `resolvedisp` at a dispute's resolution), by `sysio.epoch`'s
+handler of the `sysio.msgch::queueout` notification, and by `resendroster`. `reportqueue` keeps its reports in the
+new `sysio.msgch::qreports` table.
+`sysio.msgch::chkcons` advances a decided epoch once `due_at` has passed, and `rcrdduty` credits one chain
+minimum per duty epoch. `epochcfg` gains `traffic_wait_sec` and `late_window_sec`, new `setconfig` arguments after
+`epoch_duration_sec`: `due_at` is the later of the epoch start plus the minimum and the traffic plus that wait, and
+`sysio.msgch::deliver` takes a late delivery only within the late window from the current epoch's start.
+The `epochstate` and `epochcfg` layouts change in place, so every reader is rebuilt: `sysio.msgch` reads both,
+`sysio.opreg` reads `epochstate`, and the test-only `epoch_stub` writes `epochstate`. No migration is supplied: deploy
+`sysio.epoch` and `sysio.msgch` together, with the rebuilt `sysio.opreg`, on a fresh chain with the matching
+`batch_operator_plugin`, which reads `due_at` and `sysio.msgch::outpcons` to push `chkcons`. The plugin adds
+`sysio.msgch::reportqueue` to the relay's actions, so an operator whose `@active` has been restricted by a
+`linkauth` must let it authorize that action too, or the plugin refuses to start. Its backlog reports read the
+outposts' backlog state (Ethereum's new `OPP.pendingOutbound()`; Solana's `OutboundMessageBuffer.attestation_count`
+and `LatestOutboundEnvelope.epoch_index`, which need no program change), so the Ethereum outpost deploys with it.
+
+### Governance advance of an undecided epoch
+
+`sysio.epoch::advance` under `sysio.epoch`'s own authority refuses an active outpost whose current epoch has not
+reached consensus, which it reads from `sysio.msgch::outpcons`, so `sysio.epoch` is rebuilt with any change to that
+row. `sysio.msgch`'s advances are unchanged. No state changes: deploy `sysio.epoch` alone.
+
+### Books close once the late window passes; the next group reports a backlog
+
+`sysio.epoch` gains `closebooks` (auth `sysio.msgch`), which `sysio.msgch::chkcons` inlines once the previous epoch's
+late-delivery window has passed while its books are open: it closes them as `advance` does and empties
+`previous_group`, so the next advance skips them and the epoch takes no late delivery after. `sysio.msgch::reportqueue`
+also takes a report from a member of the chain's next group, tallied toward that group's own strict majority of its
+seats. No state changes: deploy `sysio.epoch` with or before `sysio.msgch`, with the matching
+`batch_operator_plugin`, which pushes `chkcons` once the late window has passed and lets a next-group member report.
 
 ## The two rules for future changes
 
@@ -254,10 +316,12 @@ changes. For the edges on `advance`'s path today, and the one `sysio.bond::accep
 
 | Edge | Why |
 |---|---|
-| `sysio.opreg`, `sysio.chalg`, `sysio.msgch` before `sysio.epoch`, when the release adds or changes an action `advance` inlines into them | Call edge: the new `advance` would otherwise reach a callee that cannot dispatch the action, and every advance aborts. |
-| `sysio` (`sysio.system`) before `sysio.epoch`, when the release adds or changes `accrueepoch` / `rcrdbatch` / `payepoch` | Call edge: the new `advance` would otherwise reach a `sysio.system` that cannot dispatch the action, and every advance aborts. |
+| `sysio.opreg`, `sysio.chalg`, `sysio.msgch` before `sysio.epoch`, when the release adds or changes an action `advance` or `tickeconomy` inlines into them | Call edge: the new clock would otherwise reach a callee that cannot dispatch the action, and every advance or tick aborts. |
+| `sysio` (`sysio.system`) before `sysio.epoch`, when the release adds or changes `rcrdduty` / `accrueepoch` / `payepoch` / `settleduty` | Call edge: the new clock would otherwise reach a `sysio.system` that cannot dispatch the action, and every advance or tick aborts. |
+| `sysio` (`sysio.system`) before `sysio.opreg`, when the release adds or changes `forfeitduty` | Call edge: `termcheck` inlines it inside `advance`, so an old `sysio.system` aborts every advance that evicts, and every `regoperator` that forfeits an earlier registration's duty. |
 | `sysio.epoch` and `sysio.kicker` before `sysio.system`, when `sysio.system` gains state the emissions gate must reserve (as `payclaimtot` reserves unclaimed `payclaims`) | Table edge: the old gate counts the new backing as spendable, so a later pay period can double-commit it and leave credited claims underfunded; an old kicker counts it as available treasury and `kick` can draw it. |
-| `sysio.epoch` before `sysio.msgch`, when the release adds or changes an action `chkcons` inlines into `sysio.epoch` | Call edge in the other direction. |
+| `sysio.epoch` before `sysio.msgch`, when the release adds or changes an action `chkcons` (`advance`, `closebooks`) or `buildenv` / `reportqueue` / `resolvedisp` (`notetraffic`) inlines into `sysio.epoch` | Call edge in the other direction. |
+| `sysio.chalg` before `sysio.msgch`, when the release changes `slashop` or the authority it accepts | Call edge: `sysio.msgch`'s acceptance of an epoch's winner inlines `slashop` under `sysio.msgch@active`, so a `sysio.chalg` that refuses it aborts each `deliver`, `chkcons` or `chkdispute` that accepts a winner while a non-canonical delivery is on record. |
 | `sysio` (`sysio.system`) before `sysio.bond` | Call edge: `accept` on a request from a `sysio.*` issuer sends `sysio::addsubjex`, and the dispatcher rejects an action the deployed contract does not define, so every such `accept` aborts. |
 
 When a release changes both directions of one pair, the two contracts are a

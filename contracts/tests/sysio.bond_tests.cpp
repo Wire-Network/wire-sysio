@@ -30,9 +30,11 @@ using namespace sysio::opp::types;
 using namespace fc;
 
 using mvo = fc::mutable_variant_object;
+using sysio_system::test_support::add_linked_permission;
 using sysio_system::test_support::codename_mvo;
 using sysio_system::test_support::delegated_authority;
 using sysio_system::test_support::irrelevant_authority_msg;
+using sysio_system::test_support::missing_active_authority_msg;
 using sysio_system::test_support::missing_permission_msg;
 using sysio_system::test_support::require_refusal;
 using sysio_system::test_support::unsatisfied_authority_msg;
@@ -240,10 +242,17 @@ public:
          return error(ex.top_message());
       }
    }
+   /// Push one sysio.bond action declared by `authorizations`, each signed with its own permission's key,
+   /// in its own block.
+   action_result push_bond_as(const std::vector<permission_level>& authorizations, name action_name,
+                              const variant_object& data) {
+      return sysio_system::test_support::push_contract_action_signed_as(*this, BOND_ACCOUNT, bond_abi_ser,
+                                                                        authorizations, action_name, data);
+   }
 
    // --- registries and sysio.liq ---
 
-   // Registrations inside the epoch-0 bootstrap window land ACTIVE, as the launch bootstrap's do.
+   // Registrations before the network genesis (the bootstrap window) land ACTIVE, as the launch bootstrap's do.
    action_result regchain(ChainKind kind, std::string_view code, uint32_t external_chain_id) {
       return push(CHAINS_ACCOUNT, chains_abi_ser, CHAINS_ACCOUNT, "regchain"_n, mvo()
          ("kind", kind)("code", codename_mvo(code))("external_chain_id", external_chain_id)
@@ -1555,6 +1564,89 @@ BOOST_FIXTURE_TEST_CASE(an_ordinary_challenger_pays_for_its_hold_on_a_privileged
    BOOST_REQUIRE_EQUAL(carol_ram, ram_usage("carol"_n));
    BOOST_REQUIRE(wire_claim_of("alice"_n, system_contract).is_null());
    BOOST_REQUIRE(wire_claim_of(system_contract, system_contract).is_null());
+} FC_LOG_AND_RETHROW()
+
+// ---------------------------------------------------------------------------
+// The authority of a pull
+//
+// A pull moves the signer's tokens under `signer@active`, so the action must carry that permission
+// itself: `owner` and a permission the signer linked beneath `active` pass the action's own check but no
+// pull. `accept` is the exception: an underwriter's dedicated permission linked to it bonds.
+// ---------------------------------------------------------------------------
+
+BOOST_FIXTURE_TEST_CASE(pulls_refuse_a_permission_linked_beneath_active, sysio_bond_tester) try {
+   constexpr name linked = "bondlink"_n;
+   const permission_level issuer_linked{"issuer"_n, linked};
+   const auto request_data = [](uint64_t bounty) {
+      return mvo()("issuer", "issuer"_n)("schema", "oppenvelope"_n)("statement", bytes(32, 'a'))
+         ("token_code", codename_mvo(LIQSOL))("covered", 10 * UNIT)("bounty", bounty)
+         ("window_sec", WINDOW_SEC);
+   };
+   add_linked_permission(*this, "issuer"_n, linked, BOND_ACCOUNT);   // every sysio.bond action
+   const uint64_t issuer_before = liq_balance("issuer"_n);
+   const uint64_t bond_before   = liq_balance(BOND_ACCOUNT);
+
+   // A request with a bounty pulls it; one without pulls nothing, so the linked permission may issue it.
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg("issuer"_n)),
+                       push_bond_as({issuer_linked}, "request"_n, request_data(1 * UNIT)));
+   BOOST_REQUIRE(request_row_of(1).is_null());
+   BOOST_REQUIRE_EQUAL(success(), push_bond_as({issuer_linked}, "request"_n, request_data(0)));
+
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg("issuer"_n)),
+                       push_bond_as({issuer_linked}, "addbounty"_n, mvo()("request_id", 1)("amount", 1 * UNIT)));
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg("issuer"_n)),
+                       push_bond_as({issuer_linked, {"carol"_n, config::active_name}}, "hold"_n, mvo()
+                          ("request_id", 1)("beneficiary", "carol"_n)));
+   BOOST_REQUIRE_EQUAL(issuer_before, liq_balance("issuer"_n));
+   BOOST_REQUIRE_EQUAL(bond_before, liq_balance(BOND_ACCOUNT));
+   BOOST_REQUIRE_EQUAL(0u, request_row_of(1)["bounty"].as_uint64());
+   BOOST_REQUIRE_EQUAL(STATE_OPEN, request_state_of(1));
+   BOOST_REQUIRE(escrow_row_of(1, KIND_BOUNTY_BYTE).is_null());
+   BOOST_REQUIRE(escrow_row_of(1, KIND_HOLD_BOND_BYTE).is_null());
+
+   // `active` still pulls, the link notwithstanding.
+   BOOST_REQUIRE_EQUAL(success(), addbounty("issuer"_n, 1, 1 * UNIT));
+   BOOST_REQUIRE_EQUAL(success(), hold("issuer"_n, 1, "carol"_n));
+   BOOST_REQUIRE_EQUAL(issuer_before - 2 * UNIT, liq_balance("issuer"_n));   // the bounty and 10% of 10 UNIT
+   BOOST_REQUIRE_EQUAL(bond_before + 2 * UNIT, liq_balance(BOND_ACCOUNT));
+   BOOST_REQUIRE_EQUAL(STATE_HELD, request_state_of(1));
+} FC_LOG_AND_RETHROW()
+
+// `owner` is not `active`: a pull declared by it is refused like any other permission.
+BOOST_FIXTURE_TEST_CASE(pulls_take_active_and_refuse_owner, sysio_bond_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), request("issuer"_n, "oppenvelope"_n, bytes(32, 'a'), LIQSOL, 10 * UNIT, 0));
+   const uint64_t issuer_before = liq_balance("issuer"_n);
+   const mvo      bounty_data   = mvo()("request_id", 1)("amount", 1 * UNIT);
+
+   BOOST_REQUIRE_EQUAL(error(missing_active_authority_msg("issuer"_n)),
+                       push_bond_as({{"issuer"_n, config::owner_name}}, "addbounty"_n, bounty_data));
+   BOOST_REQUIRE_EQUAL(issuer_before, liq_balance("issuer"_n));
+   BOOST_REQUIRE_EQUAL(0u, request_row_of(1)["bounty"].as_uint64());
+
+   BOOST_REQUIRE_EQUAL(success(), push_bond_as({{"issuer"_n, config::active_name}}, "addbounty"_n, bounty_data));
+   BOOST_REQUIRE_EQUAL(issuer_before - 1 * UNIT, liq_balance("issuer"_n));
+   BOOST_REQUIRE_EQUAL(1 * UNIT, request_row_of(1)["bounty"].as_uint64());
+} FC_LOG_AND_RETHROW()
+
+// batch_operator_plugin's underwriter signs `accept` with a dedicated permission linked to it: that
+// permission, like `owner` and `active`, bonds the underwriter's tokens into this contract's custody.
+BOOST_FIXTURE_TEST_CASE(accept_pulls_under_a_permission_linked_to_it, sysio_bond_tester) try {
+   constexpr name linked = "uwlink"_n;
+   BOOST_REQUIRE_EQUAL(success(), request("issuer"_n, "oppenvelope"_n, bytes(32, 'a'), LIQSOL, 12 * UNIT, 0));
+   add_linked_permission(*this, "alice"_n, linked, BOND_ACCOUNT, "accept"_n);
+   const uint64_t alice_before = liq_balance("alice"_n);
+   const uint64_t bond_before  = liq_balance(BOND_ACCOUNT);
+   const auto accept_as = [&](name permission) {
+      return push_bond_as({{"alice"_n, permission}}, "accept"_n, mvo()
+         ("underwriter", "alice"_n)("request_id", 1)("amount", 4 * UNIT));
+   };
+
+   for (const name permission : {linked, config::owner_name, config::active_name})
+      BOOST_REQUIRE_EQUAL(success(), accept_as(permission));
+   BOOST_REQUIRE_EQUAL(alice_before - 12 * UNIT, liq_balance("alice"_n));
+   BOOST_REQUIRE_EQUAL(bond_before + 12 * UNIT, liq_balance(BOND_ACCOUNT));
+   BOOST_REQUIRE_EQUAL(12 * UNIT, bond_amount_of(1, "alice"_n));
+   BOOST_REQUIRE_EQUAL(STATE_BONDED, request_state_of(1));
 } FC_LOG_AND_RETHROW()
 
 // ---------------------------------------------------------------------------

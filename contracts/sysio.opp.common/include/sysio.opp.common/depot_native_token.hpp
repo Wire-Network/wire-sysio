@@ -15,6 +15,7 @@
 #include <sysio/slug_name.hpp>
 #include <sysio/symbol.hpp>
 #include <sysio.liq/sysio.liq.hpp>
+#include <sysio.opp.common/require_privileged.hpp>
 #include <sysio.opp.common/wire_asset.hpp>
 
 #include <cstdint>
@@ -63,29 +64,48 @@ resolve_depot_native_token(name liq_account, name token_account, sysio::slug_nam
 /// Action every custody contract (`sysio.token`, `sysio.liq`) exposes to move a balance.
 inline constexpr name TRANSFER_ACTION = "transfer"_n;
 
-/// Permission an inline depot-native transfer is sent under: the sender's own `active`.
+/// Permission an inline depot-native transfer is sent under: the `active` of the account it debits.
 inline constexpr name TRANSFER_PERMISSION = "active"_n;
 
-/// Move `amount` base units of `token` from `from` to `to` by an inline `transfer` on its custody
-/// contract, under `from@TRANSFER_PERMISSION`. The sending contract must be privileged (as
-/// `sysio.opreg` and `sysio.bond` are), or `from` must be the sending contract itself with its own
-/// `sysio.code` permission. The caller has checked `amount` fits an `asset`.
-///
-/// Queue it after the caller's rows are committed: the custody contract notifies both parties, so a
-/// notification handler that re-enters the caller observes the committed state.
-inline void transfer_depot_native(name from, name to, const depot_native_token& token, uint64_t amount,
-                                  std::string_view memo) {
-   action(permission_level{from, TRANSFER_PERMISSION}, token.contract, TRANSFER_ACTION,
+namespace detail {
+
+/// Queue `token`'s inline `transfer` of `amount` base units from `from` to `to` under `authority`.
+inline void send_transfer(const permission_level& authority, name from, name to, const depot_native_token& token,
+                          uint64_t amount, std::string_view memo) {
+   action(authority, token.contract, TRANSFER_ACTION,
           std::make_tuple(from, to, asset(static_cast<int64_t>(amount), token.sym), std::string(memo)))
       .send();
 }
 
-/// Pull `amount` base units of `token` from `from` into `self`'s custody: the one inbound transfer a
-/// depot contract sends under the signer's authority (`sysio.opreg::deposit`, `sysio.bond`'s
-/// request, bounty, accept and hold).
+} // namespace detail
+
+/// Move `amount` base units of `token` out of the executing contract's (`current_receiver()`) custody to
+/// `to` by an inline `transfer` on its custody contract, under its own `TRANSFER_PERMISSION`. The contract
+/// must be privileged (as `sysio.opreg` and `sysio.bond` are) or hold its own `sysio.code` permission. The
+/// caller has checked `amount` fits an `asset`.
+///
+/// Queue it after the caller's rows are committed: the custody contract notifies both parties, so a
+/// notification handler that re-enters the caller observes the committed state.
+inline void transfer_depot_native(name to, const depot_native_token& token, uint64_t amount, std::string_view memo) {
+   const name self = current_receiver();
+   detail::send_transfer(permission_level{self, TRANSFER_PERMISSION}, self, to, token, amount, memo);
+}
+
+/// Pull `amount` base units of `token` from `from` into `self`'s custody, under
+/// `forwarded_authority(from)`: the current action must carry `from`'s `active` permission itself. The
+/// inbound transfer a depot contract sends on the signer's behalf (`sysio.opreg::deposit`, `sysio.bond`'s
+/// request, bounty and hold). Ordered as `transfer_depot_native`.
 inline void pull_depot_native(name self, name from, const depot_native_token& token, uint64_t amount,
                               std::string_view memo) {
-   transfer_depot_native(from, self, token, amount, memo);
+   detail::send_transfer(forwarded_authority(from), from, self, token, amount, memo);
+}
+
+/// `pull_depot_native` for an action whose pull any permission of `from` may authorize, including one
+/// `from` linked to the action: requires only `from`'s authority and sends under `from@TRANSFER_PERMISSION`.
+inline void pull_depot_native_linked(name self, name from, const depot_native_token& token, uint64_t amount,
+                                     std::string_view memo) {
+   require_auth(from);
+   detail::send_transfer(permission_level{from, TRANSFER_PERMISSION}, from, self, token, amount, memo);
 }
 
 } // namespace sysio::opp::custody

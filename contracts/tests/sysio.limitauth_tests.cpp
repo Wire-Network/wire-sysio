@@ -561,13 +561,10 @@ BOOST_FIXTURE_TEST_CASE(disallow_perms_tests, limitauth_tester) try {
 } // disallow_perms_tests
 FC_LOG_AND_RETHROW()
 
-// limitauthchg's row is billed to the account. When the row grows, the account must be within its RAM quota right after
-// the write, not only at the end of the transaction.
-BOOST_FIXTURE_TEST_CASE(limitauthchg_checks_ram_quota_when_it_runs, limitauth_tester) try {
-   // The contract's check, as opposed to the chain's end-of-transaction check, which reports the same condition
-   // without the assertion prefix.
-   const std::string contract_rejection = "assertion failure with message: account " + alice.to_string() +
-                                          " has insufficient ram";
+// limitauthchg's row is billed to the account, and the chain checks the account's RAM quota at the end of the
+// transaction, as for any contract row.
+BOOST_FIXTURE_TEST_CASE(limitauthchg_checks_ram_quota_at_transaction_end, limitauth_tester) try {
+   const std::string chain_rejection = "account " + alice.to_string() + " has insufficient ram";
    constexpr int64_t headroom = 512;
    constexpr size_t names_over_headroom = 256; // 2 KiB of names
    constexpr size_t names_within_headroom = 8;
@@ -576,11 +573,16 @@ BOOST_FIXTURE_TEST_CASE(limitauthchg_checks_ram_quota_when_it_runs, limitauth_te
    set_ram_headroom(alice, headroom);
    const auto usage_before = control->get_resource_limits_manager().get_account_ram_usage(alice);
 
-   // Lists that do not fit fail, even when the next action removes the row again.
-   const auto result = push_actions(
-      {limitauthchg_action(alice, {}, permission_names(names_over_headroom)), limitauthchg_action(alice, {}, {})},
-      alice);
-   BOOST_REQUIRE_MESSAGE(result.starts_with(contract_rejection), result);
+   // Lists that do not fit pass when the next action removes the row again.
+   BOOST_REQUIRE_EQUAL("", push_actions({limitauthchg_action(alice, {}, permission_names(names_over_headroom)),
+                                         limitauthchg_action(alice, {}, {})},
+                                        alice));
+   BOOST_REQUIRE_EQUAL(control->get_resource_limits_manager().get_account_ram_usage(alice), usage_before);
+   produce_block();
+
+   // Lists that still do not fit when the transaction ends fail.
+   const auto over = limitauthchg({alice, active}, alice, {}, permission_names(names_over_headroom));
+   BOOST_REQUIRE_MESSAGE(over.starts_with(chain_rejection), over);
    BOOST_REQUIRE_EQUAL(control->get_resource_limits_manager().get_account_ram_usage(alice), usage_before);
 
    // Lists that fit succeed.
@@ -593,11 +595,11 @@ BOOST_FIXTURE_TEST_CASE(limitauthchg_checks_ram_quota_when_it_runs, limitauth_te
    BOOST_REQUIRE_EQUAL("", limitauthchg({alice, active}, alice, {}, {}));
    produce_block();
 
-   // With no room left, writing the row again fails in the contract.
+   // With no room left, writing the row again fails.
    set_ram_headroom(alice, 0);
    const auto grow = limitauthchg({alice, active}, alice, {}, permission_names(names_after_shrink));
-   BOOST_REQUIRE_MESSAGE(grow.starts_with(contract_rejection), grow);
-} // limitauthchg_checks_ram_quota_when_it_runs
+   BOOST_REQUIRE_MESSAGE(grow.starts_with(chain_rejection), grow);
+} // limitauthchg_checks_ram_quota_at_transaction_end
 FC_LOG_AND_RETHROW()
 
 // The permission actions accept authorized_by, and no byte after it

@@ -11,6 +11,8 @@
 #include <sysio.opp.common/opp_keys.hpp>
 #include <magic_enum/magic_enum.hpp>
 
+#include <optional>
+
 namespace sysio {
 
 
@@ -24,7 +26,7 @@ namespace sysio {
 
       /// Hard cap on an encoded envelope in both directions, mirroring the Solana
       /// (`opp_outpost::MAX_ENVELOPE_BYTES`) and Ethereum (`OPP.MAX_ENVELOPE_BYTES`) caps. Ethereum is
-      /// the binding constraint: a cold `emitOutboundEnvelope` of a near-64-KiB envelope exceeds the
+      /// the binding constraint: delivering a near-64-KiB envelope to `OPPInbound.epochIn` exceeds the
       /// EIP-7825 per-transaction gas cap. Inbound, `deliver` rejects anything larger.
       static constexpr size_t MAX_ENVELOPE_BYTES = 32'768;
 
@@ -70,10 +72,10 @@ namespace sysio {
                    : queue_lane::general;
       }
 
-      /// Most envelope bytes one epoch's schedule-lane rows take, counted as `buildenv` estimates them
-      /// (`data` plus ATTESTATION_OVERHEAD_BYTES each). The largest window's OPERATORS and
-      /// BATCH_OPERATOR_GROUPS come to about 6.8 KB, and 15.4 KB even at Solana's 16 per group; 24 KiB also
-      /// matches Solana's OPERATORS payload cap.
+      /// Envelope bytes reserved for one epoch's schedule-lane rows, counted as `buildenv` estimates them
+      /// (`data` plus ATTESTATION_OVERHEAD_BYTES each). One group's OPERATORS and BATCH_OPERATOR_GROUPS come
+      /// to about 0.9 KB at seven members. The reserve matches Solana's OPERATORS payload cap and holds a
+      /// general-lane row to MAX_GENERAL_ATTESTATION_DATA_BYTES (7,656 bytes).
       static constexpr size_t SCHEDULE_LANE_BYTES = 24 * 1024;
 
       /// Largest general-lane `data` that fits beside a full schedule lane, which every envelope carries
@@ -94,9 +96,17 @@ namespace sysio {
       //  Actions
       // -----------------------------------------------------------------------
 
-      /// Bootstrap: call at epoch 0 to trigger the first advance.
+      /// Network bootstrap: run the genesis advance of every active outpost chain. Refused once the
+      /// network genesis has happened, and when any active outpost has no epoch config or no seated
+      /// schedule window (`sysio.epoch::schbatchgps`). Auth: sysio.msgch.
       [[sysio::action]]
       void bootstrap();
+
+      /// Run the genesis advance of outpost `chain_code`, activated after the network genesis, so it
+      /// starts its own epoch 1. Refused before the network genesis (use `bootstrap`), for a chain that
+      /// is not an active outpost, and once the chain's epoch has started. Auth: sysio.msgch.
+      [[sysio::action]]
+      void bootchain(uint64_t chain_code);
 
       /// Batch operator delivers inbound OPP data for a specific outpost.
       /// Computes sha256 checksum trustlessly, stores in envelopes table,
@@ -106,29 +116,91 @@ namespace sysio {
       /// `uint64` of `sysio::slug_name`). The depot looks the row up directly
       /// on `sysio.chains::chains` keyed by `code.value == chain_code`; the
       /// numeric value IS the slug_name, and `sysio.epoch::advance` uses the
-      /// same convention when fanning out `queueout` / `buildenv` per outpost.
+      /// same convention when queueing `queueout` / `buildenv` for its outpost.
+      /// The envelope must be for the chain's current epoch, from a member of
+      /// the chain's active group. Refused until the chain's genesis advance has
+      /// opened its epoch 1, and, once the epoch has reached consensus, unless it
+      /// is byte-identical to the accepted envelope.
+      ///
+      /// A late delivery, for the chain's previous epoch, is admitted only from a
+      /// member of the group that served it (`sysio.epoch` `previous_group`),
+      /// only within the chain's late-delivery window (`epochcfg.late_window_sec`
+      /// from the current epoch's start), and only byte-identical to that epoch's
+      /// accepted envelope (`winner_of`). It is stored without its bytes and never
+      /// runs `evalcons`; the previous epoch's books record it as delivered when
+      /// they close, and a member refused one records a miss. None is taken once
+      /// they have closed. Any older epoch is refused.
       [[sysio::action]]
       void deliver(name batch_op_name, uint64_t chain_code, std::vector<char> data);
 
-      /// Evaluate consensus on inbound envelopes for an outpost+epoch.
-      /// Called inline from deliver. On consensus: unpacks envelope,
-      /// stores messages + attestations, records per-outpost consensus.
+      /// Evaluate consensus on inbound envelopes for an outpost's current epoch.
+      /// Called inline from deliver and chkcons. The first strict majority of the
+      /// seats of the chain's group on duty (`count * 2 > seats`), counting only the
+      /// deliveries of members eligible to deliver (ACTIVE and not EVICTED from the
+      /// chain), decides the epoch, at any time: a slashed, evicted or inactive
+      /// member keeps its seat, so it never lowers the number needed. It unpacks the
+      /// envelope, stores messages + attestations, records per-outpost consensus,
+      /// and slashes through `sysio.chalg::slashop` every operator whose delivery
+      /// for the epoch differs from the winner. Without one, with at least two
+      /// delivered versions, a `sysio.chalg` dispute opens once no version can still
+      /// reach a majority with the eligible members still silent. A split that a
+      /// silent member can still decide waits for its delivery, or for governance.
       ///
       /// `chain_code` is the originating chain's slug_name value
-      /// (see `deliver` for the convention).
+      /// (see `deliver` for the convention). No effect before the chain's
+      /// genesis advance, for an epoch that is not the chain's current one, nor
+      /// for an epoch that already reached consensus. An epoch with a dispute is
+      /// never decided here: while it is open, every version an eligible member has
+      /// delivered that is not yet a candidate joins it (`sysio.chalg::addcands`).
+      /// Once an epoch is decided, `deliver` records a later delivery of the accepted
+      /// bytes as delivered and refuses a differing one, in that epoch and, as a
+      /// late delivery, in the next.
       [[sysio::action]]
       void evalcons(uint64_t chain_code, uint32_t epoch_index);
 
-      /// Check if all-outpost consensus is reached AND next_epoch_start
-      /// has passed. If yes, reset consensus and call advance.
-      /// Called by the batch operator after the time window elapses.
+      /// Permissionless crank for outpost `chain_code`'s current epoch. Once the previous epoch's
+      /// late-delivery window has passed with its books still open, it closes them
+      /// (`sysio.epoch::closebooks`), so an idle or disputed current epoch holds none of that epoch's duty
+      /// back. An undecided epoch is re-tallied (`evalcons` inline, at any time), since its eligible
+      /// members can change with no new delivery; with a dispute open, the re-tally only adds candidates.
+      /// A decided epoch, unless a dispute is open on it, advances once the chain is due (`sysio.epoch`
+      /// `advance_due`: it has traffic, its minimum duration has passed since its epoch start, and its traffic
+      /// wait since that traffic began); an idle chain stays in its decided epoch. No effect before the chain's
+      /// genesis advance, which only `bootstrap` / `bootchain` run.
       [[sysio::action]]
-      void chkcons();
+      void chkcons(uint64_t chain_code);
+
+      /// Batch operator `batch_op` reports outpost `chain_code`'s outbound backlog in the chain's current epoch
+      /// `epoch_index`: `pending_count` messages queued on the outpost, pending since `oldest_pending_ms`
+      /// (milliseconds since the Unix epoch; zero, or a time later than now, counts as now). Ethereum reports its
+      /// oldest queued message; Solana does not date its backlog and reports zero. The epoch must be decided: its
+      /// accepted envelope proves the outpost emitted it, so no message that left in that emit counts as a backlog.
+      ///
+      /// The report replaces the operator's `qreports` row for the chain, erases the chain's rows of earlier epochs
+      /// and runs the tally of each group the reporter sits in: the chain's group on duty, and the group announced to
+      /// take duty next (`sysio.epoch`'s `next_group`, which may share members with the group on duty; a shared
+      /// member's report counts toward both), which can report for a group on duty left without a majority of
+      /// eligible reporters. Once a group's eligible members as
+      /// many as a strict majority of its seats (the majority `evalcons` needs) have reported in the current epoch, it
+      /// records the chain's traffic since the majority-th earliest of their times (`sysio.epoch::notetraffic`, the
+      /// earliest of the groups' when both have a majority), so a minority neither makes the chain due nor moves its
+      /// traffic earlier than the other members report. A group's majority counts only its own members' reports.
+      ///
+      /// Auth: `batch_op`, a member of the chain's group on duty or its announced group, ACTIVE in sysio.opreg and a
+      /// member of the chain that is not EVICTED. Refused for a chain that is not an active outpost or has not run its
+      /// genesis advance, for any other epoch, for an undecided epoch (a disputed one included), and with a zero
+      /// `pending_count`. A paused chain records the traffic but does not advance until it resumes.
+      [[sysio::action]]
+      void reportqueue(name batch_op, uint64_t chain_code, uint32_t epoch_index, uint32_t pending_count,
+                       uint64_t oldest_pending_ms);
 
       /// Dispatch the winning envelope of a resolved OPP dispute. Called inline by
       /// `sysio.chalg::chkdispute` once the Tier-1 vote selects a canonical checksum. Locates the
       /// winning envelope's raw bytes among this (outpost, epoch)'s deliveries and runs the shared
-      /// consensus path (store + dispatch attestations, audit log, record the winner on `outpcons`).
+      /// consensus path (store + dispatch attestations, audit log, record the winner on `outpcons`,
+      /// slash every operator whose delivery differs from the winner, one delivered after the
+      /// dispute opened included), then records the chain's traffic at the resolution
+      /// (`sysio.epoch::notetraffic`), so the chain becomes due and advances to its next group.
       [[sysio::action]]
       void resolvedisp(uint64_t chain_code, uint32_t epoch_index, checksum256 winning_checksum);
 
@@ -136,13 +208,14 @@ namespace sysio {
       /// Writes to the attestations table with status READY. Rejects `data` larger than
       /// MAX_ATTESTATION_DATA_BYTES (MAX_GENERAL_ATTESTATION_DATA_BYTES for a general-lane row), so every
       /// READY row ships, and a general-lane row once the outpost already holds MAX_QUEUED_ATTESTATIONS
-      /// of them.
+      /// of them. A general-lane row that finds the outpost's queue empty notifies sysio.epoch, which records
+      /// the chain's traffic at now (`sysio.epoch::onqueueout`).
       ///
       /// `chain_code` is the destination outpost's chain slug_name value
       /// (uint64). Called by sibling system contracts that need to send
       /// targeted depot → outpost envelopes:
       ///   * `sysio.epoch::advance` — `OPERATORS`, `BATCH_OPERATOR_GROUPS`
-      ///     fanout to every active outpost.
+      ///     to the outpost whose epoch closed.
       ///   * `sysio.synd::desyndicate` — `DESYNDICATE_LIQ` releases from
       ///     the destination's syndicated LIQ custody.
       ///
@@ -158,16 +231,20 @@ namespace sysio {
                     opp::types::AttestationType attest_type,
                     std::vector<char> data);
 
-      /// Build outbound envelope from READY attestations for an outpost.
+      /// Build outbound envelope from READY attestations for an outpost, stamped with the outpost's
+      /// own current epoch index.
       /// Walks only this outpost's READY rows, schedule lane first, and stops at MAX_ENVELOPE_BYTES or
       /// MAX_ENVELOPE_ATTESTATIONS, so its cost does not grow with the backlog. Packs the rows into an
-      /// OPP Envelope, stores it in outenvelopes and erases them.
+      /// OPP Envelope, stores it in outenvelopes and erases them. With nothing READY the envelope carries
+      /// no attestations: an outpost takes the depot's epochs in sequence.
       /// Stamps the envelope's route endpoints (start = WIRE, end = the
       /// destination's `sysio.chains` `{kind, external_chain_id}`) so the
       /// receiving outpost can reject an envelope a misconfigured relay
       /// delivered to the wrong same-kind chain.
       /// When the envelope carries DESYNDICATE_LIQ attestations, sends one inline
-      /// `sysio.synd::retsent` with the envelope's epoch and their request ids.
+      /// `sysio.synd::retsent` with the envelope's epoch and their request ids. When general-lane rows
+      /// stay READY after the build, records traffic for the chain since the oldest of them became ready
+      /// (`sysio.epoch::notetraffic`).
       [[sysio::action]]
       void buildenv(uint64_t chain_code);
 
@@ -186,8 +263,9 @@ namespace sysio {
       /// Consensus is evaluated by comparing checksums across operators.
       ///
       /// Working state, not an audit trail (that is `envlog`). `deliver` prunes rows older than the
-      /// current and previous epoch (`INBOUND_ENVELOPE_RETENTION_EPOCHS` in `src/sysio.msgch.cpp`);
-      /// every on-chain reader only touches the current epoch.
+      /// current and previous epoch (`INBOUND_ENVELOPE_RETENTION_EPOCHS` in `src/sysio.msgch.cpp`).
+      /// Consensus reads the current epoch's rows; `sysio.epoch` reads the previous epoch's, late
+      /// deliveries included, when it closes that epoch's books (`closebooks`, or the advance after it).
       struct [[sysio::table("envelopes")]] envelope_entry {
          uint64_t                  id;
          uint64_t                  chain_code;
@@ -196,7 +274,8 @@ namespace sysio {
          opp::types::ChainKind     chain_kind;
          checksum256               checksum;        ///< sha256 of the delivered bytes
          /// The delivered bytes. Cleared on the rows present when the epoch's winner is accepted and
-         /// never stored for a late confirmation of it; the retention prune bounds any others.
+         /// never stored for a later delivery of it, in the epoch or the next; the retention prune
+         /// bounds any others.
          std::vector<char>         raw_data;
          time_point                received_at{};
 
@@ -319,10 +398,11 @@ namespace sysio {
       /// One row per outpost. Rows reused (not erased) to avoid RAM churn.
       ///
       /// `winning_checksum` is the winning delivery checksum (sha256 of the raw delivered bytes)
-      /// for `epoch_index`, recorded when consensus is reached (majority/unanimous path) or when
-      /// a Tier-1 dispute vote resolves (via `resolvedisp`). `sysio.epoch::advance` reads it to
-      /// classify each operator's delivery: a matching checksum is a hit, a non-matching delivered
-      /// checksum is slashed. Zero until a winner exists for the current epoch.
+      /// for `epoch_index`, recorded when consensus is reached (strict-majority path) or when
+      /// a Tier-1 dispute vote resolves (via `resolvedisp`). The acceptance that records it slashes
+      /// every operator whose delivery for the epoch has another checksum, and `deliver` then refuses
+      /// any delivery for the epoch but the winner's bytes. Zero until a winner exists for the current
+      /// epoch.
       ///
       /// `envelope_digest` is the inbound ENVELOPE chain tip: the canonical epoch digest (keccak256
       /// over the canonical field-complete encoding with `envelope_hash` blanked; see
@@ -339,6 +419,14 @@ namespace sysio {
       /// correctly envelope-chained successor could replay an earlier valid `Message` verbatim and
       /// re-dispatch its attestations. Zero until the first message from this outpost is accepted
       /// (which may lag `envelope_digest` if the first accepted envelopes are empty-message acks).
+      ///
+      /// `previous_epoch_index` / `previous_winning_checksum` are the epoch and winner the row held
+      /// before its latest acceptance: each acceptance shifts `epoch_index` / `winning_checksum` into
+      /// them. `deliver` admits a late delivery only byte-identical to that winner. Zero until the
+      /// second acceptance.
+      ///
+      /// The previous fields follow every older one, so a reader built against the shorter row still
+      /// decodes the fields it knows.
       struct [[sysio::table("outpcons")]] outpost_consensus_entry {
          uint64_t    chain_code;
          uint32_t    epoch_index;
@@ -346,14 +434,55 @@ namespace sysio {
          checksum256 winning_checksum;
          checksum256 envelope_digest;
          checksum256 message_tip;
+         uint32_t    previous_epoch_index;
+         checksum256 previous_winning_checksum;
 
          SYSLIB_SERIALIZE(outpost_consensus_entry,
             (chain_code)(epoch_index)(consensus_reached)(winning_checksum)(envelope_digest)
-            (message_tip))
+            (message_tip)(previous_epoch_index)(previous_winning_checksum))
       };
 
       using outpost_consensus_t =
          sysio::kv::table<"outpcons"_n, outpost_consensus_key, outpost_consensus_entry>;
+
+      /// Outpost `chain_code`'s `outpcons` row on `msgch_account` when it records the accepted winner of
+      /// `epoch_index` as its current epoch, else nullopt: `epoch_index` is written only on acceptance and
+      /// never cleared, so a row for another epoch records no winner for this one. The current epoch is
+      /// decided exactly when this holds for it. Never throws.
+      static std::optional<outpost_consensus_entry> consensus_for_epoch(name msgch_account, uint64_t chain_code,
+                                                                        uint32_t epoch_index) {
+         std::optional<outpost_consensus_entry> consensus =
+            outpost_consensus_t(msgch_account).try_get(outpost_consensus_key{chain_code});
+         if (consensus && consensus->epoch_index != epoch_index) consensus.reset();
+         return consensus;
+      }
+
+      /// The accepted winning checksum of outpost `chain_code`'s epoch `epoch_index` on `msgch_account`'s
+      /// `outpcons` row: its current winner when the row's `epoch_index` is `epoch_index`, its previous
+      /// winner when its `previous_epoch_index` is, else nullopt. Epoch 0 never has a winner. Never throws.
+      static std::optional<checksum256> winner_of(name msgch_account, uint64_t chain_code, uint32_t epoch_index) {
+         if (epoch_index == 0) return std::nullopt;
+         const std::optional<outpost_consensus_entry> consensus =
+            outpost_consensus_t(msgch_account).try_get(outpost_consensus_key{chain_code});
+         if (!consensus) return std::nullopt;
+         if (consensus->epoch_index == epoch_index) return consensus->winning_checksum;
+         if (consensus->previous_epoch_index == epoch_index) return consensus->previous_winning_checksum;
+         return std::nullopt;
+      }
+
+      /// When the oldest general-lane READY attestation queued for outpost `chain_code` on `msgch_account` became
+      /// ready (its `ready_timestamp`), or nullopt while none is queued. Never throws.
+      static std::optional<time_point> oldest_ready_general(name msgch_account, uint64_t chain_code) {
+         attestations_t atts(msgch_account);
+         auto           by_queue = atts.get_index<"byqueue"_n>();
+         const auto     row      = by_queue.lower_bound(
+            queue_key(chain_code, opp::types::AttestationStatus::ATTESTATION_STATUS_READY, queue_lane::general));
+         if (row == by_queue.end() || row->chain_code != chain_code ||
+             row->status != opp::types::AttestationStatus::ATTESTATION_STATUS_READY ||
+             lane_of(row->type) != queue_lane::general)
+            return std::nullopt;
+         return time_point{seconds(static_cast<int64_t>(row->ready_timestamp))};
+      }
 
       /// Per-outpost outbound queue primary key.
       struct outbound_queue_key {
@@ -371,6 +500,30 @@ namespace sysio {
       };
 
       using outqueue_t = sysio::kv::table<"outqueue"_n, outbound_queue_key, outbound_queue_entry>;
+
+      /// Key of `qreports`: the outpost first, so one outpost's reports are one contiguous range.
+      struct queue_report_key {
+         uint64_t chain_code;
+         name     account;
+         SYSLIB_SERIALIZE(queue_report_key, (chain_code)(account))
+      };
+
+      /// A batch operator's latest outbound backlog report for an outpost (`reportqueue`). Each tally counts the
+      /// outpost's rows of its current epoch from the eligible members of one group: its group on duty or its next
+      /// group. Each report erases the outpost's rows of earlier epochs, so an outpost holds its current epoch's rows
+      /// and, until its next report, its last reported epoch's: one per reporting member of those two groups, or of
+      /// a group that a governance `schbatchgps` replaced mid-epoch, which the tally ignores.
+      struct [[sysio::table("qreports")]] queue_report_entry {
+         uint64_t   chain_code;
+         name       account;
+         uint32_t   epoch_index;       ///< the outpost's epoch the report was made in
+         uint32_t   pending_count;     ///< messages queued on the outpost
+         time_point oldest_pending_at; ///< the reported start of the backlog; the report's time when zero or later
+
+         SYSLIB_SERIALIZE(queue_report_entry, (chain_code)(account)(epoch_index)(pending_count)(oldest_pending_at))
+      };
+
+      using qreports_t = sysio::kv::table<"qreports"_n, queue_report_key, queue_report_entry>;
 
       /// Singleton holding the monotonic next-attestation-id counter.
       ///
@@ -409,25 +562,32 @@ namespace sysio {
       /// consumed inline by the consensus + dispatch path and never stored.
       /// Off-chain audit reconstruction is out of scope.
       ///
-      /// Total row count is capped at
-      /// `active_outposts * 2 * epoch_retention_envelope_log_count`
-      /// (one inbound + one outbound row per active outpost per epoch).
-      /// Eviction is head-first on overflow — see
-      /// `write_envelope_log` in `src/sysio.msgch.cpp`.
+      /// Retention is per outpost: each outpost keeps at most
+      /// `2 * epoch_retention_envelope_log_count` rows (one inbound + one
+      /// outbound per epoch), and a write evicts only its own outpost's oldest
+      /// rows — see `write_envelope_log` in `src/sysio.msgch.cpp`.
       struct [[sysio::table("envlog")]] envelope_log_entry {
          uint64_t        id;                ///< monotonic auto-increment PK
+         uint64_t        chain_code;        ///< the outpost the envelope came from or went to
+         /// This outpost's own row sequence: contiguous over its retained rows, so the newest minus the
+         /// oldest plus one is its row count.
+         uint64_t        chain_seq;
          opp::Endpoints  endpoints;         ///< start + end ChainId
          uint32_t        epoch_index;
          checksum256     checksum;          ///< sha256/keccak of envelope bytes
          time_point      emitted_at;
 
          uint64_t primary_key() const { return id; }
+         uint128_t by_chain() const { return opp::outpost_sequence_key(chain_code, chain_seq); }
 
          SYSLIB_SERIALIZE(envelope_log_entry,
-            (id)(endpoints)(epoch_index)(checksum)(emitted_at))
+            (id)(chain_code)(chain_seq)(endpoints)(epoch_index)(checksum)(emitted_at))
       };
 
-      using envelope_log_t = sysio::kv::table<"envlog"_n, id_key, envelope_log_entry>;
+      using envelope_log_t = sysio::kv::table<"envlog"_n, id_key, envelope_log_entry,
+         sysio::kv::index<"bychain"_n,
+            sysio::const_mem_fun<envelope_log_entry, uint128_t, &envelope_log_entry::by_chain>>
+      >;
 
    private:
 

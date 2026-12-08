@@ -13,9 +13,9 @@ Features & Capabilities
 - Program Instruction encode/decode supports both RAW data and Anchor Borsche encoding
   - IDL Parser
   - Borsche encoder/decoder
-  - Use the same approach for `solana_program_client` as was implemented for `etherum_contract_client` support; an example is `ethereum_contract_test_counter_client` in `plugins/outpost_ethereum_client_plugin/tools/ethereum_client_rpc_tool/main.cpp`
+  - Use the same approach for `solana_program_client` as was implemented for `etherum_contract_client` support; an example is `ethereum_contract_test_counter_client` in `plugins/outpost_ethereum_client_plugin/test/test_outpost_ethereum_client_plugin.cpp`
   - Functions to create and sign transactions should be similar to the `ethereum_contract_client`, there should be generic functions to `ethereum_contract_client::create_tx` and `ethereum_contract_client::create_call`, which in solana terms is something like `create_idl_tx` and `create_account_info_call`
-    - The goal is reduce the complexity of IDL program clients and simply use the `fc::variant` series of types and classes to create the functional clients; look at `ethereum_contract_client::create_tx` and `ethereum_contract_test_counter_client` in file `plugins/outpost_ethereum_client_plugin/tools/ethereum_client_rpc_tool/main.cpp`.
+    - The goal is reduce the complexity of IDL program clients and simply use the `fc::variant` series of types and classes to create the functional clients; look at `ethereum_contract_client::create_tx` and `ethereum_contract_test_counter_client` in file `plugins/outpost_ethereum_client_plugin/test/test_outpost_ethereum_client_plugin.cpp`.
 - Support multiple account keys, on custom programs
 - Support all system programs and SYSVARS (Use the typescript repo for guidance if needed, https://github.com/solana-foundation/solana-web3.js)
 

@@ -255,6 +255,12 @@ set_resource_limits( new_account_name, 0, 0, 0 );
 transfer_ram( get_self(), new_account_name, sysiosystem::newaccount_ram );  // 1144 bytes
 ```
 
+Permissions and action links the account adds later are billed to it by the chain, and sysio sponsors
+them: sysio.system's `updateauth` and `linkauth` handlers move the billed bytes from sysio's pool, up to
+a single-key permission's worth each, for up to 10 permissions and 10 links per account at a time
+(`setauthspon` changes the caps), and return them when the permission or link is removed. See
+`contracts/sysio.system/include/sysio.system/auth_sponsor.hpp`.
+
 For a **user** account making an ordinary contract-paid call, consensus never consults those zeros.
 It signs, the contract pays, the transaction succeeds. Opt into self-pay and they are consulted like
 any other payer's.
@@ -394,14 +400,16 @@ refuse any caller that is not a registered tier-1 owner.
 
 | Pool | Size at activation | Funds |
 |---|---|---|
-| `sysio` | ~6.9 GB — the SYS left over after all tier allocations, plus 10% of every tier-1 slot's allocation | The 1,144-byte gift every new account receives, system contract code and rows, and the `sysio.roa` rows no node owner pays for |
+| `sysio` | ~6.9 GB — the SYS left over after all tier allocations, plus 10% of every tier-1 slot's allocation | The 1,144-byte gift every new account receives, sponsored permissions and links, system contract code and rows, and the `sysio.roa` rows no node owner pays for |
 
 `sysio.roa` gets no pool: `activateroa` sets its RAM quota to the code, ABI and account rows it
 already holds, and takes those bytes out of `sysio`'s share. A later redeploy goes through
 `setsyscode`, which gifts the difference from `sysio`'s pool.
 
 `sysio`'s pool is fully funded at activation, whether or not any node owner has registered. At
-1,144 bytes per account it supports roughly 6.04 million accounts.
+1,144 bytes per account it supports roughly 6.04 million accounts. An account that also uses all of
+its sponsored permissions and links takes up to about 4.7 KB more (4,320 bytes moved to it and its
+row in sysio.system), so at full use the pool covers roughly 1.2 million accounts.
 
 Rows a node owner causes bill that owner: a policy costs **204 bytes** (a 16-byte key and a 76-byte
 value over `billable_size_v<kv_object>` of 112), a sponsorship **144 bytes** (a 16-byte key and
@@ -413,9 +421,12 @@ value over `billable_size_v<kv_object>` of 112), a sponsorship **144 bytes** (a 
 
 **`addpolicy`** — create a policy. Fails if this issuer already has one for this owner (use
 `expandpolicy`). Weights must be in the core SYS symbol, non-negative, and at least one non-zero.
+Fails while the owner holds an unlimited RAM limit, or an unlimited NET or CPU limit outside
+`sysio` and the `sysio.` accounts, since the grant would make that limit finite.
 
 **`expandpolicy`** — add weight to an existing policy. Converts RAM at the *policy's* frozen
-`bytes_per_unit`, not the current network price.
+`bytes_per_unit`, not the current network price. Refuses an owner with an unlimited limit, as
+`addpolicy` does.
 
 **`extendpolicy`** — push `time_block` further out. It can only move forward, never back, and never
 to a block already in the past. A policy's term can be lengthened but not shortened.
@@ -936,6 +947,7 @@ and are omitted.
 | `account X has insufficient ram` on a policy action | Issuer X lacks the spare RAM for the policy row; add RAM to its own policy first |
 | `Cannot reduce policy before time_block` | The policy's committed term has not elapsed |
 | `Cannot allocate CPU/NET to sysio accounts.` | ROA refuses CPU/NET policies for any `sysio.`-prefixed owner. It does not mean the account is unlimited — `sysio.acct` is at zero |
+| `owner has unlimited RAM` / `NET` / `CPU` | `addpolicy` and `expandpolicy` refuse an owner with that unlimited limit (NET and CPU only outside the `sysio` accounts); `sysio` has to give it finite limits first |
 | `Only privileged accounts can create new accounts` | The declared creator is not privileged. Ordinary accounts cannot call native `newaccount`; `sysio.roa::newuser` is the supported flow, and only for a registered tier-1 sponsor |
 | `Creator is not a registered tier-1 node owner` | `newuser` is tier-1 only |
 | `Creator has reached its account limit of N; raise it with raiseacctlim` | The owner has sponsored N accounts; `raiseacctlim` before the next `newuser` |

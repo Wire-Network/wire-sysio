@@ -4,12 +4,20 @@
     "types": [],
     "structs": [
         {
-            "name": "chalg_state",
+            "name": "addcands",
             "base": "",
             "fields": [
                 {
-                    "name": "open_disputes",
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "epoch_index",
                     "type": "uint32"
+                },
+                {
+                    "name": "candidates",
+                    "type": "dispute_candidate[]"
                 }
             ]
         },
@@ -178,6 +186,11 @@
     ],
     "actions": [
         {
+            "name": "addcands",
+            "type": "addcands",
+            "ricardian_contract": ""
+        },
+        {
             "name": "chkdispute",
             "type": "chkdispute",
             "ricardian_contract": ""
@@ -200,14 +213,6 @@
     ],
     "tables": [
         {
-            "name": "chalgstate",
-            "type": "chalg_state",
-            "index_type": "i64",
-            "key_names": ["name"],
-            "key_types": ["name"],
-            "table_id": 32990
-        },
-        {
             "name": "disputes",
             "type": "dispute_entry",
             "index_type": "i64",
@@ -215,11 +220,6 @@
             "key_types": ["uint64"],
             "table_id": 22555,
             "secondary_indexes": [
-                {
-                    "name": "byepoch",
-                    "key_type": "uint64",
-                    "table_id": 12458
-                },
                 {
                     "name": "byoutepoch",
                     "key_type": "uint128",

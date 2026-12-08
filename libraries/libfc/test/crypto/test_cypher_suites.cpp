@@ -15,6 +15,9 @@
 #include <secp256k1.h>
 
 #include <algorithm>
+#include <array>
+#include <numeric>
+#include <string_view>
 #include <variant>
 
 using namespace fc::crypto;
@@ -441,6 +444,52 @@ BOOST_AUTO_TEST_CASE(test_ed_priv_str) try {
    fc::variant test_privkey_variant{priv_key};
    private_key test_private_key2 = test_privkey_variant.as<private_key>();
    BOOST_CHECK_EQUAL(priv_key.to_string({}), test_private_key2.to_string({}));
+} FC_LOG_AND_RETHROW();
+
+namespace {
+
+/// Fixed vectors shared with clio's tests (tests/clio_em_key_test.py, tests/clio_system_createlink_test.py) and
+/// @wireio/sdk-core's PrivateKey tests, so libfc and sdk-core write and read one private key string form.
+/// EM is the EIP-155 example secret 0x46 * 32; ED is the ed25519 seed 0x01..0x20.
+constexpr std::string_view em_private_vector =
+   "PVT_EM_0x4646464646464646464646464646464646464646464646464646464646464646";
+constexpr std::string_view em_public_vector =
+   "PUB_EM_044bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb493382"
+   "ce28cab79ad7119ee1ad3ebcdb98a16805211530ecc6cfefa1b88e6dff99232a";
+constexpr std::string_view ed_private_vector =
+   "PVT_ED_2Ana1pUpv2ZbMVkwF5FXapYeBEjdxDatLn7nvJkhgTSdZd8hbDHTd21as7EAsg7ypityqfsw2pMQKJcVDVcAEsd";
+constexpr std::string_view ed_public_vector   = "PUB_ED_9C6hybhQ6Aycep9jaUnP6uL9ZYvDjUp1aSkFWPUFJtpj";
+constexpr std::string_view em_prefix          = "PVT_EM_";
+constexpr std::string_view hex_prefix         = "0x";
+constexpr uint8_t          ed_first_seed_byte = 1;
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(test_em_priv_str_vector) try {
+   const auto key = private_key::from_string(std::string{em_private_vector});
+   BOOST_CHECK(key.type() == private_key::key_type::em);
+   BOOST_CHECK_EQUAL(key.to_string({}, true), em_private_vector);
+   BOOST_CHECK_EQUAL(key.get_public_key().to_string({}, true), em_public_vector);
+
+   // The payload is the 0x hex secret, which also parses bare, with or without the 0x.
+   const auto native = key.to_string({});
+   BOOST_CHECK_EQUAL(std::string{em_prefix} + native, em_private_vector);
+   BOOST_CHECK(private_key::from_string(native, private_key::key_type::em) == key);
+   BOOST_CHECK(private_key::from_string(std::string{em_prefix} + native.substr(hex_prefix.size())) == key);
+} FC_LOG_AND_RETHROW();
+
+BOOST_AUTO_TEST_CASE(test_ed_priv_str_vector) try {
+   const auto key = private_key::from_string(std::string{ed_private_vector});
+   BOOST_CHECK(key.type() == private_key::key_type::ed);
+   BOOST_CHECK_EQUAL(key.to_string({}, true), ed_private_vector);
+   BOOST_CHECK_EQUAL(key.get_public_key().to_string({}, true), ed_public_vector);
+
+   // The payload is base58 of the 64-byte secret key: the seed, then the public key.
+   std::array<uint8_t, crypto_sign_SEEDBYTES> seed{};
+   std::iota(seed.begin(), seed.end(), ed_first_seed_byte);
+   const auto& secret = key.get<ed::private_key_shim>()._data;
+   BOOST_TEST(std::equal(seed.begin(), seed.end(), secret.begin()));
+   BOOST_CHECK(private_key::from_string(key.to_string({}), private_key::key_type::ed) == key);
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(test_ed_sig_str) try {

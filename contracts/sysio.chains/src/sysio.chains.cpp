@@ -1,5 +1,6 @@
 #include <sysio.chains/sysio.chains.hpp>
 #include <sysio.epoch/sysio.epoch.hpp>
+#include <sysio.opp.common/chain_kinds.hpp>
 #include <sysio.opp.common/registry_codes.hpp>
 #include <sysio.opp.common/registry_metadata.hpp>
 #include <sysio.opp.common/wire_asset.hpp>
@@ -16,20 +17,20 @@ uint64_t current_time_ms() {
    return static_cast<uint64_t>(current_time_point().sec_since_epoch()) * 1000;
 }
 
-uint32_t get_current_epoch_index() {
-   sysio::epoch::epochstate_t es(chains::EPOCH_ACCOUNT);
-   if (!es.exists()) return 0;
-   return es.get().current_epoch_index;
-}
-
-bool is_bootstrap_window() {
-   return get_current_epoch_index() == 0;
-}
-
 void require_priv_caller() {
    require_auth(current_receiver());
    sysio::check(sysio::is_privileged(current_receiver()),
                 "sysio.chains: privileged account required");
+}
+
+/// Refuse a row identity no chain can have: a kind the depot does not serve, or a code that cannot name the row.
+/// The code is the row's PRIMARY KEY and is rendered as a string by every reader, and the registry has no erase
+/// action, so a bad identity would be permanent.
+void check_identity(opp::types::ChainKind kind, sysio::slug_name code) {
+   sysio::check(opp::registry::is_registrable_chain_kind(kind), [&] {
+      return "sysio.chains: chain kind " + std::to_string(magic_enum::enum_integer(kind)) + " is not supported";
+   });
+   opp::registry::check_key_codes({code}, "sysio.chains");
 }
 
 // ---------------------------------------------------------------------------
@@ -49,12 +50,6 @@ void require_priv_caller() {
 constexpr size_t EVM_ADDR_LEN = 42;    // "0x" + 20 bytes hex
 constexpr size_t SVM_ADDR_MIN = 32;    // base58 of a 32-byte pubkey, lower bound
 constexpr size_t SVM_ADDR_MAX = 44;    // base58 of a 32-byte pubkey, upper bound
-
-// Upper bound for a kind whose address format is not constrained below. The
-// EVM and SVM checks are far tighter; this exists only so an unrecognised
-// future kind cannot park an unbounded string in `sysio`-billed state, the
-// same concern `registry_metadata.hpp` bounds `name` and `description` for.
-constexpr size_t ADDR_MAX_BYTES = 128;
 
 bool is_hex_digit(char c) {
    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
@@ -92,13 +87,6 @@ void check_empty(const std::string& addr, const char* label, const char* why) {
 /// Validate an `outpost_addrs` set against the chain kind. Non-empty values
 /// must match the kind's format; structurally-unused fields must be empty.
 void validate_outpost_addrs(opp::types::ChainKind kind, const outpost_addrs& o) {
-   // Applies to every kind, including ones with no format rule yet.
-   for (const auto* f : {&o.opp_addr, &o.opp_inbound_addr}) {
-      sysio::check(f->size() <= ADDR_MAX_BYTES,
-                   "sysio.chains: outpost address exceeds "
-                   + std::to_string(ADDR_MAX_BYTES) + " bytes");
-   }
-
    switch (kind) {
       case opp::types::CHAIN_KIND_WIRE: {
          constexpr auto why = "the WIRE depot self-row has no remote deployment";
@@ -119,8 +107,8 @@ void validate_outpost_addrs(opp::types::ChainKind kind, const outpost_addrs& o) 
          break;
       }
       default:
-         // Future kinds: bounded above, no format constraint yet.
-         break;
+         // `check_identity` admits no other kind, so no stored row reaches this.
+         sysio::check(false, "sysio.chains: no outpost address format for this chain kind");
    }
 }
 
@@ -134,13 +122,7 @@ void chains::regchain(opp::types::ChainKind kind,
                       outpost_addrs         outpost) {
    require_priv_caller();
 
-   sysio::check(kind != opp::types::CHAIN_KIND_UNKNOWN,
-                "sysio.chains: kind must not be UNKNOWN");
-   // The code is this row's PRIMARY KEY and is rendered as a string by every reader.
-   // Rendering is total, so an uncanonical one still produces text -- text that either
-   // fails validation on the way back, or silently re-parses as a DIFFERENT chain.
-   // Refuse it before it becomes a permanent row.
-   opp::registry::check_codes({code}, "sysio.chains");
+   check_identity(kind, code);
    // Both strings persist into a `sysio`-billed row -- bound them before emplace.
    opp::registry::check_metadata(name, description, "sysio.chains");
    validate_outpost_addrs(kind, outpost);
@@ -202,7 +184,7 @@ void chains::regchain(opp::types::ChainKind kind,
    }
 
    const auto now = current_time_ms();
-   const bool bootstrap = is_bootstrap_window();
+   const bool bootstrap = epoch::in_bootstrap_window();
 
    tbl.emplace(ram_payer, pk, chain_row{
       .code               = code,

@@ -10,7 +10,6 @@
 #include <sysio.system/emissions.hpp>
 #include <sysio.chains/sysio.chains.hpp>
 #include <sysio/opp/attestations/attestations.pb.hpp>
-#include <magic_enum/magic_enum.hpp>
 #include <algorithm>
 
 namespace sysio {
@@ -21,17 +20,20 @@ using opp::types::OperatorStatus;
 using opp::types::EmissionsBlockReason;
 
 // ---------------------------------------------------------------------------
-// Emissions readiness gate. Runs in advance() before any state mutation:
-// reads sysio.system::emitcfg + t5state and sysio.token::accounts to compute
-// whether emissions can pay this epoch. If not, advance records the block in
-// the depot-local blocklog table (+ a greppable console diagnostic) and
-// returns without state change. The wall clock for the current epoch
-// effectively extends until conditions allow a successful gate pass. The
-// gate state is deliberately NOT broadcast cross-chain: outposts take no
-// action on a depot pause (envelopes simply stop until the gate passes), so
-// the blocklog is the single ops surface. Missing-config reasons hard-fail
-// the production bootstrap entry (sysio.msgch::bootstrap) instead, so on a
-// properly-bootstrapped chain only the economic reasons are reachable.
+// Emissions readiness gate. Runs in tickeconomy() before any state mutation:
+// reads sysio.system::emitcfg + t5state and sysio.token::accounts to decide
+// what this economic epoch's emissions may do. A blocked gate holds emissions
+// ONLY -- the economic clock still ticks (withdrawals mature) and consensus
+// never waits on the treasury:
+//   - no config / no T5 state / exhausted treasury: nothing accrues;
+//   - a pay epoch whose period total exceeds the spendable balance: the epoch
+//     still accrues, and the payout waits for the first economic epoch whose
+//     balance covers it.
+// Each blocked economic epoch refreshes the one open blocklog row (+ a greppable
+// console diagnostic). The gate state is not broadcast cross-chain: no outpost
+// acts on it. Missing-config reasons hard-fail the production bootstrap entry
+// (sysio.msgch::bootstrap), so on a properly-bootstrapped chain only the
+// economic reasons are reachable.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -40,20 +42,47 @@ constexpr name SYSTEM_ACCOUNT     = "sysio"_n;
 constexpr name TOKEN_ACCOUNT      = "sysio.token"_n;
 constexpr name FINISH_ADVANCE     = "finishadv"_n;
 
-/// Action identifiers owned by sysio.chalg and invoked by epoch close.
-namespace chalg_actions {
-constexpr name SLASHOP = "slashop"_n;
-} // namespace chalg_actions
+/// Action identifiers owned by sysio.system and invoked by the economic and consensus clocks.
+namespace system_actions {
+constexpr name ACCRUE_EPOCH  = "accrueepoch"_n;
+constexpr name PAY_EPOCH     = "payepoch"_n;
+constexpr name SETTLE_DUTY   = "settleduty"_n;
+constexpr name RECORD_DUTY   = "rcrdduty"_n;
+} // namespace system_actions
 
-/// Action identifiers owned by sysio.opreg and invoked while closing an epoch.
+/// Action identifiers owned by sysio.msgch and invoked by epoch close.
+namespace msgch_actions {
+constexpr name QUEUE_OUT      = "queueout"_n;
+constexpr name BUILD_ENVELOPE = "buildenv"_n;
+} // namespace msgch_actions
+
+/// Action identifiers owned by sysio.opreg and invoked by the consensus and economic clocks.
 namespace opreg_actions {
-constexpr name RECORD_DELIVERY = "recorddel"_n;
+constexpr name RECORD_DELIVERY   = "recorddel"_n;
 constexpr name TERMINATION_CHECK = "termcheck"_n;
+constexpr name FLUSH_WITHDRAWALS = "flushwtdw"_n;
 } // namespace opreg_actions
 
-/// Durable reason prefix for an epoch-delivery classification slash.
-constexpr const char* NON_CANONICAL_DELIVERY_REASON_PREFIX =
-   "non-canonical OPP envelope delivery, epoch ";
+/// Messages of the `check`s `advance` raises.
+constexpr std::string_view advance_auth_msg = "only sysio.msgch or sysio.epoch may advance a chain's epoch";
+constexpr std::string_view genesis_not_active_outpost_msg =
+   "a chain's genesis advance requires the chain to be an active outpost";
+constexpr std::string_view genesis_without_schedule_msg =
+   "a chain's genesis advance requires its schedule window: run schbatchgps for the chain first";
+constexpr std::string_view governance_advance_undecided_msg =
+   "governance cannot advance an active outpost whose current epoch has not reached consensus";
+
+/// Messages of the `check`s `setconfig` raises.
+constexpr std::string_view batch_op_groups_not_one_msg =
+   "batch_op_groups must be 1: a chain runs one batch operator group";
+constexpr std::string_view minimum_active_not_group_size_msg =
+   "batch_operator_minimum_active must equal operators_per_epoch";
+constexpr std::string_view schedule_vacates_pct_samples_msg =
+   "epoch schedule would leave sysio.opreg's terminate_window_ms narrower than the percent-rail sample minimum";
+
+/// Index of the one group in `epoch_state.batch_op_groups` (`current_batch_op_group`) and in the
+/// BATCH_OPERATOR_GROUPS attestation.
+constexpr uint8_t ONLY_GROUP_INDEX = 0;
 
 // System-owned rows are billed to the sysio RAM pool rather than to this contract account (the
 // privileged-contract model sysio.token uses): the contract account stays finite at its code+abi
@@ -61,33 +90,40 @@ constexpr const char* NON_CANONICAL_DELIVERY_REASON_PREFIX =
 constexpr name ram_payer          = "sysio"_n;
 constexpr symbol WIRE_SYMBOL{"WIRE", 9};
 
-/// True when a chains row represents an active outpost (i.e. not the depot
-/// self-row and is active). Pulled out so every fanout loop in `advance`
-/// uses the identical predicate.
-inline bool is_active_outpost(const sysio::chains::chain_row& row) {
-   return row.active && !row.is_depot;
-}
-
+/// What the readiness gate decided for one economic epoch.
 struct emissions_gate_result {
-   bool                  ready              = false;
-   bool                  is_pay_epoch       = false; // true on the period-boundary epoch where payepoch fires
-   /// This epoch's share, sized on the net headroom. May be 0 when ready: the open pay period has emission pending, and
-   /// either it has committed the rest of the budget or the curve is zero.
+   bool                  accrue             = false; ///< accrueepoch runs for this economic epoch
+   bool                  pay                = false; ///< payepoch runs for this economic epoch
+   bool                  is_pay_epoch       = false; ///< the open pay period has reached its cadence
+   /// A pay epoch ticked while a later boundary has already passed: the payout waits for the tick that catches up.
+   /// Not a block: the blocklog is left as it is.
+   bool                  deferred           = false;
+   /// This epoch's share, sized on the net headroom. May be 0 when accruing: the open pay period has emission
+   /// pending, and either it has committed the rest of the budget or the curve is zero.
    int64_t               emission_amount    = 0;
-   int64_t               period_emission    = 0;  // pending + emission_amount; populated only on pay-epoch
-   /// Net headroom (budget not yet paid out or accrued), for the blocklog row.
+   int64_t               period_emission    = 0;  // pending + emission_amount; populated only on a pay epoch
+   /// Net headroom (budget not yet paid out, accrued or settling), for the blocklog row.
    int64_t               treasury_remaining = 0;
-   int64_t               sysio_balance      = 0;  // for blocklog row
+   int64_t               sysio_balance      = 0;  // spendable balance, for the blocklog row
    EmissionsBlockReason  reason             = opp::types::EMISSIONS_BLOCK_REASON_UNSPECIFIED;
 
-   /// What the gate tried to authorize, for the blocklog row: the period total on a pay epoch (the amount the balance
-   /// test compares), otherwise this epoch's share.
+   /// True when the gate held anything back this economic epoch.
+   bool blocked() const { return reason != opp::types::EMISSIONS_BLOCK_REASON_UNSPECIFIED; }
+
+   /// What the gate tried to authorize, for the blocklog row: the period total on a pay epoch, otherwise this
+   /// epoch's share.
    int64_t attempted_emission() const { return is_pay_epoch ? period_emission : emission_amount; }
 };
 
-emissions_gate_result check_emissions_ready(uint32_t epoch_duration_sec,
-                                            uint32_t operators_per_epoch,
-                                            uint32_t target_epoch) {
+/// Decide what economic epoch `target_epoch`'s emissions may do. `spend` is whether the clock had caught up to the grid
+/// before this tick, which decides whether its payout spends; `defer_payout` is `spend` with a later economic boundary
+/// already passed; `close_period` is the tick that reaches the grid, whose payout closes the open period even off the
+/// pay cadence. Never throws.
+///
+/// `closed_epoch_duration_sec` is the length of the economic epoch the tick closes, the one whose share it accrues
+/// (`epoch::closing_epoch_duration_sec`); tickeconomy passes the same value on to sysio.system::accrueepoch.
+emissions_gate_result check_emissions_ready(uint32_t closed_epoch_duration_sec, uint32_t target_epoch,
+                                            bool defer_payout, bool spend, bool close_period) {
    emissions_gate_result r;
 
    sysiosystem::emissions::emitcfg_t emit_cfg_tbl(SYSTEM_ACCOUNT);
@@ -105,130 +141,270 @@ emissions_gate_result check_emissions_ready(uint32_t epoch_duration_sec,
    const auto t5s = t5s_tbl.get();
    r.treasury_remaining = sysiosystem::emissions::net_headroom(cfg, t5s);
 
-   // epoch_duration_sec is the canonical value from sysio.epoch::epochcfg,
-   // passed by advance() so this gate and sysio.system see identical inputs
-   // and the gate doesn't repeat advance()'s read of the same singleton.
-
    // Capped at the net headroom, so the open pay period can never commit more than the budget.
-   r.emission_amount = sysiosystem::emissions::compute_epoch_emission(cfg, epoch_duration_sec, t5s);
+   r.emission_amount = sysiosystem::emissions::compute_epoch_emission(cfg, closed_epoch_duration_sec, t5s);
 
-   // TREASURY_EXHAUSTED gates every epoch (pay or non-pay) and is decided on the GROSS headroom: advancing past a
-   // spent budget would roll the chain forward into a depleted treasury. An open period whose share drops to zero,
-   // because it has committed the rest of the budget or the curve is zero, still advances and pays what it accrued at
-   // its boundary. A zero share with nothing pending blocks: there is nothing to pay, and payepoch asserts on an empty
-   // period, which would abort advance.
+   // TREASURY_EXHAUSTED is decided on the GROSS headroom: a spent budget accrues nothing. An open period whose share
+   // drops to zero, because it has committed the rest of the budget or the curve is zero, still accrues (a zero
+   // share) and pays what it accrued at its boundary. A zero share with nothing pending accrues nothing: there is
+   // nothing to pay, and payepoch asserts on an empty period.
    if (sysiosystem::emissions::gross_headroom(cfg, t5s) <= 0 ||
        (r.emission_amount <= 0 && t5s.pending_emission_amount <= 0)) {
       r.reason = opp::types::EMISSIONS_BLOCK_REASON_TREASURY_EXHAUSTED;
       return r;
    }
+   r.accrue = true;
 
-   // Decide whether this advance fires payepoch. New writes are bounded by
-   // setemitcfg, but pre-bound deployments can retain a larger stored cadence.
-   // Clamp it here so a legacy value cannot make rcrdbatch retain an unbounded
-   // roster history or defer the corrective payout forever. A zero value is
-   // likewise treated as the minimum safe cadence for old serialized state.
-   const uint16_t effective_pay_cadence_epochs =
-      sysiosystem::emissions::effective_pay_cadence_epochs(
-         cfg.pay_cadence_epochs, operators_per_epoch);
+   // Pay fires once the target epoch is `pay_cadence_epochs - 1` past `period_start_epoch`. Genesis case:
+   // t5s.period_start_epoch = 0, so the first period covers economic epochs 1..(pay_cadence - 1) (one short,
+   // since 0 is the clock's pre-start index). A payout the balance could not cover stays open past its cadence
+   // and fires at the first economic epoch that can pay it. The tick that reaches the grid pays off cadence too: its
+   // payout spends nothing, so no share accrued before the clock caught up is ever spent.
+   r.is_pay_epoch = close_period || target_epoch >= t5s.period_start_epoch + cfg.pay_cadence_epochs - 1;
+   if (!r.is_pay_epoch) return r;
 
-   // Pay fires when the target epoch is `effective_pay_cadence_epochs - 1`
-   // past `period_start_epoch`. Genesis case: t5s.period_start_epoch = 0, so
-   // the first period covers epochs 1..(pay_cadence - 1) (one short, since
-   // epoch 0 is genesis). Subsequent periods are exactly cadence epochs long.
-   r.is_pay_epoch = (target_epoch >= t5s.period_start_epoch + effective_pay_cadence_epochs - 1);
-
-   // Pay-epoch only: check the period total (pending + this epoch's share)
-   // against sysio's balance. Non-pay epochs do not transfer, so no balance
-   // check is needed; pending accumulates in t5state via accrueepoch.
-   if (r.is_pay_epoch) {
-      // Same saturating accumulation as sysio.system::accrueepoch (shared
-      // helper in emissions.hpp) so the gate's period total exactly matches
-      // what accrueepoch will store and payepoch will assert against. An
-      // unsaturated sum here could exceed asset::max_amount once the
-      // accumulator clamps, demanding a balance no account can hold and
-      // blocking epoch advancement permanently.
-      r.period_emission = sysiosystem::emissions::saturating_accrue(
-         t5s.pending_emission_amount, r.emission_amount);
-
-      sysio::token::token::accounts acct_tbl(TOKEN_ACCOUNT, SYSTEM_ACCOUNT.value);
-      sysio::token::token::acct_key key{WIRE_SYMBOL.code().raw()};
-      if (acct_tbl.contains(key)) {
-         r.sysio_balance = acct_tbl.get(key).balance.amount;
-      }
-
-      // Reserve pay that payepoch has already credited but nobody has pulled yet. Those balances
-      // still sit in sysio's token balance while being fully owed, so counting them as available
-      // would let the gate authorize a period the treasury cannot actually cover -- the next
-      // claimpay would then fail on overdraw and strand earned pay. `sysio_balance` is reported to
-      // the blocklog as the SPENDABLE amount for exactly this reason: an operator reading
-      // BALANCE_INSUFFICIENT needs the shortfall against what can really be paid, not the gross.
-      sysiosystem::emissions::payclaimtot_t claim_tot_tbl(SYSTEM_ACCOUNT);
-      const int64_t claims_reserve = static_cast<int64_t>(
-         claim_tot_tbl.get_or_default(sysiosystem::emissions::pay_claim_total{}).outstanding);
-      r.sysio_balance -= claims_reserve;
-      if (r.sysio_balance < 0) r.sysio_balance = 0;
-
-      // emission_amount / period_emission is retained on the
-      // BALANCE_INSUFFICIENT path so the blocklog row reports the real
-      // shortfall (period total vs. available balance), not zero.
-      if (r.sysio_balance < r.period_emission) {
-         r.reason = opp::types::EMISSIONS_BLOCK_REASON_BALANCE_INSUFFICIENT;
-         return r;
-      }
+   // While the crank catches up, the payout waits for the tick that reaches the grid: one payout then pays the pools of
+   // every overdue period against all the blocks and duty counted since the last payout, at one rate.
+   if (defer_payout) {
+      r.deferred = true;
+      return r;
    }
 
-   r.ready = true;
+   // Same saturating accumulation as sysio.system::accrueepoch (shared helper in emissions.hpp) so the gate's
+   // period total exactly matches what accrueepoch will store and payepoch will assert against.
+   r.period_emission = sysiosystem::emissions::saturating_accrue(t5s.pending_emission_amount, r.emission_amount);
+
+   // A payout that does not spend (sysio.system::payepoch) is never held for balance.
+   if (!spend) {
+      r.pay = true;
+      return r;
+   }
+
+   sysio::token::token::accounts acct_tbl(TOKEN_ACCOUNT, SYSTEM_ACCOUNT.value);
+   sysio::token::token::acct_key key{WIRE_SYMBOL.code().raw()};
+   if (acct_tbl.contains(key)) {
+      r.sysio_balance = acct_tbl.get(key).balance.amount;
+   }
+
+   // Reserve what is already owed but still sits in sysio's balance: pay credited by payepoch and not yet pulled,
+   // and batch emission of a paid period not yet credited to its operators. Counting either as available would let
+   // the gate authorize a period the treasury cannot cover, and a later claimpay would fail on overdraw.
+   // `sysio_balance` is reported to the blocklog as this SPENDABLE amount, the one a shortfall is measured against.
+   sysiosystem::emissions::payclaimtot_t claim_tot_tbl(SYSTEM_ACCOUNT);
+   r.sysio_balance = sysiosystem::emissions::spendable_wire(
+      r.sysio_balance, claim_tot_tbl.get_or_default(sysiosystem::emissions::pay_claim_total{}), t5s);
+
+   if (r.sysio_balance < r.period_emission) {
+      r.reason = opp::types::EMISSIONS_BLOCK_REASON_BALANCE_INSUFFICIENT;
+      return r;
+   }
+
+   r.pay = true;
    return r;
 }
 
-// Inserts or updates the local blocklog row for a gate-block on epoch_index —
-// the depot-side record of why the epoch is not advancing (read via the
-// blocklog table; also surfaced by advance()'s console diagnostic). On UPDATE,
-// refreshes the reason + amounts and bumps last_retry_at / retry_count. The
-// gate state is deliberately not broadcast cross-chain: no outpost consumes
-// it (a depot pause needs no outpost cooperation — envelopes simply stop
-// until the gate passes), and an unconsumed attestation type is a liveness
-// hazard on outposts that reject unknown types.
+// Records a gate block on economic epoch `epoch_index` in the blocklog: the first blocked epoch of an
+// episode inserts the row (keyed by that epoch); every further blocked epoch refreshes it. The
+// table holds at most the one open episode, so it cannot grow however long emissions stay blocked.
 void record_gate_block(name self, uint32_t epoch_index, const emissions_gate_result& gate) {
    epoch::blocklog_t log_tbl(self);
-   epoch::blocklog_key pk{epoch_index};
-
    const uint32_t now_secs = static_cast<uint32_t>(current_time_point().sec_since_epoch());
 
-   if (!log_tbl.contains(pk)) {
-      log_tbl.emplace(ram_payer, pk, epoch::blocklog_entry{
+   auto open = log_tbl.begin();
+   if (open == log_tbl.end()) {
+      log_tbl.emplace(ram_payer, epoch::blocklog_key{epoch_index}, epoch::blocklog_entry{
          .epoch_index        = epoch_index,
+         .last_epoch_index   = epoch_index,
          .reason             = gate.reason,
          .attempted_emission = gate.attempted_emission(),
          .treasury_remaining = gate.treasury_remaining,
          .sysio_balance      = gate.sysio_balance,
          .first_blocked_at   = now_secs,
-         .last_retry_at      = now_secs,
-         .retry_count        = 1,
+         .last_blocked_at    = now_secs,
+         .blocked_epochs     = 1,
       });
       return;
    }
 
-   log_tbl.modify(ram_payer, pk, [&](auto& row) {
+   log_tbl.modify(ram_payer, epoch::blocklog_key{open->epoch_index}, [&](auto& row) {
+      row.last_epoch_index   = epoch_index;
       row.reason             = gate.reason;
       row.attempted_emission = gate.attempted_emission();
       row.treasury_remaining = gate.treasury_remaining;
       row.sysio_balance      = gate.sysio_balance;
-      row.last_retry_at      = now_secs;
-      row.retry_count       += 1;
-      // first_blocked_at intentionally unchanged: tracks the original block.
+      row.last_blocked_at    = now_secs;
+      row.blocked_epochs    += 1;
+      // epoch_index / first_blocked_at intentionally unchanged: they date the episode.
    });
 }
 
-// Removes the blocklog row for epoch_index if present. Called on the gate
-// success path so the row reflects only currently-blocked epochs.
-void clear_gate_block(name self, uint32_t epoch_index) {
+// Closes the open block episode, if any. Called when an economic epoch's emissions pass the gate.
+void clear_gate_block(name self) {
    epoch::blocklog_t log_tbl(self);
-   epoch::blocklog_key pk{epoch_index};
-   if (log_tbl.contains(pk)) {
-      log_tbl.erase(pk);
+   auto open = log_tbl.begin();
+   if (open != log_tbl.end()) {
+      log_tbl.erase(open);
    }
+}
+
+/// One batch operator a chain's schedule may seat.
+struct pool_member {
+   name account;
+   bool is_bootstrapped = false;
+};
+
+/// The batch operators outpost `chain_code`'s schedule may seat, leaving out `excluded`: every ACTIVE
+/// batch operator in `sysio.opreg` whose membership of the chain is SERVING, non-bootstrapped first,
+/// then by account. The ONE pool `schbatchgps` and `finishadv` draw seats from. The walk visits only
+/// the ACTIVE operators (`bystatus`): a member without bonded collateral adds nothing to it.
+std::vector<pool_member> schedule_pool(sysio::slug_name chain_code, const std::vector<name>& excluded) {
+   opreg::operators_t ops(epoch::OPREG_ACCOUNT);
+   auto               by_status = ops.get_index<"bystatus"_n>();
+   std::vector<pool_member> pool;
+   for (auto it = by_status.lower_bound(magic_enum::enum_integer(OperatorStatus::OPERATOR_STATUS_ACTIVE));
+        it != by_status.end() && it->status == OperatorStatus::OPERATOR_STATUS_ACTIVE; ++it) {
+      if (it->type != OperatorType::OPERATOR_TYPE_BATCH) continue;
+      if (std::find(excluded.begin(), excluded.end(), it->account) != excluded.end()) continue;
+      const std::optional<opreg::served_chain> membership = opreg::membership_of(it->account, chain_code);
+      if (!membership || membership->status != opreg::chain_service_status::SERVING) continue;
+      pool.push_back({.account = it->account, .is_bootstrapped = it->is_bootstrapped});
+   }
+   std::sort(pool.begin(), pool.end(), [](const pool_member& a, const pool_member& b) {
+      if (a.is_bootstrapped != b.is_bootstrapped) return !a.is_bootstrapped;
+      return a.account < b.account;
+   });
+   return pool;
+}
+
+/// The group the operators serving `chain_code` call for: the first `size` operators of its serving pool
+/// (`schedule_pool`), non-bootstrapped first, then members of `group`, then by account. A member keeps its seat
+/// over an operator of its own kind, so only a non-bootstrapped operator displaces a seated bootstrapped one.
+std::vector<name> fixed_group_draw(sysio::slug_name chain_code, const std::vector<name>& group, uint32_t size) {
+   std::vector<pool_member> pool = schedule_pool(chain_code, {});
+   const auto seated = [&](name account) { return std::find(group.begin(), group.end(), account) != group.end(); };
+   std::sort(pool.begin(), pool.end(), [&](const pool_member& a, const pool_member& b) {
+      if (a.is_bootstrapped != b.is_bootstrapped) return !a.is_bootstrapped;
+      const bool a_seated = seated(a.account);
+      const bool b_seated = seated(b.account);
+      if (a_seated != b_seated) return a_seated;
+      return a.account < b.account;
+   });
+   std::vector<name> drawn;
+   drawn.reserve(size);
+   for (size_t i = 0; i < pool.size() && drawn.size() < size; ++i) {
+      drawn.push_back(pool[i].account);
+   }
+   return drawn;
+}
+
+/// The fewest seats a chain's group may shrink to: the smallest group whose strict majority (`seats / 2 + 1`) is
+/// still a strict majority of `operators_per_epoch`, so every decision needs `operators_per_epoch / 2 + 1` deliveries.
+/// An odd group may lose one seat (3 to 2, 7 to 6), an even group none; never fewer than one.
+constexpr uint32_t min_group_seats(uint32_t operators_per_epoch) {
+   return std::max<uint32_t>(1, 2 * (operators_per_epoch / 2));
+}
+
+static_assert(min_group_seats(1) == 1 && min_group_seats(2) == 2 && min_group_seats(3) == 2 &&
+                 min_group_seats(4) == 4 && min_group_seats(7) == 6,
+              "the floor keeps a group's strict majority equal to that of operators_per_epoch");
+
+/// Whether groups `a` and `b` seat the same accounts, in any order.
+bool same_members(std::vector<name> a, std::vector<name> b) {
+   std::sort(a.begin(), a.end());
+   std::sort(b.begin(), b.end());
+   return a == b;
+}
+
+/// The group the chain in `state` describes to its outpost: the group announced (`next_group`) while one is pending,
+/// otherwise its group on duty; empty while the schedule is unseated.
+std::vector<name> announced_group(const epoch::epoch_state& state) {
+   if (!state.next_group.empty()) return state.next_group;
+   return state.batch_op_groups.empty() ? std::vector<name>{} : state.batch_op_groups.front();
+}
+
+/// Recompute `state.due_at` from its pending traffic: the later of `current_epoch_start` plus the chain's minimum
+/// duration `cfg.epoch_duration_sec` and `traffic_since` plus its `cfg.traffic_wait_sec`. Zero while the chain has no
+/// traffic.
+void recompute_due(epoch::epoch_state& state, const epoch::epoch_config& cfg) {
+   state.due_at = state.traffic_since == time_point{}
+                     ? time_point{}
+                     : std::max(state.current_epoch_start + seconds(static_cast<int64_t>(cfg.epoch_duration_sec)),
+                                state.traffic_since + seconds(static_cast<int64_t>(cfg.traffic_wait_sec)));
+}
+
+/// Record traffic that began at `since` on a chain past its genesis: `traffic_since` keeps the earlier of its value
+/// and `since`, and `due_at` follows. A `since` that is zero, which would read as no traffic, or later than `now`
+/// counts as `now`. Returns whether the state changed.
+bool record_traffic(epoch::epoch_state& state, const epoch::epoch_config& cfg, time_point since, time_point now) {
+   const time_point noted = since == time_point{} || since > now ? now : since;
+   if (state.traffic_since != time_point{} && state.traffic_since <= noted) return false;
+   state.traffic_since = noted;
+   recompute_due(state, cfg);
+   return true;
+}
+
+/// Record traffic that began at `since` on outpost `chain_code`, through `record_traffic`. No effect before the
+/// chain's genesis advance, which ships epoch 1 with no traffic. Never throws: `buildenv` reaches it inside an
+/// advance.
+void note_chain_traffic(name self, sysio::slug_name chain_code, time_point since) {
+   const epoch::chain_key            key{chain_code.value};
+   epoch::epochstate_t               state_tbl(self);
+   std::optional<epoch::epoch_state> state = state_tbl.try_get(key);
+   if (!state || state->current_epoch_index == 0) return;
+   const std::optional<epoch::epoch_config> cfg = epoch::epochcfg_t(self).try_get(key);
+   if (!cfg) return;
+   if (record_traffic(*state, *cfg, since, current_time_point())) state_tbl.set(ram_payer, key, *state);
+}
+
+/// Close the books of outpost `chain_code`'s previous epoch, `state.current_epoch_index - 1`, which
+/// `state.previous_group` served, then empty `previous_group` so they close once. Each member is recorded delivered
+/// when `msgch::envelopes` holds its row for that epoch, in the epoch or late, whatever the row's checksum: a
+/// delivery that differs from the epoch's winner was slashed when `sysio.msgch` accepted that winner.
+///
+/// `finishadv` keeps `previous_group` only for an epoch the chain closed as an active outpost
+/// (`sysio.chains::chains`, active && !is_depot), so its books are recorded here even when the chain is no longer
+/// active. The caller checks that the books are open.
+void close_books(name self, sysio::slug_name chain_code, epoch::epoch_state& state, const epoch::epoch_config& cfg) {
+   const uint32_t previous_epoch = state.current_epoch_index - 1;
+
+   // Walk the (outpost, epoch) bucket and collect each delivering batch op. `deliver` admits one row per operator,
+   // each from a member of the group that served the epoch, so the walk stays within it.
+   msgch::envelopes_t envs(epoch::MSGCH_ACCOUNT);
+   auto               oe_idx    = envs.get_index<"byoutepoch"_n>();
+   const uint128_t    composite = opp::outpost_epoch_key(chain_code.value, previous_epoch);
+   std::vector<name>  delivered;
+   for (auto e = oe_idx.lower_bound(composite); e != oe_idx.end() && e->by_outpost_epoch() == composite; ++e) {
+      delivered.push_back(e->batch_op_name);
+   }
+
+   // Preserve this chain's delivery history and its eviction accounting. `recorddel` records every member, a slashed
+   // or evicted one included, while `termcheck` skips SLASHED and TERMINATED operators and EVICTED members. All
+   // mutations complete before an advance's finishadv reads the registry for outbound attestations.
+   for (const name member : state.previous_group) {
+      const bool did_deliver = std::find(delivered.begin(), delivered.end(), member) != delivered.end();
+      action(permission_level{self, "owner"_n}, epoch::OPREG_ACCOUNT, opreg_actions::RECORD_DELIVERY,
+             std::make_tuple(member, chain_code, previous_epoch, did_deliver))
+         .send();
+      action(permission_level{self, "owner"_n}, epoch::OPREG_ACCOUNT, opreg_actions::TERMINATION_CHECK,
+             std::make_tuple(member, chain_code))
+         .send();
+   }
+
+   // Each member earns the chain's minimum duration as configured now, when the epoch's books close, in seat-seconds
+   // on this chain, however long the epoch ran: duty pays epochs served, so an idle or stretched epoch earns nothing
+   // more. sysio.system splits each economic pay period's one batch pool by seat-seconds over every chain; whether a
+   // member is still ACTIVE is decided when it is paid, so a slashed member draws nothing, and a member the termchecks
+   // above evicted from this chain is credited nothing here. Skipped until initt5 has run: nothing can be paid before
+   // then, and consensus must not depend on sysio.system.
+   if (sysiosystem::emissions::records_batch_duty(SYSTEM_ACCOUNT)) {
+      action(permission_level{self, "owner"_n}, SYSTEM_ACCOUNT, system_actions::RECORD_DUTY,
+             std::make_tuple(chain_code, previous_epoch, state.previous_group, cfg.epoch_duration_sec))
+         .send();
+   }
+
+   // The envelope rows read above are left in place: `sysio.msgch::deliver` erases them once they fall out of its
+   // retention window.
+   state.previous_group.clear();
 }
 
 } // anonymous namespace
@@ -236,7 +412,10 @@ void clear_gate_block(name self, uint32_t epoch_index) {
 // ---------------------------------------------------------------------------
 //  setconfig
 // ---------------------------------------------------------------------------
-void epoch::setconfig(uint32_t epoch_duration_sec,
+void epoch::setconfig(sysio::slug_name chain_code,
+                      uint32_t epoch_duration_sec,
+                      uint32_t traffic_wait_sec,
+                      uint32_t late_window_sec,
                       uint32_t operators_per_epoch,
                       uint32_t batch_operator_minimum_active,
                       uint32_t batch_op_groups,
@@ -247,562 +426,310 @@ void epoch::setconfig(uint32_t epoch_duration_sec,
          "epoch_duration_sec must be >= MIN_EPOCH_DURATION_SEC");
    check(epoch_duration_sec <= MAX_EPOCH_DURATION_SEC,
          "epoch_duration_sec exceeds 30-day ceiling");
+   const uint32_t traffic_wait =
+      traffic_wait_sec == 0 ? default_share_of_minimum(epoch_duration_sec) : traffic_wait_sec;
+   check(traffic_wait <= epoch_duration_sec, "traffic_wait_sec must be <= epoch_duration_sec");
+   const uint32_t late_window =
+      late_window_sec == 0 ? default_share_of_minimum(epoch_duration_sec) : late_window_sec;
+   check(late_window <= epoch_duration_sec, "late_window_sec must be <= epoch_duration_sec");
    check(operators_per_epoch > 0, "operators_per_epoch must be positive");
-   check(batch_op_groups > 0, "batch_op_groups must be positive");
-   check(batch_op_groups <= MAX_BATCH_OP_GROUPS,
-         "batch_op_groups exceeds the outpost group ceiling (8)");
-   // Widen the product to uint64 so a large operators_per_epoch cannot wrap the
-   // uint32 multiply into a small value that spuriously matches a small
-   // batch_operator_minimum_active; an honest product beyond uint32 simply fails
-   // the equality against the uint32 field, which is the intended rejection.
-   check(static_cast<uint64_t>(operators_per_epoch) * batch_op_groups == batch_operator_minimum_active,
-         "batch_operator_minimum_active must equal operators_per_epoch * batch_op_groups");
-   // Magnitude bound, checked after the relationship above so an inconsistent
-   // triple reports the equality error. The equality alone cannot reject an
-   // internally consistent but absurd size (UINT32_MAX operators in one group),
-   // which would later abort advance() on its schedule-window vector reserves and
-   // halt epoch advancement chain-wide. With both factors bounded, the window
-   // cannot exceed MAX_SCHEDULED_BATCH_OPERATORS.
+   // A chain runs one group; the field and the window's layout stay for the outposts and the ABI.
+   check(batch_op_groups == FIXED_SCHEDULE_GROUPS, batch_op_groups_not_one_msg);
+   check(batch_operator_minimum_active == operators_per_epoch, minimum_active_not_group_size_msg);
    check(operators_per_epoch <= MAX_OPERATORS_PER_EPOCH,
          "operators_per_epoch exceeds the outpost group-size ceiling (7)");
    check(epoch_retention_envelope_log_count > 0,
          "epoch_retention_envelope_log_count must be positive");
 
-   // The emissions pay-period accumulation bound (see emissions.hpp) depends
-   // on epoch_duration_sec: scale_annual_to_epoch is linear in the duration,
-   // so raising the duration raises the per-epoch emission ceiling that
-   // sysio.system::setemitcfg validated against the pay cadence. Re-validate
-   // against the stored emission config here so no ordering of the two setters
-   // can accept a period whose accumulation would saturate the pending
-   // accumulator and permanently block the readiness gate.
-   {
-      sysiosystem::emissions::emitcfg_t emit_cfg_tbl(SYSTEM_ACCOUNT);
-      if (emit_cfg_tbl.exists()) {
-         auto effective_emit_cfg = emit_cfg_tbl.get();
-         const uint16_t stored_pay_cadence = effective_emit_cfg.pay_cadence_epochs;
-         const bool legacy_stored_cadence =
-            stored_pay_cadence < 1
-            || stored_pay_cadence > sysiosystem::emissions::MAX_PAY_CADENCE_EPOCHS;
-         // Current configurations must satisfy the joint setter invariant:
-         // changing the roster cannot silently shorten a valid configured pay
-         // period. Only a pre-bound stored cadence outside today's accepted
-         // range uses the same runtime recovery clamp as advance().
-         effective_emit_cfg.pay_cadence_epochs = legacy_stored_cadence
-            ? sysiosystem::emissions::effective_pay_cadence_epochs(
-                 stored_pay_cadence, operators_per_epoch)
-            : stored_pay_cadence;
-         check(sysiosystem::emissions::batch_payout_work_fits(
-                  effective_emit_cfg.pay_cadence_epochs, operators_per_epoch),
-               "stored sysio.system pay_cadence_epochs x operators_per_epoch "
-               "exceeds the batch payout credit safety cap (100)");
-         sysiosystem::emissions::t5state_t t5s_tbl(SYSTEM_ACCOUNT);
-         const int64_t pending =
-            t5s_tbl.exists() ? t5s_tbl.get().pending_emission_amount : 0;
-         check(sysiosystem::emissions::period_accrual_fits_asset_range(
-                  effective_emit_cfg, epoch_duration_sec, pending),
-               "per-epoch emission ceiling x pay_cadence_epochs exceeds the asset range at this epoch_duration_sec");
-      }
-   }
+   std::optional<epoch_state> state = epoch_state_of(chain_code.value);
 
-   // The materialized rotation schedule (epoch_state.batch_op_groups) is
-   // sized from batch_op_groups once, at schbatchgps; advance() thereafter
-   // preserves its length (pop-front / push-back) and never re-reads the
-   // config to resize it. Every downstream invariant -- advance()'s
-   // scheduling horizon (current_epoch_index + batch_op_groups - 1) and
-   // sysio.opreg's termination window -- assumes cfg.batch_op_groups equals
-   // the live rotation length, so once a schedule exists the group count is
-   // fixed. Reject a change rather than let the config drift from the live
-   // rotation (which would mis-date newly scheduled groups and let opreg
-   // accept a window validated against the stale count). Reshaping the
-   // rotation is a fresh schbatchgps, a bootstrap-time operation.
-   {
-      epochstate_t state_tbl(get_self());
-      if (state_tbl.exists()) {
-         const auto state = state_tbl.get();
-         if (!state.batch_op_groups.empty()) {
-            check(batch_op_groups == state.batch_op_groups.size(),
-                  "batch_op_groups cannot change once the rotation schedule is materialized");
-         }
-      }
-   }
-
-   // sysio.opreg's consecutive-miss termination rail requires its rolling
-   // window to span the full miss run of DUTY epochs at the CURRENT schedule
-   // (see opreg::min_terminate_window_ms; a resident operator is on duty once
-   // per `batch_op_groups`-epoch rotation). Raising the duration or the group
-   // count can silently vacate a previously valid window, so re-validate the
-   // stored opreg config against the new schedule; opreg::setconfig performs
-   // the same check against the stored schedule, so no ordering of the two
-   // setters can accept a vacuous pair (SEC-28 residual).
+   // sysio.opreg's percent rail applies once a member's tally holds
+   // `terminate_min_pct_samples` duty epochs of its rolling window, so the
+   // window must hold that many DUTY epochs at the chain's fastest pace (see
+   // opreg::duties_in_window; the group is on duty every epoch, each at least
+   // `epoch_duration_sec` long). Raising the duration can
+   // silently vacate a previously valid window, so re-validate the stored
+   // opreg config against this chain's new schedule; opreg::setconfig
+   // performs the same check against every chain's stored schedule, so no
+   // ordering of the two setters can accept a vacuous pair.
    {
       opreg::opconfig_t op_cfg_tbl(OPREG_ACCOUNT);
       if (op_cfg_tbl.exists()) {
-         const auto op_cfg = op_cfg_tbl.get();
-         check(op_cfg.terminate_window_ms >=
-                  opreg::min_terminate_window_ms(op_cfg.terminate_max_consecutive_misses,
-                                                 epoch_duration_sec,
-                                                 batch_op_groups),
-               "epoch schedule would leave sysio.opreg's terminate_window_ms narrower than the consecutive-miss run");
+         const opreg::op_config op_cfg = op_cfg_tbl.get();
+         check(opreg::duties_in_window(op_cfg.terminate_window_ms, epoch_duration_sec) >=
+                  op_cfg.terminate_min_pct_samples,
+               schedule_vacates_pct_samples_msg);
       }
    }
 
+   const epoch_config cfg{
+      .chain_code                         = chain_code.value,
+      .epoch_duration_sec                 = epoch_duration_sec,
+      .traffic_wait_sec                   = traffic_wait,
+      .late_window_sec                    = late_window,
+      .operators_per_epoch                = operators_per_epoch,
+      .batch_operator_minimum_active      = batch_operator_minimum_active,
+      .batch_op_groups                    = batch_op_groups,
+      .epoch_retention_envelope_log_count = epoch_retention_envelope_log_count,
+   };
    epochcfg_t cfg_tbl(get_self());
-   epoch_config cfg = cfg_tbl.get_or_default(epoch_config{});
-   cfg.epoch_duration_sec = epoch_duration_sec;
-   cfg.operators_per_epoch = operators_per_epoch;
-   cfg.batch_operator_minimum_active = batch_operator_minimum_active;
-   cfg.batch_op_groups = batch_op_groups;
-   cfg.epoch_retention_envelope_log_count = epoch_retention_envelope_log_count;
-   cfg_tbl.set(cfg, ram_payer);
+   cfg_tbl.set(ram_payer, chain_key{chain_code.value}, cfg);
+
+   // Pending traffic is due again under the new minimum and wait.
+   if (state && state->traffic_since != time_point{}) {
+      recompute_due(*state, cfg);
+      epochstate_t(get_self()).set(ram_payer, chain_key{chain_code.value}, *state);
+   }
 }
 
 // ---------------------------------------------------------------------------
 //  advance
 // ---------------------------------------------------------------------------
-void epoch::advance() {
+void epoch::advance(sysio::slug_name chain_code) {
+   const chain_key key{chain_code.value};
    epochcfg_t cfg_tbl(get_self());
-   check(cfg_tbl.exists(), "epoch config not initialized");
-   auto cfg = cfg_tbl.get();
+   const std::optional<epoch_config> cfg = cfg_tbl.try_get(key);
+   check(cfg.has_value(), EPOCH_CONFIG_NOT_INITIALIZED);
 
    epochstate_t state_tbl(get_self());
-   epoch_state state = state_tbl.get_or_default(epoch_state{});
+   epoch_state state = state_tbl.try_get(key).value_or(epoch_state{.chain_code = key.chain_code});
 
    check(!state.is_paused, "epoch advancement is paused");
 
-   // Post-genesis: only sysio.msgch (via evalcons consensus) may advance.
-   // Genesis (epoch 0→1): permissionless for bootstrap.
-   if (state.current_epoch_index > 0) {
-      check(has_auth(MSGCH_ACCOUNT) || has_auth(get_self()),
-            "only sysio.msgch may advance the epoch after genesis");
+   // sysio.msgch advances a chain: its genesis from `bootstrap` / `bootchain`, every later epoch from
+   // `chkcons`. sysio.epoch's own authority is the governance path.
+   check(has_auth(MSGCH_ACCOUNT) || has_auth(get_self()), advance_auth_msg);
+
+   // A chain starts only as an active outpost with its group seated: the genesis advance opens epoch 1
+   // with that group on duty.
+   const bool active_outpost = sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code).has_value();
+   if (state.current_epoch_index == 0) {
+      check(active_outpost, genesis_not_active_outpost_msg);
+      check(!state.batch_op_groups.empty(), genesis_without_schedule_msg);
    }
 
-   // Wall-clock minimum: don't advance before next_epoch_start
-   auto now = current_time_point();
-   if (now < state.next_epoch_start) return;
-
-   // Emissions readiness gate: epochs are never partially-advanced. If the
-   // sysio.system treasury cannot pay this epoch, record the block locally
-   // (blocklog + console diagnostic) and return without mutating state. The
-   // wall clock for the current epoch effectively extends until the gate
-   // eventually passes on a subsequent chkcons retry.
-   const uint32_t target_epoch = state.current_epoch_index + 1;
-
-   const auto gate = check_emissions_ready(
-      cfg.epoch_duration_sec, cfg.operators_per_epoch, target_epoch);
-   if (!gate.ready) {
-      // OPP silent-return diagnostic: the epoch silently does NOT advance when the
-      // emissions gate is not ready. Also recorded to blocklog, but a console
-      // line makes "epoch stuck, no advance" greppable in cluster logs.
-      // (Missing-config reasons additionally hard-fail the PRODUCTION bootstrap
-      // entry, sysio.msgch::bootstrap, so a misconfigured chain refuses to start;
-      // the gate itself stays never-throwing so unit fixtures and chkcons retries
-      // can run against a blocked gate at any epoch.)
-      sysio::print_f("epoch::advance: epoch %u NOT advanced -- emissions gate not ready; retries on next chkcons\n",
-                     target_epoch);
-      record_gate_block(get_self(), target_epoch, gate);
-      return;
-   }
-   // Gate passed: drop any prior block_log row for this epoch (if a previous
-   // attempt blocked and we're now succeeding) and proceed.
-   clear_gate_block(get_self(), target_epoch);
-
-   // Before incrementing: evaluate per-op delivery state for the EXPIRING
-   // epoch. The active group of the expiring epoch (`current_batch_op_group`
-   // BEFORE the increment) is the set of ops responsible for delivering
-   // every active outpost's inbound envelope for `current_epoch_index`.
-   //
-   // For each (outpost × member of the expiring group):
-   //   - scan `msgch::envelopes` (`byoutepoch` index) for any row matching
-   //     (chain_code, current_epoch_index, batch_op_name == member)
-   //   - count the outposts the member delivered to and collect every
-   //     non-canonical deliverer
-   // Then slash the non-canonical deliverers before delivery accounting can
-   // terminate them, and record one result per member, delivered only if it
-   // reached every active outpost: `sysio.opreg`'s miss thresholds count duty
-   // epochs, not outposts.
-   //
-   // The outpost set is sourced via a cross-contract read of
-   // `sysio.chains::chains` (no local mirror) filtered to
-   // `active==true && !is_depot`. Each surviving row's `code` is the
-   // outpost's chain code; its underlying `uint64` value is what
-   // `sysio.msgch::envelopes.chain_code` carries on the wire.
-   //
-   // Skipped on the genesis epoch (`current_epoch_index == 0`) — no group
-   // existed yet, and the membership vector is empty.
-   if (state.current_epoch_index > 0 &&
-       !state.batch_op_groups.empty() &&
-       state.current_batch_op_group < state.batch_op_groups.size()) {
-      const auto& expiring_group =
-         state.batch_op_groups[state.current_batch_op_group];
-
-      msgch::envelopes_t envs(MSGCH_ACCOUNT);
-      auto oe_idx = envs.get_index<"byoutepoch"_n>();
-
-      msgch::outpost_consensus_t opcons(MSGCH_ACCOUNT);
-
-      // Operators that delivered a NON-canonical envelope for ANY outpost this epoch (deduped).
-      // Slashed once, after the per-outpost loop: an operator that is non-canonical on multiple
-      // outposts is slashed a single time.
-      std::vector<name> to_slash;
-
-      /// One member's delivery result for the expiring epoch, accumulated across
-      /// the active outposts and retained until non-canonical offenders have
-      /// been slashed. `recorddel` records every member, a newly slashed one
-      /// included, while `termcheck` skips SLASHED and TERMINATED rows.
-      struct delivery_observation {
-         name member;
-         uint32_t outposts_delivered = 0; ///< Active outposts this member delivered to.
-      };
-      std::vector<delivery_observation> observations;
-      observations.reserve(expiring_group.size());
-      for (const auto& member : expiring_group) observations.push_back({member});
-      uint32_t active_outposts = 0;
-
-      sysio::chains::chains_t chains_tbl(CHAINS_ACCOUNT);
-      for (auto op_it = chains_tbl.begin(); op_it != chains_tbl.end(); ++op_it) {
-         if (!is_active_outpost(*op_it)) continue;
-         ++active_outposts;
-
-         const uint64_t chain_code = op_it->code.value;
-         const uint128_t composite =
-            opp::outpost_epoch_key(chain_code, state.current_epoch_index);
-
-         // Walk the (outpost, epoch) bucket and collect each distinct delivering batch op together
-         // with the checksum it delivered. Vector linear-scan is fine — group size is small
-         // (single-digit ops/group in every practical config).
-         std::vector<name>        delivered;
-         std::vector<checksum256> delivered_checksums;
-         for (auto e = oe_idx.lower_bound(composite);
-              e != oe_idx.end() && e->by_outpost_epoch() == composite; ++e) {
-            bool already = false;
-            for (const auto& d : delivered) {
-               if (d == e->batch_op_name) { already = true; break; }
-            }
-            if (!already) {
-               delivered.push_back(e->batch_op_name);
-               delivered_checksums.push_back(e->checksum);
-            }
-         }
-
-         // Canonical envelope checksum for this (outpost, epoch), recorded by msgch consensus or by
-         // dispute resolution. Present only once a winner exists for the expiring epoch; absent it,
-         // nothing is slashed for this outpost (e.g. an outpost that never reached a winner).
-         checksum256 winner{};
-         bool        have_winner = false;
-         {
-            auto opc_pk = msgch::outpost_consensus_key{chain_code};
-            if (opcons.contains(opc_pk)) {
-               auto opc = opcons.get(opc_pk);
-               if (opc.epoch_index == state.current_epoch_index) {
-                  winner      = opc.winning_checksum;
-                  have_winner = true;
-               }
-            }
-         }
-
-         for (auto& observation : observations) {
-            bool        did_deliver = false;
-            checksum256 member_checksum{};
-            for (size_t i = 0; i < delivered.size(); ++i) {
-               if (delivered[i] == observation.member) {
-                  did_deliver     = true;
-                  member_checksum = delivered_checksums[i];
-                  break;
-               }
-            }
-            if (did_deliver) ++observation.outposts_delivered;
-
-            // Single slash path (dispute-vote design, per-operator outcome table): a delivered
-            // NON-canonical checksum is a fault -> slash. Silence (no delivery) is never slashed; it
-            // stays on the recorddel/termcheck miss ladder below. Collect here; flush once below.
-            if (did_deliver && have_winner && member_checksum != winner) {
-               bool queued = false;
-               for (const auto& s : to_slash) {
-                  if (s == observation.member) { queued = true; break; }
-               }
-               if (!queued) to_slash.push_back(observation.member);
-            }
-         }
-      }
-
-      // Flush the non-canonical slashes. Routed through sysio.chalg (the slashing chokepoint that
-      // holds opreg::slash authority): the slashable bond is moved to the matching LP and the
-      // operator is marked SLASHED.
-      //
-      // A member slashed, terminated or pruned after its delivery is still collected above from its
-      // delivery row; opreg::slash returns without effect for it, so it cannot abort advance.
-      // These inline slashes execute only after advance returns. The finishadv continuation waits
-      // for those mutations before selecting the new tail. A removed member cannot create a later
-      // non-canonical observation: sysio.msgch::deliver requires its current sysio.opreg status
-      // to be ACTIVE before accepting delivery.
-      for (const auto& member : to_slash) {
-         action(
-            permission_level{get_self(), "owner"_n},
-            CHALG_ACCOUNT,
-            chalg_actions::SLASHOP,
-            std::make_tuple(member,
-                            std::string(NON_CANONICAL_DELIVERY_REASON_PREFIX)
-                               + std::to_string(state.current_epoch_index))
-         ).send();
-      }
-
-      // Preserve delivery history and ordinary termination accounting. Inline
-      // slashing completes before these actions, and all mutations complete
-      // before finishadv reads the registry for outbound attestations. With no
-      // active outpost nothing was due, so nothing is recorded.
-      if (active_outposts > 0) {
-         for (const auto& observation : observations) {
-            const bool delivered_everywhere = observation.outposts_delivered == active_outposts;
-            action(
-               permission_level{get_self(), "owner"_n},
-               OPREG_ACCOUNT,
-               opreg_actions::RECORD_DELIVERY,
-               std::make_tuple(observation.member, state.current_epoch_index, delivered_everywhere)
-            ).send();
-            action(
-               permission_level{get_self(), "owner"_n},
-               OPREG_ACCOUNT,
-               opreg_actions::TERMINATION_CHECK,
-               std::make_tuple(observation.member)
-            ).send();
-         }
-      }
-
-      // The envelope rows read above are left in place: `sysio.msgch::deliver`
-      // erases them once they fall out of its retention window.
+   // Governance never closes an active outpost's undecided epoch: the outpost's next envelope chains to that epoch's
+   // winner, which the depot never accepted, so the chain's inbound stream would break. sysio.msgch advances only a
+   // decided epoch. An undecided epoch is decided or disputed instead (README, Recovery).
+   if (state.current_epoch_index > 0 && active_outpost && !has_auth(MSGCH_ACCOUNT)) {
+      check(msgch::consensus_for_epoch(MSGCH_ACCOUNT, chain_code.value, state.current_epoch_index).has_value(),
+            governance_advance_undecided_msg);
    }
 
+   // After its genesis a chain advances only once it is due, under either authority: an idle chain never moves, and
+   // governance recovers one with `resendroster`, which records traffic.
+   const time_point now = current_time_point();
+   if (state.current_epoch_index > 0 && !advance_due(state, now)) return;
+
+   // Close the books of the epoch before the closing one, `current_epoch_index - 1`, unless `closebooks` already has,
+   // so the late deliveries `sysio.msgch::deliver` accepted for it during the closing epoch count. `previous_group`
+   // is empty on the genesis advance and on the advance from epoch 1, so neither records anything.
+   if (state.current_epoch_index > 1 && !state.previous_group.empty()) {
+      close_books(get_self(), chain_code, state, *cfg);
+   }
+
+   // The first chain's genesis advance is the network genesis.
+   if (state.current_epoch_index == 0) {
+      netgenesis_t genesis_tbl(get_self());
+      if (!genesis_tbl.exists()) genesis_tbl.set(network_genesis{.genesis_at = now}, ram_payer);
+   }
+
+   // The next epoch opens now, with no traffic: `buildenv` marks any outbound rows this advance's envelope leaves
+   // behind.
    state.current_epoch_index++;
-   state.current_epoch_start =
-      (state.next_epoch_start.sec_since_epoch() == 0) ? now : state.next_epoch_start;
-   state.next_epoch_start = state.current_epoch_start +
-      microseconds(static_cast<int64_t>(cfg.epoch_duration_sec) * 1'000'000);
-   state_tbl.set(state, ram_payer);
-
-   // Withdrawal flushing can also change eligibility. Its nested callbacks
-   // must complete before schedule selection and roster serialization.
-   // Matured withdrawals credit remitclaims and record a local audit entry;
-   // no attestation is sent from this path.
-   // Inline siblings execute their complete subtrees in order, atomically.
-   action(
-      permission_level{get_self(), "owner"_n},
-      OPREG_ACCOUNT,
-      "flushwtdw"_n,
-      std::make_tuple(state.current_epoch_index)
-   ).send();
+   state.current_epoch_start = now;
+   state.traffic_since       = time_point{};
+   state.due_at              = time_point{};
+   state_tbl.set(ram_payer, key, state);
 
    action(
       permission_level{get_self(), "owner"_n},
       get_self(),
       FINISH_ADVANCE,
-      std::make_tuple(state.current_epoch_index, gate.emission_amount)
+      std::make_tuple(chain_code, state.current_epoch_index)
    ).send();
-
-   // Preserve payout depth: finishadv and its accrual/history descendants
-   // complete before this sibling executes.
-   if (gate.is_pay_epoch) {
-      action(
-         permission_level{get_self(), "owner"_n},
-         SYSTEM_ACCOUNT,
-         "payepoch"_n,
-         std::make_tuple(
-            state.current_epoch_index,
-            std::vector<std::vector<name>>{},
-            gate.period_emission
-         )
-      ).send();
-   }
 }
 
-void epoch::finishadv(uint32_t epoch_index, int64_t emission_amount) {
+// ---------------------------------------------------------------------------
+//  closebooks
+// ---------------------------------------------------------------------------
+void epoch::closebooks(sysio::slug_name chain_code) {
+   require_auth(MSGCH_ACCOUNT);
+   const chain_key                   key{chain_code.value};
+   const std::optional<epoch_config> cfg = epochcfg_t(get_self()).try_get(key);
+   check(cfg.has_value(), EPOCH_CONFIG_NOT_INITIALIZED);
+   epochstate_t state_tbl(get_self());
+   epoch_state  state = state_tbl.get(key, EPOCH_STATE_NOT_INITIALIZED.data());
+
+   // Only once no late delivery of the previous epoch can come, and only once: closing the books empties
+   // `previous_group`, which also ends that epoch's late deliveries.
+   if (!books_closable(state, *cfg, current_time_point())) return;
+   close_books(get_self(), chain_code, state, *cfg);
+   state_tbl.set(ram_payer, key, state);
+}
+
+// ---------------------------------------------------------------------------
+//  notetraffic
+// ---------------------------------------------------------------------------
+void epoch::notetraffic(sysio::slug_name chain_code, time_point since) {
+   require_auth(MSGCH_ACCOUNT);
+   note_chain_traffic(get_self(), chain_code, since);
+}
+
+void epoch::onqueueout(uint64_t chain_code, AttestationType attest_type, [[maybe_unused]] std::vector<char> data) {
+   // Only a general-lane row is traffic: the schedule lane rides every advance's own envelope.
+   if (msgch::lane_of(attest_type) != msgch::queue_lane::general) return;
+   note_chain_traffic(get_self(), sysio::slug_name{chain_code}, current_time_point());
+}
+
+void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
    require_auth(get_self());
    check(get_sender() == get_self(), "finishadv must be sent inline by sysio.epoch");
-   epochcfg_t cfg_tbl(get_self());
-   const auto cfg = cfg_tbl.get();
+   const chain_key key{chain_code.value};
+   const epoch_config cfg = epochcfg_t(get_self()).get(key, EPOCH_CONFIG_NOT_INITIALIZED.data());
    epochstate_t state_tbl(get_self());
-   auto state = state_tbl.get();
+   epoch_state state = state_tbl.get(key, "epoch state not initialized");
    check(state.current_epoch_index == epoch_index, "finishadv epoch mismatch");
    const bool had_expiring_group = epoch_index > 1;
+   // Outbound attestations go to this chain only, and only while it is an active outpost.
+   const bool active_outpost = sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code).has_value();
 
-   // ── Slide the schedule window ───────────────────────────────────────────
-   // Skip on the genesis advance (0 → 1): schbatchgps just placed
-   // [G1, G2, G3] for epochs 1, 2, 3 and G1 is now the current (front)
-   // group — popping here would lose it. From the SECOND advance onward
-   // (1 → 2, 2 → 3, ...), the front group has just expired so we pop
-   // it and compute a new tail.
-   //
-   // Eligibility for the new tail: ACTIVE batch ops, sorted non-bootstrapped
-   // first (preference rule), MINUS anyone already resident in the N-1
-   // surviving groups. The window itself encodes "scheduled in the last
-   // N-1 epochs" — no separate history table.
-   //
-   // After: window = [current, current+1, ..., current+N-1], front is
-   // always the active group → current_batch_op_group stays at 0.
-   if (had_expiring_group && !state.batch_op_groups.empty()) {
-      state.batch_op_groups.erase(state.batch_op_groups.begin());
+   // The group just served epoch `epoch_index - 1`. Keep it, before an announced group replaces it, while that
+   // epoch's books are open: `closebooks` or the next `advance` closes them. Only an active outpost owes deliveries,
+   // so an epoch closed while the chain is not one keeps no books. The genesis advance leaves it empty.
+   state.previous_group = had_expiring_group && active_outpost && !state.batch_op_groups.empty()
+                             ? state.batch_op_groups.front()
+                             : std::vector<name>{};
 
-      // Collect already-resident accounts so the new tail excludes them.
-      std::vector<name> resident;
-      resident.reserve(cfg.batch_op_groups * cfg.operators_per_epoch);
-      for (const auto& g : state.batch_op_groups) {
-         for (const auto& a : g) resident.push_back(a);
-      }
-      auto is_resident = [&](name a) {
-         for (const auto& r : resident) if (r == a) return true;
-         return false;
-      };
-
-      // Pull ACTIVE batch ops, non-bootstrapped first. `exclude_resident`
-      // applies the load-spreading rule (an operator that served in one of the
-      // N-1 surviving groups is skipped, which is what makes "at most every
-      // Nth epoch" hold). One collector for both passes -- the only difference
-      // between them is whether that rule is enforced.
-      // The tail is drawn ONLY from operators not already resident in the
-      // surviving window groups. That residency exclusion is what makes "at
-      // most every Nth epoch" hold, and -- less obviously -- it is what keeps
-      // the window's groups DISJOINT, which the Ethereum outpost depends on by
-      // construction: `OPPInbound._resolveChunkPosition` scans the groups in
-      // order and returns the FIRST one containing the sender, using the
-      // sender's index WITHIN that group as its chunk-staging header slot. An
-      // operator seated in two groups therefore stages against a group it is
-      // not serving in. Do not "fill" a short tail by re-seating a resident.
-      opreg::operators_t opreg_ops(OPREG_ACCOUNT);
-      auto status_idx = opreg_ops.get_index<"bystatus"_n>();
-      std::vector<std::pair<name, bool>> pool;
-      for (auto it = status_idx.lower_bound(
-              magic_enum::enum_integer(OperatorStatus::OPERATOR_STATUS_ACTIVE));
-           it != status_idx.end() &&
-           it->status == OperatorStatus::OPERATOR_STATUS_ACTIVE; ++it) {
-         if (it->type != OperatorType::OPERATOR_TYPE_BATCH) continue;
-         if (is_resident(it->account)) continue;
-         pool.push_back({it->account, it->is_bootstrapped});
-      }
-      std::sort(pool.begin(), pool.end(),
-         [](const auto& a, const auto& b) {
-            if (a.second != b.second) return !a.second; // non-bootstrapped first
-            return a.first < b.first;
-         });
-
-      std::vector<name> new_tail;
-      new_tail.reserve(cfg.operators_per_epoch);
-      for (size_t i = 0; i < pool.size() && new_tail.size() < cfg.operators_per_epoch; ++i) {
-         new_tail.push_back(pool[i].first);
-      }
-
-      // A tail SHORTER than `operators_per_epoch` means the ACTIVE batch-operator
-      // roster has fallen below `batch_operator_minimum_active` (the config
-      // equality at ::setconfig pins that minimum to
-      // `operators_per_epoch * batch_op_groups`, i.e. exactly this window). The
-      // depot cannot repair that here: with a pool smaller than the window, N
-      // groups that are both FULL and DISJOINT do not exist, and both escapes
-      // are unsound -- re-seating a resident breaks the Ethereum disjointness
-      // above, while a short group lowers the quorum denominator it defines and
-      // makes EVEN group sizes reachable, where Ethereum's `(groupSize + 1) / 2`
-      // is an exact half and two competing digests can both tip.
-      //
-      // So the schedule is left as-is and the DECISION is pushed to the emit
-      // site: an empty active group is never published (see the withhold
-      // below). Short-but-non-empty is pre-existing behaviour and is not made
-      // safe here -- it is reported so the roster can be repaired off-chain.
-      if (new_tail.size() < cfg.operators_per_epoch) {
-         sysio::print("sysio.epoch::finishadv: only ", new_tail.size(), " of ",
-                      cfg.operators_per_epoch,
-                      " eligible batch operators for the new tail group at epoch ",
-                      state.current_epoch_index + cfg.batch_op_groups - 1,
-                      "; the ACTIVE roster is below batch_operator_minimum_active "
-                      "-- operator roster needs attention\n");
-      }
-
-      state.batch_op_groups.push_back(std::move(new_tail));
+   // ── Keep the group ──────────────────────────────────────────────────────
+   // A chain runs one group (`FIXED_SCHEDULE_GROUPS`). The group the previous envelope announced takes duty: a
+   // change reaches the outposts one advance before its duty, and the schedule lane always fits its own envelope
+   // (`sysio.msgch` `SCHEDULE_LANE_BYTES`).
+   if (!state.next_group.empty() && !state.batch_op_groups.empty()) {
+      state.batch_op_groups.front() = std::move(state.next_group);
+      state.next_group.clear();
    }
 
-   // Pinned to the FRONT of the sliding window, unconditionally. The window
-   // slides (erase-front + push-back), it does not rotate, so the group on duty
-   // is always at index 0 -- and the next-group lookahead further down derives
-   // `active_group_index` as `cursor + 1`, which is only the NEXT epoch's group
-   // because this is 0. A change that gives the cursor any other value must
-   // revisit that derivation; it is stated here, at the write, because that is
-   // the only place the invariant can actually be violated.
-   state.current_batch_op_group = 0;
+   // On an active outpost, the operators serving the chain may call for a different group, announced in this
+   // envelope. A draw replaces the group only when it seats at least `min_group_seats`, so every group's strict
+   // majority (sysio.msgch counts every seat) stays a strict majority of `operators_per_epoch`. Below that the group
+   // keeps its members: one that left keeps its seat and its vote, and one evicted, slashed or no longer ACTIVE keeps
+   // its seat without one. A group that can no longer reach its majority waits for governance (README, Recovery). A
+   // draw at the floor still drops a member that is no longer eligible, which the outposts need: Solana refuses a
+   // group that seats one.
+   bool announced = false;
+   if (had_expiring_group && active_outpost && !state.batch_op_groups.empty()) {
+      const std::vector<name>& group     = state.batch_op_groups.front();
+      std::vector<name>        drawn     = fixed_group_draw(chain_code, group, cfg.operators_per_epoch);
+      const uint32_t           min_seats = min_group_seats(cfg.operators_per_epoch);
+      if (drawn.size() < cfg.operators_per_epoch) {
+         sysio::print("sysio.epoch::finishadv: only ", drawn.size(), " of ", cfg.operators_per_epoch,
+                      " eligible batch operators for the group of chain ", chain_code.to_string(), " at epoch ",
+                      state.current_epoch_index,
+                      drawn.size() < min_seats ? "; the group keeps its members" : "; the group is short",
+                      " -- operator roster needs attention\n");
+      }
+      if (drawn.size() >= min_seats && !same_members(drawn, group)) {
+         state.next_group = std::move(drawn);
+         announced        = true;
+      }
+   }
 
-   // Note: last_elected_epoch tracking is epoch-internal state.
-   // No operator table writes needed — group membership is in epoch_state.batch_op_groups.
+   // The one group is on duty. Kept in `epoch_state`'s window layout, so the cursor is always `ONLY_GROUP_INDEX`.
+   state.current_batch_op_group = ONLY_GROUP_INDEX;
 
-   state_tbl.set(state, ram_payer);
+   // A chain that is not an active outpost builds no envelope below, so its general-lane rows stay queued: they are
+   // still its traffic, since the oldest became ready, which the advance cleared and no later `queueout` records.
+   if (!active_outpost) {
+      if (const std::optional<time_point> oldest_ready = msgch::oldest_ready_general(MSGCH_ACCOUNT, key.chain_code)) {
+         record_traffic(state, cfg, *oldest_ready, current_time_point());
+      }
+   }
 
-   // Queue the OPERATORS roster for each outpost: every operator seated in the window, with its current
-   // status and authex chain addresses. Outposts read the roster only to map the window's members to
-   // the keys they deliver with (Solana also refuses a window that seats an ineligible member), so the
-   // window is all they need, and the roster stays within MAX_SCHEDULED_BATCH_OPERATORS however many
-   // operators register. A member whose opreg row was pruned is left out.
-   // IMPORTANT: Must come before BATCH_OPERATOR_GROUPS so that the ETH outpost's
-   // _handleOperators populates operatorEthAddress before _handleBatchOperatorGroups
-   // looks up those addresses.
-   {
+   state_tbl.set(ram_payer, key, state);
+
+   // Queue the OPERATORS roster for this outpost: every member of the group it describes to the outpost
+   // (`announced_group`), with its current status and authex chain addresses. Outposts read the roster only
+   // to map those members to the keys they deliver with (Solana also refuses a group that seats an
+   // ineligible member), so they are all it needs, and the roster stays within
+   // MAX_OPERATORS_PER_EPOCH however many operators register. A member whose opreg row was pruned is
+   // left out.
+   // An outpost keeps the last roster it received, so the roster is queued to it only when it
+   // differs from the one last queued to it (`rostersent`). Members are listed by account.
+   // IMPORTANT: Must come before BATCH_OPERATOR_GROUPS: Solana applies attestations in order and
+   // resolves the groups against the roster it holds. (Ethereum seats the groups after the envelope's
+   // last attestation.)
+   const std::vector<name> group         = announced_group(state);
+   bool                    roster_queued = false;
+   if (active_outpost) {
       opp::attestations::Operators ops_attest;
       opreg::operators_t opreg_ops(OPREG_ACCOUNT);
       authex::links_t authex_links(AUTHEX_ACCOUNT);
       auto links_by_name = authex_links.get_index<"byname"_n>();
 
-      for (const auto& group : state.batch_op_groups) {
-         for (const auto& member : group) {
-            const auto op = opreg_ops.try_get(opreg::operator_key{member.value});
-            if (!op) continue;
+      std::vector<name> members = group;
+      std::sort(members.begin(), members.end());
 
-            opp::attestations::OperatorEntry entry;
-            entry.account.name = member.to_string();
-            entry.type = op->type;
-            entry.status = op->status;
+      for (const name member : members) {
+         const auto op = opreg_ops.try_get(opreg::operator_key{member.value});
+         if (!op) continue;
 
-            // Collect all authex-linked chain addresses for this operator.
-            // Store raw public key bytes from the variant (33 bytes for EM/secp256k1,
-            // 32 bytes for ED/Ed25519).
-            auto link_it = links_by_name.lower_bound(member.value);
-            while (link_it != links_by_name.end() && link_it->username == member) {
-               opp::types::ChainAddress chain_addr;
-               chain_addr.kind = link_it->chain_kind;
+         opp::attestations::OperatorEntry entry;
+         entry.account.name = member.to_string();
+         entry.type = op->type;
+         entry.status = op->status;
 
-               std::visit([&](const auto& key_data) {
-                  using T = std::decay_t<decltype(key_data)>;
-                  if constexpr (std::is_same_v<T, webauthn_public_key>) {
-                     // EM (secp256k1 compressed) — 33 bytes in key.key
-                     chain_addr.address.assign(key_data.key.begin(), key_data.key.end());
-                  } else if constexpr (std::is_same_v<T, ed_public_key>) {
-                     // ED (Ed25519) — 32 bytes
-                     chain_addr.address.assign(
-                        reinterpret_cast<const char*>(key_data.data()),
-                        reinterpret_cast<const char*>(key_data.data() + key_data.size()));
-                  } else if constexpr (std::is_same_v<T, ecc_public_key>) {
-                     // K1/R1 (secp256k1/P-256 compressed) — 33 bytes
-                     chain_addr.address.assign(key_data.begin(), key_data.end());
-                  }
-                  // Skip BLS keys — not used for chain address linking
-               }, link_it->pub_key);
+         // Collect all authex-linked chain addresses for this operator.
+         // Store raw public key bytes from the variant (33 bytes for EM/secp256k1,
+         // 32 bytes for ED/Ed25519).
+         auto link_it = links_by_name.lower_bound(member.value);
+         while (link_it != links_by_name.end() && link_it->username == member) {
+            opp::types::ChainAddress chain_addr;
+            chain_addr.kind = link_it->chain_kind;
 
-               entry.addresses.push_back(std::move(chain_addr));
-               ++link_it;
-            }
+            std::visit([&](const auto& key_data) {
+               using T = std::decay_t<decltype(key_data)>;
+               if constexpr (std::is_same_v<T, webauthn_public_key>) {
+                  // EM (secp256k1 compressed) — 33 bytes in key.key
+                  chain_addr.address.assign(key_data.key.begin(), key_data.key.end());
+               } else if constexpr (std::is_same_v<T, ed_public_key>) {
+                  // ED (Ed25519) — 32 bytes
+                  chain_addr.address.assign(
+                     reinterpret_cast<const char*>(key_data.data()),
+                     reinterpret_cast<const char*>(key_data.data() + key_data.size()));
+               } else if constexpr (std::is_same_v<T, ecc_public_key>) {
+                  // K1/R1 (secp256k1/P-256 compressed) — 33 bytes
+                  chain_addr.address.assign(key_data.begin(), key_data.end());
+               }
+               // Skip BLS keys — not used for chain address linking
+            }, link_it->pub_key);
 
-            ops_attest.operators.push_back(std::move(entry));
+            entry.addresses.push_back(std::move(chain_addr));
+            ++link_it;
          }
+
+         ops_attest.operators.push_back(std::move(entry));
       }
 
-      // An empty roster tells an outpost nothing (Solana skips it as an anomaly), so an empty window
-      // queues none; the BatchOperatorGroups withhold below reports that state.
+      // An empty roster tells an outpost nothing (Solana skips it as an anomaly), so an unseated schedule
+      // queues none; the BatchOperatorGroups block below reports that state.
       if (!ops_attest.operators.empty()) {
          std::vector<char> encoded;
          auto out = zpp::bits::out{encoded, zpp::bits::no_size{}};
          (void)out(ops_attest);
+         const checksum256 roster_hash = sha256(encoded.data(), encoded.size());
 
-         sysio::chains::chains_t chains_tbl(CHAINS_ACCOUNT);
-         for (auto it = chains_tbl.begin(); it != chains_tbl.end(); ++it) {
-            if (!is_active_outpost(*it)) continue;
+         rostersent_t sent_tbl(get_self());
+         const std::optional<roster_sent> sent = sent_tbl.try_get(key);
+         if (!sent || sent->roster_hash != roster_hash) {
+            sent_tbl.set(ram_payer, key, roster_sent{.chain_code = key.chain_code, .roster_hash = roster_hash});
+            roster_queued = true;
             action(
                permission_level{get_self(), "owner"_n},
                MSGCH_ACCOUNT,
-               "queueout"_n,
+               msgch_actions::QUEUE_OUT,
                std::make_tuple(
-                  it->code.value,
+                  key.chain_code,
                   opp::types::ATTESTATION_TYPE_OPERATORS,
                   encoded
                )
@@ -811,292 +738,294 @@ void epoch::finishadv(uint32_t epoch_index, int64_t emission_amount) {
       }
    }
 
-   // Queue BATCH_OPERATOR_GROUPS attestation for each outpost.
-   //
-   // Ships ALL groups, and an active index that points ONE EPOCH AHEAD --
-   // at the group that will be on duty for `current_epoch_index + 1`, not the
-   // one on duty now (SOL-378 / WNS-141).
-   //
-   // The lookahead is what makes outpost-side admission possible at all. An
-   // outpost that scopes `epoch_in` admission to its seated active group must
-   // already hold epoch N's duty group BEFORE epoch N's envelope arrives --
-   // because that envelope's own deliverer is a member of epoch N's group, and
-   // authorising it is what lets the envelope land. Shipping epoch N's roster
-   // inside epoch N's envelope is circular: the roster that would authorise the
-   // delivery is inside the envelope being refused, so the bridge stalls
-   // permanently at the first rotation.
-   //
-   // Emitting the NEXT epoch's group here breaks that circle without loosening
-   // anything on the outpost: envelope N-1 seats epoch N's group, so when
-   // envelope N arrives the outpost already knows who is allowed to deliver it.
-   //
-   // Only the ATTESTATION looks ahead. The depot's own schedule state is
-   // untouched -- `current_batch_op_group` still names the group on duty NOW,
-   // and `finishadv` still slides the window so the front is the current epoch.
-   // Nothing that reads `epoch_state` changes meaning.
-   //
-   // `epoch_index` stays the epoch this envelope IS for; it identifies the
-   // envelope, not the roster, and no outpost reads it.
-   {
-      opp::attestations::BatchOperatorGroups attest;
-      // The window SLIDES; it does not rotate. `finishadv` erases the front and
-      // pushes a new tail, and every write to the cursor pins it to 0 (here,
-      // and `schbatchgps`) -- so the group on duty NEXT is simply the one
-      // after the cursor.
-      //
-      // Deliberately NOT `(cursor + 1) % group_count`. A modulo encodes ring
-      // semantics this window does not have: on wrap it yields 0, which names
-      // the group whose duty just STARTED. That ships a stale roster with
-      // nothing to catch it -- no compile error, no failing test, and the
-      // outpost cannot distinguish a stale index from a fresh one.
-      //
-      // The bound check is also what keeps an EMPTY schedule off a division.
-      // `group_count == 0` is reachable here: the slide above is guarded by
-      // `!empty()`, but nothing requires a seated schedule before this block,
-      // and `% 0` is an `i32.rem_u` trap that would abort `finishadv` and halt
-      // epoch advancement chain-wide.
-      //
-      // Falling back to the cursor covers the single-group case: the same
-      // operators serve every epoch, so current IS next.
-      //
-      // The cursor is pinned to 0 by every write to it, and the fallback is
-      // only correct BECAUSE of that -- with a non-zero cursor it would return
-      // the group whose duty just started, which is the stale-roster outcome
-      // the modulo was rejected for. The invariant is asserted at the WRITE
-      // site (`state.current_batch_op_group = 0` earlier in this same call),
-      // not here: a check at this point is unreachable-by-construction and so
-      // proves nothing -- it can only ever observe the value assigned a few
-      // hundred lines above it.
-      const uint32_t group_count = static_cast<uint32_t>(state.batch_op_groups.size());
-      const uint32_t next_index  = state.current_batch_op_group + 1;
-      const uint32_t next_group_index =
-         next_index < group_count ? next_index : state.current_batch_op_group;
-
-      // NEVER publish an empty "next". The index names the group the outpost
-      // will admit `epoch_in` against and size its quorum from, so an empty
-      // one is not a degraded roster -- it is an invalid attestation, and
-      // seating it wedges the outpost permanently (the handler that could
-      // replace the window runs only past the gate the empty group breaks).
-      //
-      // This is the ONE sound guarantee available here. The slide cannot buy
-      // non-emptiness by backfilling: with an ACTIVE pool smaller than the
-      // window, N groups that are both FULL and DISJOINT do not exist, and
-      // both escapes are unsound (see the slide's comment -- re-seating a
-      // resident breaks Ethereum's chunk-position disjointness; a short group
-      // lowers the quorum denominator it defines). So the schedule is left
-      // alone and the decision lands here. Withholding the attestation leaves
-      // the outpost on its previous window -- the same end state its own
-      // guards reach, without shipping an invalid payload.
-      //
-      // Cost, accepted deliberately: the withheld attestation also carries
-      // `epoch_duration_sec` and the whole-window resync that
-      // batch-operator-schedule-window.md wants on every envelope, so both are
-      // skipped for this epoch too. Shipping the payload with the index pinned
-      // to the CURRENT group instead would keep them, but it names a group the
-      // outpost must not treat as next, and the Solana handler refuses a window
-      // carrying an empty group regardless -- so it buys nothing here.
-      //
-      // Withheld by SKIPPING THE QUEUEOUT ONLY -- never by returning from
-      // `finishadv`, which still has the epoch's remaining attestations and
-      // actions to issue after this block.
-      const bool have_next_group =
-         next_group_index < group_count && !state.batch_op_groups[next_group_index].empty();
-      if (!have_next_group) {
-         sysio::print("sysio.epoch::finishadv: no non-empty next group to publish at epoch ",
-                      state.current_epoch_index,
-                      " (groups=", group_count, ", next_index=", next_group_index,
-                      "); withholding BatchOperatorGroups -- outposts retain their "
-                      "previous window\n");
+   // Queue the BATCH_OPERATOR_GROUPS attestation for this outpost: the one group it admits `epoch_in` against
+   // (`announced_group`, at `ONLY_GROUP_INDEX`), stamped with the epoch this envelope is for. An outpost keeps the
+   // group for every later epoch until another replaces it, and resolves its seats from the roster it holds when it
+   // seats it, so the group ships at genesis, with an announcement and with an OPERATORS roster. An unseated schedule
+   // (`schbatchgps` not run) has no group to publish; withholding it leaves the outpost on the group it holds.
+   // Withheld by skipping the queueout only, never by returning: `finishadv` still builds the envelope below.
+   if (active_outpost) {
+      const bool have_group = !group.empty();
+      if (!have_group) {
+         sysio::print("sysio.epoch::finishadv: no seated group to publish for chain ", chain_code.to_string(),
+                      " at epoch ", state.current_epoch_index,
+                      "; withholding BatchOperatorGroups -- outposts retain their group\n");
       }
-      attest.active_group_index = zpp::bits::vuint32_t{next_group_index};
-      attest.epoch_index = zpp::bits::vuint32_t{state.current_epoch_index};
-      // Propagate the depot's minimum epoch duration so the outpost can
-      // evaluate the fallback (path-2) majority consensus after this many
-      // seconds since the current epoch started — see
-      // .claude/rules/opp-consensus.md.
-      attest.epoch_duration_sec = zpp::bits::vuint32_t{cfg.epoch_duration_sec};
-      for (auto& group : state.batch_op_groups) {
+      if (have_group && (!had_expiring_group || announced || roster_queued)) {
+         opp::attestations::BatchOperatorGroups attest;
+         attest.active_group_index = zpp::bits::vuint32_t{ONLY_GROUP_INDEX};
+         attest.epoch_index        = zpp::bits::vuint32_t{state.current_epoch_index};
+         // This chain's minimum epoch duration. The outposts keep it for information only: their consensus tips on
+         // the first strict majority, at any time.
+         attest.epoch_duration_sec = zpp::bits::vuint32_t{cfg.epoch_duration_sec};
          opp::attestations::BatchOperatorGroup grp;
-         for (auto& op_name : group) {
+         for (const name op_name : group) {
             opp::types::ChainAddress addr;
             addr.kind = opp::types::CHAIN_KIND_WIRE;
-            auto name_str = op_name.to_string();
+            const std::string name_str = op_name.to_string();
             addr.address.assign(name_str.begin(), name_str.end());
             grp.operators.push_back(std::move(addr));
          }
          attest.groups.push_back(std::move(grp));
-      }
 
-      std::vector<char> encoded;
-      auto out = zpp::bits::out{encoded, zpp::bits::no_size{}};
-      (void)out(attest);
-
-      // `have_next_group` gates the QUEUEOUT, not `finishadv` -- see above.
-      if (have_next_group) {
-         sysio::chains::chains_t chains_tbl(CHAINS_ACCOUNT);
-         for (auto it = chains_tbl.begin(); it != chains_tbl.end(); ++it) {
-            if (!is_active_outpost(*it)) continue;
-            action(
-               permission_level{get_self(), "owner"_n},
-               MSGCH_ACCOUNT,
-               "queueout"_n,
-               std::make_tuple(
-                  it->code.value,
-                  opp::types::ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS,
-                  encoded
-               )
-            ).send();
-         }
-      }
-   }
-
-   // Build outbound envelopes for each outpost
-   {
-      sysio::chains::chains_t chains_tbl(CHAINS_ACCOUNT);
-      for (auto it = chains_tbl.begin(); it != chains_tbl.end(); ++it) {
-         if (!is_active_outpost(*it)) continue;
+         std::vector<char> encoded;
+         auto out = zpp::bits::out{encoded, zpp::bits::no_size{}};
+         (void)out(attest);
          action(
             permission_level{get_self(), "owner"_n},
             MSGCH_ACCOUNT,
-            "buildenv"_n,
-            std::make_tuple(it->code.value)
+            msgch_actions::QUEUE_OUT,
+            std::make_tuple(
+               key.chain_code,
+               opp::types::ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS,
+               encoded
+            )
          ).send();
       }
    }
 
-   // Emissions side. Accrual and history precede advance's payout sibling:
-   //   1. accrueepoch: always queued. Records this epoch's per-epoch share
-   //      onto t5state (pending_emission_amount + batch_group_epochs[group]
-   //      + last_epoch_emission for decay continuity). The share may be 0.
-   //   2. rcrdbatch: always queued. Records the immutable roster that accrued
-   //      this epoch after the schedule has slid for the next advance.
-   //   3. payepoch: queued only on pay-epochs. Reads the now-updated t5state
-   //      (which already includes this epoch's contribution from step 1),
-   //      distributes period_emission, and resets the accumulator.
-   // The continuation completes before that sibling; this ordering guarantees
-   // payepoch sees the post-accrue roster history and state.
-   std::vector<name> active_batch_op_members;
-   if (state.current_batch_op_group < state.batch_op_groups.size()) {
-      active_batch_op_members = state.batch_op_groups[state.current_batch_op_group];
+   // Build this outpost's outbound envelope, stamped with its own epoch index.
+   if (active_outpost) {
+      action(
+         permission_level{get_self(), "owner"_n},
+         MSGCH_ACCOUNT,
+         msgch_actions::BUILD_ENVELOPE,
+         std::make_tuple(key.chain_code)
+      ).send();
    }
-
-   action(
-      permission_level{get_self(), "owner"_n},
-      SYSTEM_ACCOUNT,
-      "accrueepoch"_n,
-      std::make_tuple(
-         state.current_epoch_index,
-         state.current_batch_op_group,
-         emission_amount
-      )
-   ).send();
-
-   action(
-      permission_level{get_self(), "owner"_n},
-      SYSTEM_ACCOUNT,
-      "rcrdbatch"_n,
-      std::make_tuple(state.current_epoch_index, active_batch_op_members)
-   ).send();
 
    // No scheduled cleanup of `sysio.msgch::envelopes` is needed here:
    // `deliver` prunes rows older than the previous epoch. The durable audit
-   // trail lives in the `envelope_log` table on the same contract, capped at
-   // `active_outposts * 2 * cfg.epoch_retention_envelope_log_count`
-   // and pruned head-first on overflow.
+   // trail lives in the `envelope_log` table on the same contract, where each
+   // outpost keeps `2 * cfg.epoch_retention_envelope_log_count` rows.
 }
 
 // ---------------------------------------------------------------------------
-//  schbatchgps — initial fill of the N-group sliding window
+//  schbatchgps — seat one chain's group
 //
-//  Called ONCE at bootstrap. Reads ACTIVE batch operators from sysio.opreg,
-//  sorts non-bootstrapped first (progressive-takeover preference per
-//  .claude/rules/batch-operator-schedule-preference.md), and partitions
-//  them into N groups (`cfg.batch_op_groups`). The resulting window is
-//  [epoch_1_group, epoch_2_group, ..., epoch_N_group].
-//
-//  After this, every per-epoch `finishadv` pops the front group and pushes
-//  a new tail group, where the tail's members are drawn from the ACTIVE
-//  pool MINUS anyone still resident in the N-1 surviving groups. The
-//  window itself encodes "scheduled in the last N-1 epochs"; no separate
-//  history table is needed.
+//  Seats the chain's one group (`FIXED_SCHEDULE_GROUPS`) from the ACTIVE batch operators SERVING it,
+//  non-bootstrapped first (progressive-takeover preference per
+//  .claude/rules/batch-operator-schedule-preference.md), then by account. Always a full group: it refuses a
+//  chain with fewer than `operators_per_epoch` (= `batch_operator_minimum_active`) such operators. Runs at
+//  bootstrap, and as governance's reseat of a group that can no longer reach its seat majority (README,
+//  Recovery); after it, `finishadv` replaces the group only with a draw of at least `min_group_seats`.
 // ---------------------------------------------------------------------------
-void epoch::schbatchgps() {
+void epoch::schbatchgps(sysio::slug_name chain_code) {
    require_auth(get_self());
 
-   epochcfg_t cfg_tbl(get_self());
-   check(cfg_tbl.exists(), "epoch config not initialized");
-   auto cfg = cfg_tbl.get();
+   const chain_key    key{chain_code.value};
+   const epoch_config cfg = epochcfg_t(get_self()).get(key, EPOCH_CONFIG_NOT_INITIALIZED.data());
 
-   // Collect ACTIVE batch operators (non-bootstrapped first, then bootstrapped).
-   opreg::operators_t opreg_ops(OPREG_ACCOUNT);
-   auto status_idx = opreg_ops.get_index<"bystatus"_n>();
-   std::vector<std::pair<name, bool>> available_batch; // (account, is_bootstrapped)
-   for (auto it = status_idx.lower_bound(
-           magic_enum::enum_integer(OperatorStatus::OPERATOR_STATUS_ACTIVE));
-        it != status_idx.end() &&
-        it->status == OperatorStatus::OPERATOR_STATUS_ACTIVE; ++it) {
-      if (it->type == OperatorType::OPERATOR_TYPE_BATCH) {
-         available_batch.push_back({it->account, it->is_bootstrapped});
-      }
-   }
-   check(available_batch.size() >= cfg.batch_operator_minimum_active,
-         "not enough available batch operators for group assignment");
-   std::sort(available_batch.begin(), available_batch.end(),
-      [](const auto& a, const auto& b) {
-         if (a.second != b.second) return !a.second; // non-bootstrapped first
-         return a.first < b.first;
-      });
-   available_batch.resize(cfg.batch_operator_minimum_active);
+   // The chain's ACTIVE serving batch operators, non-bootstrapped first, then bootstrapped.
+   const std::vector<pool_member> available_batch = schedule_pool(chain_code, {});
+   check(available_batch.size() >= cfg.operators_per_epoch, "not enough available batch operators for group assignment");
 
-   // Even/odd interleave to spread non-bootstrapped + bootstrapped across groups.
-   std::vector<name> shuffled;
-   shuffled.reserve(available_batch.size());
-   for (size_t i = 0; i < available_batch.size(); i += 2)
-      shuffled.push_back(available_batch[i].first);
-   for (size_t i = 1; i < available_batch.size(); i += 2)
-      shuffled.push_back(available_batch[i].first);
-
-   // Partition into N groups of `operators_per_epoch` members.
-   std::vector<std::vector<name>> new_groups;
-   new_groups.reserve(cfg.batch_op_groups);
-   for (uint32_t g = 0; g < cfg.batch_op_groups; ++g) {
-      std::vector<name> group;
-      group.reserve(cfg.operators_per_epoch);
-      uint32_t start = g * cfg.operators_per_epoch;
-      for (uint32_t i = 0; i < cfg.operators_per_epoch && (start + i) < shuffled.size(); ++i) {
-         group.push_back(shuffled[start + i]);
-      }
-      new_groups.push_back(std::move(group));
+   std::vector<name> group;
+   group.reserve(cfg.operators_per_epoch);
+   for (size_t i = 0; i < cfg.operators_per_epoch; ++i) {
+      group.push_back(available_batch[i].account);
    }
 
-   // Store the window; advance picks up from here.
+   // Store the group; advance picks up from here.
    epochstate_t state_tbl(get_self());
-   epoch_state state = state_tbl.get_or_default(epoch_state{});
-   state.batch_op_groups = new_groups;
-   state.current_batch_op_group = 0; // front-of-window is always current
+   epoch_state state = state_tbl.try_get(key).value_or(epoch_state{.chain_code = key.chain_code});
+   state.batch_op_groups        = {std::move(group)};
+   state.current_batch_op_group = ONLY_GROUP_INDEX;
+   state.next_group.clear();
+   state_tbl.set(ram_payer, key, state);
+}
+
+// ---------------------------------------------------------------------------
+//  seteconomy
+// ---------------------------------------------------------------------------
+void epoch::seteconomy(uint32_t epoch_duration_sec, sysio::time_point_sec start_time) {
+   require_auth(get_self());
+
+   check(epoch_duration_sec >= MIN_ECONOMIC_EPOCH_DURATION_SEC,
+         "economic epoch_duration_sec must be >= MIN_ECONOMIC_EPOCH_DURATION_SEC");
+   check(epoch_duration_sec <= MAX_ECONOMIC_EPOCH_DURATION_SEC,
+         "economic epoch_duration_sec exceeds 30-day ceiling");
+   check(start_time.sec_since_epoch() > 0, "economic start_time must be set");
+
+   // The grid is anchored at start_time: once an economic epoch has opened, moving the anchor would
+   // re-date every epoch already accrued.
+   //
+   // While a boundary has passed without its tick, withdrawals are already dated by the boundaries still to be
+   // ticked, so the grid may not change until the crank is current. Once it is, a new duration spaces only the
+   // boundaries after the next one: no boundary that has passed moves, nor, once the clock has ticked, the next one.
+   // A grid whose start is still ahead may be re-anchored, even into the past unless a collateral withdrawal is
+   // queued.
+   economycfg_t         cfg_tbl(get_self());
+   const economic_state state = economystate_t(get_self()).get_or_default(economic_state{});
+   bool start_moves = true;
+   if (cfg_tbl.exists()) {
+      const economic_config current = cfg_tbl.get();
+      if (state.current_epoch_index > 0) {
+         check(start_time == current.start_time,
+               "economic start_time is fixed once the economic clock has started");
+      }
+      start_moves = start_time != current.start_time;
+      const bool changes = epoch_duration_sec != current.epoch_duration_sec || start_moves;
+      check(!changes || economic_epoch_index_at(current_time_point()) == state.current_epoch_index,
+            "economic clock is behind: tick every passed boundary before changing it");
+   }
+
+   // A queued withdrawal waits for boundaries after its request (sysio.opreg's economic wait). Every boundary of a
+   // start that is not ahead lies at or before now, so while one is queued the start may only be set ahead.
+   if (start_moves && time_point{start_time} <= current_time_point()) {
+      opreg::wtdwqueue_t withdrawals(OPREG_ACCOUNT);
+      check(withdrawals.begin() == withdrawals.end(),
+            "economic start_time must be ahead while a collateral withdrawal is queued");
+   }
+
+   const economic_config updated{
+      .epoch_duration_sec = epoch_duration_sec,
+      .start_time         = start_time,
+   };
+
+   // The emissions pay-period accumulation bound (see emissions.hpp) depends on the length of the epochs a tick
+   // accrues: scale_annual_to_epoch is linear in it, so a longer epoch raises the per-epoch emission ceiling that
+   // sysio.system::setemitcfg validated against the pay cadence. The next tick closes the open epoch at the length it
+   // opened with, and later ticks close epochs of the new duration, so the bound takes the longer of the two.
+   // Re-validated against the stored emission config so no ordering of the two setters can accept a period whose
+   // accumulation would saturate the pending accumulator.
+   {
+      sysiosystem::emissions::emitcfg_t emit_cfg_tbl(SYSTEM_ACCOUNT);
+      if (emit_cfg_tbl.exists()) {
+         sysiosystem::emissions::t5state_t t5s_tbl(SYSTEM_ACCOUNT);
+         const int64_t pending = t5s_tbl.exists() ? t5s_tbl.get().pending_emission_amount : 0;
+         check(sysiosystem::emissions::period_accrual_fits_asset_range(
+                  emit_cfg_tbl.get(), longest_accruing_epoch_sec(updated, state), pending),
+               "per-epoch emission ceiling x pay_cadence_epochs exceeds the asset range at this epoch_duration_sec");
+      }
+   }
+
+   cfg_tbl.set(updated, ram_payer);
+}
+
+// ---------------------------------------------------------------------------
+//  tickeconomy
+// ---------------------------------------------------------------------------
+void epoch::tickeconomy(uint32_t epoch_index) {
+   economycfg_t cfg_tbl(get_self());
+   check(cfg_tbl.exists(), "economic clock not configured");
+   const auto cfg = cfg_tbl.get();
+
+   // The economy starts with the network: no economic epoch opens before the network genesis,
+   // however far in the past start_time lies. From then on the clock never waits on consensus.
+   check(network_genesis_done(), "the economic clock starts at the network genesis");
+
+   economystate_t state_tbl(get_self());
+   economic_state state = state_tbl.get_or_default(economic_state{});
+   check(epoch_index == state.current_epoch_index + 1, "economic epoch_index is not the next economic epoch");
+
+   // Fixed grid: epoch 1 opens at start_time and each later boundary is the previous one plus the
+   // duration in force, so a late crank changes when an epoch is processed, never what it accrues.
+   const time_point boundary = state.current_epoch_index == 0
+      ? time_point{cfg.start_time}
+      : state.next_epoch_start;
+   check(current_time_point() >= boundary, "economic epoch boundary has not passed");
+
+   // The epoch this tick closes, from the previous boundary to this one, at the length it opened with: the tick
+   // accrues its emission share and its block slots, so neither follows a duration set since.
+   const uint32_t closed_epoch_duration_sec = closing_epoch_duration_sec(cfg, state);
+   const time_point next_boundary = boundary + microseconds(static_cast<int64_t>(cfg.epoch_duration_sec) * 1'000'000);
+
+   // A payout spends only if the clock had caught up to the grid before this tick, so the tick that reaches it spends
+   // nothing either, and closes the open period even off cadence. Until then each pay epoch closes its own period;
+   // from then on payouts merge while the crank is behind.
+   const bool spend        = state.caught_up;
+   const bool crank_behind = current_time_point() >= next_boundary;
+   const bool reaches_grid = !spend && !crank_behind;
+   const auto gate =
+      check_emissions_ready(closed_epoch_duration_sec, epoch_index, crank_behind && spend, spend, reaches_grid);
+   if (gate.blocked()) {
+      sysio::print_f("epoch::tickeconomy: economic epoch %u emissions held -- see blocklog\n", epoch_index);
+      record_gate_block(get_self(), epoch_index, gate);
+   } else if (!gate.deferred) {
+      clear_gate_block(get_self());
+   }
+
+   state.current_epoch_index = epoch_index;
+   state.current_epoch_start = boundary;
+   state.next_epoch_start    = next_boundary;
+   if (!crank_behind) state.caught_up = true;
    state_tbl.set(state, ram_payer);
+
+   // Withdrawals mature on this clock, each held until every chain it waits on has also passed its
+   // consensus guard (sysio.opreg::flushwtdw reads the chains' epochs and their decisions). Matured rows
+   // credit remitclaims; no attestation is sent.
+   action(
+      permission_level{get_self(), "owner"_n},
+      OPREG_ACCOUNT,
+      opreg_actions::FLUSH_WITHDRAWALS,
+      std::make_tuple(epoch_index)
+   ).send();
+
+   // Accrual precedes the payout sibling, so payepoch reads the period total including this epoch.
+   if (gate.accrue) {
+      action(
+         permission_level{get_self(), "owner"_n},
+         SYSTEM_ACCOUNT,
+         system_actions::ACCRUE_EPOCH,
+         std::make_tuple(epoch_index, gate.emission_amount, closed_epoch_duration_sec)
+      ).send();
+   }
+   if (gate.pay) {
+      action(
+         permission_level{get_self(), "owner"_n},
+         SYSTEM_ACCOUNT,
+         system_actions::PAY_EPOCH,
+         std::make_tuple(epoch_index, gate.period_emission, spend)
+      ).send();
+   }
+
+   // One bounded step of any batch-duty settlement still open, every economic epoch. Settlements
+   // only exist once initt5 has run.
+   if (sysiosystem::emissions::records_batch_duty(SYSTEM_ACCOUNT)) {
+      action(
+         permission_level{get_self(), "owner"_n},
+         SYSTEM_ACCOUNT,
+         system_actions::SETTLE_DUTY,
+         std::make_tuple()
+      ).send();
+   }
 }
 
 // ---------------------------------------------------------------------------
 //  pause / unpause
 // ---------------------------------------------------------------------------
-void epoch::pause() {
+void epoch::pause(sysio::slug_name chain_code) {
    require_auth(CHALG_ACCOUNT);
 
-   epochstate_t state_tbl(get_self());
-   epoch_state state = state_tbl.get_or_default(epoch_state{});
+   const chain_key key{chain_code.value};
+   epochstate_t    state_tbl(get_self());
+   epoch_state     state = state_tbl.try_get(key).value_or(epoch_state{.chain_code = key.chain_code});
    state.is_paused = true;
-   state_tbl.set(state, ram_payer);
+   state_tbl.set(ram_payer, key, state);
 }
 
-void epoch::unpause() {
+void epoch::unpause(sysio::slug_name chain_code) {
    require_auth(CHALG_ACCOUNT);
 
-   epochstate_t state_tbl(get_self());
-   check(state_tbl.exists(), "epoch state not initialized");
-   auto state = state_tbl.get();
+   const chain_key key{chain_code.value};
+   epochstate_t    state_tbl(get_self());
+   epoch_state     state = state_tbl.get(key, "epoch state not initialized");
    state.is_paused = false;
-   state_tbl.set(state, ram_payer);
+   state_tbl.set(ram_payer, key, state);
+}
+
+// ---------------------------------------------------------------------------
+//  resendroster
+// ---------------------------------------------------------------------------
+void epoch::resendroster(sysio::slug_name code) {
+   require_auth(get_self());
+
+   rostersent_t sent_tbl(get_self());
+   sent_tbl.erase(chain_key{code.value}, "no roster has been queued to this outpost");
+
+   // The roster rides the chain's next envelope, so the chain is due no later than one minimum from now.
+   note_chain_traffic(get_self(), code, current_time_point());
 }
 
 } // namespace sysio

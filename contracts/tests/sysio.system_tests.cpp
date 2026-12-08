@@ -1,4 +1,5 @@
 #include <boost/test/unit_test.hpp>
+#include <sysio/chain/authorization_manager.hpp>
 #include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/resource_limits.hpp>
 #include <sysio/chain/wast_to_wasm.hpp>
@@ -300,6 +301,7 @@ BOOST_FIXTURE_TEST_CASE(producers_upgrade_system_contract, sysio_system_tester) 
                                                        ("proposer",      "alice1111111")
                                                        ("proposal_name", "upgrade1")
                                                        ("level",         permission_level{ name(producer_names[i]), config::active_name })
+                                                       ("proposal_hash", trx.id())
                           )
       );
    }
@@ -318,6 +320,7 @@ BOOST_FIXTURE_TEST_CASE(producers_upgrade_system_contract, sysio_system_tester) 
                                                     ("proposer",      "alice1111111")
                                                     ("proposal_name", "upgrade1")
                                                     ("level",         permission_level{ name(producer_names[14]), config::active_name })
+                                                    ("proposal_hash", trx.id())
                           )
    );
 
@@ -417,6 +420,7 @@ BOOST_FIXTURE_TEST_CASE( setparams, sysio_system_tester ) try {
                                                        ("proposer",      "alice1111111")
                                                        ("proposal_name", "setparams1")
                                                        ("level",         permission_level{ name(producer_names[i]), config::active_name })
+                                                       ("proposal_hash", trx.id())
                           )
       );
    }
@@ -496,6 +500,7 @@ BOOST_FIXTURE_TEST_CASE( wasmcfg, sysio_system_tester ) try {
                                                        ("proposer",      "alice1111111")
                                                        ("proposal_name", "setparams1")
                                                        ("level",         permission_level{ name(producer_names[i]), config::active_name })
+                                                       ("proposal_hash", trx.id())
                           )
       );
    }
@@ -660,6 +665,17 @@ BOOST_FIXTURE_TEST_CASE( setabi_setcode_memo, sysio_system_tester ) try {
    push_native( set_code_action, memo );
    metadata = control->find_account_metadata( alice );
    BOOST_REQUIRE( metadata != nullptr && metadata->code_hash != digest_type() );
+} FC_LOG_AND_RETHROW()
+
+// The system contract refuses retireacct until it enables retiring accounts, so the chain's retirement rolls back
+BOOST_FIXTURE_TEST_CASE( retireacct_not_enabled, sysio_system_tester ) try {
+   const name account = "retiree11111"_n;
+   create_account( account, config::system_account_name, false, false, false, false );
+   produce_blocks( 1 );
+
+   BOOST_REQUIRE_EXCEPTION( retire_account( account ), sysio_assert_message_exception,
+                            sysio_assert_message_is( "retireacct is not enabled" ) );
+   BOOST_REQUIRE( control->get_authorization_manager().find_permission( {account, config::owner_name} ) != nullptr );
 } FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_SUITE_END()

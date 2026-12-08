@@ -6,6 +6,7 @@ set(SYSIO_SYSTEM_SOURCES
    ${CMAKE_CURRENT_SOURCE_DIR}/src/producer_pay.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/ranking.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/limit_auth_changes.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/src/auth_sponsor.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/finalizer_key.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/peer_keys.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/trx_priority.cpp

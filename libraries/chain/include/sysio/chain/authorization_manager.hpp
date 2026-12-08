@@ -131,6 +131,8 @@ namespace sysio { namespace chain {
          void             check_deleteauth_authorization( const deleteauth& del, const vector<permission_level>& auths )const;
          void             check_linkauth_authorization( const linkauth& link, const vector<permission_level>& auths )const;
          void             check_unlinkauth_authorization( const unlinkauth& unlink, const vector<permission_level>& auths )const;
+         /// `retireacct` takes one authorization that satisfies its actor's `active`, whatever links the actor has.
+         void             check_retireacct_authorization( const vector<permission_level>& auths )const;
 
          std::optional<permission_name> lookup_linked_permission( account_name authorizer_account,
                                                                   scope_name code_account,
