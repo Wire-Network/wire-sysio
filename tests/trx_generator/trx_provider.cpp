@@ -11,6 +11,9 @@
 #include <boost/asio.hpp>
 #include <boost/asio/ip/tcp.hpp>
 
+#include <fmt/format.h>
+#include <magic_enum/magic_enum.hpp>
+
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -38,6 +41,112 @@ namespace sysio::testing {
    constexpr int provider_disconnect_wait_seconds = 30;
 
    std::atomic<uint64_t> trx_generator_connection_nonce{0};
+
+   namespace {
+      namespace http = boost::beast::http;
+
+      /// Joins the parts of a failed transaction's description.
+      constexpr std::string_view description_separator = ": ";
+
+      /// The text of `obj[key]` for a log line: a string as it is, any other value as JSON, and nothing when the key
+      /// is missing or null.
+      std::string field_text(const fc::variant_object& obj, const char* key) {
+         const auto itr = obj.find(key);
+         if (itr == obj.end() || itr->value().is_null()) {
+            return {};
+         }
+         if (itr->value().is_string()) {
+            return std::string(itr->value().get_string());
+         }
+         return fc::json::to_string(itr->value(), fc::time_point::maximum());
+      }
+
+      /// Appends `part` to `description`, separated from what is already there.
+      void append_description(std::string& description, std::string_view part) {
+         if (part.empty()) {
+            return;
+         }
+         if (!description.empty()) {
+            description += description_separator;
+         }
+         description += part;
+      }
+   } // namespace
+
+   std::string describe_trace_exception(const fc::variant& except) {
+      if (!except.is_object()) {
+         return fc::json::to_string(except, fc::time_point::maximum());
+      }
+      const auto& obj = except.get_object();
+
+      std::string description = field_text(obj, "name");
+      if (const auto code = field_text(obj, "code"); !code.empty()) {
+         description += fmt::format(" ({})", code);
+      }
+      append_description(description, field_text(obj, "message"));
+      if (const auto stack = obj.find("stack"); stack != obj.end() && stack->value().is_array()) {
+         for (const auto& entry : stack->value().get_array()) {
+            if (entry.is_object()) {
+               append_description(description, field_text(entry.get_object(), "msg"));
+            }
+         }
+      }
+
+      if (description.empty()) {
+         return fc::json::to_string(except, fc::time_point::maximum());
+      }
+      return description;
+   }
+
+   http_trx_response parse_http_trx_response(http::status status, std::string_view body, bool read_only) {
+      http_trx_response response;
+      const auto fail = [&response](std::string reason) {
+         response.failed         = true;
+         response.failure_reason = std::move(reason);
+         return response;
+      };
+
+      if (status != http::status::ok && status != http::status::accepted) {
+         return fail(fmt::format("HTTP status {} {}: {}", magic_enum::enum_integer(status),
+                                 std::string_view(http::obsolete_reason(status)), body));
+      }
+
+      try {
+         const fc::variant answer = fc::json::from_string(std::string(body));
+         if (!answer.is_object() || !answer.get_object().contains("processed") ||
+             !answer["processed"].is_object()) {
+            return fail(fmt::format("the answer holds no transaction trace: {}", body));
+         }
+         const auto& trace     = answer["processed"];
+         const auto& trace_obj = trace.get_object();
+
+         if (const auto except = trace_obj.find("except");
+             except != trace_obj.end() && !except->value().is_null()) {
+            return fail(describe_trace_exception(except->value()));
+         }
+         if (const auto receipt = trace_obj.find("receipt");
+             receipt == trace_obj.end() || !receipt->value().is_object()) {
+            return fail(fmt::format("the trace has no receipt: {}", body));
+         }
+
+         // Only a read-only transaction's details are recorded, so only its details need to be there.
+         if (read_only) {
+            // Read every field before setting the trace info, so a missing one leaves it invalid.
+            acked_trx_trace_info info;
+            info._block_num       = trace["block_num"].as<uint32_t>();
+            info._cpu_usage_us    = trace["elapsed"].as<uint32_t>();
+            info._net_usage_words = trace["net_usage"].as<uint32_t>();
+            info._block_time      = trace["block_time"].as_string();
+            info._valid           = true;
+            response.trace_info   = std::move(info);
+         }
+      } catch (const fc::exception& e) {
+         return fail(fmt::format("cannot read the answer: {}: {}", e.to_string(), body));
+      } catch (const std::exception& e) {
+         return fail(fmt::format("cannot read the answer: {}: {}", e.what(), body));
+      }
+      return response;
+   }
 
    /** Serializes a net_message payload with the fixed-size P2P message length prefix. */
    template<typename Message>
@@ -420,7 +529,8 @@ namespace sysio::testing {
               _sent.load(), _acknowledged.load(), waited);
       }
       if (_errors.load()) {
-         elog("{} errors reported during http calls, see logs", _errors.load());
+         elog("{} of {} transactions sent over http failed or were rejected by the node, see logs", _errors.load(),
+              _sent.load());
       }
    }
 
@@ -429,7 +539,7 @@ namespace sysio::testing {
    }
 
    bool http_connection::is_read_only_transaction() {
-      return _config._api_endpoint == "/v1/chain/send_read_only_transaction";
+      return _config._api_endpoint == send_read_only_transaction_api_endpoint;
    }
 
    void http_connection::send_transaction(const chain::packed_transaction& trx) {
@@ -453,59 +563,26 @@ namespace sysio::testing {
                                     boost::beast::http::response<boost::beast::http::string_body> response) {
              trx_acknowledged(trx_id, fc::time_point::now());
              if (ec) {
-                elog("http error: {}: {}", ec.value(), ec.message());
+                elog("Transaction {} http error: {}: {}", trx_id, ec.value(), ec.message());
                 ++_errors;
                 return;
              }
-
-             if (this->needs_response_trace_info() && response.result() == boost::beast::http::status::ok) {
-                bool exception = false;
-                auto exception_handler = [this, &response, &exception](const fc::exception_ptr& ex) {
-                   elog("Fail to parse JSON from string: {}", response.body());
-                   ++_errors;
-                   exception = true;
-                };
-                try {
-                   fc::variant resp_json = fc::json::from_string(response.body());
-                   if (resp_json.is_object() && resp_json.get_object().contains("processed")) {
-                      const auto& processed      = resp_json["processed"];
-                      const auto& block_num      = processed["block_num"].as_uint64();
-                      const auto& block_time     = processed["block_time"].as_string();
-                      const auto& elapsed_time     = processed["elapsed"].as_uint64();
-                      bool executed = false;
-                      uint32_t    net            = 0;
-                      uint32_t    cpu            = 0;
-                      if (processed.get_object().contains("receipt")) {
-                         const auto& receipt = processed["receipt"];
-                         if (receipt.is_object()) {
-                            executed = true;
-                            net    = processed["net_usage"].as_int64();
-                            cpu    = processed["total_cpu_usage_us"].as_int64();
-                         }
-                         if (executed) {
-                            record_trx_info(trx_id, block_num, this->is_read_only_transaction() ? elapsed_time : cpu, net, block_time);
-                         } else {
-                            elog("async_http_request Transaction receipt status not executed: {}", response.body());
-                         }
-                      } else {
-                         elog("async_http_request Transaction failed, no receipt: {}", response.body());
-                      }
-                   } else {
-                      elog("async_http_request Transaction failed, transaction not processed: {}", response.body());
-                   }
-                } CATCH_AND_CALL(exception_handler)
-                if (exception)
-                   return;
-             }
-
-             if (!(response.result() == boost::beast::http::status::accepted ||
-                   response.result() == boost::beast::http::status::ok)) {
-                elog("async_http_request Failed with response http status code: {}, response: {}",
-                     response.result_int(), response.body());
-             }
-             ++this->_acknowledged;
+             handle_response(trx_id, response.result(), response.body());
           });
       ++_sent;
+   }
+
+   void http_connection::handle_response(const sysio::chain::transaction_id_type& trx_id, http::status status,
+                                         std::string_view body) {
+      const http_trx_response outcome = parse_http_trx_response(status, body, is_read_only_transaction());
+      if (outcome.failed) {
+         ++_errors;
+         elog("Transaction {} failed: {}", trx_id, outcome.failure_reason);
+      } else if (needs_response_trace_info()) {
+         const auto& info = outcome.trace_info;
+         record_trx_info(trx_id, info._block_num, info._cpu_usage_us, info._net_usage_words, info._block_time);
+      }
+      ++_acknowledged;
    }
 
    void http_connection::record_trx_info(const sysio::chain::transaction_id_type& trx_id, uint32_t block_num,

@@ -4,6 +4,8 @@
 #include <simple_rest_server.hpp>
 #include <test_ports.hpp>
 #include <sysio/net_plugin/protocol.hpp>
+#include <sysio/chain/exceptions.hpp>
+#include <sysio/chain/trace.hpp>
 #include <fc/filesystem.hpp>
 
 #define BOOST_TEST_MODULE trx_generator_tests
@@ -12,18 +14,27 @@
 #include <boost/asio/read.hpp>
 #include <boost/asio/write.hpp>
 
+#include <fmt/format.h>
+#include <magic_enum/magic_enum.hpp>
+#include <spdlog/logger.h>
+#include <spdlog/sinks/ostream_sink.h>
+
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <future>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace sysio;
@@ -185,7 +196,16 @@ static chain::signed_transaction make_test_signed_transaction() {
 } // namespace
 
 namespace http = boost::beast::http;
-struct echo_server_impl : rest::simple_server<echo_server_impl> {
+
+/// Content type of the echo server's answers.
+constexpr std::string_view echo_content_type = "text/plain";
+/// Content type of a node's answers.
+constexpr std::string_view node_answer_content_type = "application/json";
+
+/// A local HTTP server for provider tests: answers POSTs to one target with what `answer_function` returns.
+struct test_http_server : rest::simple_server<test_http_server> {
+   /// Status and body of the answer to one request.
+   using answer_function = std::function<std::pair<http::status, std::string>(const http::request<http::string_body>&)>;
 
    std::string server_header() const { return "/"; }
 
@@ -196,24 +216,34 @@ struct echo_server_impl : rest::simple_server<echo_server_impl> {
    bool allow_method(http::verb method) const { return method == http::verb::post; }
 
    std::optional<http::response<http::string_body>> on_request(http::request<http::string_body>&& req) {
-      if (req.target() != api_name)
+      if (req.target() != _target)
          return {};
-      http::response<http::string_body> res{http::status::ok, req.version()};
-      // Respond to POST request
+      auto [status, body] = _answer(req);
+      http::response<http::string_body> res{status, req.version()};
       res.set(http::field::server, server_header());
-      res.set(http::field::content_type, "text/plain");
+      res.set(http::field::content_type, _content_type);
       res.keep_alive(req.keep_alive());
-      // echo request body back in response body
-      res.body() = req.body();
+      res.body() = std::move(body);
       res.prepare_payload();
       return res;
    }
 
    fc::named_thread_pool<struct trxgen>           _trx_gen_server_thread_pool;
    boost::asio::io_context::strand                _trx_gen_server_strand;
+   std::string                                    _target;
+   std::string                                    _content_type;
+   answer_function                                _answer;
 
-   echo_server_impl()
-       : _trx_gen_server_strand(_trx_gen_server_thread_pool.get_executor()) {}
+   /**
+    * @param target       the only request target the server answers
+    * @param content_type content type of its answers
+    * @param answer       makes the answer to each request; called on the server's thread
+    */
+   test_http_server(std::string target, std::string content_type, answer_function answer)
+       : _trx_gen_server_strand(_trx_gen_server_thread_pool.get_executor())
+       , _target(std::move(target))
+       , _content_type(std::move(content_type))
+       , _answer(std::move(answer)) {}
 
    void start(boost::asio::ip::tcp::endpoint endpoint) {
       run(_trx_gen_server_thread_pool.get_executor(), endpoint);
@@ -223,7 +253,7 @@ struct echo_server_impl : rest::simple_server<echo_server_impl> {
 
    void shutdown() {
       _trx_gen_server_thread_pool.stop();
-      ilog("echo_server_impl shutdown.");
+      ilog("test_http_server shutdown.");
    }
 };
 
@@ -1211,8 +1241,10 @@ BOOST_AUTO_TEST_CASE(simple_http_client_async_test) {
    const std::string host     = "127.0.0.1"s;
    const unsigned short port = get_port(port_category::node_http);
 
-   // Start Server
-   echo_server_impl               server = echo_server_impl();
+   // Start a server that echoes each request body back.
+   test_http_server server{api_name, std::string(echo_content_type), [](const http::request<http::string_body>& req) {
+                              return std::pair{http::status::ok, req.body()};
+                           }};
    auto                           addr   = boost::asio::ip::make_address(host);
    boost::asio::ip::tcp::endpoint endpoint(addr, port);
 
@@ -1270,6 +1302,582 @@ BOOST_AUTO_TEST_CASE(simple_http_client_async_test) {
    BOOST_REQUIRE_EQUAL(callbackCalledCnt, 2);
 
    server.shutdown();
+}
+
+namespace {
+/// Logger name of the sink `log_capture` installs.
+constexpr std::string_view log_capture_logger_name = "trx-generator-test-capture";
+/// spdlog pattern that keeps only the message text.
+constexpr std::string_view log_capture_pattern = "%v";
+
+/// Captures what the default logger writes at info level and above, and restores the logger on every exit path.
+/// The logger is swapped without synchronization, so create and destroy a capture only while no other thread logs,
+/// and read `text()` only once no other thread can still log.
+class log_capture {
+ public:
+   log_capture() {
+      auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(_output);
+      sink->set_pattern(std::string(log_capture_pattern));
+      _saved_agent = std::make_unique<spdlog::logger>(std::string(log_capture_logger_name), std::move(sink));
+
+      auto& logger   = fc::logger::default_logger();
+      _saved_level   = logger.get_log_level();
+      _saved_enabled = logger.is_enabled();
+      // Installs the capturing agent and keeps the previous one in a single step.
+      std::swap(_saved_agent, logger.get_agent_logger());
+      logger.set_log_level(fc::log_level::info);
+      logger.set_enabled(true);
+   }
+
+   ~log_capture() {
+      auto& logger = fc::logger::default_logger();
+      std::swap(_saved_agent, logger.get_agent_logger());
+      logger.set_log_level(_saved_level);
+      logger.set_enabled(_saved_enabled);
+   }
+
+   log_capture(const log_capture&)            = delete;
+   log_capture& operator=(const log_capture&) = delete;
+
+   /// Everything logged since the capture began.
+   std::string text() const { return _output.str(); }
+
+ private:
+   std::ostringstream              _output;
+   fc::log_level                   _saved_level   = fc::log_level::info;
+   bool                            _saved_enabled = true;
+   std::unique_ptr<spdlog::logger> _saved_agent;
+};
+
+/// Whether `text` contains `part`.
+bool contains(std::string_view text, std::string_view part) {
+   return text.find(part) != std::string_view::npos;
+}
+
+/// One way a private key can be written out.
+struct key_spelling {
+   std::string_view form; ///< name of the spelling, for failure messages, which must not show the key itself
+   std::string      text; ///< the key in that spelling
+};
+
+/// Both spellings of `key` a log could leak: legacy WIF and `PVT_K1_...`.
+std::array<key_spelling, 2> key_spellings(const fc::crypto::private_key& key) {
+   constexpr bool with_prefix = true;
+   return {key_spelling{"WIF", key.to_string({})}, key_spelling{"PVT_K1_", key.to_string({}, with_prefix)}};
+}
+
+/// Port of providers that never connect.
+constexpr uint16_t unused_port = 0;
+/// Leased node HTTP slot of the rejecting node in `http_provider_logs_and_counts_rejected_transactions` (slot 0 is
+/// the echo server's).
+constexpr uint32_t rejecting_node_http_index = 1;
+
+constexpr std::string_view loopback_host        = "127.0.0.1";
+constexpr std::string_view http_endpoint_type   = "http";
+constexpr std::string_view second_test_account  = "testacct2";
+
+/// http_plugin's message for an answer with status 500.
+constexpr std::string_view internal_service_error = "Internal Service Error";
+
+/// Log text the generator writes in the cases under test.
+constexpr std::string_view no_receipt_text          = "no receipt";
+constexpr std::string_view no_matching_account_text = "no matching account";
+
+/// Trace values of an executed transaction.
+constexpr uint32_t executed_block_num  = 4242;
+constexpr uint32_t executed_cpu_us     = 321;
+constexpr int64_t  executed_elapsed_us = 654;
+constexpr uint64_t executed_net_bytes  = 128;
+constexpr uint32_t executed_block_slot = 7;
+/// Elapsed time of a transaction terminated at the subjective CPU limit.
+constexpr int64_t  rejected_elapsed_us = 987;
+/// Sets a second test transaction apart from the first one made in the same second.
+constexpr uint16_t distinct_ref_block_num = 1;
+/// Where, and with what, `mistype` corrupts a key: '0' is not a base58 character.
+constexpr size_t mistyped_key_char_index = 10;
+constexpr char   mistyped_key_char       = '0';
+
+/// How long to wait for the provider to receive a local server's answers, and how often to look.
+constexpr auto http_answer_timeout       = std::chrono::seconds(10);
+constexpr auto http_answer_poll_interval = std::chrono::milliseconds(10);
+
+/// The trace of a transaction that executed, as a node returns it.
+chain::transaction_trace make_executed_trace(const chain::transaction_id_type& id) {
+   chain::transaction_trace trace;
+   trace.id                 = id;
+   trace.block_num          = executed_block_num;
+   trace.block_time         = chain::block_timestamp_type(executed_block_slot);
+   trace.receipt            = chain::transaction_receipt_header{};
+   trace.total_cpu_usage_us = executed_cpu_us;
+   trace.elapsed            = fc::microseconds(executed_elapsed_us);
+   trace.net_usage          = executed_net_bytes;
+   return trace;
+}
+
+/// The specific reason the node gives for terminating `id` at the subjective CPU limit.
+std::string subjective_cpu_rejection_reason(const chain::transaction_id_type& id) {
+   return fmt::format("Subjectively terminated trx {}. Authorized account {} exceeded subjective CPU limit", id,
+                      noop_nonce_test_sender);
+}
+
+/// The exception the node raises when it terminates `id` at the subjective CPU limit.
+chain::tx_cpu_usage_exceeded make_subjective_cpu_rejection(const chain::transaction_id_type& id) {
+   return chain::tx_cpu_usage_exceeded(fc::log_message(FC_LOG_CONTEXT(error), subjective_cpu_rejection_reason(id)));
+}
+
+/// The description of `except` as the node serializes it (fc::exception::what() is its detail string instead).
+std::string exception_description(const fc::exception& except) {
+   return fc::variant(except)["message"].as_string();
+}
+
+/// The failure trace `send_transaction2` returns for a transaction the node terminated at the subjective CPU limit:
+/// `except` set, no receipt.
+chain::transaction_trace make_rejected_trace(const chain::transaction_id_type& id) {
+   chain::transaction_trace trace;
+   trace.id      = id;
+   trace.elapsed = fc::microseconds(rejected_elapsed_us);
+   trace.except  = make_subjective_cpu_rejection(id).dynamic_copy_exception();
+   return trace;
+}
+
+/// A node's answer to one transaction, `{"transaction_id", "processed"}`, as JSON.
+std::string make_trx_answer(const chain::transaction_trace& trace) {
+   return fc::json::to_string(fc::mutable_variant_object()("transaction_id", trace.id)("processed", trace),
+                              fc::time_point::maximum());
+}
+
+/// http_plugin's 500 answer to a request whose transaction raised `except`, as JSON. `send_read_only_transaction`
+/// answers a rejected transaction this way, since it never returns failure traces.
+std::string make_error_answer(const fc::exception& except) {
+   const auto detail = fc::mutable_variant_object()("message", except.top_message());
+   const auto error  = fc::mutable_variant_object()
+      ("code", except.code())
+      ("name", except.name())
+      ("what", exception_description(except))
+      ("details", fc::variants{fc::variant(detail)});
+   const auto answer = fc::mutable_variant_object()
+      ("code", magic_enum::enum_integer(http::status::internal_server_error))
+      ("message", internal_service_error)
+      ("error", error);
+   return fc::json::to_string(answer, fc::time_point::maximum());
+}
+
+/// A second test transaction, distinct from one `make_test_signed_transaction` made in the same second.
+chain::signed_transaction make_distinct_test_signed_transaction() {
+   auto trx          = make_test_signed_transaction();
+   trx.ref_block_num = distinct_ref_block_num;
+   return trx;
+}
+
+/// HTTP provider config sending to `endpoint` on `port`.
+provider_base_config http_provider_config(std::string_view endpoint, uint16_t port) {
+   return provider_base_config{std::string(http_endpoint_type), std::string(loopback_host), port,
+                               std::string(endpoint)};
+}
+
+/// Waits until `connection` has had `count` answers or `http_answer_timeout` passes; returns whether it had them.
+bool wait_for_acknowledged(const http_connection& connection, uint64_t count) {
+   const auto deadline = std::chrono::steady_clock::now() + http_answer_timeout;
+   while (connection._acknowledged.load() < count) {
+      if (std::chrono::steady_clock::now() >= deadline)
+         return false;
+      std::this_thread::sleep_for(http_answer_poll_interval);
+   }
+   return true;
+}
+
+/// Actions auths mapping the test sender to `key`, as JSON.
+std::string test_actions_auths(std::string_view key = noop_nonce_test_priv_key) {
+   const auto auths = fc::mutable_variant_object()(std::string(noop_nonce_test_sender), key);
+   return fc::json::to_string(auths, fc::time_point::maximum());
+}
+
+/// The test key with one character replaced by one base58 does not have, so it no longer parses.
+std::string mistype(std::string_view key) {
+   std::string mistyped(key);
+   mistyped.at(mistyped_key_char_index) = mistyped_key_char;
+   return mistyped;
+}
+
+/// Whether `text` holds any part of `mistyped` long enough to give most of the key away: all of it, or what
+/// follows the mistyped character.
+bool quotes_mistyped_key(std::string_view text, std::string_view mistyped) {
+   return contains(text, mistyped) || contains(text, mistyped.substr(mistyped_key_char_index + 1));
+}
+} // namespace
+
+/// Setup logs the accounts of the actions auths, never their private keys, whether the auths are inline or a file.
+BOOST_AUTO_TEST_CASE(setup_logs_actions_auths_accounts_not_keys)
+{
+   fc::temp_directory dir;
+   const std::string abi_file = write_abi_file(dir, transfer_abi);
+   const std::string auths_file = (dir.path() / "auths.json").string();
+   std::ofstream(auths_file) << test_actions_auths();
+   const auto key = fc::crypto::private_key::from_string(std::string(noop_nonce_test_priv_key));
+   const auto p_config = http_provider_config(send_transaction2_api_endpoint, unused_port);
+   const auto tg_config = noop_nonce_test_config(true);
+
+   for (const std::string& auths : {test_actions_auths(), auths_file}) {
+      BOOST_TEST_CONTEXT("actions auths " << (names_json_file(auths) ? "file" : "inline")) {
+         std::string logged;
+         {
+            log_capture logs;
+            trx_generator generator{tg_config, p_config, {abi_file, transfer_actions_data(fixed_memo), auths}};
+            BOOST_REQUIRE(generator.setup());
+            generator._provider.teardown();
+            logged = logs.text();
+         }
+         BOOST_TEST(contains(logged, fmt::format("Loaded actions auths for accounts: {}", noop_nonce_test_sender)));
+         for (const auto& spelling : key_spellings(key))
+            BOOST_TEST(!contains(logged, spelling.text), "the log holds a private key in " << spelling.form << " form");
+      }
+   }
+}
+
+/// The user transaction config shows actions auths only when they name a file: anything else is read as JSON text,
+/// which holds private keys.
+BOOST_AUTO_TEST_CASE(user_config_to_string_omits_inline_actions_auths)
+{
+   fc::temp_directory dir;
+   const std::string auths_file = (dir.path() / "auths.json").string();
+   std::ofstream(auths_file) << test_actions_auths();
+   const user_specified_trx_config from_file{"a.abi", "actions.json", auths_file};
+   BOOST_TEST(contains(from_file.to_string(), auths_file));
+   BOOST_TEST(!contains(from_file.to_string(), inline_actions_auths_placeholder));
+
+   const auto inline_auths = test_actions_auths();
+   // JSON may start with any JSON whitespace, as a pasted pretty-printed file does; and a path that names no file is
+   // read as JSON text too, so it is not shown either.
+   const std::vector<std::string> not_files{inline_auths, " \t" + inline_auths, "\n" + inline_auths,
+                                            "\r\n" + inline_auths, (dir.path() / "missing.json").string()};
+   for (const auto& auths : not_files) {
+      BOOST_TEST_CONTEXT("actions auths " << fc::json::to_string(fc::variant(auths), fc::time_point::maximum())) {
+         const user_specified_trx_config config{"a.abi", "actions.json", auths};
+         const auto described = config.to_string();
+         BOOST_TEST(contains(described, inline_actions_auths_placeholder));
+         BOOST_TEST(!contains(described, noop_nonce_test_priv_key));
+      }
+   }
+
+   BOOST_TEST(is_inline_json("[]"));
+   BOOST_TEST(is_inline_json("\r\n\t {}"));
+   BOOST_TEST(!is_inline_json(""));
+   BOOST_TEST(!is_inline_json(" \t\n"));
+   BOOST_TEST(!is_inline_json(auths_file));
+   BOOST_TEST(names_json_file(auths_file));
+   BOOST_TEST(!names_json_file(inline_auths));
+   BOOST_TEST(!names_json_file(dir.path().string()));
+}
+
+/// `--priv-keys` parsing logs the account each key signs for, never the key.
+BOOST_AUTO_TEST_CASE(parse_private_keys_logs_accounts_not_keys)
+{
+   const auto first_key  = fc::crypto::private_key::from_string(std::string(noop_nonce_test_priv_key));
+   const auto second_key = fc::crypto::private_key::generate();
+   const auto third_key  = fc::crypto::private_key::generate();
+   // The keys are given in both spellings; one key has no account.
+   const std::vector<std::string> key_strings{std::string(noop_nonce_test_priv_key), second_key.to_string({}, true),
+                                              third_key.to_string({})};
+   const std::vector<chain::name> accounts{chain::name(noop_nonce_test_sender), chain::name(second_test_account)};
+
+   std::vector<fc::crypto::private_key> keys;
+   std::string logged;
+   {
+      log_capture logs;
+      keys   = parse_private_keys(key_strings, accounts);
+      logged = logs.text();
+   }
+
+   BOOST_REQUIRE_EQUAL(keys.size(), key_strings.size());
+   // Private keys are not printable, so the double parentheses keep Boost from decomposing the comparisons.
+   BOOST_TEST((keys[0] == first_key));
+   BOOST_TEST((keys[1] == second_key));
+   BOOST_TEST((keys[2] == third_key));
+   BOOST_TEST(contains(logged, noop_nonce_test_sender));
+   BOOST_TEST(contains(logged, second_test_account));
+   BOOST_TEST(contains(logged, no_matching_account_text));
+   for (const auto& key : {first_key, second_key, third_key})
+      for (const auto& spelling : key_spellings(key))
+         BOOST_TEST(!contains(logged, spelling.text), "the log holds a private key in " << spelling.form << " form");
+}
+
+/// A key that does not parse is named by where it came from, never quoted: a mistyped key is mostly the real key.
+BOOST_AUTO_TEST_CASE(mistyped_private_keys_are_not_quoted)
+{
+   const std::string mistyped = mistype(noop_nonce_test_priv_key);
+   // The control: fc's own error quotes the key whole.
+   BOOST_CHECK_EXCEPTION(fc::crypto::private_key::from_string(mistyped), fc::exception,
+                         [&](const fc::exception& e) { return quotes_mistyped_key(e.to_detail_string(), mistyped); });
+
+   const std::vector<chain::name> accounts{chain::name(noop_nonce_test_sender)};
+   BOOST_CHECK_EXCEPTION(parse_private_keys({mistyped}, accounts), chain::private_key_type_exception,
+                         [&](const chain::private_key_type_exception& e) {
+                            const auto detail = e.to_detail_string();
+                            return !quotes_mistyped_key(detail, mistyped) && contains(detail, noop_nonce_test_sender);
+                         });
+
+   fc::temp_directory dir;
+   const std::string abi_file = write_abi_file(dir, transfer_abi);
+   const auto p_config  = http_provider_config(send_transaction2_api_endpoint, unused_port);
+   const auto tg_config = noop_nonce_test_config(true);
+   trx_generator generator{tg_config, p_config,
+                           {abi_file, transfer_actions_data(fixed_memo), test_actions_auths(mistyped)}};
+   BOOST_CHECK_EXCEPTION(generator.setup(), chain::private_key_type_exception,
+                         [&](const chain::private_key_type_exception& e) {
+                            const auto detail = e.to_detail_string();
+                            return !quotes_mistyped_key(detail, mistyped) && contains(detail, noop_nonce_test_sender);
+                         });
+}
+
+/// The accounts config names its accounts and counts its keys, never showing them.
+BOOST_AUTO_TEST_CASE(accounts_config_to_string_omits_keys)
+{
+   accounts_config config;
+   config._acct_name_vec = {chain::name(noop_nonce_test_sender), chain::name(second_test_account)};
+   config._priv_keys_vec = {fc::crypto::private_key::from_string(std::string(noop_nonce_test_priv_key)),
+                            fc::crypto::private_key::generate()};
+
+   const auto described = config.to_string();
+   BOOST_TEST(contains(described, noop_nonce_test_sender));
+   BOOST_TEST(contains(described, second_test_account));
+   BOOST_TEST(contains(described, fmt::format("private keys: {}", config._priv_keys_vec.size())));
+   for (const auto& key : config._priv_keys_vec)
+      for (const auto& spelling : key_spellings(key))
+         BOOST_TEST(!contains(described, spelling.text),
+                    "the description holds a private key in " << spelling.form << " form");
+}
+
+/// A parse error on actions auths does not quote their text, which holds private keys; other JSON is still quoted.
+BOOST_AUTO_TEST_CASE(actions_auths_parse_error_omits_text)
+{
+   // Unterminated, so it does not parse.
+   const std::string malformed_auths = fmt::format(R"({{"{}": "{})", noop_nonce_test_sender, noop_nonce_test_priv_key);
+   const auto detail_of = [&](const std::string& file_or_str, json_error_text error_text) {
+      try {
+         json_from_file_or_string(file_or_str, fc::json::parse_type::legacy_parser, error_text);
+      } catch (const chain::json_parse_exception& e) {
+         return e.to_detail_string();
+      }
+      BOOST_FAIL("malformed JSON parsed");
+      return std::string{};
+   };
+
+   BOOST_TEST(!contains(detail_of(malformed_auths, json_error_text::omit), noop_nonce_test_priv_key));
+   // The control: by default the error quotes the text.
+   BOOST_TEST(contains(detail_of(malformed_auths, json_error_text::quote), noop_nonce_test_priv_key));
+
+   fc::temp_directory dir;
+   const std::string auths_file = (dir.path() / "auths.json").string();
+   std::ofstream(auths_file) << malformed_auths;
+   const auto file_detail = detail_of(auths_file, json_error_text::omit);
+   BOOST_TEST(contains(file_detail, auths_file));
+   BOOST_TEST(!contains(file_detail, noop_nonce_test_priv_key));
+}
+
+/// An executed transaction's answer is not a failure; a read-only one's carries its block, CPU and NET usage.
+BOOST_AUTO_TEST_CASE(parse_http_trx_response_reads_executed_traces)
+{
+   const auto trace  = make_executed_trace(make_test_signed_transaction().id());
+   const auto answer = make_trx_answer(trace);
+   // A successful trace serializes its `except` as null.
+   BOOST_TEST(fc::json::from_string(answer)["processed"]["except"].is_null());
+
+   // send_transaction2 answers 202; its details are not recorded, so they are not read.
+   const auto sent = parse_http_trx_response(http::status::accepted, answer, false);
+   BOOST_TEST(!sent.failed);
+   BOOST_TEST(sent.failure_reason.empty());
+   BOOST_TEST(!sent.trace_info._valid);
+
+   // send_read_only_transaction answers 200, and its CPU usage is the trace's elapsed time.
+   const auto read_only = parse_http_trx_response(http::status::ok, answer, true);
+   BOOST_TEST(!read_only.failed);
+   BOOST_TEST(read_only.failure_reason.empty());
+   BOOST_TEST(read_only.trace_info._valid);
+   BOOST_TEST(read_only.trace_info._block_num == executed_block_num);
+   BOOST_TEST(read_only.trace_info._cpu_usage_us == executed_elapsed_us);
+   BOOST_TEST(read_only.trace_info._net_usage_words == executed_net_bytes);
+   BOOST_TEST(read_only.trace_info._block_time == fc::variant(trace.block_time).as_string());
+}
+
+/// A failure trace (`except` set, no receipt) is a failure, described by its exception.
+BOOST_AUTO_TEST_CASE(parse_http_trx_response_reports_rejections)
+{
+   const auto id     = make_test_signed_transaction().id();
+   const auto trace  = make_rejected_trace(id);
+   const auto answer = make_trx_answer(trace);
+   const fc::exception& except = *trace.except;
+   const auto description = exception_description(except);
+   BOOST_REQUIRE(!description.empty());
+   const auto expected_reason = fmt::format("{} ({}): {}: {}", except.name(), except.code(), description,
+                                            subjective_cpu_rejection_reason(id));
+
+   // send_transaction2 answers 202; a failure trace with 200 is read the same way.
+   for (const auto status : {http::status::accepted, http::status::ok}) {
+      for (const bool read_only : {false, true}) {
+         BOOST_TEST_CONTEXT("status " << magic_enum::enum_integer(status) << " read only " << read_only) {
+            const auto response = parse_http_trx_response(status, answer, read_only);
+            BOOST_TEST(response.failed);
+            BOOST_TEST(!response.trace_info._valid);
+            BOOST_TEST(response.failure_reason == expected_reason);
+         }
+      }
+   }
+
+   // An exception alone fails the transaction, even beside a receipt.
+   auto with_receipt    = trace;
+   with_receipt.receipt = chain::transaction_receipt_header{};
+   BOOST_TEST(parse_http_trx_response(http::status::accepted, make_trx_answer(with_receipt), false).failed);
+}
+
+/// Answers that do not show the transaction executed are failures, described for the log.
+BOOST_AUTO_TEST_CASE(parse_http_trx_response_reports_unusable_answers)
+{
+   const auto id = make_test_signed_transaction().id();
+
+   for (const bool read_only : {false, true}) {
+      BOOST_TEST_CONTEXT("read only " << read_only) {
+         // No exception, but no receipt either.
+         auto no_receipt    = make_executed_trace(id);
+         no_receipt.receipt = std::nullopt;
+         const auto no_receipt_response =
+            parse_http_trx_response(http::status::accepted, make_trx_answer(no_receipt), read_only);
+         BOOST_TEST(no_receipt_response.failed);
+         BOOST_TEST(contains(no_receipt_response.failure_reason, no_receipt_text));
+
+         // An error status: the node refused the transaction, as send_read_only_transaction does when it rejects one.
+         const auto error_status   = http::status::internal_server_error;
+         const auto error_body     = make_error_answer(make_subjective_cpu_rejection(id));
+         const auto error_response = parse_http_trx_response(error_status, error_body, read_only);
+         const auto error_status_code = magic_enum::enum_integer(error_status);
+         BOOST_TEST(error_response.failed);
+         BOOST_TEST(contains(error_response.failure_reason, std::to_string(error_status_code)));
+         BOOST_TEST(contains(error_response.failure_reason, error_body));
+         BOOST_TEST(contains(error_response.failure_reason, subjective_cpu_rejection_reason(id)));
+
+         const std::vector<std::string> unusable_bodies{"not json", R"({"transaction_id":"00"})",
+                                                        R"({"processed":"executed"})", "[]"};
+         for (const std::string& body : unusable_bodies) {
+            BOOST_TEST_CONTEXT("body " << body) {
+               const auto response = parse_http_trx_response(http::status::accepted, body, read_only);
+               BOOST_TEST(response.failed);
+               BOOST_TEST(contains(response.failure_reason, body));
+               BOOST_TEST(!response.trace_info._valid);
+            }
+         }
+      }
+   }
+
+   // An executed trace missing a detail: only a read-only transaction's details are read, so only it fails.
+   auto executed = fc::json::from_string(make_trx_answer(make_executed_trace(id))).get_object();
+   fc::mutable_variant_object missing_field(executed["processed"].get_object());
+   missing_field.erase("block_num");
+   const auto missing_field_answer = fc::json::to_string(
+      fc::mutable_variant_object(executed)("processed", std::move(missing_field)), fc::time_point::maximum());
+   const auto read_only_response = parse_http_trx_response(http::status::ok, missing_field_answer, true);
+   BOOST_TEST(read_only_response.failed);
+   BOOST_TEST(contains(read_only_response.failure_reason, missing_field_answer));
+   BOOST_TEST(!read_only_response.trace_info._valid);
+   BOOST_TEST(!parse_http_trx_response(http::status::accepted, missing_field_answer, false).failed);
+}
+
+/// An `except` that is not an fc::exception object is still described, by its JSON text.
+BOOST_AUTO_TEST_CASE(describe_trace_exception_handles_any_value)
+{
+   const std::string reason = "plain reason";
+   BOOST_TEST(contains(describe_trace_exception(fc::variant(reason)), reason));
+   BOOST_TEST(describe_trace_exception(fc::variant(fc::variant_object())) == "{}");
+   const std::string name = "some_exception";
+   const auto name_only = fc::mutable_variant_object()("name", name);
+   BOOST_TEST(describe_trace_exception(fc::variant(name_only)) == name);
+}
+
+/// Both endpoints count and log rejected transactions, each in the form its endpoint answers with. Only the read-only
+/// endpoint records trace details, which the PerformanceHarness reads as already-confirmed transactions.
+BOOST_AUTO_TEST_CASE(http_connection_counts_failures_for_every_endpoint)
+{
+   for (const auto endpoint : {send_transaction2_api_endpoint, send_read_only_transaction_api_endpoint}) {
+      BOOST_TEST_CONTEXT("endpoint " << endpoint) {
+         const bool read_only = endpoint == send_read_only_transaction_api_endpoint;
+         const auto p_config  = http_provider_config(endpoint, unused_port);
+         http_connection connection{p_config};
+
+         const auto rejected_id = make_test_signed_transaction().id();
+         const auto executed_id = make_distinct_test_signed_transaction().id();
+         std::string logged;
+         {
+            log_capture logs;
+            // send_transaction2 returns a failure trace; send_read_only_transaction answers with an error status.
+            if (read_only) {
+               connection.handle_response(rejected_id, http::status::internal_server_error,
+                                          make_error_answer(make_subjective_cpu_rejection(rejected_id)));
+            } else {
+               connection.handle_response(rejected_id, http::status::accepted,
+                                          make_trx_answer(make_rejected_trace(rejected_id)));
+            }
+            const auto success = read_only ? http::status::ok : http::status::accepted;
+            connection.handle_response(executed_id, success, make_trx_answer(make_executed_trace(executed_id)));
+            logged = logs.text();
+         }
+
+         BOOST_TEST(connection._acknowledged.load() == 2u);
+         BOOST_TEST(connection._errors.load() == 1u);
+         BOOST_TEST(contains(logged, rejected_id.str()));
+         BOOST_TEST(contains(logged, subjective_cpu_rejection_reason(rejected_id)));
+         BOOST_TEST(!contains(logged, executed_id.str()));
+         BOOST_TEST(connection.get_acked_trx_trace_info(executed_id)._valid == read_only);
+         BOOST_TEST(!connection.get_acked_trx_trace_info(rejected_id)._valid);
+      }
+   }
+}
+
+/// Over HTTP, a transaction the node rejects with a 202 failure trace is logged with its id and reason and counted
+/// as an error; an executed one is not.
+BOOST_AUTO_TEST_CASE(http_provider_logs_and_counts_rejected_transactions)
+{
+   // Created before, and destroyed after, every thread that logs (see log_capture).
+   log_capture logs;
+
+   const uint16_t port = get_port(port_category::node_http, rejecting_node_http_index);
+   std::mutex answer_lock;
+   std::string answer_body;
+   test_http_server server{std::string(send_transaction2_api_endpoint), std::string(node_answer_content_type),
+                           [&](const http::request<http::string_body>&) {
+                              std::lock_guard<std::mutex> lock(answer_lock);
+                              return std::pair{http::status::accepted, answer_body};
+                           }};
+   server.start({boost::asio::ip::make_address(std::string(loopback_host)), port});
+   const auto set_answer = [&](const chain::transaction_trace& trace) {
+      std::lock_guard<std::mutex> lock(answer_lock);
+      answer_body = make_trx_answer(trace);
+   };
+
+   const auto p_config = http_provider_config(send_transaction2_api_endpoint, port);
+   http_connection connection{p_config};
+   const chain::chain_id_type chain_id{std::string(expected_trx_generator_chain_id)};
+   const auto lib_id = fc::variant(std::string(expected_trx_generator_lib_id)).as<chain::block_id_type>();
+   connection.init_and_connect(chain_id, lib_id);
+
+   const auto rejected_trx = make_test_signed_transaction();
+   const auto executed_trx = make_distinct_test_signed_transaction();
+   BOOST_REQUIRE(rejected_trx.id() != executed_trx.id());
+
+   set_answer(make_rejected_trace(rejected_trx.id()));
+   connection.send_transaction(chain::packed_transaction{rejected_trx});
+   BOOST_REQUIRE(wait_for_acknowledged(connection, 1));
+   BOOST_TEST(connection._errors.load() == 1u);
+
+   set_answer(make_executed_trace(executed_trx.id()));
+   connection.send_transaction(chain::packed_transaction{executed_trx});
+   BOOST_REQUIRE(wait_for_acknowledged(connection, 2));
+   BOOST_TEST(connection._errors.load() == 1u);
+
+   connection.cleanup_and_disconnect();
+   server.shutdown();
+   const auto logged = logs.text();
+
+   BOOST_TEST(contains(logged, rejected_trx.id().str()));
+   BOOST_TEST(contains(logged, subjective_cpu_rejection_reason(rejected_trx.id())));
+   BOOST_TEST(!contains(logged, executed_trx.id().str()));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

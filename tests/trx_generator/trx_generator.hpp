@@ -103,6 +103,11 @@ namespace sysio::testing {
       fc::microseconds _trx_expiration_us = fc::seconds(3600);
       sysio::chain::block_id_type _last_irr_block_id = sysio::chain::block_id_type();
       std::string _log_dir = ".";
+      /// Stop generating when the generator cannot create, sign or hand a transaction to its provider (a P2P transport
+      /// that failed on an earlier write refuses the next one). Failures reported after a transaction is sent, such as
+      /// an HTTP error or a transaction the node rejects (for example one terminated at the subjective CPU limit), do
+      /// not stop generation: the provider learns of them asynchronously, logs each with its reason and counts it as
+      /// an error. Load tests drive the node into such rejections on purpose and need the run to continue.
       bool _stop_on_trx_failed = true;
       /// Add a `sysio.noop::nonce` action, with no authorization, to make each transaction unique. It needs a contract
       /// on `sysio.noop`, which deployed chains do not have; without it the action data must be unique per transaction.
@@ -118,9 +123,22 @@ namespace sysio::testing {
       };
    };
 
+   /// Whether `file_or_str` is JSON text rather than the path of a JSON file: its first character other than JSON
+   /// whitespace opens an object or an array.
+   bool is_inline_json(std::string_view file_or_str);
+
+   /// Whether `json_from_file_or_string` reads `file_or_str` as the path of a JSON file: it is not inline JSON and
+   /// names a regular file. Anything else is read as JSON text.
+   bool names_json_file(const std::string& file_or_str);
+
+   /// Stands in, in logs, for actions auths given as JSON text rather than as a file, since the text maps accounts to
+   /// private keys.
+   inline constexpr std::string_view inline_actions_auths_placeholder = "<inline JSON, not logged>";
+
    struct user_specified_trx_config {
       std::string _abi_data_file_path;
       std::string _actions_data_json_file_or_str;
+      /// A JSON file, or JSON text, mapping each authorizing account to its private key. Never logged when inline.
       std::string _actions_auths_json_file_or_str;
 
       bool fully_configured() const {
@@ -131,9 +149,15 @@ namespace sysio::testing {
          return !fully_configured() && (!_abi_data_file_path.empty() || !_actions_data_json_file_or_str.empty() || !_actions_auths_json_file_or_str.empty());
       }
 
+      /// Describes the configuration for the log. Actions auths are shown only when they name a file
+      /// (`names_json_file`): anything else is read as JSON text holding private keys, so it is shown as
+      /// `inline_actions_auths_placeholder`.
       std::string to_string() const {
          std::ostringstream ss;
-         ss << "User Transaction Specified: Abi File: " << _abi_data_file_path << " Actions Data: " << _actions_data_json_file_or_str << " Actions Auths: " << _actions_auths_json_file_or_str;
+         ss << "User Transaction Specified: Abi File: " << _abi_data_file_path
+            << " Actions Data: " << _actions_data_json_file_or_str << " Actions Auths: "
+            << (names_json_file(_actions_auths_json_file_or_str) ? std::string_view(_actions_auths_json_file_or_str)
+                                                                 : inline_actions_auths_placeholder);
          return std::move(ss).str();
       };
    };
@@ -142,6 +166,7 @@ namespace sysio::testing {
       std::vector<sysio::chain::name> _acct_name_vec;
       std::vector<fc::crypto::private_key> _priv_keys_vec;
 
+      /// Describes the accounts for the log: their names and how many private keys were given, never the keys.
       std::string to_string() const {
          std::ostringstream ss;
          ss << "Accounts Specified: accounts: [ ";
@@ -151,17 +176,22 @@ namespace sysio::testing {
                   ss << ", ";
                }
          }
-         ss << " ] keys: [ ";
-         for(size_t i = 0; i < _priv_keys_vec.size(); ++i) {
-               ss << _priv_keys_vec.at(i).to_string({});
-               if(i < _priv_keys_vec.size() - 1) {
-                  ss << ", ";
-               }
-         }
-         ss << " ]";
+         ss << " ] private keys: " << _priv_keys_vec.size();
          return std::move(ss).str();
       };
    };
+
+   /**
+    * Parses the `--priv-keys` list. Logs the account each key signs for, never the key, and names a key that does not
+    * parse by its position, without quoting it.
+    *
+    * @param key_strings   the private keys, in the order of `account_names`
+    * @param account_names the accounts the keys sign for; a key past the end of this list is logged by position only
+    * @return the parsed keys, in the order given
+    * @throws chain::private_key_type_exception when a key does not parse
+    */
+   std::vector<fc::crypto::private_key> parse_private_keys(const std::vector<std::string>& key_strings,
+                                                           const std::vector<sysio::chain::name>& account_names);
 
    struct trx_generator_base {
       const trx_generator_base_config& _config;
@@ -245,7 +275,24 @@ namespace sysio::testing {
    void update_key_word_fields_in_action(const std::vector<key_word_path>& acct_gen_fields, fc::mutable_variant_object& action_mvo, const std::string& replacement);
    /// Renders a path as `actionData.payload[0].memo` for logs.
    std::string key_word_path_to_string(const key_word_path& path);
-   fc::variant json_from_file_or_string(const std::string& file_or_str, fc::json::parse_type ptype = fc::json::parse_type::legacy_parser);
+
+   /// Whether a JSON parse error may quote the text that failed to parse.
+   enum class json_error_text {
+      quote, ///< quote the text (or name the file) and keep the parser's messages; for JSON that holds no secrets
+      omit   ///< keep the text and the parser's messages, which may quote it, out; for JSON that holds private keys
+   };
+
+   /**
+    * Parses `file_or_str` as the path of a JSON file when `names_json_file` says it is one, and otherwise as JSON text.
+    *
+    * @param file_or_str JSON text, or the path of a JSON file
+    * @param ptype       the parser to use
+    * @param error_text  whether the error may quote the text; a file's path is named either way
+    * @throws chain::json_parse_exception when the JSON does not parse
+    */
+   fc::variant json_from_file_or_string(const std::string& file_or_str,
+                                        fc::json::parse_type ptype = fc::json::parse_type::legacy_parser,
+                                        json_error_text error_text = json_error_text::quote);
 
    struct trx_generator : public trx_generator_base{
       user_specified_trx_config _usr_trx_config;
