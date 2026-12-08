@@ -1163,14 +1163,16 @@ std::vector<ethereum_submission> outpost_ethereum_client::submissions() const {
 }
 
 void outpost_ethereum_client::refresh_submission(ethereum_submission& submission, const fc::uint256& latest_count) {
-   const auto&                client = _entry->client;
-   std::optional<fc::uint256> landed_at;
-   std::string                landed_hash;
-   bool                       reverted = false;
+   const auto&                     client = _entry->client;
+   std::optional<epoch_in_receipt> landed;
+   std::optional<fc::uint256>      landed_at;
+   std::string                     landed_hash;
+   bool                            reverted = false;
    for (const auto& attempt : submission.attempts) {
       const fc::variant receipt = client->get_transaction_receipt(attempt.tx_hash);
       if (receipt.is_null()) continue;
-      landed_at   = parse_epoch_in_receipt(attempt.tx_hash, receipt).block_number;
+      landed      = parse_epoch_in_receipt(attempt.tx_hash, receipt);
+      landed_at   = landed->block_number;
       landed_hash = attempt.tx_hash;
       reverted    = receipt_reverted(receipt);
       break;
@@ -1193,6 +1195,13 @@ void outpost_ethereum_client::refresh_submission(ethereum_submission& submission
       } else {
          ilog("outpost_ethereum_client[{}]: {} landed in block {} (tx={})", to_string(),
               describe_submission(submission), landed_at->str(), landed_hash);
+         // A call whose receipt only turns up now may have finalized its epoch: noted as the send path notes it.
+         if (submission.purpose == submission_purpose::epoch_in && _opp_client &&
+             detail::summarize_delivery_receipt(landed->logs, _opp_inbound_addr, submission.epoch_index,
+                                                _signer_address_hex)
+                .finalized) {
+            note_finalizing_call(submission.epoch_index, *landed);
+         }
       }
       break;
    case submission_state::superseded:
@@ -1245,6 +1254,14 @@ std::optional<fc::uint256> outpost_ethereum_client::settle_submissions(fc::time_
    // anything the relay reads: no reorg the relay is configured to survive
    // undoes it.
    const auto settled_count = client->get_transaction_count(signer, read_settled_block());
+   // An `epochIn` no refresh has seen land yet is refreshed before it is forgotten, so a call that finalized its
+   // epoch is noted however late its receipt turned up.
+   for (auto& submission : journal.submissions) {
+      if (submission.transaction.nonce < settled_count && submission.purpose == submission_purpose::epoch_in &&
+          submission.state != submission_state::landed) {
+         refresh_submission(submission, settled_count);
+      }
+   }
    std::erase_if(journal.submissions, [&](const ethereum_submission& submission) {
       if (submission.transaction.nonce >= settled_count) return false;
       dlog("outpost_ethereum_client[{}]: {} is settled at the read confirmation", to_string(),
@@ -2340,14 +2357,6 @@ bool outpost_ethereum_client::publishes_waiting_epoch(uint32_t epoch_index, cons
            "publishing it",
            to_string(), epoch_index);
       return true;
-   }
-   if (_waiting_publication && epoch_index < _waiting_publication->epoch_index) {
-      // A later epoch was already found waiting, so this one was published before it: a node behind the one read
-      // before reports it waiting. Nothing is paid for that view, and the later epoch's grace runs on.
-      dlog("outpost_ethereum_client[{}]: outbound epoch {} reads as waiting at block {}, but epoch {} was already "
-           "found waiting; not publishing from a node behind",
-           to_string(), epoch_index, head, _waiting_publication->epoch_index);
-      return false;
    }
    if (!_waiting_publication || _waiting_publication->epoch_index != epoch_index) {
       _waiting_publication = detail::waiting_publication_sighting{.epoch_index = epoch_index, .first_seen_head = head};

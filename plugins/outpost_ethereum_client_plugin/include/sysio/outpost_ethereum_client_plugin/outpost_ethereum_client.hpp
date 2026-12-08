@@ -701,7 +701,9 @@ private:
 
    /// Settle the signer's journal before anything else is sent, the journal's
    /// lock held:
-   ///  - forget every submission whose nonce is used at the read confirmation;
+   ///  - forget every submission whose nonce is used at the read confirmation,
+   ///    refreshing first an `epochIn` not yet seen landed, so a finalizing
+   ///    call is noted however late its receipt turned up;
    ///  - check every other one against the head, so a call a reorg put back in
    ///    the mempool is pending again;
    ///  - replace a pending one at its nonce when the market priced it out,
@@ -721,7 +723,9 @@ private:
 
    /// Classify `submission` against the head: `landed` when one of its hashes
    /// has a receipt, `superseded` when its nonce is below `latest_count`
-   /// without one, `pending` otherwise. Logs each change of state.
+   /// without one, `pending` otherwise. Logs each change of state. An
+   /// `epochIn` found landed, not reverted, whose receipt shows it finalized its
+   /// epoch is noted (`note_finalizing_call`), as the send path notes one.
    void refresh_submission(ethereum_submission& submission, const fc::uint256& latest_count);
 
    /// Send `submission` again at its nonce with `fees`: the recorded bytes of its
@@ -868,9 +872,8 @@ private:
    /// is `settled` at the read confirmation. Yes at once when this relay's call finalized it (`_finalized_here`
    /// holds that same finalization). Otherwise the publication is left to the relay that did: the head at which this
    /// relay first found the epoch waiting is recorded in `_waiting_publication`, and it publishes only once the epoch
-   /// still waits `PUBLICATION_FALLBACK_GRACE_BLOCKS` later. An epoch older than the one already found waiting is
-   /// never published here: it was published before the later one finalized, and only a node behind reports it
-   /// waiting. Logs its decision. Caller holds the signer journal's mutex.
+   /// still waits `PUBLICATION_FALLBACK_GRACE_BLOCKS` later. Logs its decision. Caller holds the signer journal's
+   /// mutex.
    bool publishes_waiting_epoch(uint32_t epoch_index, const outpost_ethereum_client_detail::finalized_outbound& settled,
                                 uint64_t head);
 

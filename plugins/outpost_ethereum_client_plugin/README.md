@@ -301,12 +301,12 @@ this one's). While the epoch is finalized but unpublished at the head, the read 
 can be waiting, from the cache (or, missing it, the `OutboundMessage` logs from the envelope's first-message block),
 re-chained against the finalized end before anything is paid for; it publishes nothing while a delivery holds the
 signer. Only the relay whose call finalized the epoch publishes it from the read at once; it keeps that claim until
-a publication of the epoch is settled or its own lands. Every other member of the group finds the epoch waiting when
+a publication of the epoch is settled or its own lands, including when the call's receipt only turns up on a later
+tick. Every other member of the group finds the epoch waiting when
 its finalization settles at that member's read confirmation, and leaves it to that relay: it publishes only once the
-epoch is still unpublished `PUBLICATION_FALLBACK_GRACE_BLOCKS` (3) blocks after it first found it waiting, and never
-publishes an epoch older than one it has already found waiting. The outpost answers a repeat publication with a no-op
-that still pays for the envelope's calldata, so where the group reads at the same confirmation depth it pays for one
-publication instead of one per member. Publishing is not how the group checks the envelope:
+epoch is still unpublished `PUBLICATION_FALLBACK_GRACE_BLOCKS` (3) blocks after it first found it waiting. The outpost
+answers a repeat publication with a no-op that still pays for the envelope's calldata, so where the group reads at the
+same confirmation depth it pays for one publication instead of one per member. Publishing is not how the group checks the envelope:
 every relay checks the bytes it delivers against the settled record through its own node, and the depot compares
 the members' deliveries. `read_emitted_envelope_digest` (the underwriter's check) reads `outboundEnvelopes(epoch)` at the
 read confirmation. `read_outbound_backlog` reads `pendingOutbound()` at the read confirmation: the latest epoch

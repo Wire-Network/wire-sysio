@@ -2243,29 +2243,32 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_counts_the_grace_from_each_epochs_fir
    BOOST_CHECK_EQUAL(fixture->publications.front().first, test_different_wire_epoch);
 } FC_LOG_AND_RETHROW();
 
-/// A relay never publishes an epoch older than one it already found waiting: the older one was published before the
-/// later one finalized, so only a node behind reports it waiting. The later epoch's grace runs on regardless.
-BOOST_AUTO_TEST_CASE(read_inbound_envelope_never_publishes_an_epoch_older_than_one_found_waiting) try {
-   auto fixture = create_outbound_read_fixture();
-   auto& rpc    = *fixture->stack.rpc;
+/// A reorg that undoes an epoch's publication and the next epoch's finalization leaves the earlier epoch waiting
+/// again. A relay that had found the later epoch waiting gives the earlier one its own grace and then publishes it.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_an_epoch_a_reorg_left_waiting_again) try {
+   auto  fixture = create_outbound_read_fixture();
+   auto& rpc     = *fixture->stack.rpc;
    script_two_message_epoch(*fixture, rpc, test_wire_epoch);
    script_two_message_epoch(*fixture, rpc, test_different_wire_epoch);
    fixture->settled_latest_published = test_wire_epoch;
    fixture->head_latest_published    = test_wire_epoch;
    BOOST_CHECK(fixture->read(test_different_wire_epoch).empty());   // First found waiting at the test head.
 
-   // A node behind reports the older epoch waiting, past the grace too.
+   // The reorg: the earlier epoch's publication and the later one's finalization are gone at a higher head.
    fixture->head_latest_published = test_stale_wire_epoch;
-   rpc.head_block                 = fc::uint256{test_head_block + 1};
+   fixture->latest_finalized      = test_wire_epoch;
+   fixture->head_finalized[test_different_wire_epoch] = encode_unfinalized_outbound_result();
+   const uint64_t reorg_head                           = test_head_block + 1;
+   rpc.head_block                                      = fc::uint256{reorg_head};
    BOOST_CHECK(fixture->read(test_wire_epoch).empty());
-   rpc.head_block = fc::uint256{test_head_block + publication_grace_blocks};
+   rpc.head_block = fc::uint256{reorg_head + publication_grace_blocks - 1};
    BOOST_CHECK(fixture->read(test_wire_epoch).empty());
    BOOST_CHECK(fixture->publications.empty());
 
-   fixture->head_latest_published = test_wire_epoch;
-   BOOST_CHECK(fixture->read(test_different_wire_epoch).empty());
+   rpc.head_block = fc::uint256{reorg_head + publication_grace_blocks};
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
-   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_different_wire_epoch);
+   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_wire_epoch);
 } FC_LOG_AND_RETHROW();
 
 /// A published epoch is read from the `OPPEnvelope` logs of the block the outpost recorded, picking this epoch's
@@ -4454,6 +4457,37 @@ BOOST_AUTO_TEST_CASE(a_reverted_epoch_in_is_settled) try {
    BOOST_REQUIRE_EQUAL(submissions.size(), 2u);
    BOOST_CHECK(submissions.front().state == sysio::submission_state::landed);
    BOOST_CHECK(submissions.back().transaction.nonce == fc::uint256{1});
+} FC_LOG_AND_RETHROW();
+
+/// A finalizing call whose receipt wait ran out is noted once a later tick finds its receipt, as one whose receipt
+/// the send returned, so the relay keeps its claim on the epoch's publication and publishes it from the read path at
+/// once. That holds whether the tick finds the call landed before the read confirmation holds its nonce or only
+/// after, when the journal is about to forget it.
+BOOST_AUTO_TEST_CASE(a_finalizing_epoch_in_found_late_keeps_the_publication) try {
+   constexpr uint64_t landed_block = test_head_block + 1;
+   for (const bool settled_when_found : {false, true}) {
+      BOOST_TEST_CONTEXT("settled when found " << settled_when_found) {
+         auto        fixture      = create_whole_envelope_delivery_fixture();
+         const auto  envelope     = script_finalizing_delivery(*fixture);
+         const auto& publications = fixture->opp_script.publications;
+         fixture->unconfirmed_calls = {1};
+         BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+
+         const auto hash = fixture->only_submission().attempts.front().tx_hash;
+         fixture->rpc->land(hash, 0, landed_block);
+         fixture->rpc->receipts[hash] = fc::mutable_variant_object("status", "0x1")(
+            "blockNumber", pinned_block_hex(landed_block))("logs", fixture->receipt_logs.front());
+         if (settled_when_found) fixture->rpc->settled_nonce = 1;
+         const auto sent = fixture->delivery_calls.size();
+         deliver_tick(*fixture, envelope);
+         BOOST_CHECK_EQUAL(fixture->delivery_calls.size(), sent);
+
+         settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2);
+         BOOST_CHECK(read_tick(*fixture).empty());
+         BOOST_REQUIRE_EQUAL(publications.size(), 1u);
+         BOOST_CHECK_EQUAL(publications.front().first, test_wire_epoch);
+      }
+   }
 } FC_LOG_AND_RETHROW();
 
 /// A call still pending at a price the market includes is waited for, not
