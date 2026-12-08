@@ -6,7 +6,6 @@
 
 #include<boost/asio/ip/tcp.hpp>
 #include<boost/asio/strand.hpp>
-#include<boost/beast/http/status.hpp>
 
 #include<array>
 #include<atomic>
@@ -93,13 +92,14 @@ namespace sysio::testing {
     * whose `receipt` is null. `send_read_only_transaction` never returns failure traces: it answers a rejection with an
     * error status, whose body names the exception.
     *
-    * @param status    HTTP status of the answer; only 200 OK and 202 Accepted carry a trace
-    * @param body      body of the answer
-    * @param read_only whether the transaction was read-only. Only then are the trace's details read into
-    *                  `trace_info`, with its `elapsed` time as the CPU usage; a missing detail is then a failure
+    * @param status_code HTTP status of the answer, as sent (Beast's status enum maps codes it does not know, such as
+    *                    520, to `unknown`); only 200 OK and 202 Accepted carry a trace
+    * @param body        body of the answer
+    * @param read_only   whether the transaction was read-only. Only then are the trace's details read into
+    *                    `trace_info`, with its `elapsed` time as the CPU usage; a missing detail is then a failure
     * @return the outcome; never throws for a malformed answer, which comes back as failed
     */
-   http_trx_response parse_http_trx_response(boost::beast::http::status status, std::string_view body, bool read_only);
+   http_trx_response parse_http_trx_response(unsigned status_code, std::string_view body, bool read_only);
 
    /**
     * Describes the `except` of a failed transaction trace for the log: `name (code): message`, followed by the
@@ -168,11 +168,11 @@ namespace sysio::testing {
        * `parse_http_trx_response`) is logged with its id and reason and counted in `_errors`, whatever the endpoint.
        * Trace details are recorded only when `needs_response_trace_info()`.
        *
-       * @param trx_id id of the transaction the answer is for
-       * @param status HTTP status of the answer
-       * @param body   body of the answer
+       * @param trx_id      id of the transaction the answer is for
+       * @param status_code HTTP status of the answer, as sent (see `parse_http_trx_response`)
+       * @param body        body of the answer
        */
-      void handle_response(const sysio::chain::transaction_id_type& trx_id, boost::beast::http::status status,
+      void handle_response(const sysio::chain::transaction_id_type& trx_id, unsigned status_code,
                            std::string_view body);
 
     private:

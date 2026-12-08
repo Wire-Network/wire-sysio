@@ -182,6 +182,16 @@ namespace sysio::testing {
    };
 
    /**
+    * Parses the `--accounts` list. Logs each entry once it is known to be an account name; an entry that is not one
+    * may be a private key given in the wrong place, so it is named by its position and never quoted.
+    *
+    * @param name_strings the account names
+    * @return the names, in the order given
+    * @throws chain::name_type_exception when an entry is not an account name
+    */
+   std::vector<sysio::chain::name> parse_account_names(const std::vector<std::string>& name_strings);
+
+   /**
     * Parses the `--priv-keys` list. Logs the account each key signs for, never the key, and names a key that does not
     * parse by its position, without quoting it.
     *

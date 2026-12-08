@@ -133,10 +133,8 @@ int main(int argc, char** argv) {
          cli.print(std::cerr);
          return INITIALIZE_FAIL;
       } else if (!accts.empty() && !account_str_vector.empty()) {
-         for(const std::string& account_name: account_str_vector) {
-            ilog("Initializing accounts. Attempt to create name for {}", account_name);
-            accts_config._acct_name_vec.emplace_back(account_name);
-         }
+         // Logs each entry only once it is known to be an account name, never a key given in the wrong place.
+         accts_config._acct_name_vec = et::parse_account_names(account_str_vector);
       }
 
       std::vector<std::string> private_keys_str_vector;

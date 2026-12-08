@@ -227,6 +227,22 @@ namespace sysio::testing {
       } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from string: {}", file_or_str);
    }
 
+   std::vector<chain::name> parse_account_names(const std::vector<std::string>& name_strings) {
+      std::vector<chain::name> names;
+      names.reserve(name_strings.size());
+      for (size_t i = 0; i < name_strings.size(); ++i) {
+         const size_t position = i + 1;
+         // Checked without the name constructor, whose error quotes the text: an entry that is not an account name
+         // may be a private key given in the wrong place.
+         SYS_ASSERT(chain::name::is_valid_literal(name_strings[i]), chain::name_type_exception,
+                    "--accounts entry {} of {} is not an account name; it is not logged", position,
+                    name_strings.size());
+         ilog("Initializing account {} of {}: {}", position, name_strings.size(), name_strings[i]);
+         names.emplace_back(name_strings[i]);
+      }
+      return names;
+   }
+
    std::vector<fc::crypto::private_key> parse_private_keys(const std::vector<std::string>& key_strings,
                                                            const std::vector<chain::name>& account_names) {
       std::vector<fc::crypto::private_key> keys;
@@ -287,17 +303,25 @@ namespace sysio::testing {
             }}, path.front());
       }
 
-      /// The accounts an actions-auths object maps to private keys, for the log; never the keys.
+      /// The accounts an actions-auths object maps to private keys, for the log; never the keys. A property name is
+      /// shown only when it is an account name: anything else, such as a key in a reversed mapping, is described by
+      /// its position.
       std::string actions_auths_accounts(const fc::variant& actions_auths) {
          if (!actions_auths.is_object()) {
             return std::string(actions_auths_not_an_object);
          }
          std::string accounts;
+         size_t      position = 0;
          for (const auto& entry : actions_auths.get_object()) {
+            ++position;
             if (!accounts.empty()) {
                accounts += account_name_separator;
             }
-            accounts += entry.key();
+            if (chain::name::is_valid_literal(entry.key())) {
+               accounts += entry.key();
+            } else {
+               accounts += fmt::format("<entry {} is not an account name>", position);
+            }
          }
          return accounts;
       }

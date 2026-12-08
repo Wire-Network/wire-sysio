@@ -7,6 +7,7 @@
 #include <sysio/chain/exceptions.hpp>
 #include <sysio/chain/trace.hpp>
 #include <fc/filesystem.hpp>
+#include <fc/scoped_exit.hpp>
 
 #define BOOST_TEST_MODULE trx_generator_tests
 #include <boost/test/included/unit_test.hpp>
@@ -202,10 +203,16 @@ constexpr std::string_view echo_content_type = "text/plain";
 /// Content type of a node's answers.
 constexpr std::string_view node_answer_content_type = "application/json";
 
+/// The numeric code of `status`, as an HTTP answer carries it.
+constexpr unsigned code_of(http::status status) {
+   return magic_enum::enum_integer(status);
+}
+
 /// A local HTTP server for provider tests: answers POSTs to one target with what `answer_function` returns.
 struct test_http_server : rest::simple_server<test_http_server> {
-   /// Status and body of the answer to one request.
-   using answer_function = std::function<std::pair<http::status, std::string>(const http::request<http::string_body>&)>;
+   /// Status code and body of the answer to one request. The code is numeric so a test can send one Beast does not
+   /// know.
+   using answer_function = std::function<std::pair<unsigned, std::string>(const http::request<http::string_body>&)>;
 
    std::string server_header() const { return "/"; }
 
@@ -218,8 +225,10 @@ struct test_http_server : rest::simple_server<test_http_server> {
    std::optional<http::response<http::string_body>> on_request(http::request<http::string_body>&& req) {
       if (req.target() != _target)
          return {};
-      auto [status, body] = _answer(req);
-      http::response<http::string_body> res{status, req.version()};
+      auto [status_code, body] = _answer(req);
+      http::response<http::string_body> res;
+      res.version(req.version());
+      res.result(status_code);
       res.set(http::field::server, server_header());
       res.set(http::field::content_type, _content_type);
       res.keep_alive(req.keep_alive());
@@ -1243,7 +1252,7 @@ BOOST_AUTO_TEST_CASE(simple_http_client_async_test) {
 
    // Start a server that echoes each request body back.
    test_http_server server{api_name, std::string(echo_content_type), [](const http::request<http::string_body>& req) {
-                              return std::pair{http::status::ok, req.body()};
+                              return std::pair{code_of(http::status::ok), req.body()};
                            }};
    auto                           addr   = boost::asio::ip::make_address(host);
    boost::asio::ip::tcp::endpoint endpoint(addr, port);
@@ -1366,8 +1375,6 @@ std::array<key_spelling, 2> key_spellings(const fc::crypto::private_key& key) {
    return {key_spelling{"WIF", key.to_string({})}, key_spelling{"PVT_K1_", key.to_string({}, with_prefix)}};
 }
 
-/// Port of providers that never connect.
-constexpr uint16_t unused_port = 0;
 /// Leased node HTTP slot of the rejecting node in `http_provider_logs_and_counts_rejected_transactions` (slot 0 is
 /// the echo server's).
 constexpr uint32_t rejecting_node_http_index = 1;
@@ -1393,6 +1400,11 @@ constexpr uint32_t executed_block_slot = 7;
 constexpr int64_t  rejected_elapsed_us = 987;
 /// Sets a second test transaction apart from the first one made in the same second.
 constexpr uint16_t distinct_ref_block_num = 1;
+/// Sets a third test transaction apart from the other two.
+constexpr uint16_t third_ref_block_num = 2;
+/// An HTTP status code Beast does not know (Cloudflare's 520, "web server returned an unknown error"), and a body.
+constexpr unsigned         unknown_status_code = 520;
+constexpr std::string_view unknown_status_body = "origin returned an unknown error";
 /// Where, and with what, `mistype` corrupts a key: '0' is not a base58 character.
 constexpr size_t mistyped_key_char_index = 10;
 constexpr char   mistyped_key_char       = '0';
@@ -1514,7 +1526,7 @@ BOOST_AUTO_TEST_CASE(setup_logs_actions_auths_accounts_not_keys)
    const std::string auths_file = (dir.path() / "auths.json").string();
    std::ofstream(auths_file) << test_actions_auths();
    const auto key = fc::crypto::private_key::from_string(std::string(noop_nonce_test_priv_key));
-   const auto p_config = http_provider_config(send_transaction2_api_endpoint, unused_port);
+   const auto p_config = http_provider_config(send_transaction2_api_endpoint, get_port(port_category::node_http));
    const auto tg_config = noop_nonce_test_config(true);
 
    for (const std::string& auths : {test_actions_auths(), auths_file}) {
@@ -1530,6 +1542,90 @@ BOOST_AUTO_TEST_CASE(setup_logs_actions_auths_accounts_not_keys)
          BOOST_TEST(contains(logged, fmt::format("Loaded actions auths for accounts: {}", noop_nonce_test_sender)));
          for (const auto& spelling : key_spellings(key))
             BOOST_TEST(!contains(logged, spelling.text), "the log holds a private key in " << spelling.form << " form");
+      }
+   }
+}
+
+/// A reversed actions-auths mapping (key to account) puts no key in the log or the error: a property name that is not
+/// an account name is described by its position.
+BOOST_AUTO_TEST_CASE(setup_does_not_log_reversed_actions_auths)
+{
+   fc::temp_directory dir;
+   const std::string abi_file = write_abi_file(dir, transfer_abi);
+   const auto key       = fc::crypto::private_key::from_string(std::string(noop_nonce_test_priv_key));
+   const auto p_config  = http_provider_config(send_transaction2_api_endpoint, get_port(port_category::node_http));
+   const auto tg_config = noop_nonce_test_config(true);
+
+   for (const auto& spelling : key_spellings(key)) {
+      BOOST_TEST_CONTEXT("key in " << spelling.form << " form") {
+         const auto reversed = fc::json::to_string(fc::mutable_variant_object()(spelling.text, noop_nonce_test_sender),
+                                                   fc::time_point::maximum());
+         std::string logged;
+         std::string error;
+         {
+            log_capture logs;
+            trx_generator generator{tg_config, p_config, {abi_file, transfer_actions_data(fixed_memo), reversed}};
+            // The signer's key cannot be found, so setup fails before it starts the provider.
+            try {
+               generator.setup();
+               BOOST_FAIL("setup accepted reversed actions auths");
+            } catch (const fc::exception& e) {
+               error = e.to_detail_string();
+            }
+            logged = logs.text();
+         }
+         BOOST_TEST(contains(logged, "Loaded actions auths for accounts: <entry 1 is not an account name>"));
+         for (const auto& any : key_spellings(key)) {
+            BOOST_TEST(!contains(logged, any.text), "the log holds a private key in " << any.form << " form");
+            BOOST_TEST(!contains(error, any.text), "the error holds a private key in " << any.form << " form");
+         }
+      }
+   }
+}
+
+/// `--accounts` parsing logs account names, and names an entry that is not one by its position, never quoting it: it
+/// may be a private key given in the wrong place.
+BOOST_AUTO_TEST_CASE(parse_account_names_does_not_quote_invalid_entries)
+{
+   const std::vector<std::string> valid{std::string(noop_nonce_test_sender), std::string(second_test_account)};
+   std::vector<chain::name> names;
+   std::string logged;
+   {
+      log_capture logs;
+      names  = parse_account_names(valid);
+      logged = logs.text();
+   }
+   BOOST_REQUIRE_EQUAL(names.size(), valid.size());
+   BOOST_TEST(names[0] == chain::name(noop_nonce_test_sender));
+   BOOST_TEST(names[1] == chain::name(second_test_account));
+   BOOST_TEST(contains(logged, noop_nonce_test_sender));
+   BOOST_TEST(contains(logged, second_test_account));
+
+   const auto key = fc::crypto::private_key::from_string(std::string(noop_nonce_test_priv_key));
+   for (const auto& spelling : key_spellings(key)) {
+      BOOST_TEST_CONTEXT("key in " << spelling.form << " form") {
+         // The control: the name constructor's error quotes the text.
+         BOOST_CHECK_EXCEPTION(chain::name(spelling.text), chain::name_type_exception,
+                               [&](const chain::name_type_exception& e) {
+                                  return contains(e.to_detail_string(), spelling.text);
+                               });
+
+         // The accounts and keys lists swapped.
+         const std::vector<std::string> swapped{std::string(noop_nonce_test_sender), spelling.text};
+         std::string logged_swapped;
+         {
+            log_capture logs;
+            BOOST_CHECK_EXCEPTION(parse_account_names(swapped), chain::name_type_exception,
+                                  [&](const chain::name_type_exception& e) {
+                                     const auto detail = e.to_detail_string();
+                                     return !contains(detail, spelling.text) &&
+                                            contains(detail, "--accounts entry 2 of 2");
+                                  });
+            logged_swapped = logs.text();
+         }
+         BOOST_TEST(contains(logged_swapped, noop_nonce_test_sender));
+         BOOST_TEST(!contains(logged_swapped, spelling.text),
+                    "the log holds a private key in " << spelling.form << " form");
       }
    }
 }
@@ -1618,7 +1714,7 @@ BOOST_AUTO_TEST_CASE(mistyped_private_keys_are_not_quoted)
 
    fc::temp_directory dir;
    const std::string abi_file = write_abi_file(dir, transfer_abi);
-   const auto p_config  = http_provider_config(send_transaction2_api_endpoint, unused_port);
+   const auto p_config  = http_provider_config(send_transaction2_api_endpoint, get_port(port_category::node_http));
    const auto tg_config = noop_nonce_test_config(true);
    trx_generator generator{tg_config, p_config,
                            {abi_file, transfer_actions_data(fixed_memo), test_actions_auths(mistyped)}};
@@ -1683,13 +1779,13 @@ BOOST_AUTO_TEST_CASE(parse_http_trx_response_reads_executed_traces)
    BOOST_TEST(fc::json::from_string(answer)["processed"]["except"].is_null());
 
    // send_transaction2 answers 202; its details are not recorded, so they are not read.
-   const auto sent = parse_http_trx_response(http::status::accepted, answer, false);
+   const auto sent = parse_http_trx_response(code_of(http::status::accepted), answer, false);
    BOOST_TEST(!sent.failed);
    BOOST_TEST(sent.failure_reason.empty());
    BOOST_TEST(!sent.trace_info._valid);
 
    // send_read_only_transaction answers 200, and its CPU usage is the trace's elapsed time.
-   const auto read_only = parse_http_trx_response(http::status::ok, answer, true);
+   const auto read_only = parse_http_trx_response(code_of(http::status::ok), answer, true);
    BOOST_TEST(!read_only.failed);
    BOOST_TEST(read_only.failure_reason.empty());
    BOOST_TEST(read_only.trace_info._valid);
@@ -1715,7 +1811,7 @@ BOOST_AUTO_TEST_CASE(parse_http_trx_response_reports_rejections)
    for (const auto status : {http::status::accepted, http::status::ok}) {
       for (const bool read_only : {false, true}) {
          BOOST_TEST_CONTEXT("status " << magic_enum::enum_integer(status) << " read only " << read_only) {
-            const auto response = parse_http_trx_response(status, answer, read_only);
+            const auto response = parse_http_trx_response(code_of(status), answer, read_only);
             BOOST_TEST(response.failed);
             BOOST_TEST(!response.trace_info._valid);
             BOOST_TEST(response.failure_reason == expected_reason);
@@ -1726,7 +1822,7 @@ BOOST_AUTO_TEST_CASE(parse_http_trx_response_reports_rejections)
    // An exception alone fails the transaction, even beside a receipt.
    auto with_receipt    = trace;
    with_receipt.receipt = chain::transaction_receipt_header{};
-   BOOST_TEST(parse_http_trx_response(http::status::accepted, make_trx_answer(with_receipt), false).failed);
+   BOOST_TEST(parse_http_trx_response(code_of(http::status::accepted), make_trx_answer(with_receipt), false).failed);
 }
 
 /// Answers that do not show the transaction executed are failures, described for the log.
@@ -1740,14 +1836,14 @@ BOOST_AUTO_TEST_CASE(parse_http_trx_response_reports_unusable_answers)
          auto no_receipt    = make_executed_trace(id);
          no_receipt.receipt = std::nullopt;
          const auto no_receipt_response =
-            parse_http_trx_response(http::status::accepted, make_trx_answer(no_receipt), read_only);
+            parse_http_trx_response(code_of(http::status::accepted), make_trx_answer(no_receipt), read_only);
          BOOST_TEST(no_receipt_response.failed);
          BOOST_TEST(contains(no_receipt_response.failure_reason, no_receipt_text));
 
          // An error status: the node refused the transaction, as send_read_only_transaction does when it rejects one.
          const auto error_status   = http::status::internal_server_error;
          const auto error_body     = make_error_answer(make_subjective_cpu_rejection(id));
-         const auto error_response = parse_http_trx_response(error_status, error_body, read_only);
+         const auto error_response = parse_http_trx_response(code_of(error_status), error_body, read_only);
          const auto error_status_code = magic_enum::enum_integer(error_status);
          BOOST_TEST(error_response.failed);
          BOOST_TEST(contains(error_response.failure_reason, std::to_string(error_status_code)));
@@ -1758,7 +1854,7 @@ BOOST_AUTO_TEST_CASE(parse_http_trx_response_reports_unusable_answers)
                                                         R"({"processed":"executed"})", "[]"};
          for (const std::string& body : unusable_bodies) {
             BOOST_TEST_CONTEXT("body " << body) {
-               const auto response = parse_http_trx_response(http::status::accepted, body, read_only);
+               const auto response = parse_http_trx_response(code_of(http::status::accepted), body, read_only);
                BOOST_TEST(response.failed);
                BOOST_TEST(contains(response.failure_reason, body));
                BOOST_TEST(!response.trace_info._valid);
@@ -1773,11 +1869,18 @@ BOOST_AUTO_TEST_CASE(parse_http_trx_response_reports_unusable_answers)
    missing_field.erase("block_num");
    const auto missing_field_answer = fc::json::to_string(
       fc::mutable_variant_object(executed)("processed", std::move(missing_field)), fc::time_point::maximum());
-   const auto read_only_response = parse_http_trx_response(http::status::ok, missing_field_answer, true);
+   // A status Beast does not know is logged by the code as sent, not as Beast's `unknown`, whose code is 0.
+   BOOST_REQUIRE(http::int_to_status(unknown_status_code) == http::status::unknown);
+   const auto unknown_status = parse_http_trx_response(unknown_status_code, unknown_status_body, false);
+   BOOST_TEST(unknown_status.failed);
+   BOOST_TEST(contains(unknown_status.failure_reason, fmt::format("HTTP status {}", unknown_status_code)));
+   BOOST_TEST(contains(unknown_status.failure_reason, unknown_status_body));
+
+   const auto read_only_response = parse_http_trx_response(code_of(http::status::ok), missing_field_answer, true);
    BOOST_TEST(read_only_response.failed);
    BOOST_TEST(contains(read_only_response.failure_reason, missing_field_answer));
    BOOST_TEST(!read_only_response.trace_info._valid);
-   BOOST_TEST(!parse_http_trx_response(http::status::accepted, missing_field_answer, false).failed);
+   BOOST_TEST(!parse_http_trx_response(code_of(http::status::accepted), missing_field_answer, false).failed);
 }
 
 /// An `except` that is not an fc::exception object is still described, by its JSON text.
@@ -1798,7 +1901,7 @@ BOOST_AUTO_TEST_CASE(http_connection_counts_failures_for_every_endpoint)
    for (const auto endpoint : {send_transaction2_api_endpoint, send_read_only_transaction_api_endpoint}) {
       BOOST_TEST_CONTEXT("endpoint " << endpoint) {
          const bool read_only = endpoint == send_read_only_transaction_api_endpoint;
-         const auto p_config  = http_provider_config(endpoint, unused_port);
+         const auto p_config  = http_provider_config(endpoint, get_port(port_category::node_http));
          http_connection connection{p_config};
 
          const auto rejected_id = make_test_signed_transaction().id();
@@ -1808,14 +1911,15 @@ BOOST_AUTO_TEST_CASE(http_connection_counts_failures_for_every_endpoint)
             log_capture logs;
             // send_transaction2 returns a failure trace; send_read_only_transaction answers with an error status.
             if (read_only) {
-               connection.handle_response(rejected_id, http::status::internal_server_error,
+               connection.handle_response(rejected_id, code_of(http::status::internal_server_error),
                                           make_error_answer(make_subjective_cpu_rejection(rejected_id)));
             } else {
-               connection.handle_response(rejected_id, http::status::accepted,
+               connection.handle_response(rejected_id, code_of(http::status::accepted),
                                           make_trx_answer(make_rejected_trace(rejected_id)));
             }
             const auto success = read_only ? http::status::ok : http::status::accepted;
-            connection.handle_response(executed_id, success, make_trx_answer(make_executed_trace(executed_id)));
+            connection.handle_response(executed_id, code_of(success),
+                                       make_trx_answer(make_executed_trace(executed_id)));
             logged = logs.text();
          }
 
@@ -1830,53 +1934,71 @@ BOOST_AUTO_TEST_CASE(http_connection_counts_failures_for_every_endpoint)
    }
 }
 
-/// Over HTTP, a transaction the node rejects with a 202 failure trace is logged with its id and reason and counted
-/// as an error; an executed one is not.
+/// Over HTTP, a transaction the node rejects with a 202 failure trace, or answers with an error status Beast does not
+/// know, is logged with its id and reason and counted as an error; an executed one is not.
 BOOST_AUTO_TEST_CASE(http_provider_logs_and_counts_rejected_transactions)
 {
    // Created before, and destroyed after, every thread that logs (see log_capture).
    log_capture logs;
 
-   const uint16_t port = get_port(port_category::node_http, rejecting_node_http_index);
-   std::mutex answer_lock;
-   std::string answer_body;
-   test_http_server server{std::string(send_transaction2_api_endpoint), std::string(node_answer_content_type),
-                           [&](const http::request<http::string_body>&) {
-                              std::lock_guard<std::mutex> lock(answer_lock);
-                              return std::pair{http::status::accepted, answer_body};
-                           }};
-   server.start({boost::asio::ip::make_address(std::string(loopback_host)), port});
-   const auto set_answer = [&](const chain::transaction_trace& trace) {
-      std::lock_guard<std::mutex> lock(answer_lock);
-      answer_body = make_trx_answer(trace);
-   };
-
-   const auto p_config = http_provider_config(send_transaction2_api_endpoint, port);
-   http_connection connection{p_config};
-   const chain::chain_id_type chain_id{std::string(expected_trx_generator_chain_id)};
-   const auto lib_id = fc::variant(std::string(expected_trx_generator_lib_id)).as<chain::block_id_type>();
-   connection.init_and_connect(chain_id, lib_id);
-
    const auto rejected_trx = make_test_signed_transaction();
    const auto executed_trx = make_distinct_test_signed_transaction();
-   BOOST_REQUIRE(rejected_trx.id() != executed_trx.id());
+   auto       erroring_trx = make_test_signed_transaction();
+   erroring_trx.ref_block_num = third_ref_block_num;
+   const std::set<chain::transaction_id_type> ids{rejected_trx.id(), executed_trx.id(), erroring_trx.id()};
+   BOOST_REQUIRE_EQUAL(ids.size(), 3u);
 
-   set_answer(make_rejected_trace(rejected_trx.id()));
-   connection.send_transaction(chain::packed_transaction{rejected_trx});
-   BOOST_REQUIRE(wait_for_acknowledged(connection, 1));
-   BOOST_TEST(connection._errors.load() == 1u);
+   // The server's answer outlives the server, whose thread reads it.
+   std::mutex  answer_lock;
+   unsigned    answer_code = code_of(http::status::accepted);
+   std::string answer_body;
+   const auto set_answer = [&](unsigned code, std::string body) {
+      std::lock_guard<std::mutex> lock(answer_lock);
+      answer_code = code;
+      answer_body = std::move(body);
+   };
 
-   set_answer(make_executed_trace(executed_trx.id()));
-   connection.send_transaction(chain::packed_transaction{executed_trx});
-   BOOST_REQUIRE(wait_for_acknowledged(connection, 2));
-   BOOST_TEST(connection._errors.load() == 1u);
+   {
+      const uint16_t port = get_port(port_category::node_http, rejecting_node_http_index);
+      test_http_server server{std::string(send_transaction2_api_endpoint), std::string(node_answer_content_type),
+                              [&](const http::request<http::string_body>&) {
+                                 std::lock_guard<std::mutex> lock(answer_lock);
+                                 return std::pair{answer_code, answer_body};
+                              }};
+      // Each worker is stopped and joined on every exit path, a failed check included, before the objects its
+      // callbacks use are destroyed. Stopping twice is harmless.
+      auto stop_server = fc::make_scoped_exit([&server]() { server.shutdown(); });
+      server.start({boost::asio::ip::make_address(std::string(loopback_host)), port});
 
-   connection.cleanup_and_disconnect();
-   server.shutdown();
+      const auto p_config = http_provider_config(send_transaction2_api_endpoint, port);
+      http_connection connection{p_config};
+      auto stop_connection = fc::make_scoped_exit([&connection]() { connection.cleanup_and_disconnect(); });
+      const chain::chain_id_type chain_id{std::string(expected_trx_generator_chain_id)};
+      const auto lib_id = fc::variant(std::string(expected_trx_generator_lib_id)).as<chain::block_id_type>();
+      connection.init_and_connect(chain_id, lib_id);
+
+      set_answer(code_of(http::status::accepted), make_trx_answer(make_rejected_trace(rejected_trx.id())));
+      connection.send_transaction(chain::packed_transaction{rejected_trx});
+      BOOST_REQUIRE(wait_for_acknowledged(connection, 1));
+      BOOST_TEST(connection._errors.load() == 1u);
+
+      set_answer(unknown_status_code, std::string(unknown_status_body));
+      connection.send_transaction(chain::packed_transaction{erroring_trx});
+      BOOST_REQUIRE(wait_for_acknowledged(connection, 2));
+      BOOST_TEST(connection._errors.load() == 2u);
+
+      set_answer(code_of(http::status::accepted), make_trx_answer(make_executed_trace(executed_trx.id())));
+      connection.send_transaction(chain::packed_transaction{executed_trx});
+      BOOST_REQUIRE(wait_for_acknowledged(connection, 3));
+      BOOST_TEST(connection._errors.load() == 2u);
+   } // Both workers are stopped and joined here, so no thread can still log.
    const auto logged = logs.text();
 
    BOOST_TEST(contains(logged, rejected_trx.id().str()));
    BOOST_TEST(contains(logged, subjective_cpu_rejection_reason(rejected_trx.id())));
+   BOOST_TEST(contains(logged, erroring_trx.id().str()));
+   BOOST_TEST(contains(logged, fmt::format("HTTP status {}", unknown_status_code)));
+   BOOST_TEST(contains(logged, unknown_status_body));
    BOOST_TEST(!contains(logged, executed_trx.id().str()));
 }
 

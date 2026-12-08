@@ -12,7 +12,6 @@
 #include <boost/asio/ip/tcp.hpp>
 
 #include <fmt/format.h>
-#include <magic_enum/magic_enum.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -98,7 +97,7 @@ namespace sysio::testing {
       return description;
    }
 
-   http_trx_response parse_http_trx_response(http::status status, std::string_view body, bool read_only) {
+   http_trx_response parse_http_trx_response(unsigned status_code, std::string_view body, bool read_only) {
       http_trx_response response;
       const auto fail = [&response](std::string reason) {
          response.failed         = true;
@@ -106,9 +105,11 @@ namespace sysio::testing {
          return response;
       };
 
+      // The code is logged as sent: the enum holds `unknown` for codes Beast does not know, such as 520.
+      const http::status status = http::int_to_status(status_code);
       if (status != http::status::ok && status != http::status::accepted) {
-         return fail(fmt::format("HTTP status {} {}: {}", magic_enum::enum_integer(status),
-                                 std::string_view(http::obsolete_reason(status)), body));
+         return fail(fmt::format("HTTP status {} {}: {}", status_code, std::string_view(http::obsolete_reason(status)),
+                                 body));
       }
 
       try {
@@ -567,14 +568,14 @@ namespace sysio::testing {
                 ++_errors;
                 return;
              }
-             handle_response(trx_id, response.result(), response.body());
+             handle_response(trx_id, response.result_int(), response.body());
           });
       ++_sent;
    }
 
-   void http_connection::handle_response(const sysio::chain::transaction_id_type& trx_id, http::status status,
+   void http_connection::handle_response(const sysio::chain::transaction_id_type& trx_id, unsigned status_code,
                                          std::string_view body) {
-      const http_trx_response outcome = parse_http_trx_response(status, body, is_read_only_transaction());
+      const http_trx_response outcome = parse_http_trx_response(status_code, body, is_read_only_transaction());
       if (outcome.failed) {
          ++_errors;
          elog("Transaction {} failed: {}", trx_id, outcome.failure_reason);
