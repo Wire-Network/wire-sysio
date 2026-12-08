@@ -128,11 +128,16 @@ public:
    /// Age past which a block is not recent.
    static constexpr fc::microseconds recent_block_max_age = fc::seconds(30);
 
-   /// Whether this block is recent at `now`: younger than recent_block_max_age, so finalizers skip voting while
-   /// syncing or replaying, and not from the future (block_header::is_from_the_future). Finalizers vote only on
-   /// recent blocks. Compares time points, since `now - recent_block_max_age` may precede the block timestamp epoch.
+   /// Whether this block is at least recent_block_max_age old at `now`, too old for finalizers to vote on. Compares
+   /// time points, since `now - recent_block_max_age` may precede the block timestamp epoch.
+   bool is_too_old(fc::time_point now) const {
+      return timestamp().to_time_point() <= now - recent_block_max_age;
+   }
+
+   /// Whether this block is recent at `now`: not too old (is_too_old), so finalizers skip voting while syncing or
+   /// replaying, and not from the future (block_header::is_from_the_future). Finalizers vote only on recent blocks.
    bool is_recent(fc::time_point now) const {
-      return timestamp().to_time_point() > now - recent_block_max_age && !header.is_from_the_future(now);
+      return !is_too_old(now) && !header.is_from_the_future(now);
    }
 
    /// Whether this block is recent at the current time.

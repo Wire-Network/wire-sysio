@@ -2442,7 +2442,8 @@ producer_plugin_impl::determine_pending_block_mode(const fc::time_point& now,
               block_time);
       _pending_block_mode = pending_block_mode::speculating;
       not_producing_when_time = true;
-   } else if (const auto status = _implicit_pause_vote_tracker.check_pause_status(now); status.should_pause()) {
+   } else if (const auto status = _implicit_pause_vote_tracker.check_pause_status(now);
+              status.should_pause() && !head.is_too_old(now)) {
       // "Not producing block because no recent" log message looked for in production_pause_vote_timeout.py
       using pause_reason_t = production_pause_vote_tracker::pause_status::pause_reason;
       const auto pause_reason = status.reason();
@@ -2471,6 +2472,10 @@ producer_plugin_impl::determine_pending_block_mode(const fc::time_point& now,
               _max_reversible_blocks, head_block_num, head.irreversible_blocknum(), block_time);
       _pending_block_mode = pending_block_mode::speculating;
       not_producing_when_time = true;
+   } else if (_implicit_pause_vote_tracker.check_pause_status(now).should_pause()) {
+      // Finalizers vote only on recent blocks, so no vote could arrive on this head to end the pause; a new block can.
+      fc_elog(_log, "Producing block despite no recent votes: head {} is too old for finalizers to vote on, block {}",
+              head_block_num, block_time);
    }
 
    // !not_producing_when_time to avoid tight spin because of error or paused production
