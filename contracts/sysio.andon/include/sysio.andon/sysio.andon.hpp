@@ -23,8 +23,12 @@ namespace sysio {
       static constexpr name ANDON_ACCOUNT = "sysio.andon"_n;
       /// Governance pays for this privileged contract's singleton.
       static constexpr name SYSTEM_ACCOUNT = "sysio"_n;
+      /// Account authorized to trip the custody-only automatic pull action.
+      static constexpr name TOKEN_CUSTODY_ACCOUNT = "sysio.cust"_n;
+      static constexpr name TOKEN_CUSTODY_PULL = "pullcustody"_n;
       /// Custody destinations remain available for deposits during a freeze.
-      static constexpr std::array<name, 3> CUSTODY_ACCOUNTS{"sysio.bond"_n, "sysio.synd"_n, "sysio.opreg"_n};
+      static constexpr std::array<name, 4> CUSTODY_ACCOUNTS{
+         "sysio.bond"_n, "sysio.synd"_n, "sysio.opreg"_n, TOKEN_CUSTODY_ACCOUNT};
       /// Maximum stored reason/note length in bytes.
       static constexpr uint32_t MAX_TEXT_BYTES = 256;
       /// Whether an account may receive a custody deposit while frozen.
@@ -33,6 +37,8 @@ namespace sysio {
       }
       /// Pull the cord; repeated pulls preserve the first reason and timestamp. Auth=get_self().
       [[sysio::action]] void pull(std::string reason);
+      /// Pull the cord on canonical token custody evidence. Auth=sysio.cust.
+      [[sysio::action]] void pullcustody(std::string reason);
       /// Clear the cord; repeated clears are no-ops. Auth=get_self().
       [[sysio::action]] void clear(std::string note);
       /// Shared layout: redeploy Andon and its readers together on a fresh deployment.
@@ -52,5 +58,8 @@ namespace sysio {
       static constexpr const char* FROZEN_MESSAGE = "the andon cord is pulled: funds cannot leave custody";
       /// Refuse a custody exit while the cord is pulled.
       static void check_clear(name account) { check(!pulled(account), FROZEN_MESSAGE); }
+   private:
+      /// Shared idempotent transition after either pull authority has been checked.
+      void record_pull(std::string reason);
    };
 } // namespace sysio

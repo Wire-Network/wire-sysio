@@ -40,6 +40,16 @@
                     "type": "string"
                 }
             ]
+        },
+        {
+            "name": "pullcustody",
+            "base": "",
+            "fields": [
+                {
+                    "name": "reason",
+                    "type": "string"
+                }
+            ]
         }
     ],
     "actions": [
@@ -51,6 +61,11 @@
         {
             "name": "pull",
             "type": "pull",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "pullcustody",
+            "type": "pullcustody",
             "ricardian_contract": ""
         }
     ],
