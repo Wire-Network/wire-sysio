@@ -29,8 +29,8 @@ public:
    block_num_type          irreversible_blocknum() const { return _bsp->irreversible_blocknum(); }
    block_timestamp_type    timestamp() const { return _bsp->timestamp(); }
    time_point              block_time() const { return time_point{_bsp->timestamp()}; }
-   /// Whether finalizers vote on this block at `now`: see block_state::is_recent.
-   bool                    is_recent(time_point now) const { return _bsp->is_recent(now); }
+   /// Whether this block is too old at `now` for finalizers to vote on: see block_state::is_too_old.
+   bool                    is_too_old(time_point now) const { return _bsp->is_too_old(now); }
    const block_id_type&    id() const { return _bsp->id(); }
    const block_id_type&    previous() const { return _bsp->previous(); }
    const signed_block_ptr& block() const { return _bsp->block; }

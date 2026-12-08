@@ -2443,7 +2443,7 @@ producer_plugin_impl::determine_pending_block_mode(const fc::time_point& now,
       _pending_block_mode = pending_block_mode::speculating;
       not_producing_when_time = true;
    } else if (const auto status = _implicit_pause_vote_tracker.check_pause_status(now);
-              status.should_pause() && head.is_recent(now)) {
+              status.should_pause() && !head.is_too_old(now)) {
       // "Not producing block because no recent" log message looked for in production_pause_vote_timeout.py
       using pause_reason_t = production_pause_vote_tracker::pause_status::pause_reason;
       const auto pause_reason = status.reason();

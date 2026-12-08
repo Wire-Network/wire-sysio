@@ -176,6 +176,31 @@ BOOST_AUTO_TEST_CASE(is_recent_test) try {
    BOOST_CHECK(timestamped(epoch).is_recent(epoch + block_interval));
 } FC_LOG_AND_RETHROW();
 
+// A block is too old once it is recent_block_max_age old. A block from the future is not recent, but not too old.
+BOOST_AUTO_TEST_CASE(is_too_old_test) try {
+   const fc::time_point   now            = fc::time_point::from_iso_string("2026-01-01T00:00:00.000");
+   const fc::microseconds block_interval = fc::milliseconds(config::block_interval_ms);
+
+   block_state bs;
+   auto timestamped = [&](fc::time_point t) -> const block_state& {
+      bs.header.timestamp = block_timestamp_type{t};
+      return bs;
+   };
+
+   BOOST_CHECK(timestamped(now - block_state::recent_block_max_age).is_too_old(now));
+   BOOST_CHECK(timestamped(now - fc::hours(1)).is_too_old(now));
+   BOOST_CHECK(!timestamped(now - block_state::recent_block_max_age + block_interval).is_too_old(now));
+   BOOST_CHECK(!timestamped(now).is_too_old(now));
+
+   const fc::time_point future = now + config::allowed_clock_skew + block_interval;
+   BOOST_CHECK(!timestamped(future).is_too_old(now));
+   BOOST_CHECK(!timestamped(future).is_recent(now));
+
+   // A clock reading less than recent_block_max_age after the block timestamp epoch.
+   const fc::time_point epoch = block_timestamp_type{}.to_time_point();
+   BOOST_CHECK(!timestamped(epoch).is_too_old(epoch + block_interval));
+} FC_LOG_AND_RETHROW();
+
 void do_quorum_test(const std::vector<uint64_t>& weights,
                     uint64_t threshold,
                     bool strong,
