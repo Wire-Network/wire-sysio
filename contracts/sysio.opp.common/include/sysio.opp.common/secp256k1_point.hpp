@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file secp256k1_point.hpp
- * @brief Curve-membership checks for SEC1-encoded secp256k1 public keys.
+ * @brief Curve-membership checks and EVM addresses for SEC1-encoded secp256k1 public keys.
  *
  * A contract that stores an external EVM key without a signature by that key (the trusted OPP
  * node-owner path) must still refuse bytes that are not a curve point: such a key has no private
@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include <sysio/crypto.hpp>
 #include <sysio/crypto_ext.hpp>
@@ -53,6 +54,11 @@ inline constexpr std::array<std::uint8_t, coordinate_size> field_prime = {
 inline constexpr std::array<std::uint8_t, coordinate_size> euler_exponent = {
    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xfe, 0x17};
+
+/** Square-root exponent (p + 1) / 4, big-endian: p = 3 mod 4, so a^((p+1)/4) squares to a for every square a. */
+inline constexpr std::array<std::uint8_t, coordinate_size> square_root_exponent = {
+   0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xff, 0xff, 0x0c};
 
 namespace detail {
 
@@ -109,6 +115,21 @@ inline std::optional<field_element> curve_rhs(const std::uint8_t* x) {
    return pow_mod_p(sum.data(), sum.size(), &reduce_exponent, sizeof(reduce_exponent));
 }
 
+/** Compute p - value for a nonzero canonical field element, the other square root of its square. */
+inline field_element negate(const field_element& value) {
+   field_element result{};
+   int borrow = 0;
+   for (std::size_t i = coordinate_size; i-- > 0;) {
+      const int difference = int{field_prime[i]} - int{value[i]} - borrow;
+      borrow = difference < 0 ? 1 : 0;
+      result[i] = static_cast<std::uint8_t>(difference & 0xff);
+   }
+   return result;
+}
+
+/** Return whether a big-endian field element is odd. */
+inline bool is_odd(const field_element& value) { return (value.back() & 1u) != 0; }
+
 } // namespace detail
 
 /**
@@ -161,6 +182,42 @@ inline bool is_uncompressed_key(const char* key, std::size_t key_size) {
                                             sizeof(detail::square_exponent));
    const auto rhs = detail::curve_rhs(x);
    return y_squared && rhs && *y_squared == *rhs;
+}
+
+/**
+ * Derive the canonical EVM address of a compressed SEC1 secp256k1 public key.
+ *
+ * The y-coordinate is the square root of x^3 + 7 whose parity the prefix names. Squaring the candidate
+ * root proves that x is on the curve, so this needs no separate membership check.
+ *
+ * @param key Pointer to the encoded key.
+ * @param key_size Number of bytes available at `key`.
+ * @return The 20-byte address, or nullopt when the bytes are not the compressed encoding of a point.
+ */
+inline std::optional<std::vector<char>> evm_address_from_compressed_key(const char* key, std::size_t key_size) {
+   const auto* bytes = reinterpret_cast<const std::uint8_t*>(key);
+   if (key_size != compressed_key_size ||
+       (bytes[0] != compressed_even_y_prefix && bytes[0] != compressed_odd_y_prefix)) {
+      return std::nullopt;
+   }
+   const std::uint8_t* x = bytes + 1;
+   if (!detail::is_field_element(x)) return std::nullopt;
+
+   const auto rhs = detail::curve_rhs(x);
+   if (!rhs) return std::nullopt;
+   auto y = detail::pow_mod_p(rhs->data(), rhs->size(), detail::as_chars(square_root_exponent.data()),
+                              square_root_exponent.size());
+   if (!y) return std::nullopt;
+   const auto y_squared = detail::pow_mod_p(y->data(), y->size(), &detail::square_exponent,
+                                            sizeof(detail::square_exponent));
+   if (!y_squared || *y_squared != *rhs) return std::nullopt;
+   if (detail::is_odd(*y) != (bytes[0] == compressed_odd_y_prefix)) *y = detail::negate(*y);
+
+   std::array<char, evm_uncompressed_public_key_size> uncompressed;
+   uncompressed[0] = static_cast<char>(evm_uncompressed_public_key_prefix);
+   std::copy(x, x + coordinate_size, uncompressed.begin() + 1);
+   std::copy(y->begin(), y->end(), uncompressed.begin() + 1 + coordinate_size);
+   return evm_address_from_uncompressed_key(uncompressed.data(), uncompressed.size());
 }
 
 } // namespace sysio::opp::secp256k1
