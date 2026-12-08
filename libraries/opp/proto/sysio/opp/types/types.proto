@@ -126,6 +126,20 @@ enum AttestationType {
   ATTESTATION_TYPE_SYNDICATE_LIQ            = 60963; // 0xEE23  outpost → depot
   ATTESTATION_TYPE_LIQ_YIELD                = 60964; // 0xEE24  outpost → depot
   ATTESTATION_TYPE_DESYNDICATE_LIQ          = 60965; // 0xEE25  depot   → outpost
+
+  // ---------------------------------------------------------------------------
+  //  Token custody (sysio.cust ↔ outpost custody; Solana: liqsol-core spl_custody;
+  //  Ethereum: TokenCustody)
+  //  A whitelisted token held 1:1 in its outpost vault; the depot ledger is a
+  //  transferable claim in the original mint's base units.
+  // ---------------------------------------------------------------------------
+  ATTESTATION_TYPE_TOKEN_CONFIG             = 60966; // 0xEE26  depot   → outpost
+  ATTESTATION_TYPE_TOKEN_CONFIG_RESULT      = 60967; // 0xEE27  outpost → depot
+  ATTESTATION_TYPE_SYNDICATE_TOKEN          = 60968; // 0xEE28  outpost → depot
+  ATTESTATION_TYPE_DESYNDICATE_TOKEN        = 60969; // 0xEE29  depot   → outpost
+  ATTESTATION_TYPE_DESYNDICATE_TOKEN_CANCEL = 60970; // 0xEE2A  depot   → outpost
+  ATTESTATION_TYPE_DESYNDICATE_TOKEN_RESULT = 60971; // 0xEE2B  outpost → depot
+  ATTESTATION_TYPE_TOKEN_CUSTODY_INCIDENT   = 60972; // 0xEE2C  outpost → depot
 }
 
 // Reason codes recorded by sysio.epoch::advance's emissions readiness gate
