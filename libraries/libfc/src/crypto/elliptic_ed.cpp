@@ -177,40 +177,39 @@ namespace fc { namespace crypto { namespace ed {
       }
       BN_bin2bn(y_be.data(), 32, y);
 
-      bool on_curve = false;
-      if (BN_cmp(y, p) < 0) {
-         BN_mod_sqr(y_sq, y, p, ctx);
+      // Solana's dalek decompression accepts noncanonical encodings and
+      // interprets y modulo p. The modular square reduces those inputs too.
+      BN_mod_sqr(y_sq, y, p, ctx);
 
-         BN_one(one);
-         BN_mod_sub(u, y_sq, one, p, ctx);
+      BN_one(one);
+      BN_mod_sub(u, y_sq, one, p, ctx);
 
-         // d = -121665/121666 mod p, big-endian
-         static constexpr uint8_t d_be[] = {0x52, 0x03, 0x6c, 0xee, 0x2b, 0x6f, 0xfe, 0x73,
-                                            0x8c, 0xc7, 0x40, 0x79, 0x77, 0x79, 0xe8, 0x98,
-                                            0x00, 0x70, 0x0a, 0x4d, 0x41, 0x41, 0xd8, 0xab,
-                                            0x75, 0xeb, 0x4d, 0xca, 0x13, 0x59, 0x78, 0xa3};
-         BN_bin2bn(d_be, 32, d);
+      // d = -121665/121666 mod p, big-endian
+      static constexpr uint8_t d_be[] = {0x52, 0x03, 0x6c, 0xee, 0x2b, 0x6f, 0xfe, 0x73,
+                                         0x8c, 0xc7, 0x40, 0x79, 0x77, 0x79, 0xe8, 0x98,
+                                         0x00, 0x70, 0x0a, 0x4d, 0x41, 0x41, 0xd8, 0xab,
+                                         0x75, 0xeb, 0x4d, 0xca, 0x13, 0x59, 0x78, 0xa3};
+      BN_bin2bn(d_be, 32, d);
 
-         BN_mod_mul(v, d, y_sq, p, ctx);
-         BN_mod_add(v, v, one, p, ctx);
+      BN_mod_mul(v, d, y_sq, p, ctx);
+      BN_mod_add(v, v, one, p, ctx);
 
-         // x² = u · v^(p-2) mod p   (Fermat inverse)
-         BN_copy(exp, p);
-         BN_sub_word(exp, 2);
-         BN_mod_exp(x_sq, v, exp, p, ctx);
-         BN_mod_mul(x_sq, x_sq, u, p, ctx);
+      // x² = u · v^(p-2) mod p   (Fermat inverse)
+      BN_copy(exp, p);
+      BN_sub_word(exp, 2);
+      BN_mod_exp(x_sq, v, exp, p, ctx);
+      BN_mod_mul(x_sq, x_sq, u, p, ctx);
 
-         // Legendre symbol: (x²)^((p-1)/2) mod p; -1 ⇒ not a QR ⇒ not on curve.
-         BN_copy(exp, p);
-         BN_sub_word(exp, 1);
-         BN_rshift1(exp, exp);
-         BN_mod_exp(legendre, x_sq, exp, p, ctx);
+      // Legendre symbol: (x²)^((p-1)/2) mod p; -1 ⇒ not a QR ⇒ not on curve.
+      BN_copy(exp, p);
+      BN_sub_word(exp, 1);
+      BN_rshift1(exp, exp);
+      BN_mod_exp(legendre, x_sq, exp, p, ctx);
 
-         BN_copy(neg_one, p);
-         BN_sub_word(neg_one, 1);
+      BN_copy(neg_one, p);
+      BN_sub_word(neg_one, 1);
 
-         on_curve = (BN_cmp(legendre, neg_one) != 0);
-      }
+      const bool on_curve = BN_cmp(legendre, neg_one) != 0;
 
       BN_free(y);
       BN_free(y_sq);

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -37,8 +38,8 @@ inline constexpr size_t SOLANA_MAX_CHUNK_BYTES = 668;
 ///
 /// A legacy Solana transaction is capped at 1232 bytes and each account costs
 /// 32 bytes of key plus 1 byte of index; after the instruction's own static
-/// account list, the fee payer, the two-instruction ComputeBudget preamble, header,
-/// blockhash and signature, ~16 dynamic accounts fit. This lives in the RELAY
+/// account list, fee payer, ComputeBudget instructions, cursor memo, header,
+/// blockhash and signature, 16 dynamic accounts fit. This lives in the RELAY
 /// because the relay builds the transaction -- the depot used to carry an
 /// equivalent estimate and could not, since a WIRE consensus contract has no
 /// business modelling another chain's packet limit.
@@ -379,6 +380,117 @@ epoch_dispatch_progress decode_epoch_dispatch_progress(const fc::variant_object&
 bool sends_delivery(uint32_t epoch_index, const epoch_dispatch_progress& progress, fc::time_point now,
                     fc::time_point last_resend);
 
+/// Effect shapes recognized by the outpost dispatch instruction.
+enum class effect_shape {
+   /// DESYNDICATE_LIQ: the depot releases a user's syndicated liqSOL. The
+   /// handler resolves the pool's two state singletons, the pool-authority-signed
+   /// Token-2022 transfer's accounts (the pool and user ATAs with their
+   /// `UserRecord`s, the bucket ATA, the mint, Token-2022) and the liqSOL
+   /// transfer hook's accounts (the bucket authority, the mint's extra-metas PDA,
+   /// the hook program, liqsol-core itself) out of `remaining_accounts`.
+   desyndicate_liq,
+   /// Classic SPL custody commands dispatched from the depot.
+   token_config,
+   desyndicate_token,
+   desyndicate_token_cancel,
+};
+
+/// Parsed inputs that determine the custody command's PDAs.
+struct spl_custody_effect {
+   uint64_t chain_code;
+   uint64_t token_code;
+   fc::network::solana::solana_public_key mint;
+   uint64_t desyndication_id = 0;
+   /// Raw payload digest for TOKEN_CONFIG/DESYNDICATE_TOKEN, target desyndication digest for DESYNDICATE_TOKEN_CANCEL.
+   fc::sha256 digest;
+   /// A nonzero amount means DESYNDICATE_TOKEN's payload passed the payment-field checks.
+   uint64_t payment_amount = 0;
+   uint32_t decimals = 0;
+};
+
+/// One inbound attestation's effect-account requirement, keyed by its FLAT
+/// position in the envelope's dispatch order (`messages[*].payload
+/// .attestations[*]`, walked in order).
+///
+/// That index is the coordinate the resumable-dispatch cursor counts in: the
+/// program settles `[dispatched_count, dispatched_count + dispatch_limit)`
+/// over exactly this sequence, so the relay can size a terminal call's
+/// `dispatch_limit` to the attestations whose accounts it is actually
+/// carrying. Attestations needing no effect account produce no entry.
+struct inbound_effect {
+   size_t                                                attestation_index;
+   effect_shape                                          shape;
+   /// Recipient wallet for either desyndication shape.
+   std::optional<fc::network::solana::solana_public_key> recipient;
+
+   /// Set for `desyndicate_liq`: the depot's `DesyndicateLIQ.request_id`, which
+   /// keys the `PendingPayout` PDA the handler stores the desyndication at when it
+   /// cannot pay inline (`derive_pending_desyndication_pda`).
+   std::optional<uint64_t>                               desyndication_request_id;
+   std::optional<spl_custody_effect>                     custody = std::nullopt;
+};
+
+/// Entry work classified by its tag before payload decoding, including rent preflight.
+enum class dispatch_work_kind { none, token_config, desyndicate_token, desyndicate_token_cancel, desyndicate_liq };
+
+/// Static LIQ accounts or a custody effect to resolve at the live cursor.
+struct dispatch_manifest {
+   std::vector<fc::network::solana::account_meta> accounts;
+   std::optional<inbound_effect> custody;
+   dispatch_work_kind work_kind = dispatch_work_kind::none;
+};
+
+/// A live funding snapshot with on-demand cluster rent minima.
+struct dispatch_rent_budget {
+   uint64_t post_fee_balance = 0;
+   uint64_t outbound_log_balance = 0;
+   uint64_t latest_envelope_balance = 0;
+   std::function<uint64_t(size_t)> minimum_balance;
+
+   /// Mandatory rent for one entry, using the same bounds as dispatch preflight.
+   uint64_t entry_rent(dispatch_work_kind kind) const;
+   /// Unfunded portion of preflight's two closing allocations.
+   uint64_t emit_rent() const;
+   /// Whether the post-fee payer can fund the combined allocation and its floor.
+   bool can_fund(uint64_t entries, uint64_t emit) const;
+};
+
+/// Cluster rent minima keyed by allocated account size.
+using dispatch_rent_minima = std::map<size_t, uint64_t>;
+
+/// Retain each completed lookup even if a later RPC or drain fails.
+uint64_t cached_dispatch_rent_minimum(dispatch_rent_minima& minima, size_t size,
+                                      const std::function<uint64_t(size_t)>& read);
+
+/// Create a budget with the lamports the payer will have after the quoted fee.
+dispatch_rent_budget fund_dispatch_rent(std::function<uint64_t(size_t)> minimum_balance, uint64_t payer,
+                                        uint64_t fee, uint64_t log, uint64_t latest);
+
+/// Read the full account at dispatch's bank commitment.
+using custody_account_reader = std::function<std::optional<fc::network::solana::account_info>(
+   const fc::network::solana::solana_public_key&)>;
+
+/// Resolve one state's documented remaining accounts in manifest order.
+std::vector<fc::network::solana::account_meta> build_spl_custody_manifest(
+   const fc::network::solana::solana_public_key& program_id, const inbound_effect& effect,
+   const custody_account_reader& read_account);
+
+/// Resolve the custody effect at the current dispatch cursor.
+using custody_manifest_reader = std::function<std::vector<fc::network::solana::account_meta>(const inbound_effect&)>;
+
+/// One attempted dispatch prefix at the cursor last observed on chain.
+struct dispatch_window {
+   uint32_t epoch;
+   uint32_t cursor;
+   uint32_t limit;
+};
+
+/// Per-epoch reduced limits, each valid only at its recorded cursor.
+using dispatch_retry_limits = std::map<uint32_t, dispatch_window>;
+
+/// Budget instructions and the memo that distinguishes otherwise identical windows.
+std::vector<fc::network::solana::instruction> dispatch_pre_instructions(const dispatch_window& window);
+
 /// The `dispatch_attestations` crank loop, factored over its RPC touchpoints
 /// so the plugin's unit tests can drive the full state machine (packing,
 /// `dispatch_limit` sizing, cursor resume, and the consensus / stall /
@@ -402,31 +514,37 @@ bool sends_delivery(uint32_t epoch_index, const epoch_dispatch_progress& progres
 ///     at recording, and `dispatch_attestations` is the only place
 ///     `next_epoch_index` advances. On an already-closed epoch the crank is a
 ///     benign on-chain no-op.
-///   * Otherwise packs greedily from the cursor while the account UNION fits
-///     `MAX_TERMINAL_DYNAMIC_ACCOUNTS` (always taking at least one so a
-///     single oversized manifest still makes progress), sends, and re-reads
-///     the cursor. A cursor that fails to advance means another caller is
-///     draining this envelope -- exit; a drained cursor is done.
+///   * Otherwise packs whole attestations under the account, compute and
+///     preflight rent budgets. A reducible funding or compute simulation refusal
+///     lowers the limit for that cursor, including on the next call after
+///     deadline or round exhaustion. After success a
+///     stalled cursor ends the call and a drained cursor completes it.
 ///   * Elogs and returns when `MAX_DISPATCH_ROUNDS` is exhausted (the log IS
 ///     the alarm; the next tick resumes from the on-chain cursor); throws
 ///     when the deadline callback throws.
 ///
 /// @param epoch_index             the WIRE epoch being settled (log context).
+/// @param retry_limits            limits learned from preflight refusals, retained between drains.
 /// @param per_attestation         per-attestation effect-account manifests.
 /// @param throw_if_past_deadline  throws once the caller's deadline passes.
 /// @param read_progress           reads `EpochDeliveries` (consensus + cursor).
-/// @param send_dispatch           sends `dispatch_attestations(limit, accounts)`
+/// @param send_dispatch           uses the window to send `dispatch_attestations(epoch, limit)`
 ///                                and returns the tx signature.
 /// @param log_label               client identity for log lines.
+/// @param read_custody_manifest  resolves the custody effect at the current cursor.
+/// @param read_rent_budget        snapshots balances and quotes the fee before packing or closing.
 /// @return the last dispatch signature this call sent (empty when none).
 std::string drive_dispatch_rounds(
    uint32_t                                                           epoch_index,
-   const std::vector<std::vector<fc::network::solana::account_meta>>& per_attestation,
+   dispatch_retry_limits&                                             retry_limits,
+   const std::vector<dispatch_manifest>&                              per_attestation,
    const std::function<void()>&                                       throw_if_past_deadline,
    const std::function<epoch_dispatch_progress()>&                    read_progress,
-   const std::function<std::string(uint32_t, std::vector<fc::network::solana::account_meta>)>&
+   const std::function<std::string(const dispatch_window&, std::vector<fc::network::solana::account_meta>)>&
                                                                       send_dispatch,
-   const std::string&                                                 log_label);
+   const std::string&                                                 log_label,
+   const custody_manifest_reader&                                      read_custody_manifest = {},
+   const std::function<dispatch_rent_budget()>&                        read_rent_budget = {});
 
 /// Backstop on cleanup calls per kind of account per sweep, in addition to the wall-clock budget; oldest go first.
 inline constexpr uint32_t MAX_ENVELOPE_CHUNK_REAPS_PER_SWEEP = 16;
@@ -932,6 +1050,9 @@ public:
    /// with a single clamped crank, and elogs + returns on round-budget
    /// exhaustion -- the log is the liveness alarm, and the next tick resumes
    /// from the cursor.
+   /// Even with warm rent minima, the first send requires five serial RPCs
+   /// (two cursor reads, blockhash, fee and balances), plus a pair read for
+   /// TOKEN_CONFIG, so slow RPCs can exhaust a five-second drain deadline.
    ///
    /// @return the last `dispatch_attestations` signature this call sent, or
    ///         empty when consensus had not tipped or the cursor was already
@@ -971,16 +1092,14 @@ private:
    bool wait_for_confirmed_envelope_chunks(uint32_t epoch_index, uint16_t total_chunks, uint32_t total_bytes,
                                            fc::time_point deadline_abs);
 
-   /// Send ONE `dispatch_attestations(epoch_index, dispatch_limit)` call,
+   /// Build ONE unsigned `dispatch_attestations(epoch_index, dispatch_limit)` call,
    /// appending `extra_remaining_accounts` (the packed effect-account batch)
    /// past the IDL account list as Anchor `remaining_accounts`. Built on the
-   /// program client's PUBLIC generic API (`get_idl` / `resolve_accounts` /
-   /// `execute_tx_and_confirm`) so the dispatch surface lives entirely in
-   /// this client and the shell header stays at its master shape.
-   std::string send_dispatch_attestations(
-      uint32_t                                       epoch_index,
-      uint32_t                                       dispatch_limit,
-      std::vector<fc::network::solana::account_meta> extra_remaining_accounts);
+   /// program client's IDL so the same message shape is quoted and submitted.
+   fc::network::solana::transaction build_dispatch_transaction(
+      const outpost_solana_client_detail::dispatch_window& window,
+      const std::vector<fc::network::solana::account_meta>& extra_remaining_accounts,
+      const fc::network::solana::solana_public_key& blockhash);
 
 protected:
    // Subclasses and tests can override these reads and the private read_first_unstaged_chunk
@@ -1102,6 +1221,10 @@ private:
    /// on purpose: after a restart the next outbound tick repopulates it, whether
    /// it delivers the envelope or finds the delivery already recorded.
    std::optional<std::pair<uint32_t, std::vector<char>>> _delivered_envelope;
+   /// Learned preflight limits for cursors that have yet to advance.
+   outpost_solana_client_detail::dispatch_retry_limits _dispatch_retry_limits;
+   /// Completed cluster rent minima survive partial reads and drain deadlines.
+   outpost_solana_client_detail::dispatch_rent_minima _dispatch_rent_minima;
    /// When this relay last re-sent the terminal call of a recorded `RESEEDABLE_EPOCH` delivery (`sends_delivery`).
    fc::time_point _last_reseedable_resend;
 
@@ -1161,41 +1284,6 @@ fc::network::solana::solana_public_key
 derive_liqsol_user_record_pda(const fc::network::solana::solana_public_key& program_id,
                               const fc::network::solana::solana_public_key& token_account);
 
-/// Which family of effect accounts one inbound attestation needs. The relay
-/// derives the concrete metas per shape; the on-chain handler resolves them
-/// out of `remaining_accounts` by pubkey.
-///
-enum class effect_shape {
-   /// DESYNDICATE_LIQ: the depot releases a user's syndicated liqSOL. The
-   /// handler resolves the pool's two state singletons, the pool-authority-signed
-   /// Token-2022 transfer's accounts (the pool and user ATAs with their
-   /// `UserRecord`s, the bucket ATA, the mint, Token-2022) and the liqSOL
-   /// transfer hook's accounts (the bucket authority, the mint's extra-metas PDA,
-   /// the hook program, liqsol-core itself) out of `remaining_accounts`.
-   desyndicate_liq,
-};
-
-/// One inbound attestation's effect-account requirement, keyed by its FLAT
-/// position in the envelope's dispatch order (`messages[*].payload
-/// .attestations[*]`, walked in order).
-///
-/// That index is the coordinate the resumable-dispatch cursor counts in: the
-/// program settles `[dispatched_count, dispatched_count + dispatch_limit)`
-/// over exactly this sequence, so the relay can size a terminal call's
-/// `dispatch_limit` to the attestations whose accounts it is actually
-/// carrying. Attestations needing no effect account produce no entry.
-struct inbound_effect {
-   size_t                                                attestation_index;
-   effect_shape                                          shape;
-   /// DESYNDICATE_LIQ recipient, paid into its liqSOL ATA.
-   std::optional<fc::network::solana::solana_public_key> recipient;
-
-   /// Set for `desyndicate_liq`: the depot's `DesyndicateLIQ.request_id`, which
-   /// keys the `PendingPayout` PDA the handler stores the payout at when it
-   /// cannot pay inline (`derive_pending_desyndication_pda`).
-   std::optional<uint64_t>                               desyndication_request_id;
-};
-
 /// Walk `envelope_bytes` ONCE and return every attestation that needs effect
 /// accounts, in dispatch order. This is the authoritative decode and the ONLY
 /// one on the production path -- `drain_dispatch` builds its per-attestation
@@ -1212,8 +1300,11 @@ struct inbound_effect {
 /// opposite -- the program ABORTS the whole call, because that is caller-side
 /// and retryable, and tolerating it would let a caller choose which effects
 /// land. A whole-envelope decode failure returns empty + a warning.
+/// If provided, work_kinds records every tag's preflight work, including
+/// malformed payloads and entries without effect accounts.
 std::vector<inbound_effect>
-extract_inbound_effects(const std::vector<char>& envelope_bytes);
+extract_inbound_effects(const std::vector<char>& envelope_bytes, uint64_t outpost_chain_code = 0,
+                        std::vector<dispatch_work_kind>* work_kinds = nullptr);
 
 /// Total attestations in `envelope_bytes`, across every message, in dispatch
 /// order. This is the denominator the on-chain cursor counts toward, so it
@@ -1221,7 +1312,7 @@ extract_inbound_effects(const std::vector<char>& envelope_bytes);
 /// envelope does not decode.
 uint32_t count_inbound_attestations(const std::vector<char>& envelope_bytes);
 
-/// Build LIQ settlement account manifests, indexed by the envelope's flat
+/// Build static LIQ accounts and retain state-dependent custody effects, indexed by the envelope's flat
 /// attestation position. Probe the deadline before each effect and memoize the
 /// pool and transfer-hook reads for this build. An absent pool carries only the
 /// state singletons and pending-payout PDA; an RPC error propagates for retry.
@@ -1231,14 +1322,15 @@ uint32_t count_inbound_attestations(const std::vector<char>& envelope_bytes);
 /// payout PDA so frozen or refused payouts can be stored instead of lost.
 ///
 /// @return one manifest per attestation, including empty entries for no-effect tags.
-std::vector<std::vector<fc::network::solana::account_meta>> build_dispatch_manifests(
+std::vector<dispatch_manifest> build_dispatch_manifests(
    const fc::network::solana::solana_public_key& program_id,
    const std::vector<inbound_effect>&            effects,
    uint32_t                                      total_attestations,
    const std::function<void()>&                  throw_if_past_deadline,
    const transfer_hook_reader&                   read_transfer_hook,
    const liq_pool_reader&                        read_liq_pool,
-   const std::string&                            log_label);
+   const std::string&                            log_label,
+   const std::vector<dispatch_work_kind>&        work_kinds = {});
 
 } // namespace outpost_solana_client_detail
 
