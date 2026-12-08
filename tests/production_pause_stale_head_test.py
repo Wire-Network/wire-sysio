@@ -13,10 +13,9 @@ from TestHarness import Cluster, TestHelper, Utils, WalletMgr, ReturnType
 #
 # Setup: node0 produces for defproducera, whose only finalizer runs on node1.
 #
-# 1. Shut down node1. node0 pauses production because no votes arrive, and makes no block
-#    while its head is young enough for finalizers to vote on (30 seconds).
-# 2. Once its head is too old to vote on, node0 makes exactly one block, then none while
-#    that block is young enough to vote on.
+# 1. Shut down node1. node0 pauses production because no votes arrive.
+# 2. node0's next block is a single block, timestamped once its head was too old for
+#    finalizers to vote on (30 seconds), and the block after it waits as long.
 # 3. Relaunch node1. It votes on the new block, and LIB advances again.
 ####################################################################################
 
@@ -37,11 +36,15 @@ Utils.Debug=debug
 testSuccessful=False
 
 def head_of(node):
-    """The node's head block number and the head's age in seconds."""
+    """The node's head block number and timestamp."""
     info=node.getInfo(exitOnError=True)
-    head_time=datetime.datetime.fromisoformat(info["head_block_time"]).replace(tzinfo=datetime.timezone.utc)
-    age=(datetime.datetime.now(datetime.timezone.utc) - head_time).total_seconds()
-    return info["head_block_num"], age
+    return info["head_block_num"], datetime.datetime.fromisoformat(info["head_block_time"]).replace(tzinfo=datetime.timezone.utc)
+
+def check_successor(head, head_time, prev, prev_time):
+    """A block that follows `prev` is exactly one block later, made once `prev` was too old to vote on."""
+    waited=(head_time - prev_time).total_seconds()
+    assert head == prev + 1, f"node0 head is {head}, expected one block after {prev}"
+    assert waited >= recent_block_max_age_s, f"node0 made block {head} only {waited:.1f}s after block {prev}"
 
 cluster=Cluster(unshared=args.unshared, keepRunning=args.leave_running, keepLogs=args.keep_logs)
 walletMgr=WalletMgr(True, keepRunning=args.leave_running, keepLogs=args.keep_logs)
@@ -87,27 +90,24 @@ try:
             break
     assert paused, "node0 still producing after node1 was shutdown"
 
-    Print("Verify node0 makes no block while its head is young enough to vote on")
-    paused_head, age=head_of(node0)
-    while age < recent_block_max_age_s - 1:
-        time.sleep(1)
-        head, age=head_of(node0)
-        assert head == paused_head, f"node0 produced block {head} while paused, with a head {age:.1f}s old"
+    # A block node0 started before it paused may still complete; take the head once it has.
+    time.sleep(1)
 
-    Print("Verify node0 makes exactly one block once its head is too old to vote on")
-    head=paused_head
-    deadline=time.time() + 15
+    Print("Verify node0's next block is a single block, made once its head is too old to vote on")
+    paused_head, paused_time=head_of(node0)
+    head, head_time=paused_head, paused_time
+    deadline=time.time() + recent_block_max_age_s + 15
     while head == paused_head and time.time() < deadline:
         time.sleep(0.5)
-        head, age=head_of(node0)
-    assert head == paused_head + 1, f"node0 head is {head}, expected one block after {paused_head}"
+        head, head_time=head_of(node0)
+    check_successor(head, head_time, paused_head, paused_time)
 
     Print("Verify node0 makes no further block while that block is young enough to vote on")
-    recovery_head=head
-    while age < recent_block_max_age_s - 10:
-        time.sleep(1)
-        head, age=head_of(node0)
-        assert head == recovery_head, f"node0 produced block {head} after its block {recovery_head}"
+    recovery_head, recovery_time=head, head_time
+    time.sleep(recent_block_max_age_s - 10)
+    head, head_time=head_of(node0)
+    if head != recovery_head:
+        check_successor(head, head_time, recovery_head, recovery_time)
 
     Print("Relaunch node1")
     node1.relaunch()
