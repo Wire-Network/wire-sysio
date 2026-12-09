@@ -136,7 +136,7 @@ void chain_api_plugin::plugin_startup() {
       CHAIN_RO_CALL_ASYNC(send_read_only_transaction, chain_apis::read_only::send_read_only_transaction_results, 200, http_params_types::params_required),
       CHAIN_RO_CALL_WITH_400(get_raw_block, 200, http_params_types::params_required),
       CHAIN_RO_CALL_WITH_400(get_block_header, 200, http_params_types::params_required),
-      // reads the whole block with include_transactions, so it stays off the read-only queue
+      // reads blocks, not chain state, so it runs on the http thread pool
       CHAIN_RO_CALL_WITH_400(get_block_info, 200, http_params_types::params_required),
       // reads no chain state, so it runs on the http thread pool
       CHAIN_RO_CALL_WITH_400(get_transaction_id, 200, http_params_types::params_required)
