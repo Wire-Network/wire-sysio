@@ -15,7 +15,7 @@
 # defaults CMAKE_TOOLCHAIN_FILE to the in-tree vcpkg, so we don't set it.
 #
 # Native equivalent:
-#   export CC=/usr/bin/clang-18 CXX=/usr/bin/clang++-18
+#   export CC=/usr/bin/clang-23 CXX=/usr/bin/clang++-23
 #   cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 # =============================================================================
 
@@ -62,7 +62,7 @@ filegroup(
 cmake_workspace_build(
     name = "build",
     # CMAKE_BUILD_TYPE is injected from $WIRE_BUILD_TYPE (default Debug).
-    # clang-18 is pinned centrally by cmake_workspace_build (both the
+    # clang-23 is pinned centrally by cmake_workspace_build (both the
     # CC/CXX env and the -DCMAKE_C[XX]_COMPILER cache entries — vcpkg needs both).
     cache_entries = {
         "BUILD_SYSTEM_CONTRACTS": "ON",

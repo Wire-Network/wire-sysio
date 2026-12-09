@@ -52,8 +52,6 @@ RUN apt-get update && apt-get upgrade -y && \
                        libzstd-dev          \
                        libbz2-dev           \
                        liblzma-dev          \
-                       clang-18             \
-                       clang-tools-18       \
                        autoconf             \
                        automake             \
                        libtool              \
@@ -62,15 +60,20 @@ RUN apt-get update && apt-get upgrade -y && \
 RUN update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 100 && \
     update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-14 100
 
+RUN wget -nv -O /usr/share/keyrings/apt-llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key && \
+    echo "deb [signed-by=/usr/share/keyrings/apt-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" > /etc/apt/sources.list.d/apt-llvm.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends -t llvm-toolchain-noble-23 clang-23 clang-tools-23 libclang-rt-23-dev
+
 # Set compiler environment variables
-ENV CC=/usr/bin/clang-18
-ENV CXX=/usr/bin/clang++-18
+ENV CC=/usr/bin/clang-23
+ENV CXX=/usr/bin/clang++-23
 ENV CMAKE_MAKE_PROGRAM=/usr/bin/ninja
 
 COPY <<-EOF /extras.cmake
   set(CMAKE_BUILD_TYPE "RelWithDebInfo" CACHE STRING "" FORCE)
-  set(CMAKE_C_COMPILER "clang-18" CACHE STRING "")
-  set(CMAKE_CXX_COMPILER "clang++-18" CACHE STRING "")
+  set(CMAKE_C_COMPILER "clang-23" CACHE STRING "")
+  set(CMAKE_CXX_COMPILER "clang++-23" CACHE STRING "")
   set(CMAKE_C_FLAGS "-fsanitize=address -fno-omit-frame-pointer" CACHE STRING "")
   set(CMAKE_CXX_FLAGS "-fsanitize=address -fno-omit-frame-pointer" CACHE STRING "")
 EOF

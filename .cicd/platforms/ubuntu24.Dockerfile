@@ -39,8 +39,6 @@ RUN apt-get update && apt-get upgrade -y && \
     libzstd-dev          \
     libssl-dev           \
     ccache               \
-    clang-18             \
-    clang-tools-18       \
     libc++-18-dev        \
     libc++-dev           \
     libbz2-dev           \
@@ -51,8 +49,13 @@ RUN apt-get update && apt-get upgrade -y && \
     gcc-12               \
     autoconf automake libtool libltdl-dev
 
-ENV CC=/usr/bin/clang-18
-ENV CXX=/usr/bin/clang++-18
+RUN wget -nv -O /usr/share/keyrings/apt-llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key && \
+    echo "deb [signed-by=/usr/share/keyrings/apt-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" > /etc/apt/sources.list.d/apt-llvm.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends -t llvm-toolchain-noble-23 clang-23 clang-tools-23
+
+ENV CC=/usr/bin/clang-23
+ENV CXX=/usr/bin/clang++-23
 ENV CMAKE_MAKE_PROGRAM=/usr/bin/ninja
 
 # GitHub CLI from the official apt repository. The release workflows use `gh`
