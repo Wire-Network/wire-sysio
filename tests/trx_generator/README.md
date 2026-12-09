@@ -47,8 +47,13 @@ The Transaction Generator logs each transaction's id and sent timestamp at the m
   generation can be in violation before
   quitting. Defaults to 1000000 (1s).
 - `--log-dir arg` set the logs directory
-- `--stop-on-trx-failed arg` (=1) stop transaction generation if sending
-  fails.
+- `--stop-on-trx-failed arg` (=1) stop transaction generation if the
+  generator cannot create, sign or hand a
+  transaction to its provider. Failures
+  reported after a transaction is sent,
+  such as an HTTP error or a transaction
+  the node rejects, are logged and counted
+  as errors but do not stop generation.
 - `--noop-nonce arg` (=1) add a `sysio.noop::nonce` action, with no
   authorization, to make each transaction unique.
   Needs a contract on `sysio.noop`; set
@@ -70,6 +75,24 @@ The Transaction Generator logs each transaction's id and sent timestamp at the m
   transactions to
 - `-h [ --help ]` print this list
 </details>
+
+## Rejected Transactions
+
+Over HTTP (`--peer-endpoint-type http`) the generator asks `/v1/chain/send_transaction2` for failure traces, so the
+node answers a transaction it rejects, such as one terminated at the subjective CPU limit, with 202 Accepted and a trace
+whose `except` is set. `/v1/chain/send_read_only_transaction` never returns failure traces: it answers a rejection with
+an error status. Every answer whose trace has an `except` or no receipt, and every answer with an error status, is
+logged with the transaction id and the reason, for example:
+
+```
+Transaction 3f1c... failed: tx_cpu_usage_exceeded (3080004): Transaction exceeded the current CPU usage limit imposed on the transaction: Subjectively terminated trx 3f1c.... Authorized account alice exceeded subjective CPU limit ...
+```
+
+Each one counts as an error, and the generator reports the total when it stops. A rejection does not stop generation,
+even with `--stop-on-trx-failed`: that flag covers only transactions the generator cannot create, sign or hand to its
+provider, not failures reported after a transaction is sent. A load test drives the node into rejections on purpose and
+needs the run to continue through them. Over P2P the node
+sends nothing back per transaction, so rejections are visible only in the node's own logs.
 
 ## Running Other Actions
 
@@ -135,6 +158,10 @@ to make each transaction unique. Setup refuses actions data whose placeholders l
 
    This may be passed as a string or file path:
    `--actions-auths path/to/auths.json` or `--actions-auths '{"accountname": "privatekeystring"}'`
+
+   The generator logs the account names of the auths, never the keys: auths given as JSON text rather than a file
+   show in the log as `<inline JSON, not logged>`, and neither a JSON parse error nor a key that does not parse is
+   quoted. Keys given with `--priv-keys` are logged by the account they sign for.
 
 4. **Set Contract Owner Account**: Ensure the `--contract-owner-account` option is set for the action specified in the `action-data` JSON.
 

@@ -823,8 +823,14 @@ Transaction Generator command line options.:
                                         generation can be in violation before
                                         quitting. Defaults to 1000000 (1s).
   --log-dir arg                         set the logs directory
-  --stop-on-trx-failed arg (=1)         stop transaction generation if sending
-                                        fails.
+  --stop-on-trx-failed arg (=1)         stop transaction generation if the
+                                        generator cannot create, sign or hand a
+                                        transaction to its provider. Failures
+                                        reported after a transaction is sent,
+                                        such as an HTTP error or a transaction
+                                        the node rejects, are logged and
+                                        counted as errors but do not stop
+                                        generation.
   --abi-file arg                        The path to the contract abi file to
                                         use for the supplied transaction action
                                         data

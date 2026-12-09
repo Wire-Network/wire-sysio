@@ -8,8 +8,9 @@
 #include <fc/bitutil.hpp>
 #include <fc/io/raw.hpp>
 #include <fmt/format.h>
-#include <regex>
+#include <filesystem>
 #include <span>
+#include <string_view>
 
 namespace sysio::testing {
    using namespace chain::literals;
@@ -17,6 +18,34 @@ namespace sysio::testing {
 
    constexpr chain::name noop_account_name = "sysio.noop"_n;
    constexpr chain::name noop_nonce_action_name = "nonce"_n;
+
+   /// Characters `is_inline_json` skips before the first significant one: the whitespace the JSON parser skips.
+   constexpr std::string_view inline_json_leading_blanks = " \t\n\r";
+   /// First characters of JSON text that `is_inline_json` accepts: an object or an array.
+   constexpr std::string_view inline_json_openers = "{[";
+   /// Joins account names in log lines.
+   constexpr std::string_view account_name_separator = ", ";
+   /// Stands in, in the log, for the accounts of actions auths that are not a JSON object.
+   constexpr std::string_view actions_auths_not_an_object = "<not a JSON object>";
+
+   namespace {
+      /// Parses one private key. The error does not quote a key that does not parse: a mistyped key is still mostly
+      /// the real key, and fc's own messages (such as the base58 decoder's) quote it whole.
+      /// @param text  the key
+      /// @param owner what the key belongs to, for the error
+      /// @throws chain::private_key_type_exception when the key does not parse
+      fc::crypto::private_key parse_private_key(const std::string& text, std::string_view owner) {
+         try {
+            return fc::crypto::private_key::from_string(text);
+         } catch (const fc::exception& e) {
+            SYS_THROW(chain::private_key_type_exception, "The private key of {} does not parse ({}); it is not logged",
+                      owner, e.name());
+         } catch (const std::exception&) {
+            SYS_THROW(chain::private_key_type_exception, "The private key of {} does not parse; it is not logged",
+                      owner);
+         }
+      }
+   } // namespace
 
    void trx_generator_base::set_transaction_headers(chain::transaction& trx, const chain::block_id_type& last_irr_block_id, const fc::microseconds& expiration, uint32_t delay_sec) {
       trx.expiration = fc::time_point_sec{fc::time_point::now() + expiration};
@@ -151,18 +180,86 @@ namespace sysio::testing {
       return true;
    }
 
-   fc::variant json_from_file_or_string(const std::string& file_or_str, fc::json::parse_type ptype) {
-      std::regex r("^[ \t]*[\{\[]");
-      if ( !regex_search(file_or_str, r) && std::filesystem::is_regular_file(file_or_str) ) {
-         try {
-            return fc::json::from_file(file_or_str, ptype);
-         } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from file: {}", file_or_str);
+   bool is_inline_json(std::string_view file_or_str) {
+      const auto first = file_or_str.find_first_not_of(inline_json_leading_blanks);
+      return first != std::string_view::npos && inline_json_openers.find(file_or_str[first]) != std::string_view::npos;
+   }
 
-      } else {
+   bool names_json_file(const std::string& file_or_str) {
+      std::error_code ec;
+      return !is_inline_json(file_or_str) && std::filesystem::is_regular_file(file_or_str, ec);
+   }
+
+   fc::variant json_from_file_or_string(const std::string& file_or_str, fc::json::parse_type ptype,
+                                        json_error_text error_text) {
+      const bool from_file = names_json_file(file_or_str);
+      const auto parse = [&]() {
+         return from_file ? fc::json::from_file(file_or_str, ptype) : fc::json::from_string(file_or_str, ptype);
+      };
+
+      if (error_text == json_error_text::omit) {
+         // The parser's own messages may quote the text, so the new exception carries none of them.
          try {
-            return fc::json::from_string(file_or_str, ptype);
-         } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from string: {}", file_or_str);
+            return parse();
+         } catch (const fc::exception& e) {
+            if (from_file) {
+               SYS_THROW(chain::json_parse_exception, "Fail to parse JSON from file: {} ({}); its text is not logged",
+                         file_or_str, e.name());
+            }
+            SYS_THROW(chain::json_parse_exception, "Fail to parse JSON from string ({}); its text is not logged",
+                      e.name());
+         } catch (const std::exception&) {
+            if (from_file) {
+               SYS_THROW(chain::json_parse_exception, "Fail to parse JSON from file: {}; its text is not logged",
+                         file_or_str);
+            }
+            SYS_THROW(chain::json_parse_exception, "Fail to parse JSON from string; its text is not logged");
+         }
       }
+
+      if (from_file) {
+         try {
+            return parse();
+         } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from file: {}", file_or_str);
+      }
+      try {
+         return parse();
+      } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from string: {}", file_or_str);
+   }
+
+   std::vector<chain::name> parse_account_names(const std::vector<std::string>& name_strings) {
+      std::vector<chain::name> names;
+      names.reserve(name_strings.size());
+      for (size_t i = 0; i < name_strings.size(); ++i) {
+         const size_t position = i + 1;
+         // Checked without the name constructor, whose error quotes the text: an entry that is not an account name
+         // may be a private key given in the wrong place.
+         SYS_ASSERT(chain::name::is_valid_literal(name_strings[i]), chain::name_type_exception,
+                    "--accounts entry {} of {} is not an account name; it is not logged", position,
+                    name_strings.size());
+         ilog("Initializing account {} of {}: {}", position, name_strings.size(), name_strings[i]);
+         names.emplace_back(name_strings[i]);
+      }
+      return names;
+   }
+
+   std::vector<fc::crypto::private_key> parse_private_keys(const std::vector<std::string>& key_strings,
+                                                           const std::vector<chain::name>& account_names) {
+      std::vector<fc::crypto::private_key> keys;
+      keys.reserve(key_strings.size());
+      for (size_t i = 0; i < key_strings.size(); ++i) {
+         const size_t position = i + 1;
+         std::string owner;
+         if (i < account_names.size()) {
+            ilog("Initializing private key {} of {} for account {}", position, key_strings.size(), account_names[i]);
+            owner = fmt::format("--priv-keys entry {} (account {})", position, account_names[i]);
+         } else {
+            ilog("Initializing private key {} of {}, which has no matching account", position, key_strings.size());
+            owner = fmt::format("--priv-keys entry {}", position);
+         }
+         keys.emplace_back(parse_private_key(key_strings[i], owner));
+      }
+      return keys;
    }
 
    namespace {
@@ -204,6 +301,29 @@ namespace sysio::testing {
                elements.at(index) = replace_at_path(elements.at(index), path.subspan(1), replacement);
                return fc::variant(std::move(elements));
             }}, path.front());
+      }
+
+      /// The accounts an actions-auths object maps to private keys, for the log; never the keys. A property name is
+      /// shown only when it is an account name: anything else, such as a key in a reversed mapping, is described by
+      /// its position.
+      std::string actions_auths_accounts(const fc::variant& actions_auths) {
+         if (!actions_auths.is_object()) {
+            return std::string(actions_auths_not_an_object);
+         }
+         std::string accounts;
+         size_t      position = 0;
+         for (const auto& entry : actions_auths.get_object()) {
+            ++position;
+            if (!accounts.empty()) {
+               accounts += account_name_separator;
+            }
+            if (chain::name::is_valid_literal(entry.key())) {
+               accounts += entry.key();
+            } else {
+               accounts += fmt::format("<entry {} is not an account name>", position);
+            }
+         }
+         return accounts;
       }
    } // namespace
 
@@ -309,9 +429,11 @@ namespace sysio::testing {
       ilog("Create Initial Transaction with action data.");
       _abi = chain::abi_serializer(fc::json::from_file(_usr_trx_config._abi_data_file_path).as<chain::abi_def>(), chain::abi_serializer::create_yield_function( abi_serializer_max_time ));
       fc::variant unpacked_actions_data_json = json_from_file_or_string(_usr_trx_config._actions_data_json_file_or_str);
-      fc::variant unpacked_actions_auths_data_json = json_from_file_or_string(_usr_trx_config._actions_auths_json_file_or_str);
+      // The actions auths map accounts to private keys: only the account names are ever logged.
+      fc::variant unpacked_actions_auths_data_json = json_from_file_or_string(
+         _usr_trx_config._actions_auths_json_file_or_str, fc::json::parse_type::legacy_parser, json_error_text::omit);
       ilog("Loaded actions data: {}", fc::json::to_pretty_string(unpacked_actions_data_json));
-      ilog("Loaded actions auths data: {}", fc::json::to_pretty_string(unpacked_actions_auths_data_json));
+      ilog("Loaded actions auths for accounts: {}", actions_auths_accounts(unpacked_actions_auths_data_json));
 
       const auto& action_array = unpacked_actions_data_json.get_array();
       _unpacked_actions.reserve(action_array.size());
@@ -339,8 +461,10 @@ namespace sysio::testing {
       }
 
       ilog("Setting up transaction signer.");
-      fc::crypto::private_key signer_key;
-      signer_key = fc::crypto::private_key::from_string(unpacked_actions_auths_data_json.get_object()[_unpacked_actions.at(0)["actionAuthAcct"].as_string()].as_string());
+      const std::string signer_account = _unpacked_actions.at(0)["actionAuthAcct"].as_string();
+      const fc::crypto::private_key signer_key =
+         parse_private_key(unpacked_actions_auths_data_json.get_object()[signer_account].as_string(),
+                           fmt::format("actions-auths account {}", signer_account));
 
       ilog("Setting up initial transaction actions.");
       auto actions = generate_actions();
