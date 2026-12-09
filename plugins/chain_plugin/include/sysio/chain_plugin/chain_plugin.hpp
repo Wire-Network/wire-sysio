@@ -572,8 +572,18 @@ public:
 
    struct get_block_info_params {
       uint32_t block_num = 0;
+      bool include_transactions = false; // add transaction_ids and action_count (reads the entire block off disk)
    };
 
+   /**
+    * Header summary of the block numbered `params.block_num`, read from the header alone. With
+    * `params.include_transactions` it also carries what an explorer lists without the block body: `transaction_ids`,
+    * the ids of the block's transaction receipts in block order, and `action_count`, the actions those transactions
+    * carry. Inline actions and notifications are not counted, and the implicit onblock transaction is not in the
+    * block. That reads the whole block from the fork database or block log, and the response grows by one id per
+    * transaction.
+    * @throws unknown_block_exception when no block has that number
+    */
    fc::variant get_block_info(const get_block_info_params& params, const fc::time_point& deadline) const;
 
    struct get_block_header_state_params {
@@ -969,7 +979,7 @@ FC_REFLECT(sysio::chain_apis::read_only::get_transaction_status_results, (state)
 FC_REFLECT(sysio::chain_apis::read_only::get_activated_protocol_features_params, (lower_bound)(upper_bound)(limit)(search_by_block_num)(reverse)(time_limit_ms) )
 FC_REFLECT(sysio::chain_apis::read_only::get_activated_protocol_features_results, (activated_protocol_features)(more) )
 FC_REFLECT(sysio::chain_apis::read_only::get_raw_block_params, (block_num_or_id))
-FC_REFLECT(sysio::chain_apis::read_only::get_block_info_params, (block_num))
+FC_REFLECT(sysio::chain_apis::read_only::get_block_info_params, (block_num)(include_transactions))
 FC_REFLECT(sysio::chain_apis::read_only::get_block_header_state_params, (block_num_or_id))
 FC_REFLECT(sysio::chain_apis::read_only::get_block_header_params, (block_num_or_id)(include_extensions))
 FC_REFLECT(sysio::chain_apis::read_only::get_block_header_result, (id)(signed_block_header)(block_extensions))

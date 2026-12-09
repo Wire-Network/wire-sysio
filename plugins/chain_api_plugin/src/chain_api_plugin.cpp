@@ -95,7 +95,6 @@ void chain_api_plugin::plugin_startup() {
    _http_plugin.add_api({
       CHAIN_RO_CALL(get_activated_protocol_features, 200, http_params_types::possible_no_params),
       CHAIN_RO_CALL_POST(get_block, fc::variant, 200, http_params_types::params_required), // _POST because get_block() returns a lambda to be executed on the http thread pool
-      CHAIN_RO_CALL(get_block_info, 200, http_params_types::params_required),
       CHAIN_RO_CALL(get_block_header_state, 200, http_params_types::params_required),
       CHAIN_RO_CALL_POST(get_account, chain_apis::read_only::get_account_results, 200, http_params_types::params_required),
       CHAIN_RO_CALL(get_code, 200, http_params_types::params_required),
@@ -137,6 +136,8 @@ void chain_api_plugin::plugin_startup() {
       CHAIN_RO_CALL_ASYNC(send_read_only_transaction, chain_apis::read_only::send_read_only_transaction_results, 200, http_params_types::params_required),
       CHAIN_RO_CALL_WITH_400(get_raw_block, 200, http_params_types::params_required),
       CHAIN_RO_CALL_WITH_400(get_block_header, 200, http_params_types::params_required),
+      // reads blocks, not chain state, so it runs on the http thread pool
+      CHAIN_RO_CALL_WITH_400(get_block_info, 200, http_params_types::params_required),
       // reads no chain state, so it runs on the http thread pool
       CHAIN_RO_CALL_WITH_400(get_transaction_id, 200, http_params_types::params_required)
    });

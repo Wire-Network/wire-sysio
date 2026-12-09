@@ -29,8 +29,9 @@ Four things are decided at registration time and visible to operators:
 - **Which thread runs a call.** Most endpoints are registered with `add_api(..., exec_queue::read_only)`, so
   the call goes on the read-only queue, whose tasks run in parallel on the read-only thread pool as well as on
   the main application thread, for as long as nothing from the read-write queue is executing.
-  `get_info`, `get_accounts_by_authorizers`, `send_read_only_transaction`, `get_raw_block`, and
-  `get_block_header` are registered with `add_async_api` and run on an `http_plugin` worker thread.
+  `get_info`, `get_accounts_by_authorizers`, `send_read_only_transaction`, `get_raw_block`,
+  `get_block_header`, and `get_block_info` are registered with `add_async_api` and run on an `http_plugin` worker
+  thread.
   `get_block`, `get_account`, and `get_table_rows` run on the app thread but return a function that is posted
   back onto the HTTP thread pool to do the final serialization, keeping ABI conversion off the app thread.
   Transaction calls run asynchronously: keys are recovered in parallel, then the work is posted to the
@@ -132,7 +133,7 @@ Every endpoint takes a JSON body by POST. "Params" below names the fields of the
 | `/v1/chain/get_raw_abi` | `account_name`, `abi_hash` (optional) | 200 | Raw ABI blob plus code and ABI hashes; supplying `abi_hash` lets the caller skip the body when unchanged. |
 | `/v1/chain/get_block` | `block_num_or_id` | 200 | A full block, ABI-decoded. Serialization runs on the HTTP thread pool. |
 | `/v1/chain/get_raw_block` | `block_num_or_id` | 200 | The same block without ABI decoding. Runs on an HTTP thread. |
-| `/v1/chain/get_block_info` | `block_num` | 200 | Block header summary for one block number. |
+| `/v1/chain/get_block_info` | `block_num`, `include_transactions` | 200 | Block header summary for one block number, read from the header alone. `include_transactions` adds `transaction_ids` (its transaction receipts, in block order) and `action_count` (the actions those transactions carry, not inline actions or notifications); that reads the whole block, and the response grows by one id per transaction. Runs on an HTTP thread. |
 | `/v1/chain/get_block_header` | `block_num_or_id`, `include_extensions` | 200 | Block id and signed header; extensions are read off disk only when requested. Runs on an HTTP thread. |
 | `/v1/chain/get_block_header_state` | `block_num_or_id` | 200 | Block identity and header, taken from the fork database (the best branch when looked up by number, any branch when looked up by id) and otherwise from the block log, so the block need not be reversible. The response carries `block_num`, `id`, and `header` only. |
 | `/v1/chain/get_table_rows` | `code`, `table`, `scope`, `json`, `find`, `index_name`, `lower_bound`, `upper_bound`, `limit`, `reverse`, `show_payer`, `values_only`, `time_limit_ms` | 200 | Paged contract table scan. The result carries `more` and `next_key` for pagination; the page is also bounded by the call deadline and by 8 MiB of raw row data. |
