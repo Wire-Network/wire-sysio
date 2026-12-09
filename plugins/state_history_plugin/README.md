@@ -26,7 +26,7 @@ rooted at the state-history directory:
 | Option | Log base name | Content |
 |---|---|---|
 | `--trace-history` | `trace_history` | Per-block transaction traces, packed by the trace converter. |
-| `--chain-state-history` | `chain_state_history` | Per-block chainbase deltas. The first entry written into an empty log is a full state image. |
+| `--chain-state-history` | `chain_state_history` | Per-block chainbase deltas. An `account` row appears only when the account is created or removed or its ABI changes, not when its action sequence counters move. The first entry written into an empty log is a full state image. |
 | `--finality-data-history` | `finality_data_history` | `controller::head_finality_data()` per block. |
 
 If any of those writes throws, the plugin calls `appbase::app().quit()` **and** rethrows

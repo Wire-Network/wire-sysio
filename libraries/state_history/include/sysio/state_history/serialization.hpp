@@ -43,6 +43,13 @@ history_serial_wrapper<std::decay_t<T>> make_history_serial_wrapper(const chainb
    return {{obj}, type, db};
 }
 
+/// A permission row with the name of its parent, which the row holds only as an id.
+struct history_permission_row {
+   const sysio::chain::permission_object& obj;
+   sysio::chain::permission_name          parent; ///< empty for `owner`
+   const chainbase::database&             db;
+};
+
 template <typename P, typename T>
 struct history_context_wrapper_stateless {
    const P& context;
@@ -385,27 +392,13 @@ datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper<sysi
 }
 
 template <typename ST>
-datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper<sysio::chain::permission_object>& obj) {
+datastream<ST>& operator<<(datastream<ST>& ds, const history_permission_row& row) {
    fc::raw::pack(ds, fc::unsigned_int(0));
-   fc::raw::pack(ds, as_type<uint64_t>(obj.obj.owner.to_uint64_t()));
-   fc::raw::pack(ds, as_type<uint64_t>(obj.obj.name.to_uint64_t()));
-   if (obj.obj.parent._id) {
-      auto&       index  = obj.db.get_index<sysio::chain::permission_index>();
-      const auto* parent = index.find(obj.obj.parent);
-      if (!parent) {
-         auto undo = index.last_undo_session();
-         auto it   = std::find_if(undo.removed_values.begin(), undo.removed_values.end(),
-                                [&](auto& x) { return x.id._id == obj.obj.parent; });
-         SYS_ASSERT(it != undo.removed_values.end(), sysio::chain::plugin_exception,
-                    "can not find parent of permission_object");
-         parent = &*it;
-      }
-      fc::raw::pack(ds, as_type<uint64_t>(parent->name.to_uint64_t()));
-   } else {
-      fc::raw::pack(ds, as_type<uint64_t>(0));
-   }
-   fc::raw::pack(ds, as_type<fc::time_point>(obj.obj.last_updated));
-   fc::raw::pack(ds, make_history_serial_wrapper(obj.db, as_type<sysio::chain::shared_authority>(obj.obj.auth)));
+   fc::raw::pack(ds, as_type<uint64_t>(row.obj.owner.to_uint64_t()));
+   fc::raw::pack(ds, as_type<uint64_t>(row.obj.name.to_uint64_t()));
+   fc::raw::pack(ds, as_type<uint64_t>(row.parent.to_uint64_t()));
+   fc::raw::pack(ds, as_type<fc::time_point>(row.obj.last_updated));
+   fc::raw::pack(ds, make_history_serial_wrapper(row.db, as_type<sysio::chain::shared_authority>(row.obj.auth)));
    return ds;
 }
 

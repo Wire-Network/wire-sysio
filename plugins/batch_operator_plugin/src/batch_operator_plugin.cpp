@@ -57,6 +57,10 @@ namespace {
    /// `--batch-epoch-poll-ms` default: the longest interval between the relay's polls of a chain (the cadence of a
    /// chain at the default 360 s epoch), and the poll interval of the depot cranks and the underwriter.
    constexpr fc::microseconds EPOCH_POLL        = fc::seconds(15);
+   /// How often each outpost relay follows what its outpost emits (`--batch-outpost-follow-ms`): a third of a
+   /// 12-second Ethereum slot. Following reads from a block cursor, so the spacing bounds only how stale what it
+   /// holds may be; no block is skipped at any spacing.
+   constexpr fc::microseconds OUTPOST_FOLLOW_POLL = fc::seconds(4);
    /// Minimum spacing between this operator's `sysio.swap::tickyield` pushes per
    /// yield pool (`--batch-yield-tick-interval-ms`).
    constexpr fc::microseconds YIELD_TICK_INTERVAL = fc::minutes(1);
@@ -80,8 +84,9 @@ namespace {
    /// discovered at startup — keeps `epoch_tick` viable so a cold-sync node
    /// that finds outposts later still responds.
    constexpr std::size_t MIN_CRON_THREADS = 5;
-   /// Inbound, outbound and backlog cron entries for each relayed outpost.
-   constexpr std::size_t OPP_CRON_JOBS_PER_OUTPOST = 3;
+   /// Inbound, outbound, backlog and follow cron entries for each relayed outpost. Each holds a pool thread while
+   /// it runs (the follow entry for up to the delivery timeout on a slow log scan), so the pool has one per entry.
+   constexpr std::size_t OPP_CRON_JOBS_PER_OUTPOST = 4;
    /// The plugin-wide epoch polling cron entry.
    constexpr std::size_t EPOCH_TICK_CRON_JOBS = 1;
    /// The depot cranks' polling cron entry (disputes, economic clock, yield).
@@ -280,6 +285,7 @@ struct batch_operator_plugin::impl {
    /// an account was configured. There is no separate enable flag.
    bool         enabled             = false;
    fc::microseconds epoch_poll          = EPOCH_POLL;
+   fc::microseconds outpost_follow_poll = OUTPOST_FOLLOW_POLL;
    fc::microseconds yield_tick_interval = YIELD_TICK_INTERVAL;
 
    /// `account@permission` the underwriter bonds and claims as (`batch-underwriter-account`).
@@ -386,13 +392,18 @@ struct batch_operator_plugin::impl {
    /// removes as the relayed chain set changes, and the underwriter's poll. Stopped at plugin_shutdown.
    sysio::services::cron_service_ptr cron_svc;
    std::vector<cron_service::job_id_t> cron_job_ids;
-   /// Cron job IDs for a scheduled outpost relay job's three directions, and the chain's poll interval they run at.
+   /// Cron job IDs for a scheduled outpost relay job's four entries, and the chain's poll interval the outbound,
+   /// inbound and backlog entries run at (the follow entry runs at `outpost_follow_poll`).
    struct scheduled_opp_job_ids {
       cron_service::job_id_t outbound = 0;
       cron_service::job_id_t inbound  = 0;
       cron_service::job_id_t backlog  = 0;
+      cron_service::job_id_t follow   = 0;
       fc::microseconds       interval;
    };
+   static_assert(sizeof(scheduled_opp_job_ids) ==
+                    OPP_CRON_JOBS_PER_OUTPOST * sizeof(cron_service::job_id_t) + sizeof(fc::microseconds),
+                 "OPP_CRON_JOBS_PER_OUTPOST sizes the cron pool: one thread for each per-outpost entry held here");
    std::map<uint64_t, scheduled_opp_job_ids> scheduled_opp_jobs;
    std::atomic<bool>                 shutting_down{false};
 
@@ -506,6 +517,10 @@ struct batch_operator_plugin::impl {
       bool is_elected(uint64_t chain_code) const override {
          const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
          return view && view->election.is_elected;
+      }
+      bool is_on_duty(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view && batch_operator_detail::is_on_duty(*view);
       }
       uint32_t current_epoch(uint64_t chain_code) const override {
          const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
@@ -1286,10 +1301,8 @@ struct batch_operator_plugin::impl {
    //  Outpost registry
    // -----------------------------------------------------------------------
 
-   /// The active outposts on `sysio.chains::chains`, or nullopt when the table cannot be read.
-   ///
-   /// Each row carries the chain's slug_name + kind + external_chain_id + is_depot + active. Outposts are the
-   /// non-depot, active rows; the single is_depot=true row is the WIRE chain itself and is skipped.
+   /// The active outposts on `sysio.chains::chains` (`batch_operator_detail::decode_active_outposts`), or nullopt when
+   /// the table cannot be read or a row does not decode.
    ///
    /// Startup race: in a multi-node cluster the batch-op node replays blocks from the producer asynchronously.
    /// There's a brief window where `sysio.chains` exists on the producer but the local node hasn't replayed far
@@ -1301,37 +1314,12 @@ struct batch_operator_plugin::impl {
          wlog("batch_operator: outpost refresh deferred: sysio.chains could not be read");
          return std::nullopt;
       }
-      std::vector<outpost_descriptor> active;
-      for (const fc::variant& row : *rows) {
-         const fc::variant_object& obj = row.get_object();
-         // `code` is a `slug_name`. fc::slug_name's own from_variant reads the
-         // decoded slug string ("" for zero) and the transitional
-         // `{value: <uint64>}` object, so the shape is not probed here.
-         uint64_t code_val = 0;
-         if (auto code_obj = obj.find(chains::field::code); code_obj != obj.end()) {
-            code_val = code_obj->value().as<fc::slug_name>().value;
-         }
-         bool is_depot = obj[chains::field::is_depot].as_bool();
-         bool is_active = obj[chains::field::active].as_bool();
-         if (is_depot || !is_active) continue;
-         outpost_descriptor od;
-         od.id         = code_val;  // slug_name uint64 doubles as outpost id
-         od.chain_kind = obj[chains::field::kind].as<ChainKind>();
-         od.chain_id   = static_cast<uint32_t>(obj[chains::field::external_chain_id].as_uint64());
-         // The remote contract identities live in a nested struct on the row.
-         // Absent (pre-upgrade row) reads as empty, which fails closed in
-         // `make_outpost_client` exactly like a row governance has not configured yet.
-         if (auto out_it = obj.find(chains::field::outpost);
-             out_it != obj.end() && out_it->value().is_object()) {
-            const fc::variant_object& out_obj = out_it->value().get_object();
-            if (auto a = out_obj.find(chains::field::outpost_addr::opp_addr); a != out_obj.end())
-               od.opp_addr = a->value().as_string();
-            if (auto a = out_obj.find(chains::field::outpost_addr::opp_inbound_addr); a != out_obj.end())
-               od.opp_inbound_addr = a->value().as_string();
-         }
-         active.push_back(std::move(od));
+      try {
+         return batch_operator_detail::decode_active_outposts(*rows);
+      } catch (const fc::exception& e) {
+         wlog("batch_operator: outposts left as last read: a sysio.chains row did not decode: {}", e.top_message());
+         return std::nullopt;
       }
-      return active;
    }
 
    /// Build the outpost client for `op` with the chain-specific plugin factories, for `role` (which Solana IDL
@@ -1473,7 +1461,7 @@ struct batch_operator_plugin::impl {
                          cron_job_ids.end());
    }
 
-   /// Cancel the outbound, inbound and backlog cron entries for one outpost, if they exist.
+   /// Cancel the outbound, inbound, backlog and follow cron entries for one outpost, if they exist.
    void cancel_scheduled_opp_job(uint64_t chain_code) {
       auto sched_it = scheduled_opp_jobs.find(chain_code);
       if (sched_it == scheduled_opp_jobs.end()) return;
@@ -1481,10 +1469,12 @@ struct batch_operator_plugin::impl {
          cron_svc->cancel(sched_it->second.outbound);
          cron_svc->cancel(sched_it->second.inbound);
          cron_svc->cancel(sched_it->second.backlog);
+         cron_svc->cancel(sched_it->second.follow);
       }
       forget_cron_job_id(sched_it->second.outbound);
       forget_cron_job_id(sched_it->second.inbound);
       forget_cron_job_id(sched_it->second.backlog);
+      forget_cron_job_id(sched_it->second.follow);
       scheduled_opp_jobs.erase(sched_it);
    }
 
@@ -1525,9 +1515,9 @@ struct batch_operator_plugin::impl {
       return id;
    }
 
-   /// Schedule the outbound, inbound and backlog cron jobs for a single relayed outpost, every `interval`. Jobs
-   /// already scheduled at another interval (the chain's epoch duration changed) are rescheduled; the job's own mutex
-   /// serializes a run of the old entries with one of the new.
+   /// Schedule the outbound, inbound and backlog cron jobs for a single relayed outpost, every `interval`, and its
+   /// follow job every `outpost_follow_poll`. Jobs already scheduled at another interval (the chain's epoch duration
+   /// changed) are rescheduled; the job's own mutex serializes a run of the old entries with one of the new.
    void schedule_opp_job(uint64_t chain_code, const std::shared_ptr<sysio::outpost_opp_job>& job,
                          fc::microseconds interval) {
       if (!cron_svc || shutting_down) return;
@@ -1541,10 +1531,13 @@ struct batch_operator_plugin::impl {
          chain_code, job, "inbound", &sysio::outpost_opp_job::run_inbound, interval);
       const cron_service::job_id_t backlog_id = schedule_opp_job_direction(
          chain_code, job, "backlog", &sysio::outpost_opp_job::run_backlog, interval);
+      const cron_service::job_id_t follow_id = schedule_opp_job_direction(
+         chain_code, job, "follow", &sysio::outpost_opp_job::run_follow, outpost_follow_poll);
       scheduled_opp_jobs.emplace(chain_code, scheduled_opp_job_ids{
          .outbound = outbound_id,
          .inbound  = inbound_id,
          .backlog  = backlog_id,
+         .follow   = follow_id,
          .interval = interval,
       });
    }
@@ -2458,6 +2451,10 @@ void batch_operator_plugin::set_program_options(options_description& cli,
    opts("batch-epoch-poll-ms", bpo::value<uint32_t>()->default_value(whole_milliseconds(EPOCH_POLL)),
         "Longest interval between the relay's polls of a chain, which it polls every 1/24 of the chain's epoch but "
         "no more often than once a second, and the interval of the depot cranks and the underwriter's poll (ms)");
+   opts("batch-outpost-follow-ms", bpo::value<uint32_t>()->default_value(whole_milliseconds(OUTPOST_FOLLOW_POLL)),
+        "How often each outpost relay follows what its outpost emits, elected or not (ms). Following reads from a "
+        "block cursor, so this bounds only how stale the relay's view may be; no block is skipped at any spacing. "
+        "Must be at least 1");
    opts("batch-yield-tick-interval-ms",
         bpo::value<uint32_t>()->default_value(whole_milliseconds(YIELD_TICK_INTERVAL)),
         "Minimum spacing between this operator's sysio.swap::tickyield pushes per yield pool (ms)");
@@ -2485,6 +2482,9 @@ void batch_operator_plugin::plugin_initialize(const variables_map& options) {
    if (options.count("batch-operator-account"))
       _impl->operator_account = chain::name(options["batch-operator-account"].as<std::string>());
    _impl->epoch_poll          = fc::milliseconds(options["batch-epoch-poll-ms"].as<uint32_t>());
+   const auto outpost_follow_ms = options["batch-outpost-follow-ms"].as<uint32_t>();
+   FC_ASSERT(outpost_follow_ms > 0, "batch-outpost-follow-ms must be at least 1, got {}", outpost_follow_ms);
+   _impl->outpost_follow_poll = fc::milliseconds(outpost_follow_ms);
    _impl->yield_tick_interval = fc::milliseconds(options["batch-yield-tick-interval-ms"].as<uint32_t>());
    _impl->enabled             = _impl->operator_account.good();
    if (options.count("batch-underwriter-account")) {

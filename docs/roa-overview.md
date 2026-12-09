@@ -421,9 +421,12 @@ value over `billable_size_v<kv_object>` of 112), a sponsorship **144 bytes** (a 
 
 **`addpolicy`** — create a policy. Fails if this issuer already has one for this owner (use
 `expandpolicy`). Weights must be in the core SYS symbol, non-negative, and at least one non-zero.
+Fails while the owner holds an unlimited RAM limit, or an unlimited NET or CPU limit outside
+`sysio` and the `sysio.` accounts, since the grant would make that limit finite.
 
 **`expandpolicy`** — add weight to an existing policy. Converts RAM at the *policy's* frozen
-`bytes_per_unit`, not the current network price.
+`bytes_per_unit`, not the current network price. Refuses an owner with an unlimited limit, as
+`addpolicy` does.
 
 **`extendpolicy`** — push `time_block` further out. It can only move forward, never back, and never
 to a block already in the past. A policy's term can be lengthened but not shortened.
@@ -944,6 +947,7 @@ and are omitted.
 | `account X has insufficient ram` on a policy action | Issuer X lacks the spare RAM for the policy row; add RAM to its own policy first |
 | `Cannot reduce policy before time_block` | The policy's committed term has not elapsed |
 | `Cannot allocate CPU/NET to sysio accounts.` | ROA refuses CPU/NET policies for any `sysio.`-prefixed owner. It does not mean the account is unlimited — `sysio.acct` is at zero |
+| `owner has unlimited RAM` / `NET` / `CPU` | `addpolicy` and `expandpolicy` refuse an owner with that unlimited limit (NET and CPU only outside the `sysio` accounts); `sysio` has to give it finite limits first |
 | `Only privileged accounts can create new accounts` | The declared creator is not privileged. Ordinary accounts cannot call native `newaccount`; `sysio.roa::newuser` is the supported flow, and only for a registered tier-1 sponsor |
 | `Creator is not a registered tier-1 node owner` | `newuser` is tier-1 only |
 | `Creator has reached its account limit of N; raise it with raiseacctlim` | The owner has sponsored N accounts; `raiseacctlim` before the next `newuser` |

@@ -25,6 +25,7 @@
 #include <boost/iostreams/copy.hpp>
 
 #include <limits>
+#include <map>
 
 using namespace sysio::chain;
 using namespace sysio::testing;
@@ -58,6 +59,8 @@ datastream<ST>& operator>>(datastream<ST>& ds, sysio::state_history::big_vector_
    return ds;
 }
 
+/// Packs and unpacks the deltas of the last block, or of the whole state for `full_snapshot`. Requires the unpack to
+/// consume every byte, so the table count at the front matches the tables that follow.
 std::vector<table_delta> create_deltas(const chain::controller& control, bool full_snapshot) {
    namespace bio = boost::iostreams;
    std::vector<char> buf;
@@ -68,6 +71,7 @@ std::vector<table_delta> create_deltas(const chain::controller& control, bool fu
    fc::datastream<const char*> is{buf.data(), buf.size()};
    std::vector<table_delta> result;
    fc::raw::unpack(is, result);
+   BOOST_REQUIRE_EQUAL(is.remaining(), 0u);
    return result;
 }
 }
@@ -190,30 +194,162 @@ BOOST_AUTO_TEST_CASE(test_deltas_not_empty) {
    }
 }
 
+/// The ABI bytes an `account` row carries for an ABI given as JSON, packed as the tester's set_abi packs it.
+static bytes packed_abi(const std::string& abi_json) {
+   return fc::raw::pack(fc::json::from_string(abi_json).as<abi_def>());
+}
+
+/// Requires the last block's `account` delta to be one present row for `account` carrying `abi`.
+static void require_one_account_row(table_deltas_tester& chain, account_name account, const bytes& abi) {
+   auto [found, it] = chain.find_table_delta("account");
+   BOOST_REQUIRE(found);
+   BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
+   BOOST_REQUIRE(it->rows.obj[0].first);
+   const variants accounts = chain.deserialize_data(it, "account_v0", "account");
+   BOOST_CHECK_EQUAL(accounts[0]["name"].get_string(), account.to_string());
+   BOOST_CHECK_EQUAL(accounts[0]["abi"].get_string(), fc::to_hex(abi.data(), abi.size()));
+}
+
+/// An idle block's only action, onblock, moves the system account's recv_sequence, which no `account` row carries.
+BOOST_AUTO_TEST_CASE(test_deltas_idle_block_has_no_account_row) {
+   table_deltas_tester chain;
+   chain.produce_block();
+
+   const auto account_changes = chain.control->db().get_index<account_index>().last_undo_session();
+   BOOST_REQUIRE(std::any_of(account_changes.old_values.begin(), account_changes.old_values.end(),
+                             [](const account_object& old) { return old.name == config::system_account_name; }));
+
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+}
+
+/// newaccount makes one `account` row, for the new account and with no ABI.
 BOOST_AUTO_TEST_CASE(test_deltas_account_creation) {
    table_deltas_tester chain;
    chain.produce_block();
 
-   // verify only onblock recv_sequence in delta
-   auto result = chain.find_table_delta("account");
-   BOOST_REQUIRE(result.first);
-   auto& it_account = result.second;
-   BOOST_REQUIRE_EQUAL(it_account->rows.obj.size(), 1u);
-   auto accounts = chain.deserialize_data(it_account, "account_v0", "account");
-   BOOST_REQUIRE_EQUAL(accounts[0]["name"].get_string(), config::system_account_name.to_string());
-
-   // Create new account
    chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
 
-   // Verify that a new record for the new account in the state delta of the block
-   result = chain.find_table_delta("account");
-   BOOST_REQUIRE(result.first);
-   auto& it_account2 = result.second;
-   BOOST_REQUIRE_EQUAL(it_account2->rows.obj.size(), 2u);
+   require_one_account_row(chain, "newacc"_n, bytes{});
+}
 
-   accounts = chain.deserialize_data(it_account, "account_v0", "account");
-   BOOST_REQUIRE_EQUAL(accounts[0]["name"].get_string(), "sysio"); // onblock
-   BOOST_REQUIRE_EQUAL(accounts[1]["name"].get_string(), "newacc");
+/// Each setabi that changes an account's ABI makes one `account` row carrying the new ABI, and one that does not
+/// change it makes none.
+BOOST_AUTO_TEST_CASE(test_deltas_account_abi_change) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.produce_block();
+
+   // The first ABI also creates the account's metadata.
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+   require_one_account_row(chain, "newacc"_n, packed_abi(test_contracts::get_table_test_abi()));
+   chain.produce_block();
+
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+   chain.produce_block();
+
+   chain.set_abi("newacc"_n, test_contracts::payloadless_abi());
+   require_one_account_row(chain, "newacc"_n, packed_abi(test_contracts::payloadless_abi()));
+   chain.produce_block();
+
+   chain.push_action(config::system_account_name, "setabi"_n, "newacc"_n,
+                     mutable_variant_object()("account", "newacc")("abi", bytes{}));
+   require_one_account_row(chain, "newacc"_n, bytes{});
+}
+
+/// An ABI changed and changed back within one block makes no `account` row.
+BOOST_AUTO_TEST_CASE(test_deltas_account_abi_restored_in_block) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+   chain.produce_block();
+
+   chain.set_abi("newacc"_n, test_contracts::payloadless_abi());
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+}
+
+/// A block that creates one account and changes an older account's ABI has a row for each, the ABI change first, and
+/// each row carries its own account's ABI.
+BOOST_AUTO_TEST_CASE(test_deltas_account_created_beside_abi_change) {
+   table_deltas_tester chain;
+   chain.create_account("oldacc"_n, config::system_account_name, false, false, false, false);
+   chain.produce_block();
+
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.set_abi("oldacc"_n, test_contracts::get_table_test_abi());
+   chain.set_abi("newacc"_n, test_contracts::payloadless_abi());
+
+   auto [found, it] = chain.find_table_delta("account");
+   BOOST_REQUIRE(found);
+   BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+   BOOST_REQUIRE(it->rows.obj[0].first && it->rows.obj[1].first);
+   const variants accounts = chain.deserialize_data(it, "account_v0", "account");
+   const bytes    old_abi  = packed_abi(test_contracts::get_table_test_abi());
+   const bytes    new_abi  = packed_abi(test_contracts::payloadless_abi());
+   BOOST_CHECK_EQUAL(accounts[0]["name"].get_string(), "oldacc");
+   BOOST_CHECK_EQUAL(accounts[0]["abi"].get_string(), fc::to_hex(old_abi.data(), old_abi.size()));
+   BOOST_CHECK_EQUAL(accounts[1]["name"].get_string(), "newacc");
+   BOOST_CHECK_EQUAL(accounts[1]["abi"].get_string(), fc::to_hex(new_abi.data(), new_abi.size()));
+}
+
+/// An account created and given an ABI in one block has one `account` row, carrying the ABI.
+BOOST_AUTO_TEST_CASE(test_deltas_account_created_with_abi) {
+   table_deltas_tester chain;
+   chain.produce_block();
+
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+
+   require_one_account_row(chain, "newacc"_n, packed_abi(test_contracts::get_table_test_abi()));
+}
+
+/// setcode changes an account's metadata but not its ABI, so it makes an `account_metadata` row and no `account` row,
+/// both when it creates the metadata and when it replaces the code of an account that has no ABI.
+BOOST_AUTO_TEST_CASE(test_deltas_setcode_has_no_account_row) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.produce_block();
+
+   chain.set_code("newacc"_n, test_contracts::get_table_test_wasm());
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+   BOOST_CHECK(chain.find_table_delta("account_metadata").first);
+   chain.produce_block();
+
+   chain.set_code("newacc"_n, test_contracts::payloadless_wasm());
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+   BOOST_CHECK(chain.find_table_delta("account_metadata").first);
+}
+
+/// A resource_object backs two tables, and a change to it makes a row only in the table that exports the changed
+/// field.
+BOOST_AUTO_TEST_CASE(test_deltas_resource_rows_follow_their_fields) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.produce_block();
+
+   auto& db = const_cast<chainbase::database&>(chain.control->db());
+   const auto& resource = db.get<resource_limits::resource_object, resource_limits::by_owner>("newacc"_n);
+
+   const auto require_one_row = [&](const std::string& table, const std::string& row_type) {
+      auto [found, it] = chain.find_table_delta(table);
+      BOOST_REQUIRE(found);
+      BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
+      BOOST_CHECK_EQUAL(chain.deserialize_data(it, row_type, table)[0]["owner"].get_string(), "newacc");
+   };
+
+   {
+      auto session = db.start_undo_session(true);
+      db.modify(resource, [](resource_limits::resource_object& r) { r.ram_usage += 1; });
+      require_one_row("resource_usage", "resource_usage_v0");
+      BOOST_CHECK(!chain.find_table_delta("resource_limits").first);
+   }
+   {
+      auto session = db.start_undo_session(true);
+      db.modify(resource, [](resource_limits::resource_object& r) { r.net_weight += 1; });
+      require_one_row("resource_limits", "resource_limits_v0");
+      BOOST_CHECK(!chain.find_table_delta("resource_usage").first);
+   }
 }
 
 BOOST_AUTO_TEST_CASE(test_deltas_account_metadata) {
@@ -300,6 +436,39 @@ BOOST_AUTO_TEST_CASE(test_deltas_account_permission_creation_and_deletion) {
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["owner"].get_string(), "newacc");
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["name"].get_string(), "mypermission");
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["parent"].get_string(), "active");
+}
+
+/// retireacct removes `active` and its parent `owner` in one block, and each removed row still names its parent. The
+/// account's resource row goes too.
+BOOST_AUTO_TEST_CASE(test_deltas_retired_account) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   // The system contract refuses the actions it does not declare, which includes retireacct.
+   chain.set_code(config::system_account_name, std::vector<uint8_t>{});
+   chain.produce_block();
+
+   chain.retire_account("newacc"_n);
+
+   auto [found, it] = chain.find_table_delta("permission");
+   BOOST_REQUIRE(found);
+   BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+   const variants permissions = chain.deserialize_data(it, "permission_v0", "permission");
+   std::map<std::string, std::string> parents;
+   for (size_t i = 0; i < permissions.size(); ++i) {
+      BOOST_REQUIRE(!it->rows.obj[i].first);
+      BOOST_REQUIRE_EQUAL(permissions[i]["owner"].get_string(), "newacc");
+      parents.emplace(std::string(permissions[i]["name"].get_string()),
+                      std::string(permissions[i]["parent"].get_string()));
+   }
+   BOOST_REQUIRE_EQUAL(parents.at("owner"), "");
+   BOOST_REQUIRE_EQUAL(parents.at("active"), "owner");
+
+   auto [found_limits, limits_it] = chain.find_table_delta("resource_limits");
+   BOOST_REQUIRE(found_limits);
+   BOOST_REQUIRE_EQUAL(limits_it->rows.obj.size(), 1u);
+   BOOST_REQUIRE(!limits_it->rows.obj[0].first);
+   const variants limits = chain.deserialize_data(limits_it, "resource_limits_v0", "resource_limits");
+   BOOST_REQUIRE_EQUAL(limits[0]["owner"].get_string(), "newacc");
 }
 
 
@@ -974,11 +1143,16 @@ BOOST_AUTO_TEST_CASE(test_deltas_contract_row_fields) {
       auto it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it==v.end());
 
+      // onblock in start_block moves the system account's usage, not its limits
       name="resource_limits";
       it = std::find_if(v.begin(), v.end(), find_by_name);
-      BOOST_REQUIRE(it!=v.end()); // updated by onblock in start_block
+      BOOST_REQUIRE(it==v.end());
+
+      name="resource_usage";
+      it = std::find_if(v.begin(), v.end(), find_by_name);
+      BOOST_REQUIRE(it!=v.end());
       BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
-      auto resources = main.deserialize_data(it, "resource_limits_v0", "resource_limits");
+      auto resources = main.deserialize_data(it, "resource_usage_v0", "resource_usage");
       BOOST_REQUIRE_EQUAL(resources[0]["owner"].get_string(), config::system_account_name.to_string());
 
       main.create_account("newacc"_n, config::system_account_name, false, false, false, false);
@@ -989,11 +1163,19 @@ BOOST_AUTO_TEST_CASE(test_deltas_contract_row_fields) {
       it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it!=v.end());
 
+      // the new account's resource row is new to both tables, and the system account's limits did not change
       name="resource_limits";
       it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it!=v.end());
-      BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+      BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
       resources = main.deserialize_data(it, "resource_limits_v0", "resource_limits");
+      BOOST_REQUIRE_EQUAL(resources[0]["owner"].get_string(), "newacc");
+
+      name="resource_usage";
+      it = std::find_if(v.begin(), v.end(), find_by_name);
+      BOOST_REQUIRE(it!=v.end());
+      BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+      resources = main.deserialize_data(it, "resource_usage_v0", "resource_usage");
       BOOST_REQUIRE_EQUAL(resources[0]["owner"].get_string(), config::system_account_name.to_string());
       BOOST_REQUIRE_EQUAL(resources[1]["owner"].get_string(), "newacc");
 
@@ -1006,6 +1188,10 @@ BOOST_AUTO_TEST_CASE(test_deltas_contract_row_fields) {
       BOOST_REQUIRE(it==v.end());
 
       name="resource_limits";
+      it = std::find_if(v.begin(), v.end(), find_by_name);
+      BOOST_REQUIRE(it==v.end());
+
+      name="resource_usage";
       it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it!=v.end()); // updated by onblock in start_block
    }

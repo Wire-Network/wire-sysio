@@ -89,7 +89,7 @@ constexpr std::string_view chain_not_active_outpost_msg = "chain is not an activ
 constexpr std::string_view missing_chain_link_msg       = "missing authex link for the chain's kind";
 constexpr std::string_view already_serving_msg          = "operator already serves this chain";
 constexpr std::string_view still_seated_on_chain_msg =
-   "operator still holds a seat in this chain's schedule: it may rejoin once its seats have closed";
+   "an evicted operator still holds a seat in this chain's schedule: it may rejoin once its seats have closed";
 constexpr std::string_view not_serving_msg              = "operator does not serve this chain";
 
 /// Message of the `check` `setconfig` raises for a window too short for the percent rail at a chain's schedule.
@@ -229,13 +229,14 @@ void preserve_yield_debt(name self, const opreg::operator_entry& op) {
    }
 }
 
-/// True while one chain's schedule window `state` seats `account` in any of its groups. A seat stays
-/// until the window slides past it, whatever the operator's status in the meantime.
+/// True while one chain's schedule `state` seats `account` in its group or in the group it announced
+/// (`next_group`). A seat stays until an announced group replaces its group, whatever the operator's status in the
+/// meantime.
 bool window_seats(const sysio::epoch::epoch_state& state, name account) {
    for (const auto& group : state.batch_op_groups) {
       if (std::find(group.begin(), group.end(), account) != group.end()) return true;
    }
-   return false;
+   return std::find(state.next_group.begin(), state.next_group.end(), account) != state.next_group.end();
 }
 
 /// True while one chain's schedule `state` holds a seat of `account` whose books are open: one in its window, or
@@ -328,8 +329,8 @@ void opreg::setconfig(uint64_t terminate_prune_delay_ms,
          "terminate_min_pct_samples must be in [1, 100]");
    check(terminate_window_ms > 0, "terminate_window_ms must be positive");
 
-   // Delivery records accrue only on duty epochs -- one per `batch_op_groups`-epoch
-   // rotation for a resident operator -- so the rolling window must hold the
+   // Delivery records accrue only on duty epochs -- every epoch for a seated
+   // operator, as a chain runs one group -- so the rolling window must hold the
    // percent rail's sample minimum at every outpost chain's fastest pace (see
    // duties_in_window). Bootstrap installs opreg config before sysio.epoch is
    // configured, so a chain without an epochcfg row is not checked here;
@@ -338,7 +339,7 @@ void opreg::setconfig(uint64_t terminate_prune_delay_ms,
    {
       sysio::epoch::epochcfg_t epoch_cfgs(EPOCH_ACCOUNT);
       for (auto it = epoch_cfgs.begin(); it != epoch_cfgs.end(); ++it) {
-         check(duties_in_window(terminate_window_ms, it->epoch_duration_sec, it->batch_op_groups) >=
+         check(duties_in_window(terminate_window_ms, it->epoch_duration_sec) >=
                   terminate_min_pct_samples,
                window_short_of_pct_samples_msg);
       }
@@ -495,13 +496,22 @@ void opreg::joinchain(name account, sysio::slug_name chain_code) {
    servchains_t                       members(get_self());
    const served_chain_key             key{chain_code, account};
    const std::optional<served_chain> existing = members.try_get(key);
+   const uint64_t                     now      = current_time_ms();
    if (existing) {
       check(existing->status != chain_service_status::SERVING, already_serving_msg);
-      check(!holds_open_seat(account, chain_code), still_seated_on_chain_msg);
+      if (holds_open_seat(account, chain_code)) {
+         // A member that left and still holds a seat cancels its leave: it serves again on the rails it has. An
+         // evicted member waits for its seats to close: its eviction stands for every seat it holds.
+         check(existing->status == chain_service_status::LEFT, still_seated_on_chain_msg);
+         served_chain resumed  = *existing;
+         resumed.status        = chain_service_status::SERVING;
+         resumed.updated_at_ms = now;
+         members.set(ram_payer, key, resumed);
+         return;
+      }
    }
 
    // A join starts new rails: rows recorded before it belong to an earlier membership.
-   const uint64_t now = current_time_ms();
    members.set(ram_payer, key, served_chain{
       .account       = account,
       .chain_code    = chain_code,
@@ -1564,9 +1574,9 @@ void opreg::slash(name account, std::string reason) {
    // Record one SLASH entry per (chain_code, token_code) with non-zero slashable
    // in the operator's recent_actions log (success=true since the slash itself
    // was applied). Nothing is sent to an outpost: each OPERATORS roster lists the
-   // operator as SLASHED while the schedule window seats it and leaves it out once
-   // its group has left, which revokes it on each outpost that applies that roster
-   // (an empty window queues none).
+   // operator as SLASHED while the group it describes seats it and leaves it out
+   // once an announced group omits it, which revokes it on each outpost that
+   // applies that roster (an unseated schedule queues none).
    for (const auto& sp : to_slash) {
       auto slash_action = build_slash_action(op.account, op.type,
                                              sp.chain_code, sp.token_code, sp.amount,

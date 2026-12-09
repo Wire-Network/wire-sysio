@@ -344,15 +344,14 @@ std::optional<extended_symbol> yield_leg)
     priceaccums accums( get_self() );
     accums.emplace( RAM_PAYER, key, price_accumulator{ .last_update = current_time_point() } );
 
-    placeindex(user, new_symbol, initial_pool1, initial_pool2 );
+    placeindex(new_symbol, initial_pool1, initial_pool2);
     // The locked shares count toward supply but are credited to nobody.
     add_balance(user, new_token - locked_shares);
     add_signed_ext_balance(user, -initial_pool1);
     add_signed_ext_balance(user, -initial_pool2);
 }
 
-void swap::placeindex(name user, symbol evo_symbol,
-  extended_asset pool1, extended_asset pool2 ) {
+void swap::placeindex(symbol evo_symbol, const extended_asset& pool1, const extended_asset& pool2) {
     evoindexes indextable( get_self() );
     indextable.emplace( RAM_PAYER, identity_of(pool1.get_extended_symbol(), pool2.get_extended_symbol()),
                         pair_index{ evo_symbol }, "the pool is already indexed" );

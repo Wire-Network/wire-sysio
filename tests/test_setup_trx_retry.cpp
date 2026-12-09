@@ -132,9 +132,11 @@ BOOST_AUTO_TEST_CASE(reports_the_drop_when_the_chain_stops_advancing) {
 }
 
 // End to end against a producing node: a cap of 0ms guarantees the node drops the bios setcode on the first attempt,
-// and lifting the cap before the second guarantees it is accepted. That covers what the helper has to get right for a
-// resubmission to be a resubmission at all -- the chain advanced, and the transaction was restamped against the new
-// head and re-signed, so the node sees a distinct transaction rather than the one it just dropped.
+// and the cap is lifted before the second. The chain's objective max_transaction_cpu_usage still applies after the
+// lift, so a stalled host can drop a later attempt too: the test requires a resubmission, not exactly one. That covers
+// what the helper has to get right for a resubmission to be a resubmission at all -- the chain advanced, and the
+// transaction was restamped against the new head and re-signed, so the node sees a distinct transaction rather than
+// the one it just dropped.
 BOOST_AUTO_TEST_CASE(resubmits_a_setup_transaction_the_node_drops) {
    fc::temp_directory  temp;
    appbase::scoped_app app;
@@ -182,7 +184,7 @@ BOOST_AUTO_TEST_CASE(resubmits_a_setup_transaction_the_node_drops) {
    auto                       trx      = bios_setcode_trx();
    auto                       trace    = resubmit_setup_trx(
       [&]() {
-         // Lift the cap for the resubmission only, so the first attempt is dropped and the second is not.
+         // Lift the cap before the first resubmission, so only the first attempt is dropped for certain.
          if( ++attempts == 2 )
             set_max_transaction_time( app, prod_plug, -1 );
          try {
@@ -195,7 +197,7 @@ BOOST_AUTO_TEST_CASE(resubmits_a_setup_transaction_the_node_drops) {
       },
       [&]() { return wait_for_head_block_advance( app, control ); } );
 
-   BOOST_CHECK_EQUAL( attempts, 2u );
+   BOOST_CHECK_GE( attempts, 2u );  // the first attempt was dropped and resubmitted
    BOOST_REQUIRE( first_failure.has_value() );  // the node really did drop the first attempt
    BOOST_CHECK_EQUAL( first_failure->code(), tx_cpu_usage_exceeded::code_value );  // for the reason CI hit
    BOOST_REQUIRE( !!trace );

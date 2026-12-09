@@ -25,15 +25,17 @@ namespace sysio {
       // -----------------------------------------------------------------------
 
       /// Set outpost `chain_code`'s consensus epoch configuration (privileged). Each outpost chain runs
-      /// its own consensus epoch: counter, pacing, schedule window and roster. `epoch_duration_sec` is the
+      /// its own consensus epoch: counter, pacing, group and roster. `epoch_duration_sec` is the
       /// chain's minimum time between two of its epochs. `traffic_wait_sec` is how long the chain waits after
       /// its traffic begins before it is due, and `late_window_sec` how long after an epoch starts
       /// `sysio.msgch::deliver` takes a late delivery of the previous one; each is at most `epoch_duration_sec`,
       /// and zero sets its default, half the minimum (`default_share_of_minimum`). While the chain has traffic
       /// pending, its `due_at` is recomputed with the new values.
-      /// The window holds `MIN_BATCH_OP_GROUPS` (2) to `MAX_BATCH_OP_GROUPS` (8) groups. Refused when the schedule
-      /// would leave `sysio.opreg`'s stored `terminate_window_ms` too short for the percent rail's sample
-      /// (`opreg::duties_in_window`).
+      /// A chain runs one batch operator group: `batch_op_groups` must be `FIXED_SCHEDULE_GROUPS` (1) and
+      /// `batch_operator_minimum_active` must equal `operators_per_epoch`. A new `operators_per_epoch` reaches the
+      /// seated group at the first `finishadv` draw that seats its floor, or at a `schbatchgps` reseat.
+      /// Refused when the schedule would leave `sysio.opreg`'s stored `terminate_window_ms` too short for the
+      /// percent rail's sample (`opreg::duties_in_window`).
       [[sysio::action]]
       void setconfig(sysio::slug_name chain_code,
                      uint32_t epoch_duration_sec,
@@ -47,7 +49,7 @@ namespace sysio {
       /// Close outpost `chain_code`'s current consensus epoch and open the next one at the current time.
       /// Auth: sysio.msgch (`bootstrap` / `bootchain` for the genesis advance, `chkcons` afterwards) or
       /// sysio.epoch. The genesis advance (epoch 0 -> 1) requires the chain to be an active outpost with
-      /// its schedule window seated (`schbatchgps`) and needs no traffic. The first genesis advance of any
+      /// its group seated (`schbatchgps`) and needs no traffic. The first genesis advance of any
       /// chain is the network genesis.
       ///
       /// After its genesis a chain advances only once it is due (`advance_due`): it has traffic
@@ -94,9 +96,17 @@ namespace sysio {
       void onqueueout(uint64_t chain_code, sysio::opp::types::AttestationType attest_type, std::vector<char> data);
 
       /// Internal continuation of `advance(chain_code)` after its epoch-close operator mutations execute.
-      /// Stores the window's expiring front group as `previous_group` (empty when the chain is not an active
-      /// outpost), then slides the window. A chain that is not an active outpost builds no envelope, so its
-      /// queued general-lane rows record its traffic again, since the oldest became ready.
+      /// Stores the group that served the closing epoch as `previous_group` (empty when the chain is not an
+      /// active outpost). A chain that is not an active outpost builds no envelope, so its queued general-lane
+      /// rows record its traffic again, since the oldest became ready.
+      ///
+      /// The chain's one group (`FIXED_SCHEDULE_GROUPS`) keeps its seats. The group announced at the previous
+      /// advance (`next_group`) takes duty. Then, on an active outpost, the first `operators_per_epoch`
+      /// operators of the serving pool, non-bootstrapped first, then members of the group, then by account,
+      /// become `next_group` when they seat at least `min_group_seats` (the smallest group whose strict majority
+      /// is a strict majority of `operators_per_epoch`) and their members differ from the group's, and this
+      /// envelope announces them. A smaller draw keeps the group.
+      /// `BATCH_OPERATOR_GROUPS` ships at genesis, with an announcement, and with every `OPERATORS` roster.
       [[sysio::action]]
       void finishadv(sysio::slug_name chain_code, uint32_t epoch_index);
 
@@ -122,8 +132,9 @@ namespace sysio {
       [[sysio::action]]
       void tickeconomy(uint32_t epoch_index);
 
-      /// Fill outpost `chain_code`'s schedule window from the ACTIVE batch operators serving it
-      /// (`SERVING` in `sysio.opreg::servchains`).
+      /// Seat outpost `chain_code`'s one group with the first `operators_per_epoch` ACTIVE batch operators
+      /// serving it (`SERVING` in `sysio.opreg::servchains`), non-bootstrapped first, and drop any announced
+      /// `next_group`. Refused when fewer serve it. Bootstrap, and governance's reseat (README, Recovery).
       [[sysio::action]]
       void schbatchgps(sysio::slug_name chain_code);
 
@@ -167,9 +178,9 @@ namespace sysio {
          /// member of its group; a later one is refused, and that epoch's books, which can close from then on, record
          /// the member's miss. At most `epoch_duration_sec`.
          uint32_t    late_window_sec = 180;      // half the minimum
-         uint32_t    operators_per_epoch = 7;
-         uint32_t    batch_operator_minimum_active = 21;
-         uint32_t    batch_op_groups = 3;          // rotation groups (21 / 7)
+         uint32_t    operators_per_epoch = 3;
+         uint32_t    batch_operator_minimum_active = 3; // equals operators_per_epoch
+         uint32_t    batch_op_groups = 1;               // FIXED_SCHEDULE_GROUPS
 
          /// Epochs of history this outpost keeps in the metadata-only `envelope_log` table on
          /// `sysio.msgch`: at most `2 * epoch_retention_envelope_log_count` rows (one inbound + one
@@ -198,18 +209,21 @@ namespace sysio {
          /// When the chain may next advance: the later of `current_epoch_start` plus the chain's minimum duration and
          /// `traffic_since` plus its `traffic_wait_sec`; zero while the chain is idle. Cleared by each advance.
          time_point                        due_at{};
-         uint8_t                           current_batch_op_group = 0; // 0, 1, or 2
-         std::vector<std::vector<name>>    batch_op_groups;           // 3 groups of 7
+         uint8_t                           current_batch_op_group = 0; // always 0
+         std::vector<std::vector<name>>    batch_op_groups;           // the one group, once seated
          bool                              is_paused = false;
          /// The group that served epoch `current_epoch_index - 1`, while that epoch's books are open.
-         /// `finishadv` stores the window's front group here before the slide erases it, and closing the
+         /// `finishadv` stores the group here before an announced group replaces it, and closing the
          /// books (`closebooks` or the next `advance`) empties it; empty before epoch 2 and after an epoch the
          /// chain closed while not an active outpost.
          std::vector<name>                 previous_group;
+         /// The group the last envelope announced to the outposts, which takes duty at the next advance; empty
+         /// when no change is pending.
+         std::vector<name>                 next_group;
 
          SYSLIB_SERIALIZE(epoch_state,
             (chain_code)(current_epoch_index)(current_epoch_start)(traffic_since)(due_at)
-            (current_batch_op_group)(batch_op_groups)(is_paused)(previous_group))
+            (current_batch_op_group)(batch_op_groups)(is_paused)(previous_group)(next_group))
       };
 
       using epochstate_t = sysio::kv::table<"epochstate"_n, chain_key, epoch_state>;
@@ -453,28 +467,16 @@ namespace sysio {
       static constexpr uint32_t MIN_ECONOMIC_EPOCH_DURATION_SEC = 60;
       static constexpr uint32_t MAX_ECONOMIC_EPOCH_DURATION_SEC = 30u * 24u * 60u * 60u;
 
-      /// Lower bound on the number of batch-operator groups. Each envelope announces the group on duty in
-      /// the next epoch, so the group the slide appends must sit behind another to reach the outposts
-      /// before its duty starts.
-      static constexpr uint32_t MIN_BATCH_OP_GROUPS = 2;
+      /// The group count of every chain's schedule: one group, replaced only by a draw whose strict majority is
+      /// a strict majority of `operators_per_epoch`, announced one advance ahead (`finishadv`).
+      static constexpr uint32_t FIXED_SCHEDULE_GROUPS = 1;
 
-      /// Upper bound on the number of batch-operator groups: Solana's operator registry seats at most
-      /// `MAX_OPERATOR_GROUPS` (8), and a window an outpost cannot seat stalls that outpost.
-      static constexpr uint32_t MAX_BATCH_OP_GROUPS = 8;
-
-      /// Upper bound on `operators_per_epoch` (the size of one schedule group): Ethereum's OPPInbound is
-      /// sized and tested for `OPERATORS_PER_GROUP` (7), under Solana's `MAX_GROUP_MEMBERS` (16). Each
-      /// member of the previous group also costs two inline actions in `advance` (opreg::recorddel +
-      /// opreg::termcheck) and a payclaims credit in sysio.system::payepoch.
+      /// Upper bound on `operators_per_epoch` (the size of the group): Ethereum's OPPInbound is sized and
+      /// tested for `OPERATORS_PER_GROUP` (7), under Solana's `MAX_GROUP_MEMBERS` (16). Each member of the
+      /// previous group also costs two inline actions in `advance` (opreg::recorddel + opreg::termcheck) and a
+      /// payclaims credit in sysio.system::payepoch. The OPERATORS roster and the BatchOperatorGroups
+      /// attestation list only the group, so this also bounds both.
       static constexpr uint32_t MAX_OPERATORS_PER_EPOCH = 7;
-
-      /// Largest schedule window (operators_per_epoch * batch_op_groups, which the product equality pins
-      /// `batch_operator_minimum_active` to). The OPERATORS roster and the BatchOperatorGroups attestation
-      /// list only the window, so this also bounds both (about 5.6 KB of roster at the ceiling). Ethereum
-      /// applies the roster in one handler call, so it must fit one transaction: at 8 x 7, with 49 operators
-      /// Ethereum has never seen, it takes about 9.3M gas (12.4M with the outbound queue full) of EIP-7825's
-      /// 16,777,216, while 8 x 16 runs the handler out of gas (WIRE-342).
-      static constexpr uint32_t MAX_SCHEDULED_BATCH_OPERATORS = MAX_BATCH_OP_GROUPS * MAX_OPERATORS_PER_EPOCH;
 
    private:
 

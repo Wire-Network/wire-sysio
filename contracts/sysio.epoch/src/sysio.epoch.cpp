@@ -73,9 +73,16 @@ constexpr std::string_view governance_advance_undecided_msg =
    "governance cannot advance an active outpost whose current epoch has not reached consensus";
 
 /// Messages of the `check`s `setconfig` raises.
-constexpr std::string_view batch_op_groups_below_floor_msg = "batch_op_groups must be >= MIN_BATCH_OP_GROUPS (2)";
+constexpr std::string_view batch_op_groups_not_one_msg =
+   "batch_op_groups must be 1: a chain runs one batch operator group";
+constexpr std::string_view minimum_active_not_group_size_msg =
+   "batch_operator_minimum_active must equal operators_per_epoch";
 constexpr std::string_view schedule_vacates_pct_samples_msg =
    "epoch schedule would leave sysio.opreg's terminate_window_ms narrower than the percent-rail sample minimum";
+
+/// Index of the one group in `epoch_state.batch_op_groups` (`current_batch_op_group`) and in the
+/// BATCH_OPERATOR_GROUPS attestation.
+constexpr uint8_t ONLY_GROUP_INDEX = 0;
 
 // System-owned rows are billed to the sysio RAM pool rather than to this contract account (the
 // privileged-contract model sysio.token uses): the contract account stays finite at its code+abi
@@ -269,6 +276,52 @@ std::vector<pool_member> schedule_pool(sysio::slug_name chain_code, const std::v
    return pool;
 }
 
+/// The group the operators serving `chain_code` call for: the first `size` operators of its serving pool
+/// (`schedule_pool`), non-bootstrapped first, then members of `group`, then by account. A member keeps its seat
+/// over an operator of its own kind, so only a non-bootstrapped operator displaces a seated bootstrapped one.
+std::vector<name> fixed_group_draw(sysio::slug_name chain_code, const std::vector<name>& group, uint32_t size) {
+   std::vector<pool_member> pool = schedule_pool(chain_code, {});
+   const auto seated = [&](name account) { return std::find(group.begin(), group.end(), account) != group.end(); };
+   std::sort(pool.begin(), pool.end(), [&](const pool_member& a, const pool_member& b) {
+      if (a.is_bootstrapped != b.is_bootstrapped) return !a.is_bootstrapped;
+      const bool a_seated = seated(a.account);
+      const bool b_seated = seated(b.account);
+      if (a_seated != b_seated) return a_seated;
+      return a.account < b.account;
+   });
+   std::vector<name> drawn;
+   drawn.reserve(size);
+   for (size_t i = 0; i < pool.size() && drawn.size() < size; ++i) {
+      drawn.push_back(pool[i].account);
+   }
+   return drawn;
+}
+
+/// The fewest seats a chain's group may shrink to: the smallest group whose strict majority (`seats / 2 + 1`) is
+/// still a strict majority of `operators_per_epoch`, so every decision needs `operators_per_epoch / 2 + 1` deliveries.
+/// An odd group may lose one seat (3 to 2, 7 to 6), an even group none; never fewer than one.
+constexpr uint32_t min_group_seats(uint32_t operators_per_epoch) {
+   return std::max<uint32_t>(1, 2 * (operators_per_epoch / 2));
+}
+
+static_assert(min_group_seats(1) == 1 && min_group_seats(2) == 2 && min_group_seats(3) == 2 &&
+                 min_group_seats(4) == 4 && min_group_seats(7) == 6,
+              "the floor keeps a group's strict majority equal to that of operators_per_epoch");
+
+/// Whether groups `a` and `b` seat the same accounts, in any order.
+bool same_members(std::vector<name> a, std::vector<name> b) {
+   std::sort(a.begin(), a.end());
+   std::sort(b.begin(), b.end());
+   return a == b;
+}
+
+/// The group the chain in `state` describes to its outpost: the group announced (`next_group`) while one is pending,
+/// otherwise its group on duty; empty while the schedule is unseated.
+std::vector<name> announced_group(const epoch::epoch_state& state) {
+   if (!state.next_group.empty()) return state.next_group;
+   return state.batch_op_groups.empty() ? std::vector<name>{} : state.batch_op_groups.front();
+}
+
 /// Recompute `state.due_at` from its pending traffic: the later of `current_epoch_start` plus the chain's minimum
 /// duration `cfg.epoch_duration_sec` and `traffic_since` plus its `cfg.traffic_wait_sec`. Zero while the chain has no
 /// traffic.
@@ -380,48 +433,21 @@ void epoch::setconfig(sysio::slug_name chain_code,
       late_window_sec == 0 ? default_share_of_minimum(epoch_duration_sec) : late_window_sec;
    check(late_window <= epoch_duration_sec, "late_window_sec must be <= epoch_duration_sec");
    check(operators_per_epoch > 0, "operators_per_epoch must be positive");
-   check(batch_op_groups >= MIN_BATCH_OP_GROUPS, batch_op_groups_below_floor_msg);
-   check(batch_op_groups <= MAX_BATCH_OP_GROUPS,
-         "batch_op_groups exceeds the outpost group ceiling (8)");
-   // Widen the product to uint64 so a large operators_per_epoch cannot wrap the
-   // uint32 multiply into a small value that spuriously matches a small
-   // batch_operator_minimum_active; an honest product beyond uint32 simply fails
-   // the equality against the uint32 field, which is the intended rejection.
-   check(static_cast<uint64_t>(operators_per_epoch) * batch_op_groups == batch_operator_minimum_active,
-         "batch_operator_minimum_active must equal operators_per_epoch * batch_op_groups");
-   // Magnitude bound, checked after the relationship above so an inconsistent
-   // triple reports the equality error. The equality alone cannot reject an
-   // internally consistent but absurd size (UINT32_MAX operators in one group),
-   // which would later abort advance() on its schedule-window vector reserves and
-   // halt epoch advancement chain-wide. With both factors bounded, the window
-   // cannot exceed MAX_SCHEDULED_BATCH_OPERATORS.
+   // A chain runs one group; the field and the window's layout stay for the outposts and the ABI.
+   check(batch_op_groups == FIXED_SCHEDULE_GROUPS, batch_op_groups_not_one_msg);
+   check(batch_operator_minimum_active == operators_per_epoch, minimum_active_not_group_size_msg);
    check(operators_per_epoch <= MAX_OPERATORS_PER_EPOCH,
          "operators_per_epoch exceeds the outpost group-size ceiling (7)");
    check(epoch_retention_envelope_log_count > 0,
          "epoch_retention_envelope_log_count must be positive");
 
-   // The materialized rotation schedule (epoch_state.batch_op_groups) is
-   // sized from batch_op_groups once, at schbatchgps; advance() thereafter
-   // preserves its length (pop-front / push-back) and never re-reads the
-   // config to resize it. advance()'s scheduling horizon
-   // (current_epoch_index + batch_op_groups - 1) assumes cfg.batch_op_groups
-   // equals the live rotation length, so once a schedule exists the group
-   // count is fixed. Reject a change rather than let the config drift from
-   // the live rotation (which would mis-date newly scheduled groups).
-   // Reshaping the rotation is a fresh schbatchgps, a bootstrap-time
-   // operation.
    std::optional<epoch_state> state = epoch_state_of(chain_code.value);
-   if (state && !state->batch_op_groups.empty()) {
-      check(batch_op_groups == state->batch_op_groups.size(),
-            "batch_op_groups cannot change once the rotation schedule is materialized");
-   }
 
    // sysio.opreg's percent rail applies once a member's tally holds
    // `terminate_min_pct_samples` duty epochs of its rolling window, so the
    // window must hold that many DUTY epochs at the chain's fastest pace (see
-   // opreg::duties_in_window; a resident operator is on duty once per
-   // `batch_op_groups`-epoch rotation, each epoch at least
-   // `epoch_duration_sec` long). Raising the duration or the group count can
+   // opreg::duties_in_window; the group is on duty every epoch, each at least
+   // `epoch_duration_sec` long). Raising the duration can
    // silently vacate a previously valid window, so re-validate the stored
    // opreg config against this chain's new schedule; opreg::setconfig
    // performs the same check against every chain's stored schedule, so no
@@ -430,7 +456,7 @@ void epoch::setconfig(sysio::slug_name chain_code,
       opreg::opconfig_t op_cfg_tbl(OPREG_ACCOUNT);
       if (op_cfg_tbl.exists()) {
          const opreg::op_config op_cfg = op_cfg_tbl.get();
-         check(opreg::duties_in_window(op_cfg.terminate_window_ms, epoch_duration_sec, batch_op_groups) >=
+         check(opreg::duties_in_window(op_cfg.terminate_window_ms, epoch_duration_sec) >=
                   op_cfg.terminate_min_pct_samples,
                schedule_vacates_pct_samples_msg);
       }
@@ -474,8 +500,8 @@ void epoch::advance(sysio::slug_name chain_code) {
    // `chkcons`. sysio.epoch's own authority is the governance path.
    check(has_auth(MSGCH_ACCOUNT) || has_auth(get_self()), advance_auth_msg);
 
-   // A chain starts only as an active outpost with its schedule window seated: the genesis advance
-   // opens epoch 1 with the window's front group on duty.
+   // A chain starts only as an active outpost with its group seated: the genesis advance opens epoch 1
+   // with that group on duty.
    const bool active_outpost = sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code).has_value();
    if (state.current_epoch_index == 0) {
       check(active_outpost, genesis_not_active_outpost_msg);
@@ -568,92 +594,49 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
    // Outbound attestations go to this chain only, and only while it is an active outpost.
    const bool active_outpost = sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code).has_value();
 
-   // The front group just served epoch `epoch_index - 1`. Keep it, before the slide below erases it, while that
+   // The group just served epoch `epoch_index - 1`. Keep it, before an announced group replaces it, while that
    // epoch's books are open: `closebooks` or the next `advance` closes them. Only an active outpost owes deliveries,
    // so an epoch closed while the chain is not one keeps no books. The genesis advance leaves it empty.
    state.previous_group = had_expiring_group && active_outpost && !state.batch_op_groups.empty()
                              ? state.batch_op_groups.front()
                              : std::vector<name>{};
 
-   // ── Slide the schedule window ───────────────────────────────────────────
-   // Skip on the genesis advance (0 → 1): schbatchgps just placed
-   // [G1, G2, G3] for epochs 1, 2, 3 and G1 is now the current (front)
-   // group — popping here would lose it. From the SECOND advance onward
-   // (1 → 2, 2 → 3, ...), the front group has just expired so we pop
-   // it and compute a new tail.
-   //
-   // Eligibility for the new tail: ACTIVE batch ops SERVING this chain, sorted
-   // non-bootstrapped first (preference rule), MINUS anyone already resident in
-   // this chain's N-1 surviving groups. The window itself encodes "scheduled in
-   // the last N-1 epochs" — no separate history table.
-   //
-   // After: window = [current, current+1, ..., current+N-1], front is
-   // always the active group → current_batch_op_group stays at 0.
-   if (had_expiring_group && !state.batch_op_groups.empty()) {
-      state.batch_op_groups.erase(state.batch_op_groups.begin());
-
-      // Collect already-resident accounts so the new tail excludes them.
-      std::vector<name> resident;
-      resident.reserve(cfg.batch_op_groups * cfg.operators_per_epoch);
-      for (const auto& g : state.batch_op_groups) {
-         for (const auto& a : g) resident.push_back(a);
-      }
-
-      // The tail is drawn ONLY from operators not already resident in the
-      // surviving window groups. That residency exclusion is what makes "at
-      // most every Nth epoch" hold, and -- less obviously -- it is what keeps
-      // the window's groups DISJOINT, which the Ethereum outpost depends on by
-      // construction: `OPPInbound._resolveChunkPosition` scans the groups in
-      // order and returns the FIRST one containing the sender, using the
-      // sender's index WITHIN that group as its chunk-staging header slot. An
-      // operator seated in two groups therefore stages against a group it is
-      // not serving in. Do not "fill" a short tail by re-seating a resident.
-      const std::vector<pool_member> pool = schedule_pool(chain_code, resident);
-
-      std::vector<name> new_tail;
-      new_tail.reserve(cfg.operators_per_epoch);
-      for (size_t i = 0; i < pool.size() && new_tail.size() < cfg.operators_per_epoch; ++i) {
-         new_tail.push_back(pool[i].account);
-      }
-
-      // A tail SHORTER than `operators_per_epoch` means the chain's serving ACTIVE batch-operator
-      // roster has fallen below `batch_operator_minimum_active` (the config
-      // equality at ::setconfig pins that minimum to
-      // `operators_per_epoch * batch_op_groups`, i.e. exactly this window). The
-      // depot cannot repair that here: with a pool smaller than the window, N
-      // groups that are both FULL and DISJOINT do not exist, and both escapes
-      // are unsound -- re-seating a resident breaks the Ethereum disjointness
-      // above, while a short group lowers the quorum denominator it defines and
-      // makes EVEN group sizes reachable, where Ethereum's `(groupSize + 1) / 2`
-      // is an exact half and two competing digests can both tip.
-      //
-      // So the schedule is left as-is and the DECISION is pushed to the emit
-      // site: an empty active group is never published (see the withhold
-      // below). Short-but-non-empty is pre-existing behaviour and is not made
-      // safe here -- it is reported so the roster can be repaired off-chain.
-      if (new_tail.size() < cfg.operators_per_epoch) {
-         sysio::print("sysio.epoch::finishadv: only ", new_tail.size(), " of ",
-                      cfg.operators_per_epoch,
-                      " eligible batch operators for the new tail group of chain ", chain_code.to_string(),
-                      " at epoch ", state.current_epoch_index + cfg.batch_op_groups - 1,
-                      "; the ACTIVE roster is below batch_operator_minimum_active "
-                      "-- operator roster needs attention\n");
-      }
-
-      state.batch_op_groups.push_back(std::move(new_tail));
+   // ── Keep the group ──────────────────────────────────────────────────────
+   // A chain runs one group (`FIXED_SCHEDULE_GROUPS`). The group the previous envelope announced takes duty: a
+   // change reaches the outposts one advance before its duty, and the schedule lane always fits its own envelope
+   // (`sysio.msgch` `SCHEDULE_LANE_BYTES`).
+   if (!state.next_group.empty() && !state.batch_op_groups.empty()) {
+      state.batch_op_groups.front() = std::move(state.next_group);
+      state.next_group.clear();
    }
 
-   // Pinned to the FRONT of the sliding window, unconditionally. The window
-   // slides (erase-front + push-back), it does not rotate, so the group on duty
-   // is always at index 0 -- and the next-group lookahead further down derives
-   // `active_group_index` as `cursor + 1`, which is only the NEXT epoch's group
-   // because this is 0. A change that gives the cursor any other value must
-   // revisit that derivation; it is stated here, at the write, because that is
-   // the only place the invariant can actually be violated.
-   state.current_batch_op_group = 0;
+   // On an active outpost, the operators serving the chain may call for a different group, announced in this
+   // envelope. A draw replaces the group only when it seats at least `min_group_seats`, so every group's strict
+   // majority (sysio.msgch counts every seat) stays a strict majority of `operators_per_epoch`. Below that the group
+   // keeps its members: one that left keeps its seat and its vote, and one evicted, slashed or no longer ACTIVE keeps
+   // its seat without one. A group that can no longer reach its majority waits for governance (README, Recovery). A
+   // draw at the floor still drops a member that is no longer eligible, which the outposts need: Solana refuses a
+   // group that seats one.
+   bool announced = false;
+   if (had_expiring_group && active_outpost && !state.batch_op_groups.empty()) {
+      const std::vector<name>& group     = state.batch_op_groups.front();
+      std::vector<name>        drawn     = fixed_group_draw(chain_code, group, cfg.operators_per_epoch);
+      const uint32_t           min_seats = min_group_seats(cfg.operators_per_epoch);
+      if (drawn.size() < cfg.operators_per_epoch) {
+         sysio::print("sysio.epoch::finishadv: only ", drawn.size(), " of ", cfg.operators_per_epoch,
+                      " eligible batch operators for the group of chain ", chain_code.to_string(), " at epoch ",
+                      state.current_epoch_index,
+                      drawn.size() < min_seats ? "; the group keeps its members" : "; the group is short",
+                      " -- operator roster needs attention\n");
+      }
+      if (drawn.size() >= min_seats && !same_members(drawn, group)) {
+         state.next_group = std::move(drawn);
+         announced        = true;
+      }
+   }
 
-   // Note: last_elected_epoch tracking is epoch-internal state.
-   // No operator table writes needed — group membership is in epoch_state.batch_op_groups.
+   // The one group is on duty. Kept in `epoch_state`'s window layout, so the cursor is always `ONLY_GROUP_INDEX`.
+   state.current_batch_op_group = ONLY_GROUP_INDEX;
 
    // A chain that is not an active outpost builds no envelope below, so its general-lane rows stay queued: they are
    // still its traffic, since the oldest became ready, which the advance cleared and no later `queueout` records.
@@ -665,27 +648,26 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
 
    state_tbl.set(ram_payer, key, state);
 
-   // Queue the OPERATORS roster for this outpost: every operator seated in its window, with its current
-   // status and authex chain addresses. Outposts read the roster only to map the window's members to
-   // the keys they deliver with (Solana also refuses a window that seats an ineligible member), so the
-   // window is all they need, and the roster stays within MAX_SCHEDULED_BATCH_OPERATORS however many
-   // operators register. A member whose opreg row was pruned is left out.
+   // Queue the OPERATORS roster for this outpost: every member of the group it describes to the outpost
+   // (`announced_group`), with its current status and authex chain addresses. Outposts read the roster only
+   // to map those members to the keys they deliver with (Solana also refuses a group that seats an
+   // ineligible member), so they are all it needs, and the roster stays within
+   // MAX_OPERATORS_PER_EPOCH however many operators register. A member whose opreg row was pruned is
+   // left out.
    // An outpost keeps the last roster it received, so the roster is queued to it only when it
-   // differs from the one last queued to it (`rostersent`). Members are listed by account, so a window
-   // that only rotates its groups encodes the same roster.
+   // differs from the one last queued to it (`rostersent`). Members are listed by account.
    // IMPORTANT: Must come before BATCH_OPERATOR_GROUPS: Solana applies attestations in order and
    // resolves the groups against the roster it holds. (Ethereum seats the groups after the envelope's
    // last attestation.)
+   const std::vector<name> group         = announced_group(state);
+   bool                    roster_queued = false;
    if (active_outpost) {
       opp::attestations::Operators ops_attest;
       opreg::operators_t opreg_ops(OPREG_ACCOUNT);
       authex::links_t authex_links(AUTHEX_ACCOUNT);
       auto links_by_name = authex_links.get_index<"byname"_n>();
 
-      std::vector<name> members;
-      for (const auto& group : state.batch_op_groups) {
-         members.insert(members.end(), group.begin(), group.end());
-      }
+      std::vector<name> members = group;
       std::sort(members.begin(), members.end());
 
       for (const name member : members) {
@@ -729,8 +711,8 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
          ops_attest.operators.push_back(std::move(entry));
       }
 
-      // An empty roster tells an outpost nothing (Solana skips it as an anomaly), so an empty window
-      // queues none; the BatchOperatorGroups withhold below reports that state.
+      // An empty roster tells an outpost nothing (Solana skips it as an anomaly), so an unseated schedule
+      // queues none; the BatchOperatorGroups block below reports that state.
       if (!ops_attest.operators.empty()) {
          std::vector<char> encoded;
          auto out = zpp::bits::out{encoded, zpp::bits::no_size{}};
@@ -741,6 +723,7 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
          const std::optional<roster_sent> sent = sent_tbl.try_get(key);
          if (!sent || sent->roster_hash != roster_hash) {
             sent_tbl.set(ram_payer, key, roster_sent{.chain_code = key.chain_code, .roster_hash = roster_hash});
+            roster_queued = true;
             action(
                permission_level{get_self(), "owner"_n},
                MSGCH_ACCOUNT,
@@ -755,127 +738,39 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
       }
    }
 
-   // Queue the BATCH_OPERATOR_GROUPS attestation for this outpost.
-   //
-   // Ships ALL groups, and an active index that points ONE EPOCH AHEAD --
-   // at the group that will be on duty for `current_epoch_index + 1`, not the
-   // one on duty now (SOL-378 / WNS-141).
-   //
-   // The lookahead is what makes outpost-side admission possible at all. An
-   // outpost that scopes `epoch_in` admission to its seated active group must
-   // already hold epoch N's duty group BEFORE epoch N's envelope arrives --
-   // because that envelope's own deliverer is a member of epoch N's group, and
-   // authorising it is what lets the envelope land. Shipping epoch N's roster
-   // inside epoch N's envelope is circular: the roster that would authorise the
-   // delivery is inside the envelope being refused, so the bridge stalls
-   // permanently at the first rotation.
-   //
-   // Emitting the NEXT epoch's group here breaks that circle without loosening
-   // anything on the outpost: envelope N-1 seats epoch N's group, so when
-   // envelope N arrives the outpost already knows who is allowed to deliver it.
-   //
-   // Only the ATTESTATION looks ahead. The depot's own schedule state is
-   // untouched -- `current_batch_op_group` still names the group on duty NOW,
-   // and `finishadv` still slides the window so the front is the current epoch.
-   // Nothing that reads `epoch_state` changes meaning.
-   //
-   // `epoch_index` stays the epoch this envelope IS for (this chain's index);
-   // it identifies the envelope, not the roster, and no outpost reads it.
+   // Queue the BATCH_OPERATOR_GROUPS attestation for this outpost: the one group it admits `epoch_in` against
+   // (`announced_group`, at `ONLY_GROUP_INDEX`), stamped with the epoch this envelope is for. An outpost keeps the
+   // group for every later epoch until another replaces it, and resolves its seats from the roster it holds when it
+   // seats it, so the group ships at genesis, with an announcement and with an OPERATORS roster. An unseated schedule
+   // (`schbatchgps` not run) has no group to publish; withholding it leaves the outpost on the group it holds.
+   // Withheld by skipping the queueout only, never by returning: `finishadv` still builds the envelope below.
    if (active_outpost) {
-      opp::attestations::BatchOperatorGroups attest;
-      // The window SLIDES; it does not rotate. `finishadv` erases the front and
-      // pushes a new tail, and every write to the cursor pins it to 0 (here,
-      // and `schbatchgps`) -- so the group on duty NEXT is simply the one
-      // after the cursor.
-      //
-      // Deliberately NOT `(cursor + 1) % group_count`. A modulo encodes ring
-      // semantics this window does not have: on wrap it yields 0, which names
-      // the group whose duty just STARTED. That ships a stale roster with
-      // nothing to catch it -- no compile error, no failing test, and the
-      // outpost cannot distinguish a stale index from a fresh one.
-      //
-      // The bound check is also what keeps an EMPTY schedule off a division.
-      // `group_count == 0` is reachable here: the slide above is guarded by
-      // `!empty()`, but nothing requires a seated schedule before this block,
-      // and `% 0` is an `i32.rem_u` trap that would abort `finishadv` and halt
-      // epoch advancement chain-wide.
-      //
-      // `setconfig` requires at least `MIN_BATCH_OP_GROUPS` (2) groups, so a
-      // seated window always has a group after the cursor; only an empty
-      // schedule falls back to the cursor, and it publishes nothing (below).
-      //
-      // The cursor is pinned to 0 by every write to it, and the fallback is
-      // only correct BECAUSE of that -- with a non-zero cursor it would return
-      // the group whose duty just started, which is the stale-roster outcome
-      // the modulo was rejected for. The invariant is asserted at the WRITE
-      // site (`state.current_batch_op_group = 0` earlier in this same call),
-      // not here: a check at this point is unreachable-by-construction and so
-      // proves nothing -- it can only ever observe the value assigned a few
-      // hundred lines above it.
-      const uint32_t group_count = static_cast<uint32_t>(state.batch_op_groups.size());
-      const uint32_t next_index  = state.current_batch_op_group + 1;
-      const uint32_t next_group_index =
-         next_index < group_count ? next_index : state.current_batch_op_group;
-
-      // NEVER publish an empty "next". The index names the group the outpost
-      // will admit `epoch_in` against and size its quorum from, so an empty
-      // one is not a degraded roster -- it is an invalid attestation, and
-      // seating it wedges the outpost permanently (the handler that could
-      // replace the window runs only past the gate the empty group breaks).
-      //
-      // This is the ONE sound guarantee available here. The slide cannot buy
-      // non-emptiness by backfilling: with an ACTIVE pool smaller than the
-      // window, N groups that are both FULL and DISJOINT do not exist, and
-      // both escapes are unsound (see the slide's comment -- re-seating a
-      // resident breaks Ethereum's chunk-position disjointness; a short group
-      // lowers the quorum denominator it defines). So the schedule is left
-      // alone and the decision lands here. Withholding the attestation leaves
-      // the outpost on its previous window -- the same end state its own
-      // guards reach, without shipping an invalid payload.
-      //
-      // Cost, accepted deliberately: the withheld attestation also carries
-      // `epoch_duration_sec` and the whole-window resync that
-      // batch-operator-schedule-window.md wants on every envelope, so both are
-      // skipped for this epoch too. Shipping the payload with the index pinned
-      // to the CURRENT group instead would keep them, but it names a group the
-      // outpost must not treat as next, and the Solana handler refuses a window
-      // carrying an empty group regardless -- so it buys nothing here.
-      //
-      // Withheld by SKIPPING THE QUEUEOUT ONLY -- never by returning from
-      // `finishadv`, which still has the epoch's remaining attestations and
-      // actions to issue after this block.
-      const bool have_next_group =
-         next_group_index < group_count && !state.batch_op_groups[next_group_index].empty();
-      if (!have_next_group) {
-         sysio::print("sysio.epoch::finishadv: no non-empty next group to publish for chain ", chain_code.to_string(),
+      const bool have_group = !group.empty();
+      if (!have_group) {
+         sysio::print("sysio.epoch::finishadv: no seated group to publish for chain ", chain_code.to_string(),
                       " at epoch ", state.current_epoch_index,
-                      " (groups=", group_count, ", next_index=", next_group_index,
-                      "); withholding BatchOperatorGroups -- outposts retain their "
-                      "previous window\n");
+                      "; withholding BatchOperatorGroups -- outposts retain their group\n");
       }
-      attest.active_group_index = zpp::bits::vuint32_t{next_group_index};
-      attest.epoch_index = zpp::bits::vuint32_t{state.current_epoch_index};
-      // Propagate this chain's minimum epoch duration. The outposts keep it for information only: their consensus
-      // tips on the first strict majority, at any time.
-      attest.epoch_duration_sec = zpp::bits::vuint32_t{cfg.epoch_duration_sec};
-      for (auto& group : state.batch_op_groups) {
+      if (have_group && (!had_expiring_group || announced || roster_queued)) {
+         opp::attestations::BatchOperatorGroups attest;
+         attest.active_group_index = zpp::bits::vuint32_t{ONLY_GROUP_INDEX};
+         attest.epoch_index        = zpp::bits::vuint32_t{state.current_epoch_index};
+         // This chain's minimum epoch duration. The outposts keep it for information only: their consensus tips on
+         // the first strict majority, at any time.
+         attest.epoch_duration_sec = zpp::bits::vuint32_t{cfg.epoch_duration_sec};
          opp::attestations::BatchOperatorGroup grp;
-         for (auto& op_name : group) {
+         for (const name op_name : group) {
             opp::types::ChainAddress addr;
             addr.kind = opp::types::CHAIN_KIND_WIRE;
-            auto name_str = op_name.to_string();
+            const std::string name_str = op_name.to_string();
             addr.address.assign(name_str.begin(), name_str.end());
             grp.operators.push_back(std::move(addr));
          }
          attest.groups.push_back(std::move(grp));
-      }
 
-      std::vector<char> encoded;
-      auto out = zpp::bits::out{encoded, zpp::bits::no_size{}};
-      (void)out(attest);
-
-      // `have_next_group` gates the QUEUEOUT, not `finishadv` -- see above.
-      if (have_next_group) {
+         std::vector<char> encoded;
+         auto out = zpp::bits::out{encoded, zpp::bits::no_size{}};
+         (void)out(attest);
          action(
             permission_level{get_self(), "owner"_n},
             MSGCH_ACCOUNT,
@@ -906,19 +801,14 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
 }
 
 // ---------------------------------------------------------------------------
-//  schbatchgps — initial fill of one chain's N-group sliding window
+//  schbatchgps — seat one chain's group
 //
-//  Called ONCE per chain at bootstrap. Reads the ACTIVE batch operators SERVING the
-//  chain from sysio.opreg, sorts non-bootstrapped first (progressive-takeover preference per
-//  .claude/rules/batch-operator-schedule-preference.md), and partitions
-//  them into N groups (`cfg.batch_op_groups`). The resulting window is
-//  [epoch_1_group, epoch_2_group, ..., epoch_N_group].
-//
-//  After this, every per-epoch `finishadv` pops the front group and pushes
-//  a new tail group, where the tail's members are drawn from the same
-//  pool MINUS anyone still resident in the N-1 surviving groups. The
-//  window itself encodes "scheduled in the last N-1 epochs"; no separate
-//  history table is needed.
+//  Seats the chain's one group (`FIXED_SCHEDULE_GROUPS`) from the ACTIVE batch operators SERVING it,
+//  non-bootstrapped first (progressive-takeover preference per
+//  .claude/rules/batch-operator-schedule-preference.md), then by account. Always a full group: it refuses a
+//  chain with fewer than `operators_per_epoch` (= `batch_operator_minimum_active`) such operators. Runs at
+//  bootstrap, and as governance's reseat of a group that can no longer reach its seat majority (README,
+//  Recovery); after it, `finishadv` replaces the group only with a draw of at least `min_group_seats`.
 // ---------------------------------------------------------------------------
 void epoch::schbatchgps(sysio::slug_name chain_code) {
    require_auth(get_self());
@@ -927,37 +817,21 @@ void epoch::schbatchgps(sysio::slug_name chain_code) {
    const epoch_config cfg = epochcfg_t(get_self()).get(key, EPOCH_CONFIG_NOT_INITIALIZED.data());
 
    // The chain's ACTIVE serving batch operators, non-bootstrapped first, then bootstrapped.
-   std::vector<pool_member> available_batch = schedule_pool(chain_code, {});
-   check(available_batch.size() >= cfg.batch_operator_minimum_active,
-         "not enough available batch operators for group assignment");
-   available_batch.resize(cfg.batch_operator_minimum_active);
+   const std::vector<pool_member> available_batch = schedule_pool(chain_code, {});
+   check(available_batch.size() >= cfg.operators_per_epoch, "not enough available batch operators for group assignment");
 
-   // Even/odd interleave to spread non-bootstrapped + bootstrapped across groups.
-   std::vector<name> shuffled;
-   shuffled.reserve(available_batch.size());
-   for (size_t i = 0; i < available_batch.size(); i += 2)
-      shuffled.push_back(available_batch[i].account);
-   for (size_t i = 1; i < available_batch.size(); i += 2)
-      shuffled.push_back(available_batch[i].account);
-
-   // Partition into N groups of `operators_per_epoch` members.
-   std::vector<std::vector<name>> new_groups;
-   new_groups.reserve(cfg.batch_op_groups);
-   for (uint32_t g = 0; g < cfg.batch_op_groups; ++g) {
-      std::vector<name> group;
-      group.reserve(cfg.operators_per_epoch);
-      uint32_t start = g * cfg.operators_per_epoch;
-      for (uint32_t i = 0; i < cfg.operators_per_epoch && (start + i) < shuffled.size(); ++i) {
-         group.push_back(shuffled[start + i]);
-      }
-      new_groups.push_back(std::move(group));
+   std::vector<name> group;
+   group.reserve(cfg.operators_per_epoch);
+   for (size_t i = 0; i < cfg.operators_per_epoch; ++i) {
+      group.push_back(available_batch[i].account);
    }
 
-   // Store the window; advance picks up from here.
+   // Store the group; advance picks up from here.
    epochstate_t state_tbl(get_self());
    epoch_state state = state_tbl.try_get(key).value_or(epoch_state{.chain_code = key.chain_code});
-   state.batch_op_groups = new_groups;
-   state.current_batch_op_group = 0; // front-of-window is always current
+   state.batch_op_groups        = {std::move(group)};
+   state.current_batch_op_group = ONLY_GROUP_INDEX;
+   state.next_group.clear();
    state_tbl.set(ram_payer, key, state);
 }
 

@@ -129,30 +129,20 @@ namespace sysio {
                     DEFAULT_TERMINATE_MIN_PCT_SAMPLES <= MAX_TERMINATE_MIN_PCT_SAMPLES,
                     "production default percent-rail sample must lie inside the accepted bounds");
 
-      /// Most delivery records of a resident operator that a `window_ms` rolling
-      /// window holds on one outpost chain's epoch schedule. Delivery records
-      /// accrue one per DUTY epoch: `sysio.epoch::advance` records each member
-      /// of the chain's expiring group once. The schedule is a
-      /// sliding window of `batch_op_groups` groups, so a resident operator's
-      /// duty interval is `batch_op_groups` epochs, each at least
-      /// `epoch_duration_sec` long. N records span N - 1 duty intervals end to
-      /// end; the window spans one more interval of boundary slack, or records
-      /// age out (and are pruned) before `termcheck` counts them. The percent
-      /// rail needs `terminate_min_pct_samples` records; a window holding fewer
-      /// at the chain's fastest pace leaves that rail structurally vacuous. The
-      /// consecutive rail counts missed duty epochs whatever their age, so it
-      /// needs no window. Operators
-      /// benched by a surplus roster accrue no records while benched, so no
-      /// finite window observes them; the bound governs resident operators,
-      /// whose duty interval the sliding schedule pins at `batch_op_groups`
-      /// epochs. Enforced from both `opreg::setconfig` (against every chain's
-      /// stored epoch config) and `sysio.epoch::setconfig` (against the stored
-      /// opreg config) so no ordering of the two setters can accept a vacuous pair.
-      /// Inputs are pre-bounded by `sysio.epoch::setconfig` (duration 10 s .. 30
-      /// days, groups 2 .. 8), so the interval is positive and cannot overflow.
-      static uint64_t duties_in_window(uint64_t window_ms, uint32_t epoch_duration_sec, uint32_t batch_op_groups) {
+      /// Most delivery records of a seated operator that a `window_ms` rolling window holds on one outpost chain's
+      /// epoch schedule. Delivery records accrue one per duty epoch: closing an epoch's books (`closebooks` or the next
+      /// `advance`) records each member of the group that served it once, and a chain's one group is on duty every
+      /// epoch, each at least `epoch_duration_sec` long. N records span N - 1 epochs end to end; the window spans one more epoch of
+      /// boundary slack, or records age out (and are pruned) before `termcheck` counts them. The percent rail needs
+      /// `terminate_min_pct_samples` records; a window holding fewer at the chain's fastest pace leaves that rail
+      /// structurally vacuous. The consecutive rail counts missed duty epochs whatever their age, so it needs no
+      /// window. An operator without a seat accrues no records, so no finite window observes it. Enforced from both
+      /// `opreg::setconfig` (against every chain's stored epoch config) and `sysio.epoch::setconfig` (against the
+      /// stored opreg config) so no ordering of the two setters can accept a vacuous pair. `sysio.epoch::setconfig`
+      /// bounds the duration to 10 s .. 30 days, so the interval is positive.
+      static uint64_t duties_in_window(uint64_t window_ms, uint32_t epoch_duration_sec) {
          constexpr int64_t         us_per_ms     = 1000;
-         const sysio::microseconds duty_interval = sysio::seconds(int64_t{epoch_duration_sec} * batch_op_groups);
+         const sysio::microseconds duty_interval = sysio::seconds(int64_t{epoch_duration_sec});
          return window_ms / static_cast<uint64_t>(duty_interval.count() / us_per_ms);
       }
 
@@ -204,7 +194,7 @@ namespace sysio {
       /// tests can dial them down (e.g. `terminate_max_consecutive_misses=2`,
       /// `terminate_window_ms=60_000`) to make the miss → eviction path
       /// observable inside a flow-test's timeout budget. Refused unless the
-      /// window holds `terminate_min_pct_samples` duty rotations of every
+      /// window holds `terminate_min_pct_samples` duty epochs of every
       /// configured chain's schedule at its fastest pace (`duties_in_window`).
       ///
       /// The three `req_*_collat` vectors are the per-role eligibility
@@ -247,9 +237,10 @@ namespace sysio {
       /// Serve outpost `chain_code`: the operator becomes SERVING there and draws new schedule seats on
       /// it. Auth = `account`, or `sysio.opreg` (the bootstrap path). Requires a batch operator that is
       /// neither SLASHED nor TERMINATED, an active outpost, and the operator's `sysio.authex` link for
-      /// the chain's kind. A LEFT or EVICTED operator rejoins only once it holds no seat in that chain's
-      /// schedule window nor in its `previous_group`, whose books are still open; rejoining restarts the
-      /// chain's miss rails.
+      /// the chain's kind. A LEFT operator that still holds a seat in that chain's group, its announced
+      /// `next_group` or its `previous_group`, whose books are still open, cancels its leave and keeps its
+      /// miss rails. An EVICTED operator rejoins only once it holds none of those seats. Any other rejoin
+      /// restarts the chain's miss rails.
       [[sysio::action]]
       void joinchain(name account, sysio::slug_name chain_code);
 

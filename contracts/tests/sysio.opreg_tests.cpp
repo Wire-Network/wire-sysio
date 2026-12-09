@@ -249,9 +249,9 @@ constexpr uint64_t kTerminateWindowMs = 24ULL * 60 * 60 * 1000;
 /// Epoch duration of the rotation schedule the window tests install (seconds).
 constexpr uint32_t kRotationEpochDurationSec = 360;
 
-/// Rotation-group count of the rotation schedule the window tests install. A resident
-/// operator is on duty (and accrues a delivery record) once per this many epochs.
-constexpr uint32_t kRotationGroups = 3;
+/// Group count of the schedule the window tests install: `sysio.epoch` runs one group, on duty (and
+/// accruing a delivery record) every epoch.
+constexpr uint32_t kRotationGroups = 1;
 
 /// One duty rotation at the rotation schedule, in milliseconds: the wall-clock gap
 /// between a resident operator's consecutive records.
@@ -263,18 +263,17 @@ constexpr uint64_t kEvictingRunSpanMs = (uint64_t{kDefaultMaxConsecutiveMisses} 
 
 /// Smallest `terminate_window_ms` the percent-rail sample bound accepts at
 /// kRotationEpochDurationSec with the production sample minimum: 20 duty
-/// rotations of 3 epochs x 360 s each, in ms.
+/// epochs of 360 s each, in ms.
 constexpr uint64_t kMinPctWindowMsAtDefaults = uint64_t{kDefaultMinPctSamples} * kDutyRotationMs;
 
-/// Longest epoch at which the production 24 h window holds the production sample minimum with
-/// kRotationGroups groups: a duty every 72 minutes, 20 of them in the window.
-constexpr uint32_t kPctBoundEpochDurationSec = 1440;
+/// Longest epoch at which the production 24 h window holds the production sample minimum: a duty every
+/// 72 minutes, 20 of them in the window.
+constexpr uint32_t kPctBoundEpochDurationSec = 4320;
 
-/// An hourly epoch: with kRotationGroups groups a resident operator is on duty every three hours,
-/// so the 24 h window holds 8 duties.
-constexpr uint32_t kHourlyEpochDurationSec = 3600;
+/// A three-hour epoch: the group is on duty every three hours, so the 24 h window holds 8 duties.
+constexpr uint32_t kHourlyEpochDurationSec = 3 * 3600;
 
-/// Duties the 24 h window holds at kHourlyEpochDurationSec with kRotationGroups groups.
+/// Duties the 24 h window holds at kHourlyEpochDurationSec.
 constexpr uint32_t kHourlyDutiesPerWindow = 8;
 
 /// Mirrors opreg's MAX_DELLOG_PRUNE_PER_WRITE (the contract header is not
@@ -476,19 +475,16 @@ public:
    /// The outpost chain whose epoch schedule the fixture configures by default.
    static constexpr std::string_view EPOCH_CHAIN = "ETH";
 
-   /// Push `sysio.epoch::setconfig` for `chain` with a 7-operators-per-group schedule of
-   /// the given duration and group count.
-   action_result set_epoch_config(uint32_t epoch_duration_sec,
-                                  uint32_t batch_op_groups = kRotationGroups,
-                                  std::string_view chain = EPOCH_CHAIN) {
+   /// Push `sysio.epoch::setconfig` for `chain` with a one-group, 7-operator schedule of the given duration.
+   action_result set_epoch_config(uint32_t epoch_duration_sec, std::string_view chain = EPOCH_CHAIN) {
       return push_epoch_action(EPOCH_ACCOUNT, "setconfig"_n, mvo()
          ("chain_code",                         chain)
          ("epoch_duration_sec",                 epoch_duration_sec)
          ("traffic_wait_sec",                   0)
          ("late_window_sec",                    0)
          ("operators_per_epoch",                7)
-         ("batch_operator_minimum_active",      7 * batch_op_groups)
-         ("batch_op_groups",                    batch_op_groups)
+         ("batch_operator_minimum_active",      7)
+         ("batch_op_groups",                    kRotationGroups)
          ("epoch_retention_envelope_log_count", 200));
    }
 
@@ -1253,7 +1249,7 @@ BOOST_FIXTURE_TEST_CASE(setconfig_rejects_uncanonical_collateral_code, sysio_opr
 BOOST_FIXTURE_TEST_CASE(setconfig_accepts_a_window_narrower_than_every_chains_run, sysio_opreg_tester) { try {
    constexpr std::string_view kSlowChain = "SOL";
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec));
-   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(2 * kRotationEpochDurationSec, kRotationGroups, kSlowChain));
+   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(2 * kRotationEpochDurationSec, kSlowChain));
    produce_blocks();
    // One rotation of the slower chain holds a single duty, the smallest sample the rail accepts.
    for (const uint64_t window_ms : {kEvictingRunSpanMs - 1, 2 * kDutyRotationMs}) {
@@ -1270,7 +1266,7 @@ BOOST_FIXTURE_TEST_CASE(setconfig_accepts_a_window_narrower_than_every_chains_ru
 BOOST_FIXTURE_TEST_CASE(setconfig_window_spans_every_chains_schedule, sysio_opreg_tester) { try {
    constexpr std::string_view kSlowChain = "SOL";
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec));
-   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(2 * kRotationEpochDurationSec, kRotationGroups, kSlowChain));
+   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(2 * kRotationEpochDurationSec, kSlowChain));
    produce_blocks();
 
    // The window that holds the faster chain's sample is too narrow for the slower one.
@@ -1297,8 +1293,7 @@ BOOST_FIXTURE_TEST_CASE(setconfig_window_unchecked_before_epoch_config, sysio_op
 } FC_LOG_AND_RETHROW() }
 
 /// `sysio.epoch::setconfig` takes a schedule whose evicting run outspans opreg's stored window while the
-/// window holds the percent rail's sample: a longer duration, or more groups before the rotation is
-/// materialized.
+/// window holds the percent rail's sample: a longer duration.
 BOOST_FIXTURE_TEST_CASE(epoch_setconfig_accepts_a_run_longer_than_the_stored_window, sysio_opreg_tester) { try {
    BOOST_REQUIRE_EQUAL(success(),
       setconfig(kDefaultPruneDelayMs,
@@ -1308,8 +1303,6 @@ BOOST_FIXTURE_TEST_CASE(epoch_setconfig_accepts_a_run_longer_than_the_stored_win
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec));
    produce_blocks();
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(2 * kRotationEpochDurationSec));
-   produce_blocks();
-   BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kRotationEpochDurationSec, kRotationGroups + 1));
 } FC_LOG_AND_RETHROW() }
 
 /// The percent rail applies once a member's tally holds `terminate_min_pct_samples` duties, so the window
@@ -1333,8 +1326,8 @@ BOOST_FIXTURE_TEST_CASE(setconfig_rejects_window_short_of_pct_samples, sysio_opr
                 kMinPctWindowMsAtDefaults));
 } FC_LOG_AND_RETHROW() }
 
-/// An hourly three-group schedule puts a resident operator on duty every three hours: the 24 h window holds
-/// 8 duties, so it accepts a sample minimum of 8 and refuses 9 and the production 20.
+/// A three-hour epoch puts the group on duty every three hours: the 24 h window holds 8 duties, so it accepts a
+/// sample minimum of 8 and refuses 9 and the production 20.
 BOOST_FIXTURE_TEST_CASE(setconfig_bounds_pct_samples_by_the_duties_in_the_window, sysio_opreg_tester) { try {
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kHourlyEpochDurationSec));
    produce_blocks();
@@ -1350,8 +1343,8 @@ BOOST_FIXTURE_TEST_CASE(setconfig_bounds_pct_samples_by_the_duties_in_the_window
                 kHourlyDutiesPerWindow, kTerminateWindowMs));
 } FC_LOG_AND_RETHROW() }
 
-/// sysio.epoch::setconfig mirrors the sample bound against the stored opreg config: a duration or group count
-/// that leaves the window holding fewer duties than the sample minimum is refused.
+/// sysio.epoch::setconfig mirrors the sample bound against the stored opreg config: a duration that leaves the
+/// window holding fewer duties than the sample minimum is refused.
 BOOST_FIXTURE_TEST_CASE(epoch_setconfig_rejects_schedule_short_of_stored_pct_samples, sysio_opreg_tester) { try {
    BOOST_REQUIRE_EQUAL(success(), setconfig());   // 24 h window, 20 samples
    produce_blocks();
@@ -1362,9 +1355,7 @@ BOOST_FIXTURE_TEST_CASE(epoch_setconfig_rejects_schedule_short_of_stored_pct_sam
    // A duty every 72 minutes fills the window with exactly 20; one second longer holds 19.
    BOOST_REQUIRE_EQUAL(success(), set_epoch_config(kPctBoundEpochDurationSec));
    BOOST_REQUIRE_EQUAL(short_of_samples, set_epoch_config(kPctBoundEpochDurationSec + 1));
-   // A fourth group stretches the duty rotation the same way.
-   BOOST_REQUIRE_EQUAL(short_of_samples, set_epoch_config(kPctBoundEpochDurationSec, kRotationGroups + 1));
-   // The hourly schedule holds 8.
+   // The three-hour schedule holds 8.
    BOOST_REQUIRE_EQUAL(short_of_samples, set_epoch_config(kHourlyEpochDurationSec));
 } FC_LOG_AND_RETHROW() }
 
@@ -1406,59 +1397,6 @@ BOOST_FIXTURE_TEST_CASE(termcheck_evicts_a_run_whose_rows_aged_out, sysio_opreg_
    produce_blocks();
 
    require_evicted("batchop.a"_n, "rolling-window: >5 consecutive misses");
-} FC_LOG_AND_RETHROW() }
-
-// Schedule drift: the live rotation (epoch_state.batch_op_groups) is sized from
-// batch_op_groups once at schbatchgps and advance() then preserves its length, so
-// the config count must stay pinned to the live rotation: epoch::setconfig rejects
-// any group-count change once the schedule is materialized, while an unchanged
-// count still passes.
-BOOST_FIXTURE_TEST_CASE(epoch_setconfig_locks_batch_op_groups_after_schedule, sysio_opreg_tester) { try {
-   BOOST_REQUIRE_EQUAL(success(), setconfig());
-   produce_blocks();
-
-   BOOST_REQUIRE_EQUAL(success(), regoperator("batchop.a"_n, OPERATOR_TYPE_BATCH, true));
-   produce_blocks();
-   BOOST_REQUIRE_EQUAL(success(), regoperator("batchop.b"_n, OPERATOR_TYPE_BATCH, true));
-   produce_blocks();
-   BOOST_REQUIRE_EQUAL(success(), regoperator("batchop.c"_n, OPERATOR_TYPE_BATCH, true));
-   produce_blocks();
-   setup_served_chain();
-   serve_evm_chain({"batchop.a"_n, "batchop.b"_n, "batchop.c"_n});
-
-   auto epoch_setconfig = [&](uint32_t groups, uint32_t min_active) {
-      return push_epoch_action(EPOCH_ACCOUNT, "setconfig"_n, mvo()
-         ("chain_code",                         EPOCH_CHAIN)
-         ("epoch_duration_sec",                 90)
-         ("traffic_wait_sec",                   0)
-         ("late_window_sec",                    0)
-         ("operators_per_epoch",                1)
-         ("batch_operator_minimum_active",      min_active)
-         ("batch_op_groups",                    groups)
-         ("epoch_retention_envelope_log_count", 200));
-   };
-
-   // Before the schedule exists the group count is free; land on 3 and materialize.
-   BOOST_REQUIRE_EQUAL(success(), epoch_setconfig(3, 3));
-   produce_blocks();
-   BOOST_REQUIRE_EQUAL(success(), push_epoch_action(EPOCH_ACCOUNT, "schbatchgps"_n, mvo()("chain_code", EPOCH_CHAIN)));
-   produce_blocks();
-
-   // Decreasing the group count is now rejected.
-   BOOST_REQUIRE_EQUAL(
-      error("assertion failure with message: batch_op_groups cannot change once "
-            "the rotation schedule is materialized"),
-      epoch_setconfig(2, 2));
-
-   // Increasing it is rejected the same way (no fourth operator needed -- the guard
-   // fires before schbatchgps would re-materialize).
-   BOOST_REQUIRE_EQUAL(
-      error("assertion failure with message: batch_op_groups cannot change once "
-            "the rotation schedule is materialized"),
-      epoch_setconfig(4, 4));
-
-   // Re-issuing the same group count still succeeds.
-   BOOST_REQUIRE_EQUAL(success(), epoch_setconfig(3, 3));
 } FC_LOG_AND_RETHROW() }
 
 // ── regoperator ──
@@ -1613,9 +1551,9 @@ BOOST_FIXTURE_TEST_CASE(multiple_bootstrapped_batch_ops, sysio_opreg_tester) { t
       ("epoch_duration_sec", 90)
       ("traffic_wait_sec", 0)
       ("late_window_sec", 0)
-      ("operators_per_epoch", 1)
+      ("operators_per_epoch", 3)
       ("batch_operator_minimum_active", 3)
-      ("batch_op_groups", 3)
+      ("batch_op_groups", 1)
       ("epoch_retention_envelope_log_count", 200)
    ));
    produce_blocks();
@@ -1630,7 +1568,8 @@ BOOST_FIXTURE_TEST_CASE(multiple_bootstrapped_batch_ops, sysio_opreg_tester) { t
       "epoch_state", epoch_state_data,
       fixture_abi_yield_function());
    auto groups = epoch_state["batch_op_groups"].get_array();
-   BOOST_REQUIRE_EQUAL(3, groups.size());
+   BOOST_REQUIRE_EQUAL(1, groups.size());
+   BOOST_REQUIRE_EQUAL(3, groups[0].get_array().size());
 } FC_LOG_AND_RETHROW() }
 
 // ── Served chains (joinchain / leavechain) ──
@@ -1759,7 +1698,7 @@ BOOST_FIXTURE_TEST_CASE(leavechain_then_rejoin, sysio_opreg_tester) { try {
 BOOST_FIXTURE_TEST_CASE(schbatchgps_seats_only_operators_serving_the_chain, sysio_opreg_tester) { try {
    constexpr auto kLeaver     = "batchop.d"_n;
    constexpr auto kNeverJoins = "batchop.e"_n;
-   constexpr uint32_t kGroups = 3;
+   constexpr uint32_t kGroupSize = 3;
    create_accounts({kLeaver, kNeverJoins});
    BOOST_REQUIRE_EQUAL(success(), setconfig());
    for (const name op : {"batchop.a"_n, "batchop.b"_n, "batchop.c"_n, kLeaver, kNeverJoins}) {
@@ -1772,12 +1711,12 @@ BOOST_FIXTURE_TEST_CASE(schbatchgps_seats_only_operators_serving_the_chain, sysi
    BOOST_REQUIRE_EQUAL(success(), push_epoch_action(EPOCH_ACCOUNT, "setconfig"_n, mvo()
       ("chain_code", EPOCH_CHAIN)("epoch_duration_sec", kRotationEpochDurationSec)("traffic_wait_sec", 0)
       ("late_window_sec", 0)
-      ("operators_per_epoch", 1)
-      ("batch_operator_minimum_active", kGroups)("batch_op_groups", kGroups)
+      ("operators_per_epoch", kGroupSize)
+      ("batch_operator_minimum_active", kGroupSize)("batch_op_groups", 1)
       ("epoch_retention_envelope_log_count", 200)));
    produce_blocks();
 
-   // Two servers for a three-seat window.
+   // Two servers for a three-seat group.
    BOOST_REQUIRE_EQUAL(error(std::string(kNotEnoughBatchOperatorsError)),
                        push_epoch_action(EPOCH_ACCOUNT, "schbatchgps"_n, mvo()("chain_code", EPOCH_CHAIN)));
 

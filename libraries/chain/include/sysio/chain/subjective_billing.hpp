@@ -107,6 +107,14 @@ private:
       return ordinal;
    }
 
+   /// The CPU and NET charged in `info` at `time_ordinal`: pending plus what is still decaying.
+   cpu_net_bill bill_at( const subjective_billing_info& info, uint32_t time_ordinal ) const {
+      const uint32_t window = _expired_accumulator_average_window;
+      const int64_t cpu_us = info.pending_cpu_us + info.expired_accumulator.value_at(time_ordinal, window);
+      const uint64_t net_bytes = info.pending_net_bytes + info.net_accumulator.value_at(time_ordinal, window);
+      return { .cpu = fc::microseconds{cpu_us}, .net_bytes = net_bytes };
+   }
+
    /// Takes `bill` out of the pending charges of `info`, which must hold it.
    static void subtract_pending( subjective_billing_info& info, const account_name& account,
                                  const cpu_net_bill& bill ) {
@@ -343,12 +351,23 @@ public:
       if( _disabled || is_exempt( a ) ) return {};
       auto aitr = _account_subjective_bill_cache.find( a );
       if( aitr == _account_subjective_bill_cache.end() ) return {};
-      const subjective_billing_info& info = aitr->second;
+      return bill_at( aitr->second, time_ordinal_for(now) );
+   }
+
+   /**
+    * Calls `f(account, bill)` for every account charged something at `now`, with what get_subjective_bill returns for
+    * it, in no particular order. An account get_subjective_bill returns an empty bill for is skipped: an exempt
+    * account, one whose charges have fully decayed, and every account while subjective billing is disabled.
+    */
+   template <std::invocable<const account_name&, const cpu_net_bill&> F>
+   void for_each_subjective_bill( const fc::time_point& now, F&& f ) const {
+      if( _disabled ) return;
       const auto time_ordinal = time_ordinal_for(now);
-      const uint32_t window = _expired_accumulator_average_window;
-      const int64_t cpu_us = info.pending_cpu_us + info.expired_accumulator.value_at(time_ordinal, window);
-      const uint64_t net_bytes = info.pending_net_bytes + info.net_accumulator.value_at(time_ordinal, window);
-      return { .cpu = fc::microseconds{cpu_us}, .net_bytes = net_bytes };
+      for( const auto& [account, info] : _account_subjective_bill_cache ) {
+         if( is_exempt( account ) ) continue;
+         const cpu_net_bill bill = bill_at( info, time_ordinal );
+         if( bill.cpu.count() > 0 || bill.net_bytes > 0 ) f( account, bill );
+      }
    }
 
    /**

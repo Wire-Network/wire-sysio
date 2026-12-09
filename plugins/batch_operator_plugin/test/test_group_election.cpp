@@ -147,10 +147,12 @@ struct traffic {
    fc::time_point due_at{};
 };
 
-/// An `epochstate` value as the chain renders it; `previous` is the group that served the previous epoch.
+/// An `epochstate` value as the chain renders it; `previous` is the group that served the previous epoch, and
+/// `announced` the group a fixed schedule announced.
 fc::variant_object state_row(fc::slug_name chain, uint32_t epoch, int64_t start_sec, uint8_t on_duty,
                              const traffic& pending = traffic(), bool paused = false,
-                             std::initializer_list<const char*> previous = {}) {
+                             std::initializer_list<const char*> previous = {},
+                             std::initializer_list<const char*> announced = {}) {
    return mvo()(epoch::field::chain_code, chain.value)
                (epoch::field::current_epoch_index, epoch)
                (epoch::field::current_epoch_start, at_sec(start_sec))
@@ -159,7 +161,8 @@ fc::variant_object state_row(fc::slug_name chain, uint32_t epoch, int64_t start_
                (epoch::field::current_batch_op_group, on_duty)
                (epoch::field::batch_op_groups, sliding_window())
                (epoch::field::is_paused, paused)
-               (epoch::field::previous_group, group(previous));
+               (epoch::field::previous_group, group(previous))
+               (epoch::field::next_group, group(announced));
 }
 
 /// Parts of a chain's minimum that make its late-delivery window in these rows: half of it, the contract's default.
@@ -575,11 +578,13 @@ BOOST_AUTO_TEST_CASE(chkcons_closes_previous_books_once_the_late_window_passes) 
    BOOST_CHECK(chkcons_chains(views, relayed, closes + fc::days(1), {}, true).empty());
 } FC_LOG_AND_RETHROW();
 
-/// While a dispute pauses a chain, which elects nobody, the members seated in its group on duty push only the books
-/// close: once the late-delivery window has passed, paced as ever, whether the epoch is decided and due past the
-/// liveness grace or undecided past the chain minimum, since `chkcons` holds the re-tally and the advance. No other
-/// seat pushes anything for it, the liveness push included, and nothing goes once the books have closed.
-BOOST_AUTO_TEST_CASE(a_paused_chain_gets_only_the_books_close) try {
+/// While a dispute pauses a chain, which elects nobody, only the members seated in its group on duty push `chkcons`,
+/// paced as ever, and never for the advance, which `chkcons` holds. On an undecided epoch, as a disputed one is, they
+/// push the re-tally at any time, which also closes the books, and still once the books have closed: it adds the
+/// versions eligible members delivered to the dispute's candidates. On a decided epoch they push only the books close,
+/// once the late-delivery window has passed, even when the epoch is due past the liveness grace, and nothing once the
+/// books have closed. No other seat pushes anything for it, the liveness push included.
+BOOST_AUTO_TEST_CASE(a_paused_chain_gets_the_retally_and_the_books_close_from_its_group_on_duty) try {
    constexpr bool paused = true;
    const fc::variant_object state =
       state_row(fast_chain, fast_epoch, fast_start_sec, self_group, fast_traffic(), paused, {on_duty_peer, stranger});
@@ -593,6 +598,7 @@ BOOST_AUTO_TEST_CASE(a_paused_chain_gets_only_the_books_close) try {
    BOOST_REQUIRE(fast.books_open);
    BOOST_REQUIRE(fast.decided);
    BOOST_REQUIRE(!fast.election.is_elected);
+   BOOST_REQUIRE(is_on_duty(fast));
    const fc::time_point closes = late_window_end(fast);
    const fc::time_point live   = fast.due_at + liveness_grace(fast);
    BOOST_REQUIRE(closes < fast.due_at);
@@ -607,52 +613,88 @@ BOOST_AUTO_TEST_CASE(a_paused_chain_gets_only_the_books_close) try {
    const paced_pushes pushed{{fast_chain.value, live}};
    BOOST_CHECK(chkcons_chains(views, relayed, live + fast.epoch_duration - fc::milliseconds(1), pushed, true).empty());
    BOOST_CHECK(chkcons_chains(views, relayed, live + fast.epoch_duration, pushed, true) == books);
-   // Undecided past the chain minimum: the books close, never the re-tally.
-   fast.decided = false;
-   BOOST_CHECK(chkcons_chains(views, relayed, fast.epoch_start + fast.epoch_duration, {}, true) == books);
-   fast.decided = true;
 
-   // A seat in another group, ACTIVE and serving the chain, or no seat: nothing, the liveness push included.
+   // Undecided: the re-tally at any time, from a member not ACTIVE too, paced once per chain minimum, and still once
+   // the books have closed.
+   fast.decided = false;
+   const std::vector<chkcons_push> retally{{.chain_code = fast_chain.value, .reason = chkcons_reason::retally}};
+   BOOST_CHECK(chkcons_chains(views, relayed, fast.epoch_start, {}, true) == retally);
+   BOOST_CHECK(chkcons_chains(views, relayed, closes, {}, false) == retally);
+   const paced_pushes retallied{{fast_chain.value, closes}};
+   BOOST_CHECK(
+      chkcons_chains(views, relayed, closes + fast.epoch_duration - fc::milliseconds(1), retallied, true).empty());
+   BOOST_CHECK(chkcons_chains(views, relayed, closes + fast.epoch_duration, retallied, true) == retally);
+   fast.books_open = false;
+   BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true) == retally);
+   fast.books_open = true;
+   fast.decided    = true;
+
+   // A seat in another group, ACTIVE and serving the chain, or no seat: nothing, decided or not, the liveness push
+   // included.
    const chain_epoch_view on_duty = fast;
-   fast.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name(self));
-   BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
-   fast.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name("batchop.z"));
-   BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
+   for (const std::string_view other : {self, "batchop.z"}) {
+      fast.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name(other));
+      BOOST_CHECK(!is_on_duty(fast));
+      BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
+      fast.decided = false;
+      BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
+      fast.decided = true;
+   }
    fast = on_duty;
 
-   // Closed: nothing.
+   // Decided, and the books closed: nothing.
    fast.books_open = false;
    BOOST_CHECK(chkcons_chains(views, relayed, live, {}, true).empty());
 } FC_LOG_AND_RETHROW();
 
-/// The group on duty reports the chain's backlog at any time; the next group of the window only once the chain has
-/// stayed not due the liveness grace past its epoch start, and never once it is due; any other seat never does.
-BOOST_AUTO_TEST_CASE(the_next_group_reports_the_backlog_once_the_chain_stays_not_due) try {
+/// The group on duty reports the chain's backlog at any time; a seat in another group of the window never does, the
+/// group after the one on duty included, and neither does an operator seated nowhere.
+BOOST_AUTO_TEST_CASE(only_the_group_on_duty_reports_the_backlog_at_any_time) try {
    const chain_epochs views = decode_both().views;
    const chain_epoch_view& elected = views.at(fast_chain.value);
-   BOOST_CHECK(!in_next_group(elected));
    BOOST_CHECK(reports_backlog(elected, elected.epoch_start));
 
-   // `self` sits in group 1, after the slow chain's group 0 on duty.
-   chain_epoch_view next = views.at(slow_chain.value);
-   BOOST_CHECK(in_next_group(next));
-   const fc::time_point reports_from = next.epoch_start + liveness_grace(next);
-   BOOST_CHECK(!reports_backlog(next, reports_from - fc::milliseconds(1)));
-   BOOST_CHECK(reports_backlog(next, reports_from));
-   BOOST_CHECK(reports_backlog(next, reports_from + fc::days(1)));
-   next.due_at = reports_from;
-   BOOST_CHECK(!reports_backlog(next, reports_from + fc::days(1)));
+   // `self` sits in group 1, after the slow chain's group 0 on duty, and in no announced group.
+   const chain_epoch_view after = views.at(slow_chain.value);
+   BOOST_CHECK(!after.in_announced_group);
+   const fc::time_point reports_from = after.epoch_start + liveness_grace(after);
+   BOOST_CHECK(!reports_backlog(after, reports_from + fc::days(1)));
 
-   // Group 2 on duty, `self` in group 1: neither on duty nor next.
-   chain_epoch_view behind = views.at(slow_chain.value);
-   behind.election = evaluate_group_election(idle_group, sliding_window(), sysio::chain::name(self));
-   BOOST_CHECK(!in_next_group(behind));
-   BOOST_CHECK(!reports_backlog(behind, reports_from + fc::days(1)));
    // Seated in no group.
    chain_epoch_view unseated = views.at(slow_chain.value);
    unseated.election = evaluate_group_election(on_duty_group, sliding_window(), sysio::chain::name("batchop.z"));
-   BOOST_CHECK(!in_next_group(unseated));
    BOOST_CHECK(!reports_backlog(unseated, reports_from + fc::days(1)));
+} FC_LOG_AND_RETHROW();
+
+/// A member of the group announced to take duty next (`next_group`), though the group on duty does not seat it, reports
+/// the chain's backlog once the chain has stayed not due the liveness grace past its epoch start, and never once it is
+/// due; a row without the field does not decode.
+BOOST_AUTO_TEST_CASE(the_announced_group_reports_the_backlog_once_the_chain_stays_not_due) try {
+   constexpr auto newcomer = "batchop.z";
+   const auto view_announcing = [&](std::initializer_list<const char*> announced) {
+      return decode_chain_epoch(
+         state_row(slow_chain, slow_epoch, slow_start_sec, on_duty_group, traffic(), false, {}, announced),
+         config_row(slow_chain, slow_duration_sec), decided_epochs{}, sysio::chain::name(newcomer), max_poll);
+   };
+   chain_epoch_view announced = view_announcing({on_duty_peer, newcomer});
+   BOOST_CHECK(announced.in_announced_group);
+   BOOST_CHECK_EQUAL(static_cast<unsigned>(announced.election.my_group), static_cast<unsigned>(GROUP_NONE));
+   const fc::time_point reports_from = announced.epoch_start + liveness_grace(announced);
+   BOOST_CHECK(!reports_backlog(announced, reports_from - fc::milliseconds(1)));
+   BOOST_CHECK(reports_backlog(announced, reports_from));
+   BOOST_CHECK(reports_backlog(announced, reports_from + fc::days(1)));
+   announced.due_at = reports_from;
+   BOOST_CHECK(!reports_backlog(announced, reports_from + fc::days(1)));
+
+   const chain_epoch_view not_announced = view_announcing({on_duty_peer});
+   BOOST_CHECK(!not_announced.in_announced_group);
+   BOOST_CHECK(!reports_backlog(not_announced, reports_from));
+
+   fc::mutable_variant_object without(state_row(slow_chain, slow_epoch, slow_start_sec, on_duty_group));
+   without.erase(epoch::field::next_group);
+   BOOST_CHECK_THROW(decode_chain_epoch(without, config_row(slow_chain, slow_duration_sec), decided_epochs{},
+                                        sysio::chain::name(newcomer), max_poll),
+                     fc::exception);
 } FC_LOG_AND_RETHROW();
 
 /// Once a decided epoch has stayed due past the liveness grace, every ACTIVE operator serving the chain pushes

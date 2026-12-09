@@ -47,8 +47,8 @@ public:
       BOOST_REQUIRE_EQUAL(success(), push(EPOCH, epoch_ser, EPOCH, "setconfig"_n, mvo()("chain_code", EPOCH_CHAIN)
          ("epoch_duration_sec", EPOCH_DURATION_SEC)("traffic_wait_sec", 0)("late_window_sec", 0)
          ("operators_per_epoch", 7)
-         ("batch_operator_minimum_active", 21)
-         ("batch_op_groups", 3)("epoch_retention_envelope_log_count", 1000)));
+         ("batch_operator_minimum_active", 7)
+         ("batch_op_groups", 1)("epoch_retention_envelope_log_count", 1000)));
       BOOST_REQUIRE_EQUAL(success(), configure_economy(unanchored_start()));
       const auto emission = mvo()
          ("t1_allocation", 0)("t2_allocation", 0)("t3_allocation", 0)

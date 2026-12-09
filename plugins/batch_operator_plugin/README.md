@@ -6,10 +6,9 @@ Cranks Depot and Outpost contracts, ferrying OPP message chains between the WIRE
 
 Every batch operator runs this plugin. Each outpost chain runs its own consensus epoch:
 `sysio.epoch` keeps, per chain, an epoch counter, a minimum duration between two envelopes
-(`epochcfg`, default 6 minutes) and a sliding window of `batch_op_groups` groups of `operators_per_epoch`
-operators (default 3 groups of 7) drawn from the operators serving that chain. The group
-at the front of a chain's window is elected for that chain's current epoch and its
-members execute the epoch cycle on that chain. Each poll the plugin also reads its own
+(`epochcfg`, default 6 minutes) and one group of `operators_per_epoch` operators (default 3) drawn from the
+operators serving that chain, which changes only to an announced replacement. The group is
+elected for every epoch of that chain and its members execute the epoch cycle on that chain. Each poll the plugin also reads its own
 `sysio.opreg` status (one exact lookup of its `operators` row):
 
 | Status | Relay jobs | `chkcons` and depot cranks |
@@ -57,12 +56,18 @@ Solana `report_liq_yield`), so yield the outpost accrues while the chain is idle
 and its backlog makes the chain due.
 
 **Inbound (Outposts → WIRE):**
-1. The outpost emits its outbound envelope once it has dispatched the inbound one (ETH: in the `epochIn`
-   that finishes dispatch, a continuation if it spilled; SOL: in the consensus-reaching `epoch_in`)
-2. Read the latest outbound envelope from Outpost storage
+1. The outpost closes its outbound envelope once it has dispatched the inbound one (ETH: the `epochIn` that
+   finishes dispatch finalizes it on the outbound hash chain, publishing it too when it is empty; otherwise the
+   relay that sent that call publishes it once the finalization settles, and the outpost takes in no further
+   epoch until it is published; SOL: the consensus-reaching `epoch_in` emits it)
+2. Read the envelope: ETH, once the finalization is as deep as the read confirmation, from a publication that
+   matches it; SOL, from outpost storage at finalized commitment
 3. Deliver its raw protobuf bytes to Depot (`sysio.msgch::deliver`)
 4. Depot accepts the first strict majority of the group's deliveries; right after its own delivery
    lands, the operator pushes `sysio.msgch::chkcons` if the chain is due, which advances it
+
+While a dispute pauses the chain, nobody is elected on it, but the members of the group on duty still deliver the
+current epoch: the depot adds each version an eligible member delivers to the dispute's candidates.
 
 A member of the group that served the chain's previous epoch (`epochstate.previous_group`) that has
 no delivery recorded for that epoch delivers it late, credited when that epoch's books close, while
@@ -79,13 +84,14 @@ cannot be built is retried from them on the next cycle.
 **Backlog (Outposts → WIRE):**
 
 Run by the members of the elected group and, once the chain has stayed not due a chain minimum past its
-epoch start, by the members of the window's next group, whose own strict majority makes the chain due
-when the group on duty no longer holds a majority of eligible reporters:
+epoch start, by the members of the group `sysio.epoch` announced to take duty next, when there is one, whose own
+strict majority makes the chain due when the group on duty no longer holds a majority of eligible reporters:
 
 1. Once the depot has decided the chain's current epoch N and the outpost's latest emitted epoch is N,
-   read the outpost's outbound backlog in one read (ETH `OPP.pendingOutbound()` at the read
-   confirmation; SOL `OutboundMessageBuffer` and `LatestOutboundEnvelope` at `confirmed`)
-2. With messages queued, report the count and the backlog's age to the depot
+   read the outpost's outbound backlog at one block or slot (ETH `OPP.latestFinalizedOutboundEpoch()`,
+   `outboundMessageCount()` and `finalizedOutboundMessageEnd()` at the read confirmation; SOL
+   `OutboundMessageBuffer` and `LatestOutboundEnvelope` at `confirmed`)
+2. With messages queued, report the count and the backlog's age, where the outpost dates it, to the depot
    (`sysio.msgch::reportqueue`); a strict majority of the group's reports records the chain's traffic
 3. Report once per epoch
 4. While nothing is reported for N, read the outpost at most a quarter of the chain minimum apart, not
@@ -93,6 +99,10 @@ when the group on duty no longer holds a majority of eligible reporters:
 
 The backlog job keeps its state under its own lock, so its outpost read and depot push never hold
 up the chain's outbound or inbound job.
+
+Between epochs every operator, elected or not, follows what each outpost emits
+(`--batch-outpost-follow-ms`): on Ethereum, the outbound messages from a block cursor, so the operator elected
+for an epoch already holds the messages it publishes.
 
 ## Depot cranks
 
@@ -106,11 +116,12 @@ passed since its epoch start, and its traffic wait since that traffic began) —
 | An elected operator, from the epoch tick | The epoch is decided (`sysio.msgch::outpcons` records it) and `due_at` has passed |
 | An elected operator, right after its own delivery of the current epoch | `due_at` has passed (the delivery may itself have decided the epoch) |
 | An elected operator, from the epoch tick | The epoch has stayed undecided one chain minimum past its start, at most once per chain minimum from this operator: its eligible members can change with no new delivery |
+| A member of the group on duty of a chain a dispute pauses, from the epoch tick | The epoch is undecided, at most once per chain minimum from this operator: the re-tally adds the versions its eligible members delivered to the dispute's candidates, and closes the previous epoch's books once they can close |
 | An elected operator, or a member of the group on duty of a chain a dispute pauses, from the epoch tick | The previous epoch's books are still open past its late-delivery window, at most once per chain minimum from this operator, in step with the re-tally: `chkcons` closes them, a dispute open on the current epoch included |
 | Any ACTIVE operator serving the chain, from the epoch tick | The epoch is decided and has stayed due one chain minimum past `due_at`, so its elected group is not advancing it |
 
-None goes to a chain before its genesis advance, to a paused chain other than the books close, or to an
-idle decided chain whose books have closed. The
+None goes to a chain before its genesis advance, to a paused chain other than the re-tally and the books close,
+or to an idle decided chain whose books have closed. The
 rest come every `--batch-epoch-poll-ms` from their own cron job, from every ACTIVE
 operator, because the elected one may be the operator that is offline, and each is a
 cheap no-op once its work is done:
@@ -150,6 +161,7 @@ progress (see [Underwriter](#underwriter)).
 |--------|---------|-------------|
 | `--batch-operator-account` | — | WIRE account name for this operator. Configuring it enables the relay |
 | `--batch-epoch-poll-ms` | 15000 | Longest interval between the relay's polls of a chain (see [Cadence](#cadence)), and the interval of the depot cranks and the underwriter's poll (ms) |
+| `--batch-outpost-follow-ms` | 4000 | How often each outpost relay follows what its outpost emits, elected or not (ms). Following reads from a block cursor, so this bounds only how stale the relay's view may be; no block is skipped at any spacing. Must be at least 1 |
 | `--batch-yield-tick-interval-ms` | 60000 | Minimum spacing between this operator's `sysio.swap::tickyield` pushes per yield pool (ms) |
 | `--batch-underwriter-account` | none | `account` or `account@permission` (default `active`) the underwriter bonds from. Configuring it enables the underwriter |
 | `--batch-underwriter-max-exposure` | none | Most the underwriter may have bonded at once in one shadow token, as a positive asset (`100.000000000 LIQETH`). Repeat per token; cannot name the same token as unlimited exposure |
@@ -199,7 +211,9 @@ Each chain is paced by its own epoch duration:
 | Poll interval | 1/24 of the chain minimum, no shorter than 1 s and no longer than `--batch-epoch-poll-ms` | 15 s | 1 s |
 | Delivery timeout | 1/2 of the chain minimum, from 5 s to 60 s | 60 s | 5 s |
 
-A chain's outbound, inbound and backlog jobs run at its own poll interval.
+A chain's outbound, inbound and backlog jobs run at its own poll interval; its follow job runs every
+`--batch-outpost-follow-ms`. The cron pool has a thread for each of the four, per outpost, so a follow waiting on
+a slow log read never holds up a delivery or a publication.
 The delivery timeout bounds each call to the chain's outpost (an outbound delivery, every
 transaction and confirmation wait included; an inbound read; a backlog read; the outpost
 crank) and each depot push for the chain (`sysio.msgch::deliver`, `chkcons`, `reportqueue`),

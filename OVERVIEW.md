@@ -9,7 +9,7 @@ Wire Network is a multi-chain consensus and interoperability platform built on t
 | Layer | Components |
 |-------|-----------|
 | **Wire Blockchain (Depot)** | Block producers, system contracts (`sysio.msgch`, `sysio.epoch`, `sysio.opreg`, `sysio.chalg`, `sysio.synd`, `sysio.bond`, `sysio.liq`, `sysio.swap`, `sysio.dclaim`, `sysio.andon`, …) |
-| **Operator Network** | Batch operators relaying OPP envelopes in rotating groups (default 21 operators, 3 groups of 7); bond providers underwriting syndication statements on the depot |
+| **Operator Network** | Batch operators relaying OPP envelopes, one group per outpost chain (default 3); bond providers underwriting syndication statements on the depot |
 | **External Chains** | Outpost contracts on Ethereum and Solana |
 | **Protocol Layer** | OPP — protobuf-encoded envelopes, per-outpost envelope hash chains, group consensus |
 
@@ -67,7 +67,7 @@ This allows a single unified message format across all supported chains.
 
 | Category | Types | Direction | Purpose |
 |----------|-------|-----------|---------|
-| **Operator Rosters** | `OPERATORS`, `BATCH_OPERATOR_GROUPS` | depot → outpost | The operators the schedule window seats, with their chain addresses, sent to an outpost when they differ from the roster it last received, and the next epoch's batch-operator group, sent every epoch. An empty window sends no roster and an empty next group withholds `BATCH_OPERATOR_GROUPS` |
+| **Operator Rosters** | `OPERATORS`, `BATCH_OPERATOR_GROUPS` | depot → outpost | The operators of the chain's batch-operator group, with their chain addresses, sent to an outpost when they differ from the roster it last received, and the group itself, sent at genesis, when it changes, which it announces one epoch ahead, and with every roster. Before `schbatchgps` seats the group, neither is sent |
 | **Liquidity Syndication** | `SYNDICATE_LIQ`, `LIQ_YIELD` | outpost → depot | A user syndicating liq tokens into outpost custody; realized custody yield |
 | **Liquidity Desyndication** | `DESYNDICATE_LIQ` | depot → outpost | Return syndicated liq tokens to a holder on the outpost |
 | **Node Owners** | `NODE_OWNER_REG` | outpost → depot | Node-owner NFT committed on Ethereum, registering the owner on the depot |
@@ -82,7 +82,7 @@ Cross-chain swaps routed through outposts, outpost reserves and outpost-side ope
 Elected via Appointed Proof of Stake (APoS). They validate transactions and produce blocks on the Wire blockchain — the standard Antelope producer role. Producers register with `sysio.opreg` and post depot-native collateral there.
 
 ### Batch Operators
-Operators that choose the outpost chains they serve (`sysio.opreg::joinchain` / `leavechain`). Each chain seats groups of `operators_per_epoch` from the operators serving it (default 21 operators in 3 groups of 7): one group is on duty per epoch of the chain, and the chain's schedule slides forward every epoch. They run the `batch_operator_plugin` and are responsible for:
+Operators that choose the outpost chains they serve (`sysio.opreg::joinchain` / `leavechain`). Each chain seats one group of `operators_per_epoch` from the operators serving it (default 3), on duty every epoch of the chain. It changes only to a replacement drawn from the operators serving the chain, announced one epoch ahead, and only to one whose strict majority is still a strict majority of `operators_per_epoch`. They run the `batch_operator_plugin` and are responsible for:
 - Reading the outbound envelope of each outpost they serve and delivering it to `sysio.msgch`
 - Relaying the depot's outbound envelopes to each outpost they serve
 - Cranking the depot: `sysio.msgch::chkcons(chain)` (a chain's epoch advance), `sysio.epoch::tickeconomy` (economic clock), `sysio.chalg::chkdispute`, `sysio.swap::tickyield`, `sysio.liq::queueyield`, `sysio.kicker::kick`
@@ -104,7 +104,7 @@ Holders of a node-owner NFT who commit it on the Ethereum outpost (`NODE_OWNER_R
 | Contract | Role |
 |----------|------|
 | **sysio.msgch** | OPP channel — receives inbound envelopes, evaluates consensus, routes attestations, queues and builds outbound envelopes, cranks each chain's epoch |
-| **sysio.epoch** | One consensus epoch per outpost chain, each with its sliding-window batch-operator schedule, and the single economic clock (emissions, withdrawal maturity), emissions gate |
+| **sysio.epoch** | One consensus epoch per outpost chain, each with its one batch-operator group, and the single economic clock (emissions, withdrawal maturity), emissions gate |
 | **sysio.opreg** | Operator registry and depot-native collateral ledger (deposit, withdraw queue, pull claims, slashing, termination), and the chains each batch operator serves (per-chain eviction) |
 | **sysio.chalg** | Envelope-dispute vote by Tier-1 node owners; slash execution |
 | **sysio.synd** | Liquidity syndication ledger: syndication envelopes, bonded release, desyndication, rate limits |

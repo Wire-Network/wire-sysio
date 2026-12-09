@@ -189,14 +189,32 @@ BOOST_FIXTURE_TEST_CASE(queueout_basic, sysio_msgch_tester) { try {
    BOOST_REQUIRE_EQUAL(chain_code, attest["chain_code"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
-BOOST_FIXTURE_TEST_CASE(buildenv_basic, sysio_msgch_tester) { try {
-   // buildenv looks up the chain row in sysio.chains before doing any
-   // packing work; without a registered chain it would fail with "key not
-   // found". The empty-queue early-return happens before that lookup, so
-   // an unregistered chain_code still returns success when there are no
-   // candidate attestations. This test pins THAT invariant.
+/// An outpost takes the depot's epochs in sequence, so an epoch with nothing READY still ships an envelope, with no
+/// attestations.
+BOOST_FIXTURE_TEST_CASE(buildenv_ships_an_envelope_with_nothing_ready, sysio_msgch_tester) { try {
    const uint64_t chain_code = fc::slug_name{"ETH"}.value;
+   BOOST_REQUIRE_EQUAL(success(), regchain(opp::types::CHAIN_KIND_EVM, "ETH", 1));
    BOOST_REQUIRE_EQUAL(success(), buildenv(chain_code));
+
+   const fc::variant row = get_outbound_envelope(1);
+   BOOST_REQUIRE(!row.is_null());
+   BOOST_REQUIRE_EQUAL(chain_code, row["chain_code"].as_uint64());
+   const std::vector<char> raw = row["raw_envelope"].as<std::vector<char>>();
+   opp::Envelope env;
+   BOOST_REQUIRE(env.ParseFromArray(raw.data(), static_cast<int>(raw.size())));
+   BOOST_REQUIRE_EQUAL(env.messages_size(), 1);
+   BOOST_REQUIRE_EQUAL(env.messages(0).payload().attestations_size(), 0);
+   // The outposts refuse a message of any other payload version, an empty one included.
+   constexpr uint32_t supported_payload_version = 1;
+   BOOST_REQUIRE_EQUAL(env.messages(0).payload().version(), supported_payload_version);
+} FC_LOG_AND_RETHROW() }
+
+/// `buildenv` stamps the envelope's destination from the chain's `sysio.chains` row, so it refuses a chain that has
+/// none, even with nothing READY.
+BOOST_FIXTURE_TEST_CASE(buildenv_refuses_an_unregistered_chain, sysio_msgch_tester) { try {
+   const uint64_t chain_code = fc::slug_name{"ETH"}.value;
+   BOOST_REQUIRE_EXCEPTION(buildenv(chain_code), sysio_assert_message_exception,
+                           sysio_assert_message_is("sysio.msgch::buildenv: chain_code is not registered"));
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -263,8 +281,8 @@ public:
                ("traffic_wait_sec", 0)
                ("late_window_sec", 0)
                ("operators_per_epoch", 1)
-               ("batch_operator_minimum_active", 3)
-               ("batch_op_groups", 3)
+               ("batch_operator_minimum_active", 1)
+               ("batch_op_groups", 1)
                ("epoch_retention_envelope_log_count", retention_count)
             ));
       }
@@ -435,8 +453,10 @@ constexpr uint64_t ETH_OUTPOST_ID = "ETH"_s.value;
 
 constexpr auto EVM_TEST_ATTESTATION_TYPE       = opp::types::ATTESTATION_TYPE_OPERATORS;
 
+using sysio_system::test_support::envelope_limits::MAX_ENVELOPE_ATTESTATIONS;
+using sysio_system::test_support::envelope_limits::MAX_ENVELOPE_BYTES;
+
 /// Mirrors of the envelope sizing in `sysio.msgch.hpp` (contract headers are not host-compilable).
-constexpr size_t MAX_ENVELOPE_BYTES         = 32'768;
 constexpr size_t ENVELOPE_BASELINE_BYTES    = 512;
 constexpr size_t ATTESTATION_OVERHEAD_BYTES = 24;
 /// The largest attestation `data` `queueout` accepts: what an otherwise empty envelope carries.
@@ -444,14 +464,12 @@ constexpr size_t MAX_ATTESTATION_DATA_BYTES =
    MAX_ENVELOPE_BYTES - ENVELOPE_BASELINE_BYTES - ATTESTATION_OVERHEAD_BYTES;
 
 /// Mirrors of the outbound queue bounds in `sysio.msgch.hpp`.
-constexpr size_t   MAX_ENVELOPE_ATTESTATIONS = 64;
 constexpr uint32_t MAX_QUEUED_ATTESTATIONS   = 512;
 constexpr size_t   SCHEDULE_LANE_BYTES       = 24 * 1024;
 constexpr size_t   MAX_GENERAL_ATTESTATION_DATA_BYTES =
    MAX_ENVELOPE_BYTES - ENVELOPE_BASELINE_BYTES - SCHEDULE_LANE_BYTES - ATTESTATION_OVERHEAD_BYTES;
 
-/// Mirrors of the window ceilings `sysio.epoch::setconfig` enforces in `sysio.epoch.hpp`.
-constexpr uint32_t MAX_BATCH_OP_GROUPS     = 8;
+/// Mirror of the group-size ceiling `sysio.epoch::setconfig` enforces in `sysio.epoch.hpp`.
 constexpr uint32_t MAX_OPERATORS_PER_EPOCH = 7;
 
 /// `register_outpost(CHAIN_KIND_SVM, ...)` registers the spelling `"SOL"`.
@@ -841,42 +859,40 @@ BOOST_FIXTURE_TEST_CASE(buildenv_ships_only_its_own_outposts_rows, sysio_msgch_e
    BOOST_REQUIRE_EQUAL(0u, queued_attestations(SOL_OUTPOST_ID));
 } FC_LOG_AND_RETHROW() }
 
-/// WIRE-415: the largest window's schedule rows fit SCHEDULE_LANE_BYTES, so a general row at
+/// WIRE-415: the largest group's schedule rows fit SCHEDULE_LANE_BYTES, so a general row at
 /// MAX_GENERAL_ATTESTATION_DATA_BYTES always ships beside them. Built at the extremes `sysio.epoch` allows:
-/// 8 groups of 7, 13-character names, and an EVM and an SVM link on every operator.
-BOOST_AUTO_TEST_CASE(the_largest_windows_schedule_fits_its_lane_budget) { try {
+/// one group of 7, 13-character names, and an EVM and an SVM link on every operator.
+BOOST_AUTO_TEST_CASE(the_largest_groups_schedule_fits_its_lane_budget) { try {
    constexpr size_t EVM_KEY_BYTES = 33;   // a compressed EM key, as authex stores it
    constexpr size_t SVM_KEY_BYTES = 32;   // an ED key
    const std::string longest_name = "zzzzzzzzzzzzj";
 
    opp::attestations::Operators           roster;
    opp::attestations::BatchOperatorGroups groups;
-   groups.set_active_group_index(MAX_BATCH_OP_GROUPS - 1);
+   groups.set_active_group_index(0);
    groups.set_epoch_index(std::numeric_limits<uint32_t>::max());
    groups.set_epoch_duration_sec(std::numeric_limits<uint32_t>::max());
-   for (uint32_t g = 0; g < MAX_BATCH_OP_GROUPS; ++g) {
-      auto* group = groups.add_groups();
-      for (uint32_t m = 0; m < MAX_OPERATORS_PER_EPOCH; ++m) {
-         auto* member = group->add_operators();
-         member->set_kind(opp::types::CHAIN_KIND_WIRE);
-         member->set_address(longest_name);
+   auto* group = groups.add_groups();
+   for (uint32_t m = 0; m < MAX_OPERATORS_PER_EPOCH; ++m) {
+      auto* member = group->add_operators();
+      member->set_kind(opp::types::CHAIN_KIND_WIRE);
+      member->set_address(longest_name);
 
-         auto* entry = roster.add_operators();
-         entry->mutable_account()->set_name(longest_name);
-         entry->set_type(opp::types::OPERATOR_TYPE_BATCH);
-         entry->set_status(opp::types::OPERATOR_STATUS_SLASHED);   // the widest status varint
-         auto* evm = entry->add_addresses();
-         evm->set_kind(opp::types::CHAIN_KIND_EVM);
-         evm->set_address(std::string(EVM_KEY_BYTES, '\xff'));
-         auto* svm = entry->add_addresses();
-         svm->set_kind(opp::types::CHAIN_KIND_SVM);
-         svm->set_address(std::string(SVM_KEY_BYTES, '\xff'));
-      }
+      auto* entry = roster.add_operators();
+      entry->mutable_account()->set_name(longest_name);
+      entry->set_type(opp::types::OPERATOR_TYPE_BATCH);
+      entry->set_status(opp::types::OPERATOR_STATUS_SLASHED);   // the widest status varint
+      auto* evm = entry->add_addresses();
+      evm->set_kind(opp::types::CHAIN_KIND_EVM);
+      evm->set_address(std::string(EVM_KEY_BYTES, '\xff'));
+      auto* svm = entry->add_addresses();
+      svm->set_kind(opp::types::CHAIN_KIND_SVM);
+      svm->set_address(std::string(SVM_KEY_BYTES, '\xff'));
    }
 
    const size_t schedule_bytes =
       2 * ATTESTATION_OVERHEAD_BYTES + roster.ByteSizeLong() + groups.ByteSizeLong();
-   BOOST_TEST_MESSAGE("largest window's schedule lane = " << schedule_bytes << " bytes");
+   BOOST_TEST_MESSAGE("largest group's schedule lane = " << schedule_bytes << " bytes");
    BOOST_REQUIRE_LE(schedule_bytes, SCHEDULE_LANE_BYTES);
 } FC_LOG_AND_RETHROW() }
 

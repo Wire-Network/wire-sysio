@@ -739,4 +739,12 @@ BOOST_FIXTURE_TEST_CASE(native_shrink_passes_while_account_is_over_ram_quota, na
                             ram_usage_exceeded, fc_exception_message_contains("insufficient ram"));
 } FC_LOG_AND_RETHROW() }
 
+// create_account issues a ROA policy only with the RAM gift, which gives the account finite limits; asking for a policy
+// without it creates nothing.
+BOOST_FIXTURE_TEST_CASE(account_policy_requires_ram_gift, validating_tester) { try {
+    BOOST_REQUIRE_EXCEPTION(create_account("nogift"_n, config::system_account_name, false, true, true, false),
+                            fc::assert_exception, fc_exception_message_contains("only with the RAM gift"));
+    BOOST_REQUIRE((control->db().find<account_object, by_name>("nogift"_n) == nullptr));
+} FC_LOG_AND_RETHROW() }
+
 BOOST_AUTO_TEST_SUITE_END()

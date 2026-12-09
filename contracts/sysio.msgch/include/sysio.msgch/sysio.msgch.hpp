@@ -26,7 +26,7 @@ namespace sysio {
 
       /// Hard cap on an encoded envelope in both directions, mirroring the Solana
       /// (`opp_outpost::MAX_ENVELOPE_BYTES`) and Ethereum (`OPP.MAX_ENVELOPE_BYTES`) caps. Ethereum is
-      /// the binding constraint: a cold `emitOutboundEnvelope` of a near-64-KiB envelope exceeds the
+      /// the binding constraint: delivering a near-64-KiB envelope to `OPPInbound.epochIn` exceeds the
       /// EIP-7825 per-transaction gas cap. Inbound, `deliver` rejects anything larger.
       static constexpr size_t MAX_ENVELOPE_BYTES = 32'768;
 
@@ -72,10 +72,10 @@ namespace sysio {
                    : queue_lane::general;
       }
 
-      /// Most envelope bytes one epoch's schedule-lane rows take, counted as `buildenv` estimates them
-      /// (`data` plus ATTESTATION_OVERHEAD_BYTES each). The largest window's OPERATORS and
-      /// BATCH_OPERATOR_GROUPS come to about 6.8 KB, and 15.4 KB even at Solana's 16 per group; 24 KiB also
-      /// matches Solana's OPERATORS payload cap.
+      /// Envelope bytes reserved for one epoch's schedule-lane rows, counted as `buildenv` estimates them
+      /// (`data` plus ATTESTATION_OVERHEAD_BYTES each). One group's OPERATORS and BATCH_OPERATOR_GROUPS come
+      /// to about 0.9 KB at seven members. The reserve matches Solana's OPERATORS payload cap and holds a
+      /// general-lane row to MAX_GENERAL_ATTESTATION_DATA_BYTES (7,656 bytes).
       static constexpr size_t SCHEDULE_LANE_BYTES = 24 * 1024;
 
       /// Largest general-lane `data` that fits beside a full schedule lane, which every envelope carries
@@ -149,8 +149,10 @@ namespace sysio {
       /// `chain_code` is the originating chain's slug_name value
       /// (see `deliver` for the convention). No effect before the chain's
       /// genesis advance, for an epoch that is not the chain's current one, nor
-      /// for an epoch that already reached consensus or has a dispute. Once an
-      /// epoch is decided, `deliver` records a later delivery of the accepted
+      /// for an epoch that already reached consensus. An epoch with a dispute is
+      /// never decided here: while it is open, every version an eligible member has
+      /// delivered that is not yet a candidate joins it (`sysio.chalg::addcands`).
+      /// Once an epoch is decided, `deliver` records a later delivery of the accepted
       /// bytes as delivered and refuses a differing one, in that epoch and, as a
       /// late delivery, in the next.
       [[sysio::action]]
@@ -159,13 +161,12 @@ namespace sysio {
       /// Permissionless crank for outpost `chain_code`'s current epoch. Once the previous epoch's
       /// late-delivery window has passed with its books still open, it closes them
       /// (`sysio.epoch::closebooks`), so an idle or disputed current epoch holds none of that epoch's duty
-      /// back. The rest is held while a dispute is open on the current epoch. An undecided epoch is
-      /// re-tallied (`evalcons` inline, at any time), since its eligible members can change with no new
-      /// delivery. A decided epoch
-      /// advances once the chain is due (`sysio.epoch` `advance_due`: it has traffic, its minimum duration
-      /// has passed since its epoch start, and its traffic wait since that traffic began); an idle chain stays in
-      /// its decided epoch. No effect before the chain's genesis advance, which only `bootstrap` /
-      /// `bootchain` run.
+      /// back. An undecided epoch is re-tallied (`evalcons` inline, at any time), since its eligible
+      /// members can change with no new delivery; with a dispute open, the re-tally only adds candidates.
+      /// A decided epoch, unless a dispute is open on it, advances once the chain is due (`sysio.epoch`
+      /// `advance_due`: it has traffic, its minimum duration has passed since its epoch start, and its traffic
+      /// wait since that traffic began); an idle chain stays in its decided epoch. No effect before the chain's
+      /// genesis advance, which only `bootstrap` / `bootchain` run.
       [[sysio::action]]
       void chkcons(uint64_t chain_code);
 
@@ -176,14 +177,16 @@ namespace sysio {
       /// accepted envelope proves the outpost emitted it, so no message that left in that emit counts as a backlog.
       ///
       /// The report replaces the operator's `qreports` row for the chain, erases the chain's rows of earlier epochs
-      /// and runs the tally of the reporter's group: the chain's group on duty, or the next group of its window,
-      /// which can report for a group on duty left without a majority of eligible reporters. Once that group's
-      /// eligible members as many as a strict majority of its seats (the majority `evalcons` needs) have reported
-      /// in the current epoch, it records the chain's traffic since the majority-th earliest of their times
-      /// (`sysio.epoch::notetraffic`), so a minority neither makes the chain due nor moves its traffic earlier than
-      /// the other members report. The two groups' reports never add up to one majority.
+      /// and runs the tally of each group the reporter sits in: the chain's group on duty, and the group announced to
+      /// take duty next (`sysio.epoch`'s `next_group`, which may share members with the group on duty; a shared
+      /// member's report counts toward both), which can report for a group on duty left without a majority of
+      /// eligible reporters. Once a group's eligible members as
+      /// many as a strict majority of its seats (the majority `evalcons` needs) have reported in the current epoch, it
+      /// records the chain's traffic since the majority-th earliest of their times (`sysio.epoch::notetraffic`, the
+      /// earliest of the groups' when both have a majority), so a minority neither makes the chain due nor moves its
+      /// traffic earlier than the other members report. A group's majority counts only its own members' reports.
       ///
-      /// Auth: `batch_op`, a member of the chain's group on duty or its next group, ACTIVE in sysio.opreg and a
+      /// Auth: `batch_op`, a member of the chain's group on duty or its announced group, ACTIVE in sysio.opreg and a
       /// member of the chain that is not EVICTED. Refused for a chain that is not an active outpost or has not run its
       /// genesis advance, for any other epoch, for an undecided epoch (a disputed one included), and with a zero
       /// `pending_count`. A paused chain records the traffic but does not advance until it resumes.
@@ -232,7 +235,8 @@ namespace sysio {
       /// own current epoch index.
       /// Walks only this outpost's READY rows, schedule lane first, and stops at MAX_ENVELOPE_BYTES or
       /// MAX_ENVELOPE_ATTESTATIONS, so its cost does not grow with the backlog. Packs the rows into an
-      /// OPP Envelope, stores it in outenvelopes and erases them.
+      /// OPP Envelope, stores it in outenvelopes and erases them. With nothing READY the envelope carries
+      /// no attestations: an outpost takes the depot's epochs in sequence.
       /// Stamps the envelope's route endpoints (start = WIRE, end = the
       /// destination's `sysio.chains` `{kind, external_chain_id}`) so the
       /// receiving outpost can reject an envelope a misconfigured relay

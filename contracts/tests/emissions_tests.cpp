@@ -834,10 +834,20 @@ public:
       return push_system_action(EPOCH, "settleduty"_n, mvo());
    }
 
-   /// Accrue economic epoch `epoch_index`'s share directly, as tickeconomy's gate would.
-   action_result accrue( uint32_t epoch_index, int64_t share ) {
+   /// Accrue economic epoch `epoch_index`'s share directly, as tickeconomy does once it has opened the epoch. Opens it
+   /// by writing the economic clock's state, so a test that accrues this way does not tick the clock afterwards.
+   action_result accrue( uint32_t epoch_index, int64_t share, uint32_t closed_epoch_duration_sec = T_EPOCH_SECS ) {
+      sysio_system::test_support::epoch_state::open_economic_epoch(*this, epoch_abi_ser, epoch_index,
+                                                                   economic_duration_sec());
+      return push_accrueepoch(epoch_index, share, closed_epoch_duration_sec);
+   }
+
+   /// Push `sysio.system::accrueepoch` as sysio.epoch, leaving the economic clock as it is.
+   action_result push_accrueepoch( uint32_t epoch_index, int64_t share,
+                                   uint32_t closed_epoch_duration_sec = T_EPOCH_SECS ) {
       return push_system_action(EPOCH, "accrueepoch"_n, mvo()
-         ("epoch_index", epoch_index)("per_epoch_emission", share)("closed_epoch_duration_sec", T_EPOCH_SECS));
+         ("epoch_index", epoch_index)("per_epoch_emission", share)
+         ("closed_epoch_duration_sec", closed_epoch_duration_sec));
    }
 
    /// Pay the period ending at economic epoch `epoch_index` directly.
@@ -1340,16 +1350,15 @@ public:
    // seteconomy, its grid starting UNANCHORED_ECONOMIC_START_SEC ahead until the
    // first advance_epoch_state anchors it. Tests cross a boundary by produce_blocks(120).
    action_result init_epoch_state(uint32_t epoch_duration_sec = 60,
-                                   uint32_t operators_per_epoch = 7,
-                                   uint32_t batch_op_groups_count = 3) {
+                                   uint32_t operators_per_epoch = 7) {
       auto r = push_epoch_action(EPOCH, "setconfig"_n, mvo()
          ("chain_code", EPOCH_CHAIN)
          ("epoch_duration_sec", epoch_duration_sec)
          ("traffic_wait_sec", 0)
          ("late_window_sec", 0)
          ("operators_per_epoch", operators_per_epoch)
-         ("batch_operator_minimum_active", operators_per_epoch * batch_op_groups_count)
-         ("batch_op_groups", batch_op_groups_count)
+         ("batch_operator_minimum_active", operators_per_epoch)
+         ("batch_op_groups", 1)
          ("epoch_retention_envelope_log_count", 1000u)
       );
       if (r != success()) return r;
@@ -2689,16 +2698,12 @@ BOOST_FIXTURE_TEST_CASE( accrueepoch_saturates_pending_accumulator, sysio_emissi
    BOOST_REQUIRE_EQUAL( success(), initt5( config::system_account_name ) );
 
    const int64_t near_max = asset::max_amount - 10;  // 2^62 - 11
-   BOOST_REQUIRE_EQUAL( success(),
-      push_system_action( EPOCH, "accrueepoch"_n, mvo()
-         ("epoch_index", 1)("per_epoch_emission", near_max)("closed_epoch_duration_sec", T_EPOCH_SECS) ) );
+   BOOST_REQUIRE_EQUAL( success(), accrue(1, near_max) );
    BOOST_REQUIRE_EQUAL( near_max,
       get_t5_state()["pending_emission_amount"].as<int64_t>() );
 
    // Second accrual: room is only 10, so the accumulator clamps to the ceiling.
-   BOOST_REQUIRE_EQUAL( success(),
-      push_system_action( EPOCH, "accrueepoch"_n, mvo()
-         ("epoch_index", 2)("per_epoch_emission", near_max)("closed_epoch_duration_sec", T_EPOCH_SECS) ) );
+   BOOST_REQUIRE_EQUAL( success(), accrue(2, near_max) );
    BOOST_REQUIRE_EQUAL( asset::max_amount,
       get_t5_state()["pending_emission_amount"].as<int64_t>() );
 } FC_LOG_AND_RETHROW()
@@ -2710,15 +2715,13 @@ BOOST_FIXTURE_TEST_CASE( accrueepoch_accepts_a_zero_share_and_keeps_the_decay_ba
    BOOST_REQUIRE_EQUAL( success(), initt5( config::system_account_name ) );
 
    constexpr int64_t positive_share = 5'000'000'000;
-   BOOST_REQUIRE_EQUAL( success(), push_system_action( EPOCH, "accrueepoch"_n, mvo()
-      ("epoch_index", 1)("per_epoch_emission", positive_share)("closed_epoch_duration_sec", T_EPOCH_SECS) ) );
+   BOOST_REQUIRE_EQUAL( success(), accrue(1, positive_share) );
    const uint64_t slots_per_epoch = pending_nominal_slots();
    BOOST_REQUIRE_GT( slots_per_epoch, 0u );
 
    BOOST_REQUIRE_EQUAL( T_EPOCH_SECS, get_t5_state()["last_epoch_duration_sec"].as<uint32_t>() );
 
-   BOOST_REQUIRE_EQUAL( success(), push_system_action( EPOCH, "accrueepoch"_n, mvo()
-      ("epoch_index", 2)("per_epoch_emission", int64_t(0))("closed_epoch_duration_sec", 2 * T_EPOCH_SECS) ) );
+   BOOST_REQUIRE_EQUAL( success(), accrue(2, int64_t(0), 2 * T_EPOCH_SECS) );
    const auto state = get_t5_state();
    BOOST_REQUIRE_EQUAL( state["last_epoch_emission"].as<int64_t>(), positive_share );
    BOOST_REQUIRE_EQUAL( state["last_epoch_duration_sec"].as<uint32_t>(), T_EPOCH_SECS );
@@ -2727,10 +2730,38 @@ BOOST_FIXTURE_TEST_CASE( accrueepoch_accepts_a_zero_share_and_keeps_the_decay_ba
    BOOST_REQUIRE_EQUAL( pending_nominal_slots(), 3 * slots_per_epoch );
 
    // A negative share is still refused.
-   auto r = push_system_action( EPOCH, "accrueepoch"_n, mvo()
-      ("epoch_index", 3)("per_epoch_emission", int64_t(-1))("closed_epoch_duration_sec", T_EPOCH_SECS) );
+   auto r = accrue(3, int64_t(-1));
    BOOST_REQUIRE( r != success() );
    require_substr( r, "accrueepoch per_epoch_emission must be non-negative" );
+} FC_LOG_AND_RETHROW()
+
+// An accrual past the economic epoch sysio.epoch has opened would put last_epoch_index ahead of every later tick, and
+// each tick's own accrual would then fail. A direct call with such an index is refused and the clock keeps accruing.
+BOOST_FIXTURE_TEST_CASE( accrueepoch_refuses_an_epoch_the_economic_clock_has_not_opened, sysio_emissions_tester ) try {
+   create_t5_holding_accounts();
+   BOOST_REQUIRE_EQUAL( success(), setemitcfg_with_cadence( config::system_account_name, uint16_t(2) ) );
+   BOOST_REQUIRE_EQUAL( success(), initt5( config::system_account_name ) );
+
+   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
+   BOOST_REQUIRE_EQUAL( get_t5_state()["last_epoch_index"].as<uint32_t>(), 1u );
+
+   // Epoch 2's boundary passes but its tick has not run: the bound is the epoch opened, not the time-derived one.
+   produce_blocks(130);
+   BOOST_REQUIRE( economic_epoch_due() );
+   BOOST_REQUIRE_EQUAL( economic_epoch_index(), 1u );
+   const auto t5_row = get_row_by_account(config::system_account_name, config::system_account_name,
+                                          "t5state"_n, "t5state"_n);
+
+   for (const uint32_t ahead : { 2u, std::numeric_limits<uint32_t>::max() }) {
+      require_substr( push_accrueepoch(ahead, 0), "accrueepoch epoch_index is ahead of the economic clock" );
+   }
+   require_substr( push_accrueepoch(1, 0), "accrueepoch epoch already accrued" );
+   BOOST_REQUIRE( t5_row == get_row_by_account(config::system_account_name, config::system_account_name,
+                                               "t5state"_n, "t5state"_n) );
+
+   BOOST_REQUIRE_EQUAL( success(), advance_epoch_state() );
+   BOOST_REQUIRE_EQUAL( economic_epoch_index(), 2u );
+   BOOST_REQUIRE_EQUAL( get_t5_state()["last_epoch_index"].as<uint32_t>(), 2u );
 } FC_LOG_AND_RETHROW()
 
 BOOST_FIXTURE_TEST_CASE( payepoch_with_no_duty_retains_the_batch_pool, sysio_emissions_tester ) try {
@@ -4533,9 +4564,7 @@ BOOST_FIXTURE_TEST_CASE( pay_rounding_to_zero_does_not_consume_the_blocks, sysio
    // A period whose entire producer pool is one unit. active_pool * blocks / slot_divisor is
    // integer division, so every producer's block pay floors to zero.
    const int64_t tiny_emission = 2;
-   BOOST_REQUIRE_EQUAL( success(), push_system_action(EPOCH, "accrueepoch"_n, mvo()
-      ("epoch_index", 1)("batch_group_index", 0)("per_epoch_emission", tiny_emission)
-      ("closed_epoch_duration_sec", T_EPOCH_SECS)) );
+   BOOST_REQUIRE_EQUAL( success(), accrue(1, tiny_emission) );
 
    // Read the count LAST, immediately before the payout: every push_system_action closes a block,
    // and the target keeps producing into its own counter while the setup runs.
@@ -4568,11 +4597,10 @@ BOOST_FIXTURE_TEST_CASE( nominal_slots_accrue_at_each_closed_epochs_duration, sy
    BOOST_REQUIRE_EQUAL( test_nominal_slots(T_EPOCH_SECS), pending_nominal_slots() );
 
    // The configured duration doubles; the next tick still closes a 60s epoch, and the one after it a 120s epoch.
-   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(T_EPOCH_SECS * 2) );
+   set_economic_duration(T_EPOCH_SECS * 2);
    BOOST_REQUIRE_EQUAL( success(), accrue(2, int64_t{1'000'000}) );
    BOOST_REQUIRE_EQUAL( 2 * test_nominal_slots(T_EPOCH_SECS), pending_nominal_slots() );
-   BOOST_REQUIRE_EQUAL( success(), push_system_action(EPOCH, "accrueepoch"_n, mvo()
-      ("epoch_index", 3)("per_epoch_emission", int64_t{1'000'000})("closed_epoch_duration_sec", T_EPOCH_SECS * 2)) );
+   BOOST_REQUIRE_EQUAL( success(), accrue(3, int64_t{1'000'000}, T_EPOCH_SECS * 2) );
    BOOST_REQUIRE_EQUAL( 2 * test_nominal_slots(T_EPOCH_SECS) + test_nominal_slots(T_EPOCH_SECS * 2),
                         pending_nominal_slots() );
 } FC_LOG_AND_RETHROW()
@@ -4615,9 +4643,7 @@ BOOST_FIXTURE_TEST_CASE( a_tiny_pool_never_credits_more_than_it_holds, sysio_emi
       "only " << rows_over_nominal << " producers hold a full period of blocks -- the divisor "
       "cannot collapse and this test would not exercise the over-distribution path" );
 
-   BOOST_REQUIRE_EQUAL( success(), push_system_action(EPOCH, "accrueepoch"_n, mvo()
-      ("epoch_index", 1)("batch_group_index", 0)("per_epoch_emission", emission)
-      ("closed_epoch_duration_sec", T_EPOCH_SECS)) );
+   BOOST_REQUIRE_EQUAL( success(), accrue(1, emission) );
    BOOST_REQUIRE_EQUAL( success(), push_system_action(EPOCH, "payepoch"_n, mvo()
       ("epoch_index", 1)("batch_op_groups", vector<vector<name>>{})("period_emission", emission)("spend", true)) );
 
@@ -5468,8 +5494,7 @@ BOOST_FIXTURE_TEST_CASE( cadence_drop_midperiod_does_not_multiply_batch_payout,
    create_accounts( { BATCH_OP }, false, false, false, true );
    BOOST_REQUIRE_EQUAL( success(),
       register_operator( BATCH_OP, OperatorType::OPERATOR_TYPE_BATCH, /*is_bootstrapped*/true ) );
-   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(60, /*operators_per_epoch*/1,
-                                                    /*batch_op_groups_count*/2) );
+   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(60, /*operators_per_epoch*/1) );
    produce_blocks(1);
 
    setup_producers(1);
@@ -5956,8 +5981,7 @@ BOOST_FIXTURE_TEST_CASE( claimnodedis_reserves_outstanding_epoch_pay, sysio_emis
    create_accounts( { BATCH_OP }, false, false, false, true );
    BOOST_REQUIRE_EQUAL( success(),
       register_operator( BATCH_OP, OperatorType::OPERATOR_TYPE_BATCH, /*is_bootstrapped*/true ) );
-   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(60, /*operators_per_epoch*/1,
-                                                    /*batch_op_groups_count*/2) );
+   BOOST_REQUIRE_EQUAL( success(), init_epoch_state(60, /*operators_per_epoch*/1) );
    produce_blocks(1);
    setup_producers(1);
    wait_for_producer_schedule();
@@ -6167,9 +6191,7 @@ BOOST_FIXTURE_TEST_CASE( epochlog_retention_counts_payment_rows_not_epoch_distan
    BOOST_REQUIRE_EQUAL(success(), initt5(config::system_account_name));
 
    for (const uint32_t epoch_index : {1u, 3u, 5u, 7u, 9u}) {
-      BOOST_REQUIRE_EQUAL(success(), push_system_action(EPOCH, "accrueepoch"_n, mvo()
-         ("epoch_index", epoch_index)("batch_group_index", 0)("per_epoch_emission", int64_t(1))
-         ("closed_epoch_duration_sec", T_EPOCH_SECS)));
+      BOOST_REQUIRE_EQUAL(success(), accrue(epoch_index, int64_t(1)));
       BOOST_REQUIRE_EQUAL(success(), push_system_action(EPOCH, "payepoch"_n, mvo()
          ("epoch_index", epoch_index)
          ("batch_op_groups", vector<vector<name>>{})

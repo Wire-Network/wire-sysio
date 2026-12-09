@@ -816,7 +816,8 @@ namespace sysiosystem {
           * Accrue economic epoch `epoch_index`'s emission share onto t5state, without paying.
           * Called inline by sysio.epoch::tickeconomy whenever the gate lets the epoch accrue --
           * including a pay epoch, where it runs first so payepoch observes the post-accrue state.
-          * Auth: require_auth("sysio.epoch").
+          * Auth: require_auth("sysio.epoch"). `epoch_index` must exceed the last accrued epoch and
+          * not exceed the economic epoch sysio.epoch has opened.
           *
           * Adds `per_epoch_emission` to t5state.pending_emission_amount, and to pending_nominal_slots
           * the block slots of `closed_epoch_duration_sec`: the economic epoch this tick closes, from

@@ -435,7 +435,7 @@ fc::variant membership(Tester& tester, abi_serializer& opreg_abi, name account, 
 } // namespace served_chains
 
 // ---------------------------------------------------------------------------
-//  Consensus epoch state written directly, for fixtures that run no batch operators or no outpost
+//  Epoch state written directly, for fixtures that run no batch operators, no outpost or no economic crank
 // ---------------------------------------------------------------------------
 
 namespace epoch_state {
@@ -445,16 +445,20 @@ inline constexpr auto state_table   = "epochstate"_n;
 inline constexpr auto state_type    = "epoch_state";
 inline constexpr auto genesis_table = "netgenesis"_n;
 inline constexpr auto genesis_type  = "network_genesis";
+inline constexpr auto economy_table = "economystate"_n;
+inline constexpr auto economy_type  = "economic_state";
 /// sysio.msgch, the one account that records a chain's traffic.
 inline constexpr auto msgch_account = "sysio.msgch"_n;
 /// `sysio.epoch::notetraffic`, through which sysio.msgch records a chain's traffic.
 inline constexpr auto note_traffic_action = "notetraffic"_n;
 
-/// Field names of an `epochstate` / `netgenesis` row, and of the `notetraffic` arguments.
+/// Field names of an `epochstate` / `netgenesis` / `economystate` row, and of the `notetraffic` arguments.
 namespace field {
 inline constexpr auto chain_code             = "chain_code";
 inline constexpr auto current_epoch_index    = "current_epoch_index";
 inline constexpr auto current_epoch_start    = "current_epoch_start";
+inline constexpr auto next_epoch_start       = "next_epoch_start";
+inline constexpr auto caught_up              = "caught_up";
 inline constexpr auto traffic_since          = "traffic_since";
 inline constexpr auto due_at                 = "due_at";
 inline constexpr auto since                  = "since";
@@ -462,6 +466,7 @@ inline constexpr auto current_batch_op_group = "current_batch_op_group";
 inline constexpr auto batch_op_groups        = "batch_op_groups";
 inline constexpr auto is_paused              = "is_paused";
 inline constexpr auto previous_group         = "previous_group";
+inline constexpr auto next_group             = "next_group";
 inline constexpr auto genesis_at             = "genesis_at";
 } // namespace field
 
@@ -483,7 +488,8 @@ fc::mutable_variant_object state_of(Tester& tester, const abi_serializer& epoch_
       (field::current_batch_op_group, 0u)
       (field::batch_op_groups, std::vector<std::vector<name>>{})
       (field::is_paused, false)
-      (field::previous_group, std::vector<name>{});
+      (field::previous_group, std::vector<name>{})
+      (field::next_group, std::vector<name>{});
 }
 
 /// Store `state` as its chain's `epochstate` row.
@@ -517,6 +523,26 @@ void start_network(Tester& tester, const abi_serializer& epoch_abi, std::string_
    write_kv_row(tester, epoch_account, genesis_table, genesis_table.to_uint64_t(),
                 epoch_abi.variant_to_binary(genesis_type, fc::mutable_variant_object()(field::genesis_at, now),
                                             Tester::fixture_abi_yield_function()));
+}
+
+/// Leave economic epoch `index` open as `tickeconomy` leaves it before sending the epoch's accrual, for a fixture that
+/// accrues directly. The epoch starts at the head block and lasts `duration_sec`, so the clock reads as current. A
+/// clock already at or past `index` is left as it is.
+template <typename Tester>
+void open_economic_epoch(Tester& tester, const abi_serializer& epoch_abi, uint32_t index, uint32_t duration_sec) {
+   const auto data = tester.get_row_by_id(epoch_account, epoch_account, economy_table, economy_table.to_uint64_t());
+   if (!data.empty()) {
+      const fc::variant current = epoch_abi.binary_to_variant(economy_type, data, Tester::fixture_abi_yield_function());
+      if (current[field::current_epoch_index].as<uint32_t>() >= index) return;
+   }
+   const fc::time_point now = tester.control->head().block_time();
+   const fc::mutable_variant_object state = fc::mutable_variant_object()
+      (field::current_epoch_index, index)
+      (field::current_epoch_start, now)
+      (field::next_epoch_start, now + fc::seconds(duration_sec))
+      (field::caught_up, true);
+   write_kv_row(tester, epoch_account, economy_table, economy_table.to_uint64_t(),
+                epoch_abi.variant_to_binary(economy_type, state, Tester::fixture_abi_yield_function()));
 }
 
 /// Record traffic on `chain` since its current epoch started, through `sysio.epoch::notetraffic` pushed as sysio.msgch,
@@ -593,6 +619,19 @@ void fill_tier1(Tester& tester, abi_serializer& serializer, uint32_t occupancy =
    BOOST_REQUIRE_EQUAL(count(tester, serializer, tier1), occupancy);
 }
 } // namespace nodeowners
+
+// ---------------------------------------------------------------------------
+//  sysio.msgch's envelope limits, mirrored for the host: contract headers are not host-compilable
+// ---------------------------------------------------------------------------
+
+namespace envelope_limits {
+/// Mirrors `sysio.msgch::MAX_ENVELOPE_BYTES`: the cap on an envelope's encoded size in either direction,
+/// shared with the Ethereum and Solana outposts.
+inline constexpr size_t MAX_ENVELOPE_BYTES = 32'768;
+/// Mirrors `sysio.msgch::MAX_ENVELOPE_ATTESTATIONS`: the most attestations `buildenv` packs into one
+/// envelope, and the Ethereum outpost's ceiling on its own (`OPP.MAX_OUTBOUND_ATTESTATIONS`).
+inline constexpr size_t MAX_ENVELOPE_ATTESTATIONS = 64;
+} // namespace envelope_limits
 
 // ---------------------------------------------------------------------------
 //  sysio.andon: the depot's emergency stop, for the suites of the contracts it freezes

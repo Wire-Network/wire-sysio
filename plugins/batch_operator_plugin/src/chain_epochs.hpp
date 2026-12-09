@@ -46,6 +46,7 @@ namespace epoch {
       constexpr auto batch_op_groups        = "batch_op_groups";
       constexpr auto is_paused              = "is_paused";
       constexpr auto previous_group         = "previous_group";  ///< the group that served the previous epoch
+      constexpr auto next_group             = "next_group";      ///< the group announced to take duty next
       constexpr auto epoch_duration_sec     = "epoch_duration_sec";   ///< on `epochcfg`
       constexpr auto late_window_sec        = "late_window_sec";      ///< on `epochcfg`
    }
@@ -90,7 +91,7 @@ inline constexpr fc::microseconds min_delivery_timeout = fc::seconds(5);
 inline constexpr fc::microseconds max_delivery_timeout = fc::seconds(60);
 /// Chain minimums a decided epoch stays due before every operator serving the chain, elected or not, pushes
 /// `chkcons` for it: the elected group has that long, many of its polls, to advance it first. Also how long past its
-/// epoch start a chain stays not due before the next group of its window reports its backlog.
+/// epoch start a chain stays not due before the group announced to take duty next reports its backlog.
 inline constexpr int64_t liveness_grace_minimums = 1;
 
 /// How the relay paces itself on one chain.
@@ -127,6 +128,8 @@ struct chain_epoch_view {
    bool             in_previous_group = false;
    /// The previous epoch's books are open: its `previous_group` is not empty.
    bool             books_open        = false;
+   /// This operator sits in the group announced to take duty at the next advance (`next_group`).
+   bool             in_announced_group = false;
    group_election   election;              ///< this operator's standing on the chain's own window
    epoch_cadence    cadence;               ///< derived from `epoch_duration`
 };
@@ -166,8 +169,9 @@ inline chain_epoch_view decode_chain_epoch(const fc::variant_object& state, cons
    view.late_window    = fc::seconds(config[epoch::field::late_window_sec].as<uint32_t>());
    view.is_paused      = state[epoch::field::is_paused].as_bool();
    const fc::variants& previous_group = state[epoch::field::previous_group].get_array();
-   view.in_previous_group = group_has(previous_group, operator_account);
-   view.books_open        = !previous_group.empty();
+   view.in_previous_group  = group_has(previous_group, operator_account);
+   view.books_open         = !previous_group.empty();
+   view.in_announced_group = group_has(state[epoch::field::next_group].get_array(), operator_account);
    const auto decided_epoch = decided.find(view.chain_code);
    view.decided  = view.epoch_index > 0 && decided_epoch != decided.end() && decided_epoch->second == view.epoch_index;
    view.election = evaluate_group_election(state[epoch::field::current_batch_op_group].as<uint8_t>(),
@@ -262,6 +266,13 @@ inline bool books_closable(const chain_epoch_view& view, fc::time_point now) {
    return view.books_open && now >= late_window_end(view);
 }
 
+/// Whether this operator sits in the group on duty on `view`'s chain, whether or not a dispute pauses the chain. On a
+/// chain that is not paused, that is being elected. While a dispute pauses it, the group on duty still delivers the
+/// current epoch and re-tallies it, which adds the versions its eligible members deliver to the dispute's candidates.
+inline bool is_on_duty(const chain_epoch_view& view) {
+   return view.election.my_group != GROUP_NONE && view.election.my_group == view.election.current_group;
+}
+
 /// Whether this operator pushes `sysio.msgch::chkcons` for `view`'s chain right after its own delivery of the chain's
 /// current epoch landed at `now`: the chain is past its genesis, not paused, and due. The delivery may itself have
 /// decided the epoch, which the last-read view cannot show yet; on an epoch it left undecided, `chkcons` re-tallies.
@@ -273,8 +284,10 @@ inline bool pushes_chkcons_after_delivery(const chain_epoch_view& view, fc::time
 enum class chkcons_reason {
    /// Elected, and the decided epoch is due: `chkcons` advances it.
    due,
-   /// Elected, and the epoch has been undecided past the chain minimum: `chkcons` re-tallies it, since its eligible
-   /// members can change with no new delivery. Paced: at most once per chain minimum from this operator.
+   /// Elected, and the epoch has been undecided past the chain minimum, or seated in the group on duty of a chain a
+   /// dispute pauses: `chkcons` re-tallies it, since its eligible members can change with no new delivery, and on a
+   /// paused chain adds their versions to the dispute's candidates. Paced: at most once per chain minimum from this
+   /// operator.
    retally,
    /// Elected, or seated in the group on duty of a chain a dispute pauses, and the previous epoch's books are open past
    /// its late-delivery window: `chkcons` closes them, so an idle or disputed current epoch holds none of that epoch's
@@ -308,8 +321,9 @@ inline fc::microseconds liveness_grace(const chain_epoch_view& view) {
 }
 
 /// Why this operator pushes `sysio.msgch::chkcons` for `view`'s chain at `now`, or nullopt when it does not. Nothing
-/// is pushed before the chain's genesis advance. While a dispute pauses the chain, only the books close is: `chkcons`
-/// holds the re-tally and the advance, and nobody is elected, so the members seated in the group on duty push it.
+/// is pushed before the chain's genesis advance. While a dispute pauses the chain, `chkcons` holds the advance and
+/// nobody is elected, so the members seated in the group on duty push the paced re-tally of its undecided epoch, which
+/// also closes the previous epoch's books, or the books close alone.
 ///
 /// @param last_paced      when this operator last pushed a paced `chkcons` for the chain; zero when it never did.
 /// @param serves_actively this operator serves the chain and its status is ACTIVE, which the liveness push needs.
@@ -319,9 +333,9 @@ inline std::optional<chkcons_reason> chkcons_reason_of(const chain_epoch_view& v
    // The paced pushes come a chain minimum past this operator's last one.
    const bool pace_elapsed = now >= last_paced + view.epoch_duration;
    if (view.is_paused) {
-      const bool seated_on_duty =
-         view.election.my_group != GROUP_NONE && view.election.my_group == view.election.current_group;
-      if (seated_on_duty && pace_elapsed && books_closable(view, now)) return chkcons_reason::books;
+      if (!is_on_duty(view) || !pace_elapsed) return std::nullopt;
+      if (!view.decided) return chkcons_reason::retally;
+      if (books_closable(view, now)) return chkcons_reason::books;
       return std::nullopt;
    }
    if (view.election.is_elected) {
@@ -365,20 +379,14 @@ inline void record_paced_pushes(paced_pushes& paced, const std::vector<chkcons_p
    }
 }
 
-/// Whether this operator sits in the group after the one on duty in `view`'s chain's window, the group the next
-/// advance puts on duty.
-inline bool in_next_group(const chain_epoch_view& view) {
-   return view.election.my_group != GROUP_NONE && view.election.current_group != GROUP_NONE &&
-          view.election.my_group == view.election.current_group + 1;
-}
-
 /// Whether this operator reports `view`'s chain's outbound backlog at `now` (`sysio.msgch::reportqueue`): elected on
-/// the chain's current epoch, or seated in its next group while the chain is still not due the liveness grace past
-/// its epoch start, so the next group's own majority makes it due when the group on duty no longer holds a majority
-/// of eligible reporters.
+/// the chain's current epoch, or seated in the group `sysio.epoch` announced to take duty next while the chain is still
+/// not due the liveness grace past its epoch start, so the announced group's own majority makes it due when the group
+/// on duty no longer holds a majority of eligible reporters.
 inline bool reports_backlog(const chain_epoch_view& view, fc::time_point now) {
    if (view.election.is_elected) return true;
-   return in_next_group(view) && view.due_at == fc::time_point() && now >= view.epoch_start + liveness_grace(view);
+   return view.in_announced_group && view.due_at == fc::time_point() &&
+          now >= view.epoch_start + liveness_grace(view);
 }
 
 /// The exact-lookup key of `account`'s `sysio.msgch::qreports` row for `chain_code`, as chain_plugin's key codec

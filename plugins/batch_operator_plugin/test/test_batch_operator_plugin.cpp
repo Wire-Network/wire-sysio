@@ -506,6 +506,33 @@ chain_epoch_view view_seating(fc::slug_name chain, uint8_t group) {
 
 outpost_descriptor outpost(fc::slug_name chain) { return outpost_descriptor{.id = chain.value}; }
 
+constexpr auto evm_opp_addr     = "0x5FbDB2315678afecb367f032d93F642f64180aa3";
+constexpr auto evm_inbound_addr = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
+constexpr auto svm_program_id   = "So11111111111111111111111111111111111111112";
+
+/// A `sysio.chains` row as the ABI renders it, with `kind` and `code` as given and `outpost` when present.
+fc::variant chain_row(const fc::variant& code, const fc::variant& kind, uint32_t external_chain_id, bool active,
+                      bool is_depot = false, std::optional<fc::mutable_variant_object> outpost = std::nullopt) {
+   namespace field = sysio::opp::depot::chains::field;
+   fc::mutable_variant_object row;
+   row(field::code, code)(field::kind, kind)(field::external_chain_id, external_chain_id)(field::is_depot, is_depot)(
+      field::active, active);
+   if (outpost) row(field::outpost, std::move(*outpost));
+   return fc::variant(std::move(row));
+}
+
+/// A chain kind's ABI spelling.
+fc::variant kind_name(sysio::opp::types::ChainKind kind) {
+   return fc::variant(sysio::opp::types::ChainKind_Name(kind));
+}
+
+/// A nested `outpost` struct as the ABI renders it.
+fc::mutable_variant_object outpost_addrs(std::string_view opp_addr, std::string_view opp_inbound_addr) {
+   namespace addr = sysio::opp::depot::chains::field::outpost_addr;
+   return fc::mutable_variant_object()(addr::opp_addr, std::string(opp_addr))(addr::opp_inbound_addr,
+                                                                            std::string(opp_inbound_addr));
+}
+
 /// An `operators` value as the ABI renders it, with `status`'s spelling.
 fc::variant operator_row(std::string_view account, sysio::opp::types::OperatorStatus status) {
    return fc::variant(fc::mutable_variant_object()(sysio::opreg_names::field::account, std::string(account))
@@ -636,6 +663,10 @@ BOOST_AUTO_TEST_CASE(relayed_chains_follow_membership_and_seats) try {
    // A LEFT member whose last seat slid into the previous group still relays, to deliver that epoch late.
    views.at(left_free_chain.value).in_previous_group = true;
    BOOST_CHECK(relayed_chains(left_only, views) == std::set<uint64_t>{left_free_chain.value});
+   // So does a LEFT member seated only in the group a fixed schedule announced, which it still serves.
+   views.at(left_free_chain.value).in_previous_group  = false;
+   views.at(left_free_chain.value).in_announced_group = true;
+   BOOST_CHECK(relayed_chains(left_only, views) == std::set<uint64_t>{left_free_chain.value});
 } FC_LOG_AND_RETHROW();
 
 /// The own-status lookup is an exact read of the operator's `operators` row, keyed by its account's value.
@@ -742,6 +773,87 @@ BOOST_AUTO_TEST_CASE(an_unserved_chain_is_ignored_and_an_unserviceable_served_ch
    BOOST_CHECK(made == std::vector<uint64_t>{serving_chain.value});
    BOOST_REQUIRE_EQUAL(built.size(), 1u);
    BOOST_CHECK(built.contains(serving_chain.value));
+} FC_LOG_AND_RETHROW();
+
+/// The active outposts are the active rows but the depot's, each with its kind (by name or by value), external chain
+/// id and remote contract identities; a row without an `outpost` struct reads as unconfigured.
+BOOST_AUTO_TEST_CASE(active_outposts_decode_from_registry_rows) try {
+   using sysio::opp::types::ChainKind;
+   const fc::variants rows{
+      chain_row(fc::variant("WIRE"), kind_name(ChainKind::CHAIN_KIND_WIRE), 0, true, true),
+      chain_row(fc::variant(serving_chain), kind_name(ChainKind::CHAIN_KIND_EVM), 1, true, false,
+                outpost_addrs(evm_opp_addr, evm_inbound_addr)),
+      chain_row(fc::variant(left_seated_chain), fc::variant(magic_enum::enum_integer(ChainKind::CHAIN_KIND_SVM)), 0,
+                true, false, outpost_addrs(svm_program_id, "")),
+      chain_row(fc::variant(left_free_chain), kind_name(ChainKind::CHAIN_KIND_EVM), 8453, false),
+      chain_row(fc::variant(unserved_chain), kind_name(ChainKind::CHAIN_KIND_EVM), 137, true),
+   };
+   const std::vector<outpost_descriptor> active = decode_active_outposts(rows);
+   BOOST_CHECK(codes_of(active) ==
+               (std::vector<uint64_t>{serving_chain.value, left_seated_chain.value, unserved_chain.value}));
+   BOOST_REQUIRE_EQUAL(active.size(), 3u);
+
+   BOOST_CHECK(active[0].chain_kind == ChainKind::CHAIN_KIND_EVM);
+   BOOST_CHECK_EQUAL(active[0].chain_id, 1u);
+   BOOST_CHECK_EQUAL(active[0].opp_addr, evm_opp_addr);
+   BOOST_CHECK_EQUAL(active[0].opp_inbound_addr, evm_inbound_addr);
+
+   BOOST_CHECK(active[1].chain_kind == ChainKind::CHAIN_KIND_SVM);
+   BOOST_CHECK_EQUAL(active[1].opp_addr, svm_program_id);
+   BOOST_CHECK(active[1].opp_inbound_addr.empty());
+
+   BOOST_CHECK(active[2].chain_kind == ChainKind::CHAIN_KIND_EVM);
+   BOOST_CHECK_EQUAL(active[2].chain_id, 137u);
+   BOOST_CHECK(active[2].opp_addr.empty());
+   BOOST_CHECK(active[2].opp_inbound_addr.empty());
+} FC_LOG_AND_RETHROW();
+
+/// A kind this build does not know, by value or by name, decodes as CHAIN_KIND_UNKNOWN, which no build serves, and
+/// leaves the other rows as they are: only that chain is one this node cannot serve. An empty code decodes as code 0.
+BOOST_AUTO_TEST_CASE(an_unknown_chain_kind_leaves_the_other_outposts) try {
+   using sysio::opp::types::ChainKind;
+   BOOST_CHECK(decode_chain_kind(kind_name(ChainKind::CHAIN_KIND_EVM)) == ChainKind::CHAIN_KIND_EVM);
+   BOOST_CHECK(decode_chain_kind(fc::variant(magic_enum::enum_integer(ChainKind::CHAIN_KIND_EVM))) ==
+               ChainKind::CHAIN_KIND_EVM);
+   for (const fc::variant& unknown : {fc::variant(4), fc::variant(99), fc::variant(-1),
+                                      fc::variant("CHAIN_KIND_RETIRED"), fc::variant(fc::mutable_variant_object())}) {
+      BOOST_TEST_CONTEXT(fc::json::to_string(unknown, fc::json::yield_function_t{})) {
+         BOOST_CHECK(decode_chain_kind(unknown) == ChainKind::CHAIN_KIND_UNKNOWN);
+      }
+   }
+
+   const fc::variants rows{
+      chain_row(fc::variant(serving_chain), kind_name(ChainKind::CHAIN_KIND_EVM), 1, true),
+      chain_row(fc::variant(evicted_chain), fc::variant(4), 42161, true),
+      chain_row(fc::variant(""), kind_name(ChainKind::CHAIN_KIND_EVM), 10, true),
+      chain_row(fc::variant(left_seated_chain), kind_name(ChainKind::CHAIN_KIND_SVM), 0, true),
+   };
+   const std::vector<outpost_descriptor> active = decode_active_outposts(rows);
+   BOOST_CHECK(codes_of(active) ==
+               (std::vector<uint64_t>{serving_chain.value, evicted_chain.value, 0, left_seated_chain.value}));
+   BOOST_REQUIRE_EQUAL(active.size(), 4u);
+   BOOST_CHECK(active[0].chain_kind == ChainKind::CHAIN_KIND_EVM);
+   BOOST_CHECK(active[1].chain_kind == ChainKind::CHAIN_KIND_UNKNOWN);
+   BOOST_CHECK_EQUAL(active[1].chain_id, 42161u);
+   BOOST_CHECK(active[2].chain_kind == ChainKind::CHAIN_KIND_EVM);
+   BOOST_CHECK(active[3].chain_kind == ChainKind::CHAIN_KIND_SVM);
+} FC_LOG_AND_RETHROW();
+
+/// A row missing any field the relay reads fails the decode, so the plugin keeps the outposts it last read: a missing
+/// code is not read as code 0.
+BOOST_AUTO_TEST_CASE(a_row_that_does_not_decode_fails_the_outposts_read) try {
+   namespace field = sysio::opp::depot::chains::field;
+   const fc::variant whole =
+      chain_row(fc::variant(serving_chain), kind_name(sysio::opp::types::CHAIN_KIND_EVM), 1, true);
+   BOOST_REQUIRE_EQUAL(decode_active_outposts({whole}).size(), 1u);
+   for (const std::string_view missing :
+        {field::code, field::kind, field::external_chain_id, field::is_depot, field::active}) {
+      BOOST_TEST_CONTEXT(missing) {
+         fc::mutable_variant_object row(whole.get_object());
+         row.erase(std::string(missing));
+         BOOST_CHECK_THROW(decode_active_outposts({fc::variant(std::move(row))}), fc::exception);
+      }
+   }
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_SUITE_END()

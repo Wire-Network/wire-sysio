@@ -90,10 +90,11 @@ default).
 plugin = sysio::trace_api_plugin
 trace-dir = /var/lib/nodeop/traces
 trace-slice-stride = 10000
-# Keep 2 weeks of uncompressed data (~2M blocks/day = ~28M blocks)
-trace-minimum-uncompressed-irreversible-history-blocks = 28000000
-# Keep 1 year total (compressed)
-trace-minimum-irreversible-history-blocks = 365000000
+# 0.5 s blocks = 172,800 blocks/day
+# Keep 2 weeks uncompressed (14 * 172,800 = 2,419,200 blocks)
+trace-minimum-uncompressed-irreversible-history-blocks = 2419200
+# Keep 1 year total (365 * 172,800 = 63,072,000 blocks)
+trace-minimum-irreversible-history-blocks = 63072000
 # Widen per-request scan window for private/trusted nodes
 trace-max-block-range = 5000
 ```
@@ -204,8 +205,14 @@ Retrieve the trace for a single transaction by its ID.
 { "id": "abcd1234ef567890abcd1234ef567890abcd1234ef567890abcd1234ef567890" }
 ```
 
-The block number is resolved via the per-slice `trx_id` index (O(1)); no
-block scanning is performed.
+The API resolves the block number from exact IDs in unindexed slices and from
+the mapped indexes of finalized slices. Lookups probe retained indexes in
+memory and skip older slices once a newer match is known. A candidate whose
+full ID cannot be confirmed from the canonical trace can require reading that
+slice's transaction ID log.
+
+The ID of a block's implicit `onblock` transaction resolves like any other
+transaction ID.
 
 **Response (200):** A single transaction object in the same shape as one
 element of `transactions` in the `get_block` response (`id`, `block_num`,
@@ -217,7 +224,7 @@ element of `transactions` in the `get_block` response (`id`, `block_num`,
 | Code | Condition |
 |------|-----------|
 | 400 | `id` missing or malformed |
-| 404 | Transaction not found in index, or block trace not found |
+| 404 | Transaction or block trace not found |
 | 500 | Internal error reading the trace store |
 
 ---
@@ -820,12 +827,29 @@ a transaction SHA-256 to the block number containing that transaction.
 - **Buckets** (16 bytes each): `prefix64 (u64)` + `block_num (u32)` +
   `reserved (u32)`. Empty slots have `block_num == 0`.
 
-On hash hit, the candidate block is scanned for a full trx_id match to
-defeat 64-bit prefix collisions (a miss on the full compare re-probes
-the hash table). The index is built once per slice when the slice's
-last block becomes irreversible. Queries against
-`/v1/trace_api/get_transaction_trace` use this index for O(1)
-`trx_id → block_num` resolution.
+The store discovers the retained slices at startup and keeps their finalized
+indexes mapped. It restores exact IDs for slices that still need an index from
+their transaction ID logs. If startup encounters an incomplete log record, it
+logs the error and keeps the complete records it already read from that slice.
+New records update the live index when written, and a fork replacement at the
+same height replaces that block's IDs.
+
+The live index stores exact IDs in sorted vectors by block and uses a flat
+hash table to find candidate blocks by the 64-bit prefix. It retains every
+candidate when a prefix occurs in multiple blocks and confirms matches
+against the full ID.
+
+When maintenance builds a finalized index, it publishes the mapped reader and
+releases the slice's live entries together. Retention pruning removes lookup
+entries when it deletes a transaction ID log. A request can keep using its
+captured mapping while maintenance publishes the next snapshot.
+
+Each retained transaction ID index with a bucket array uses one memory mapping. With the default
+10,000-block slice stride and 500 ms blocks, that is about 6,300 mappings per
+year of retained history. Shorter strides use more mappings. On Linux,
+`vm.max_map_count` limits all mappings in the node process. Allow room for
+the node's other mappings and account for page-table memory as index pages
+are touched.
 
 #### Receiver bloom sidecar
 

@@ -54,6 +54,8 @@ constexpr name NOTE_TRAFFIC = "notetraffic"_n;
 /// Action identifiers owned by sysio.chalg and sent by msgch.
 namespace chalg_actions {
 constexpr name SLASH_OPERATOR = "slashop"_n;
+constexpr name OPEN_DISPUTE   = "opendispute"_n;
+constexpr name ADD_CANDIDATES = "addcands"_n;
 } // namespace chalg_actions
 
 /// Durable reason text for the slash of a non-canonical delivery: the prefix, the outpost chain, the epoch
@@ -250,11 +252,11 @@ struct duty_group {
    }
 };
 
-/// `members`, a group of outpost `chain_code`'s window, as consensus counts it: a seat per member and the eligible
+/// `members`, a group of outpost `chain_code`'s schedule, as consensus counts it: a seat per member and the eligible
 /// members, read in one pass so the majority and the members counted toward it cannot diverge.
 ///
-/// The group is a snapshot taken at `schbatchgps` / `advance`; it may be shorter than the configured
-/// `operators_per_epoch` when the chain's serving roster could not fill it, and the seats are the members it holds.
+/// The group is a snapshot taken at `schbatchgps` / `advance`; it may hold fewer than `operators_per_epoch` members
+/// (`sysio.epoch::finishadv`), and the seats are the members it holds.
 /// A member slashed, terminated, evicted or dropped below its collateral minimum mid-epoch keeps its seat but is no
 /// longer eligible: `deliver` refuses it, and a delivery it made earlier no longer counts.
 duty_group duty_group_from(const std::vector<name>& members, uint64_t chain_code) {
@@ -274,20 +276,17 @@ duty_group duty_group_of(uint64_t chain_code) {
    return duty_group_from(state->batch_op_groups[state->current_batch_op_group], chain_code);
 }
 
-/// Groups of a chain's window whose members report its outbound backlog: the group on duty and the next one.
-constexpr size_t REPORTING_GROUPS = 2;
-
-/// The group of `state`'s window that `account` reports the chain's backlog in: the group on duty or the one after it
-/// (`batch_op_groups[current + 1]`), each of which makes the chain due by its own strict majority. Empty when
-/// `account` sits in neither.
-std::vector<name> reporting_group_of(const epoch::epoch_state& state, name account) {
-   const size_t on_duty = state.current_batch_op_group;
-   const size_t end     = std::min(on_duty + REPORTING_GROUPS, state.batch_op_groups.size());
-   for (size_t g = on_duty; g < end; ++g) {
-      const std::vector<name>& members = state.batch_op_groups[g];
-      if (std::find(members.begin(), members.end(), account) != members.end()) return members;
+/// The groups of `state`'s schedule that `account` reports the chain's backlog in: the group on duty and the group
+/// announced to take duty next (`next_group`), each of which makes the chain due by its own strict majority. The
+/// two groups may share members, and a shared member's report counts toward both. Empty when `account` sits in
+/// neither.
+std::vector<std::vector<name>> reporting_groups_of(const epoch::epoch_state& state, name account) {
+   std::vector<std::vector<name>> groups;
+   if (epoch::in_current_group(state, account)) groups.push_back(state.batch_op_groups[state.current_batch_op_group]);
+   if (std::find(state.next_group.begin(), state.next_group.end(), account) != state.next_group.end()) {
+      groups.push_back(state.next_group);
    }
-   return {};
+   return groups;
 }
 
 /// Smallest delivery count that is a strict majority of a group of `seats` (`count * 2 > seats`). An even group
@@ -1058,6 +1057,21 @@ void send_note_traffic(name self, uint64_t chain_code, time_point since) {
    ).send();
 }
 
+/// One dispute candidate per version in `seen_checksums`, each listing the eligible members in `checksum_operators`
+/// that delivered it.
+std::vector<chalg::dispute_candidate> dispute_candidates(const std::vector<checksum256>&       seen_checksums,
+                                                         const std::vector<std::vector<name>>& checksum_operators) {
+   std::vector<chalg::dispute_candidate> candidates;
+   candidates.reserve(seen_checksums.size());
+   for (size_t g = 0; g < seen_checksums.size(); ++g) {
+      candidates.push_back(chalg::dispute_candidate{
+         .checksum  = seen_checksums[g],
+         .operators = checksum_operators[g],
+      });
+   }
+   return candidates;
+}
+
 /// Open a Tier-1 dispute vote via sysio.chalg for a split of (`chain_code`, `epoch_index`), the chain's
 /// current epoch, with at least two delivered versions and no strict majority of `group`'s seats, once no version
 /// can still win: with `s` eligible members still silent and `m` the strict majority of the seats, every version's
@@ -1100,20 +1114,31 @@ void maybe_open_dispute(name self, uint64_t chain_code, uint32_t epoch_index, co
       return;
    }
 
-   std::vector<chalg::dispute_candidate> candidates;
-   candidates.reserve(seen_checksums.size());
-   for (size_t g = 0; g < seen_checksums.size(); ++g) {
-      candidates.push_back(chalg::dispute_candidate{
-         .checksum  = seen_checksums[g],
-         .operators = checksum_operators[g],
-      });
-   }
+   action(
+      permission_level{self, "active"_n},
+      CHALG_ACCOUNT,
+      chalg_actions::OPEN_DISPUTE,
+      std::make_tuple(chain_code, epoch_index, dispute_candidates(seen_checksums, checksum_operators))
+   ).send();
+}
+
+/// Add to the OPEN `dispute` every version in `seen_checksums` (delivered by the eligible members in
+/// `checksum_operators`) that is not yet one of its candidates, through `sysio.chalg::addcands`, so a version
+/// delivered after the dispute opened can still be voted on. Sends nothing when every version is listed.
+void add_late_candidates(name self, const chalg::dispute_entry& dispute,
+                         const std::vector<checksum256>& seen_checksums,
+                         const std::vector<std::vector<name>>& checksum_operators) {
+   std::vector<chalg::dispute_candidate> late = dispute_candidates(seen_checksums, checksum_operators);
+   late.erase(std::remove_if(late.begin(), late.end(),
+                             [&](const chalg::dispute_candidate& c) { return dispute.has_candidate(c.checksum); }),
+              late.end());
+   if (late.empty()) return;
 
    action(
       permission_level{self, "active"_n},
       CHALG_ACCOUNT,
-      "opendispute"_n,
-      std::make_tuple(chain_code, epoch_index, candidates)
+      chalg_actions::ADD_CANDIDATES,
+      std::make_tuple(dispute.chain_code, dispute.epoch_index, late)
    ).send();
 }
 
@@ -1358,13 +1383,11 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
    uint128_t composite = opp::outpost_epoch_key(chain_code, epoch_index);
 
    // If a dispute has been opened for this (outpost, epoch), the dispute-vote flow owns its
-   // resolution and winner dispatch (via `resolvedisp`). evalcons is a no-op for this bucket so a
-   // late delivery cannot re-open the dispute or re-dispatch the envelope.
-   {
-      chalg::disputes_t disputes(CHALG_ACCOUNT);
-      auto d_idx = disputes.get_index<"byoutepoch"_n>();
-      if (d_idx.find(composite) != d_idx.end()) return;
-   }
+   // resolution and winner dispatch (via `resolvedisp`): evalcons never decides the epoch or opens
+   // another dispute for it. While the dispute is open, the tally below only adds to its candidates
+   // the versions eligible members have delivered that it does not list yet.
+   const std::optional<chalg::dispute_entry> dispute = chalg::dispute_of(CHALG_ACCOUNT, chain_code, epoch_index);
+   if (dispute && dispute->status != opp::types::DisputeStatus::DISPUTE_STATUS_OPEN) return;
 
    // The group is resolved BEFORE the tally so both the counts and the threshold come from one snapshot -- see
    // duty_group_of(). A delivery from a member that is no longer eligible is skipped outright.
@@ -1377,7 +1400,7 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
 
    // Group envelopes by checksum, tracking the operators that delivered each version (CDT-compatible
    // parallel vectors). The per-version operator lists become dispute candidates once no version
-   // can still win.
+   // can still win, or join an open dispute's candidates.
    std::vector<checksum256>       seen_checksums;
    std::vector<uint32_t>          checksum_counts;
    std::vector<std::vector<char>> checksum_data;
@@ -1399,10 +1422,16 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
       if (!found) {
          seen_checksums.push_back(it->checksum);
          checksum_counts.push_back(1);
-         checksum_data.push_back(it->raw_data);
+         // The bytes serve only the acceptance of a winner, which an epoch with a dispute never reaches here.
+         checksum_data.push_back(dispute ? std::vector<char>{} : it->raw_data);
          checksum_operators.push_back(std::vector<name>{it->batch_op_name});
       }
       total_deliveries++;
+   }
+
+   if (dispute) {
+      add_late_candidates(get_self(), *dispute, seen_checksums, checksum_operators);
+      return;
    }
 
    // Consensus on the first strict majority of the group's seats, whenever its eligible members' deliveries form
@@ -1457,14 +1486,6 @@ void msgch::chkcons(uint64_t chain_code) {
          .send();
    }
 
-   // Open-dispute gate: while this chain's current epoch has an OPEN OPP dispute, hold its
-   // re-tally and advancement. Two overlapping holds protect a disputed epoch: the chain's
-   // `sysio.epoch::is_paused` (set by opendispute) is the hard stop -- advance() itself throws while
-   // paused -- and this gate is the soft one that returns BEFORE chkcons triggers advance, so it
-   // never hits that throw mid-dispute. chkdispute resolves the dispute (resolvedisp) and lifts the
-   // chain's pause. Another chain's dispute does not hold this one.
-   if (chalg::has_open_dispute(CHALG_ACCOUNT, chain_code, epoch)) return;
-
    // Readiness is the durable `epoch_index == current epoch` signal that apply_consensus writes on
    // dispatch. We intentionally do NOT also gate on `consensus_reached`: advance() can return without
    // bumping the epoch (its due check returns gracefully), and that
@@ -1476,8 +1497,9 @@ void msgch::chkcons(uint64_t chain_code) {
    if (!has_consensus) {
       // Re-tally the undecided epoch, at any time: its eligible members can change mid-epoch (a slash, an
       // eviction, a collateral change) with no new delivery, which can leave no version able to win or, for a
-      // member made eligible again, decide it. The inline is sent as msgch itself, so evalcons's require_auth
-      // holds. It runs after this action returns, so an epoch it decides advances on a later chkcons.
+      // member made eligible again, decide it, or add its version to the epoch's open dispute. The inline is sent
+      // as msgch itself, so evalcons's require_auth holds. It runs after this action returns, so an epoch it
+      // decides advances on a later chkcons.
       action(
          permission_level{get_self(), "active"_n},
          get_self(),
@@ -1486,6 +1508,13 @@ void msgch::chkcons(uint64_t chain_code) {
       ).send();
       return;
    }
+
+   // Open-dispute gate: while this chain's current epoch has an OPEN OPP dispute, hold its advancement. Two
+   // overlapping holds protect a disputed epoch: the chain's `sysio.epoch::is_paused` (set by opendispute) is the
+   // hard stop -- advance() itself throws while paused -- and this gate is the soft one that returns BEFORE chkcons
+   // triggers advance, so it never hits that throw mid-dispute. chkdispute resolves the dispute (resolvedisp) and
+   // lifts the chain's pause. Another chain's dispute does not hold this one.
+   if (chalg::has_open_dispute(CHALG_ACCOUNT, chain_code, epoch)) return;
 
    // A decided epoch advances once the chain is due (`sysio.epoch` `due_at`). An idle chain stays in its decided
    // epoch.
@@ -1519,11 +1548,14 @@ void msgch::reportqueue(name batch_op, uint64_t chain_code, uint32_t epoch_index
    // No idle heartbeat: only a pending backlog is reported.
    check(pending_count > 0, REPORT_WITHOUT_BACKLOG);
 
-   // The reporter sits in the chain's group on duty or the next one, and is one of that group's eligible members.
-   const std::vector<name> members = reporting_group_of(*state, batch_op);
-   check(!members.empty(), REPORTER_NOT_IN_GROUP);
-   const duty_group group = duty_group_from(members, chain_code);
-   check(group.is_eligible(batch_op), REPORTER_NOT_ELIGIBLE);
+   // The reporter sits in the chain's group on duty or the announced one, or both, and is eligible: eligibility is
+   // the member's own, the same in every group it sits in.
+   const std::vector<std::vector<name>> member_groups = reporting_groups_of(*state, batch_op);
+   check(!member_groups.empty(), REPORTER_NOT_IN_GROUP);
+   std::vector<duty_group> groups;
+   groups.reserve(member_groups.size());
+   for (const std::vector<name>& members : member_groups) groups.push_back(duty_group_from(members, chain_code));
+   check(groups.front().is_eligible(batch_op), REPORTER_NOT_ELIGIBLE);
 
    // A missing time, or one later than now, counts as now, never earlier. Capped in milliseconds, so the conversion
    // cannot overflow.
@@ -1542,28 +1574,35 @@ void msgch::reportqueue(name batch_op, uint64_t chain_code, uint32_t epoch_index
       .oldest_pending_at = oldest_pending_at,
    });
 
-   // Collect the times of the reporter's group's eligible members' reports in the current epoch: the groups are
-   // disjoint, so the other group's reports never count toward this one's majority. A report of an earlier epoch
-   // never counts again, so the walk erases it.
-   std::vector<time_point> reported_since;
+   // Collect the current epoch's reports. A report of an earlier epoch never counts again, so the walk erases it.
+   std::vector<std::pair<name, time_point>> reported;
    for (auto it = reports.lower_bound(queue_report_key{chain_code, name{}});
         it != reports.end() && it->chain_code == chain_code;) {
       if (it->epoch_index != current_epoch) {
          it = reports.erase(std::move(it));
          continue;
       }
-      if (group.is_eligible(it->account)) reported_since.push_back(it->oldest_pending_at);
+      reported.emplace_back(it->account, it->oldest_pending_at);
       ++it;
    }
 
-   // A strict majority of the reporter's group's seats, as consensus needs; the majority-th earliest time, which a
-   // minority can never move earlier than the other members' earliest. sysio.epoch keeps the earliest traffic, so a
-   // repeat, or the other group's majority, is harmless.
-   const uint32_t majority_size = strict_majority_size(group.seats);
-   if (reported_since.size() < majority_size) return;
-   const auto majority_th = reported_since.begin() + (majority_size - 1);
-   std::nth_element(reported_since.begin(), majority_th, reported_since.end());
-   send_note_traffic(get_self(), chain_code, *majority_th);
+   // Tally each of the reporter's groups: a strict majority of its seats, as consensus needs, from its eligible members'
+   // reports, so a report counts toward every group its reporter sits in. A majority's time is its majority-th
+   // earliest, which a minority can never move earlier than the other members' earliest; the chain's traffic is the
+   // earliest such time. sysio.epoch keeps the earliest traffic, so a repeat is harmless.
+   std::optional<time_point> traffic_since;
+   for (const duty_group& group : groups) {
+      std::vector<time_point> reported_since;
+      for (const auto& [account, oldest] : reported) {
+         if (group.is_eligible(account)) reported_since.push_back(oldest);
+      }
+      const uint32_t majority_size = strict_majority_size(group.seats);
+      if (reported_since.size() < majority_size) continue;
+      const auto majority_th = reported_since.begin() + (majority_size - 1);
+      std::nth_element(reported_since.begin(), majority_th, reported_since.end());
+      if (!traffic_since || *majority_th < *traffic_since) traffic_since = *majority_th;
+   }
+   if (traffic_since) send_note_traffic(get_self(), chain_code, *traffic_since);
 }
 
 // ---------------------------------------------------------------------------
@@ -1610,8 +1649,9 @@ void msgch::resolvedisp(uint64_t chain_code, uint32_t epoch_index, checksum256 w
    check(apply_consensus(get_self(), chain_code, epoch_index, raw, winning_checksum),
          "resolvedisp: winning envelope failed depot validation; dispute left OPEN");
 
-   // The resolution records the chain's traffic at its time, so the chain becomes due and moves on to its next group:
-   // the resolved group, its losers slashed, holds no majority of its seats to report a backlog.
+   // The resolution records the chain's traffic at its time, so the chain becomes due and moves on: the resolved group,
+   // its losers slashed, holds no majority of its seats to report a backlog. The next group on duty is the replacement
+   // its last advance announced, or else the resolved group (sysio.epoch README, Recovery).
    send_note_traffic(get_self(), chain_code, current_time_point());
 }
 
@@ -1705,8 +1745,12 @@ void msgch::queueout(uint64_t chain_code,
 //  first, FIFO within a lane) into a single outbound envelope, up to
 //  MAX_ENVELOPE_BYTES and MAX_ENVELOPE_ATTESTATIONS; the rest stay READY and
 //  ride the next epoch's `buildenv` call. Mirrors the Solana
-//  (`emit_outbound_inner`) and Ethereum (`emitOutboundEnvelope`) packing-loop
-//  pattern — never drop, never refuse, always emit what fits.
+//  (`emit_outbound_inner`) packing loop — never drop, never refuse, always
+//  emit what fits.
+//
+//  An epoch with nothing READY still ships an envelope, with no attestations:
+//  an outpost takes the depot's epochs in sequence and emits its own epoch N
+//  only after accepting ours.
 //
 //  Each envelope chains from its predecessor on the same outpost stream:
 //  `previous_envelope_hash` carries the prior emit's canonical epoch digest
@@ -1754,7 +1798,7 @@ void msgch::buildenv(uint64_t chain_code) {
 
    auto ready = by_queue.lower_bound(
       queue_key(chain_code, AttestationStatus::ATTESTATION_STATUS_READY, queue_lane::schedule));
-   if (!in_ready_queue(ready)) return;
+   const bool any_ready = in_ready_queue(ready);
 
    std::vector<opp::AttestationEntry> entries;
    std::vector<uint64_t>              included_ids;
@@ -1776,7 +1820,7 @@ void msgch::buildenv(uint64_t chain_code) {
 
    // Invariant, not a reachable failure: `queueout` caps every row at MAX_ATTESTATION_DATA_BYTES, which
    // is what the estimate leaves an otherwise empty envelope, so the first row always fits.
-   check(!entries.empty(),
+   check(!any_ready || !entries.empty(),
          "sysio.msgch::buildenv: a single READY attestation exceeds the outbound envelope");
 
    const auto op_row = [&]() {

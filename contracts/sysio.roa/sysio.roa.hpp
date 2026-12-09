@@ -53,6 +53,9 @@ namespace sysio {
              *
              * NOTE: Cannot allocate CPU / NET to system accounts to maintain infinite CPU / NET on these accounts.
              *
+             * Fails while 'owner' holds an unlimited RAM limit, or an unlimited NET or CPU limit outside the sysio
+             * accounts: the grant would make that limit finite.
+             *
              * @param owner The account to issue this policy for.
              * @param issuer The Node Owner issuing the policy.
              * @param net_weight The amount of SYS allocated for NET
@@ -73,6 +76,8 @@ namespace sysio {
              * @brief Increase the resource limits on an existing policy. Adds new weights, to existing policy values.
              *
              * NOTE: Cannot allocate CPU / NET to system accounts to maintain infinite CPU / NET on these accounts.
+             *
+             * Fails while 'owner' holds an unlimited limit, as addpolicy does.
              *
              * @param owner The account this policy is issued to.
              * @param issuer The Node Owner who issued this policy.

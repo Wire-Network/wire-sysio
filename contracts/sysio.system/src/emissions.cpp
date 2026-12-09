@@ -686,6 +686,10 @@ void system_contract::accrueepoch(uint32_t epoch_index, int64_t per_epoch_emissi
    auto state = t5s.get();
 
    sysio::check(epoch_index > state.last_epoch_index, "accrueepoch epoch already accrued");
+   // tickeconomy opens the epoch before sending this action. An index past the clock would leave last_epoch_index
+   // ahead of every later tick, whose accrual would then fail the check above.
+   sysio::check(epoch_index <= sysio::epoch::current_economic_epoch_index(),
+                "accrueepoch epoch_index is ahead of the economic clock");
 
    // Saturating accumulate (shared helper in emissions.hpp). The readiness gate
    // precomputed the identical saturated total as period_emission and payepoch

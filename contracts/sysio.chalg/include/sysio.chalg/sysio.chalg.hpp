@@ -9,6 +9,9 @@
 #include <sysio/opp/types/types.pb.hpp>
 #include <sysio.opp.common/opp_keys.hpp>
 
+#include <algorithm>
+#include <optional>
+
 namespace sysio {
 
    namespace chalg_limits {
@@ -26,7 +29,7 @@ namespace sysio {
       /// the per-row record on `dispute_entry::candidates`.
       struct dispute_candidate {
          checksum256       checksum;   ///< sha256 of the candidate envelope bytes
-         /// Batch operators that delivered this checksum when the dispute opened. Audit / off-chain
+         /// Batch operators that had delivered this checksum when it became a candidate. Audit / off-chain
          /// only: the winner's acceptance in `sysio.msgch` slashes by comparing each recorded delivery's
          /// checksum with the winner, not by this list, which is never read back on chain.
          std::vector<name> operators;
@@ -62,6 +65,15 @@ namespace sysio {
                        uint32_t epoch_index,
                        std::vector<dispute_candidate> candidates);
 
+      /// Add envelope versions to the candidates of the OPEN dispute of outpost `chain_code`'s epoch
+      /// `epoch_index`. Called inline by `sysio.msgch::evalcons` for each version an eligible member has
+      /// delivered that is not yet a candidate, such as one delivered after the dispute opened. A
+      /// checksum already listed is ignored; the listed candidates and the votes cast stay as they are.
+      [[sysio::action]]
+      void addcands(uint64_t chain_code,
+                    uint32_t epoch_index,
+                    std::vector<dispute_candidate> candidates);
+
       /// Cast a Tier-1 node-owner vote for the canonical envelope checksum in an open dispute.
       /// `owner` must be a member of the dispute's snapshotted electorate (Tier-1 node owners at
       /// the time the dispute opened -- later registrations cannot join an in-flight dispute);
@@ -92,7 +104,8 @@ namespace sysio {
 
       /// OPP envelope dispute. Opened for one (outpost, epoch) once no delivered version can still
       /// reach a strict majority of the group's seats with the eligible operators still silent (so
-      /// at least two versions). Resolved by a Tier-1 node-owner vote on the
+      /// at least two versions). A version an eligible member delivers while it is open joins its
+      /// candidates (`addcands`). Resolved by a Tier-1 node-owner vote on the
       /// canonical checksum. The row is retained after resolution as the audit record (and as the
       /// guard that prevents re-opening the same (outpost, epoch) dispute). A chain holds at most one
       /// OPEN dispute: opening one pauses the chain's epoch, and deliveries bind to the chain's current
@@ -120,6 +133,12 @@ namespace sysio {
             return opp::outpost_epoch_key(chain_code, epoch_index);
          }
 
+         /// Whether `checksum` is one of the dispute's candidate versions.
+         bool has_candidate(const checksum256& checksum) const {
+            return std::any_of(candidates.begin(), candidates.end(),
+                               [&](const dispute_candidate& candidate) { return candidate.checksum == checksum; });
+         }
+
          SYSLIB_SERIALIZE(dispute_entry,
             (id)(chain_code)(epoch_index)(status)(winning_checksum)
             (opened_at)(deadline)(candidates)(network_gen)(electorate)(quorum))
@@ -129,6 +148,16 @@ namespace sysio {
          sysio::kv::index<"byoutepoch"_n,
             sysio::const_mem_fun<dispute_entry, uint128_t, &dispute_entry::by_outpost_epoch>>
       >;
+
+      /// The dispute `chalg_account` holds for outpost `chain_code`'s epoch `epoch_index`, open or resolved, if
+      /// any. Never throws.
+      static std::optional<dispute_entry> dispute_of(name chalg_account, uint64_t chain_code, uint32_t epoch_index) {
+         disputes_t disputes(chalg_account);
+         auto       by_outpost_epoch = disputes.get_index<"byoutepoch"_n>();
+         const auto dispute          = by_outpost_epoch.find(opp::outpost_epoch_key(chain_code, epoch_index));
+         if (dispute == by_outpost_epoch.end()) return std::nullopt;
+         return *dispute;
+      }
 
       /// Whether `chalg_account` holds an OPEN dispute for outpost `chain_code`'s epoch `epoch_index`. Never throws.
       static bool has_open_dispute(name chalg_account, uint64_t chain_code, uint32_t epoch_index) {

@@ -181,10 +181,12 @@ void outpost_opp_job::run_inbound() {
          _inbound_envelopes.erase(epoch - 1);
       }
    }
-   if (_depot.is_elected(chain_code)) {
+   // The group on duty delivers the current epoch, during a dispute pause too: the depot adds the version to the
+   // dispute's candidates.
+   if (_depot.is_on_duty(chain_code)) {
       deliver_inbound(chain_code, epoch, /*late=*/false, _depot.delivery_timeout(chain_code));
    } else {
-      dlog("outpost_opp_job[{}]: inbound skipped for epoch {} — not elected for it", _client->to_string(), epoch);
+      dlog("outpost_opp_job[{}]: inbound skipped for epoch {} — not on duty for it", _client->to_string(), epoch);
    }
 }
 
@@ -311,6 +313,18 @@ void outpost_opp_job::run_backlog() {
       wlog("outpost_opp_job[{}]: backlog cycle failed: {}", _client->to_string(), e.to_string());
    } catch (const std::exception& e) {
       wlog("outpost_opp_job[{}]: backlog cycle failed: {}", _client->to_string(), e.what());
+   }
+}
+
+void outpost_opp_job::run_follow() {
+   // No election or epoch-window gate: whoever is elected for an epoch must
+   // already hold what the outpost emitted toward it.
+   try {
+      _client->follow_outpost(_depot.delivery_timeout(_client->chain_code()));
+   } catch (const fc::exception& e) {
+      wlog("outpost_opp_job[{}]: following the outpost failed: {}", _client->to_string(), e.to_detail_string());
+   } catch (const std::exception& e) {
+      wlog("outpost_opp_job[{}]: following the outpost failed: {}", _client->to_string(), e.what());
    }
 }
 
