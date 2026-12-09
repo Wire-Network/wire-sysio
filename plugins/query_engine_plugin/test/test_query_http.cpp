@@ -30,7 +30,8 @@ constexpr auto all_rows_sql = "SELECT beneficiary, COUNT(*) AS records, SUM(amou
                               "'sample' GROUP BY beneficiary ORDER BY total DESC";
 constexpr auto selected_sql = "SELECT * FROM sample.positions WHERE key.id = 1";
 constexpr auto table_route = "/v1/chain/get_table_rows";
-constexpr auto chain_read_route = "/v1/chain/get_block_info";
+/// A chain read registered on the read-only queue, so a blocked application thread holds it with its body admitted.
+constexpr auto chain_read_route = "/v1/chain/get_block_header_state";
 constexpr auto expect_continue = "100-continue";
 constexpr int http_version = 11;
 constexpr uint32_t default_read_threads = 2;
@@ -751,7 +752,7 @@ BOOST_AUTO_TEST_CASE(query_and_chain_read_share_http_body_budget) {
 
    const auto& plugin = app().get_plugin<http_plugin>();
    const auto block_num = fixture.control->head().block_num();
-   const chain_apis::read_only::get_block_info_params params{.block_num = block_num};
+   const chain_apis::read_only::get_block_header_state_params params{.block_num_or_id = std::to_string(block_num)};
    std::string chain_body = fc::json::to_string(params, fc::time_point::maximum());
    chain_body.resize(chain_body_size, ' ');
    std::string query_body = request_body(selected_sql);

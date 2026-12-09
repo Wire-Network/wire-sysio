@@ -376,8 +376,13 @@ BOOST_FIXTURE_TEST_CASE( get_block_info_lists_transactions_only_when_asked, vali
    BOOST_REQUIRE_GT(last_irreversible_block_num(), full->block_num());
    check_full();
 
-   BOOST_CHECK_THROW(info(control->head().block_num() + 1), unknown_block_exception);
-   BOOST_CHECK_THROW(info(control->head().block_num() + 1, false), unknown_block_exception);
+   // A block that does not exist is an unknown block in both modes, not a read error.
+   for (const uint32_t missing : {0u, control->head().block_num() + 1, std::numeric_limits<uint32_t>::max()}) {
+      BOOST_TEST_CONTEXT("block " << missing) {
+         BOOST_CHECK_THROW(info(missing), unknown_block_exception);
+         BOOST_CHECK_THROW(info(missing, false), unknown_block_exception);
+      }
+   }
 } FC_LOG_AND_RETHROW() /// get_block_info_lists_transactions_only_when_asked
 
 BOOST_AUTO_TEST_CASE( get_consensus_parameters ) try {

@@ -3718,17 +3718,14 @@ fc::variant read_only::convert_block( const chain::signed_block_ptr& block, cons
 
 fc::variant read_only::get_block_info(const read_only::get_block_info_params& params, const fc::time_point&) const {
 
-   // Only the header is read unless the transactions are asked for, which needs the whole block.
+   // Only the header is read unless the transactions are asked for, which needs the whole block. A block that does
+   // not exist reads as empty; a read or decode error propagates rather than reporting an unknown block.
    std::optional<signed_block_header> header_only;
    signed_block_ptr block;
-   try {
-      if (params.include_transactions)
-         block = db.fetch_block_by_number( params.block_num );
-      else
-         header_only = db.fetch_block_header_by_number( params.block_num );
-   } catch (...)   {
-      // assert below will handle the invalid block num
-   }
+   if (params.include_transactions)
+      block = db.fetch_block_by_number( params.block_num );
+   else
+      header_only = db.fetch_block_header_by_number( params.block_num );
    const signed_block_header* header = block ? block.get() : header_only ? &*header_only : nullptr;
 
    SYS_ASSERT( header, unknown_block_exception, "Could not find block: {}", params.block_num);
