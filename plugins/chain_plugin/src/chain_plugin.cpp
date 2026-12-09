@@ -3718,30 +3718,50 @@ fc::variant read_only::convert_block( const chain::signed_block_ptr& block, cons
 
 fc::variant read_only::get_block_info(const read_only::get_block_info_params& params, const fc::time_point&) const {
 
-   std::optional<signed_block_header> block;
+   // Only the header is read unless the transactions are asked for, which needs the whole block.
+   std::optional<signed_block_header> header_only;
+   signed_block_ptr block;
    try {
-         block = db.fetch_block_header_by_number( params.block_num );
+      if (params.include_transactions)
+         block = db.fetch_block_by_number( params.block_num );
+      else
+         header_only = db.fetch_block_header_by_number( params.block_num );
    } catch (...)   {
       // assert below will handle the invalid block num
    }
+   const signed_block_header* header = block ? block.get() : header_only ? &*header_only : nullptr;
 
-   SYS_ASSERT( block, unknown_block_exception, "Could not find block: {}", params.block_num);
+   SYS_ASSERT( header, unknown_block_exception, "Could not find block: {}", params.block_num);
 
-   const auto id = block->calculate_id();
+   const auto id = header->calculate_id();
    const uint32_t ref_block_prefix = id._hash[1];
 
-   return fc::mutable_variant_object ()
-         ("block_num", block->block_num())
-         ("ref_block_num", static_cast<uint16_t>(block->block_num()))
-         ("id", id)
-         ("timestamp", block->timestamp)
-         ("producer", block->producer)
-         ("previous", block->previous)
-         ("transaction_mroot", block->transaction_mroot)
-         ("finality_mroot", block->finality_mroot)
-         ("qc_claim", block->qc_claim)
-         ("producer_signatures", block->producer_signatures)
-         ("ref_block_prefix", ref_block_prefix);
+   fc::mutable_variant_object info;
+   info("block_num", header->block_num())
+       ("ref_block_num", static_cast<uint16_t>(header->block_num()))
+       ("id", id)
+       ("timestamp", header->timestamp)
+       ("producer", header->producer)
+       ("previous", header->previous)
+       ("transaction_mroot", header->transaction_mroot)
+       ("finality_mroot", header->finality_mroot)
+       ("qc_claim", header->qc_claim)
+       ("producer_signatures", header->producer_signatures)
+       ("ref_block_prefix", ref_block_prefix);
+
+   if (block) {
+      // Unpacking the block already computed each transaction's id, so listing them costs only response size.
+      vector<transaction_id_type> transaction_ids;
+      transaction_ids.reserve(block->transactions.size());
+      uint64_t action_count = 0;
+      for (const auto& receipt : block->transactions) {
+         transaction_ids.push_back(receipt.trx.id());
+         action_count += receipt.trx.get_transaction().actions.size();
+      }
+      info("transaction_ids", std::move(transaction_ids))
+          ("action_count", action_count);
+   }
+   return info;
 }
 
 fc::variant read_only::get_block_header_state(const get_block_header_state_params& params, const fc::time_point&) const {

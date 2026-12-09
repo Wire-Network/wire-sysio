@@ -359,6 +359,14 @@ class PluginHttpTest(unittest.TestCase):
         payload = {"block_num":1}
         ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
         self.assertEqual(ret_json["payload"]["block_num"], 1)
+        self.assertNotIn("transaction_ids", ret_json["payload"])
+        self.assertNotIn("action_count", ret_json["payload"])
+        # get_block_info with include_transactions: the genesis block carries no transactions
+        payload = {"block_num":1, "include_transactions":True}
+        ret_json = self.nodeop.processUrllibRequest(resource, command, payload, endpoint=endpoint)
+        self.assertEqual(ret_json["payload"]["block_num"], 1)
+        self.assertEqual(ret_json["payload"]["transaction_ids"], [])
+        self.assertEqual(ret_json["payload"]["action_count"], 0)
 
         # get_block_header_state with empty parameter
         command = "get_block_header_state"

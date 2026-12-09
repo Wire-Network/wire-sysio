@@ -315,6 +315,71 @@ BOOST_FIXTURE_TEST_CASE( block_num_string_outside_uint32_is_unknown_block, valid
    }
 } FC_LOG_AND_RETHROW() /// block_num_string_outside_uint32_is_unknown_block
 
+// get_block_info reads only the header unless asked for the block's transactions. With include_transactions it
+// carries the ids of the block's transaction receipts and a count of the actions they carry, so an explorer can list
+// blocks without fetching their bodies. The implicit onblock transaction is not in the block, and inline actions and
+// notifications are not counted.
+BOOST_FIXTURE_TEST_CASE( get_block_info_lists_transactions_only_when_asked, validating_tester ) try {
+   produce_block();
+   std::optional<sysio::chain_apis::tracked_votes> _tracked_votes;
+   chain_apis::read_only plugin(*control, {}, {}, _tracked_votes, fc::microseconds::maximum(),
+                                fc::microseconds::maximum(), nullptr);
+   const auto info = [&](uint32_t block_num, bool include_transactions = true) {
+      return plugin.get_block_info({.block_num = block_num, .include_transactions = include_transactions},
+                                   fc::time_point::maximum());
+   };
+   /// A transaction of `actions` reqauth actions signed by the system account; `expiration` sets it apart.
+   const auto reqauth_trx = [&](size_t actions, uint32_t expiration) {
+      signed_transaction trx;
+      for (size_t i = 0; i < actions; ++i)
+         trx.actions.emplace_back(vector<permission_level>{{config::system_account_name, config::active_name}},
+                                  config::system_account_name, "reqauth"_n, fc::raw::pack(config::system_account_name));
+      set_transaction_headers(trx, expiration);
+      trx.sign(get_private_key(config::system_account_name, "active"), control->get_chain_id());
+      return trx;
+   };
+
+   const signed_block_ptr empty = produce_block();
+   const fc::variant empty_info = info(empty->block_num());
+   BOOST_CHECK_EQUAL(empty_info["block_num"].as<uint32_t>(), empty->block_num());
+   BOOST_CHECK_EQUAL(empty_info["id"].as<block_id_type>(), empty->calculate_id());
+   BOOST_CHECK_EQUAL(empty_info["producer"].as<name>(), empty->producer);
+   BOOST_CHECK(empty_info["timestamp"].as<block_timestamp_type>() == empty->timestamp);
+   BOOST_CHECK(empty_info["transaction_ids"].as<vector<transaction_id_type>>().empty());
+   BOOST_CHECK_EQUAL(empty_info["action_count"].as_uint64(), 0u);
+
+   signed_transaction three_actions = reqauth_trx(3, DEFAULT_EXPIRATION_DELTA);
+   signed_transaction one_action    = reqauth_trx(1, DEFAULT_EXPIRATION_DELTA + 1);
+   push_transaction(three_actions);
+   push_transaction(one_action);
+   const signed_block_ptr full = produce_block();
+   BOOST_REQUIRE_EQUAL(full->transactions.size(), 2u);
+   const vector<transaction_id_type> expected_ids{three_actions.id(), one_action.id()};
+   const auto check_full = [&] {
+      const fc::variant full_info = info(full->block_num());
+      BOOST_CHECK_EQUAL(full_info["id"].as<block_id_type>(), full->calculate_id());
+      BOOST_TEST(full_info["transaction_ids"].as<vector<transaction_id_type>>() == expected_ids,
+                 boost::test_tools::per_element());
+      BOOST_CHECK_EQUAL(full_info["action_count"].as_uint64(), 4u);
+
+      // Without include_transactions the same header is read and neither field is present.
+      const fc::variant header_info = info(full->block_num(), false);
+      BOOST_CHECK_EQUAL(header_info["id"].as<block_id_type>(), full->calculate_id());
+      BOOST_CHECK(header_info["timestamp"].as<block_timestamp_type>() == full->timestamp);
+      BOOST_CHECK(!header_info.get_object().contains("transaction_ids"));
+      BOOST_CHECK(!header_info.get_object().contains("action_count"));
+   };
+   check_full();
+
+   // Once irreversible, the block is read from the block log rather than the fork database.
+   produce_blocks(5);
+   BOOST_REQUIRE_GT(last_irreversible_block_num(), full->block_num());
+   check_full();
+
+   BOOST_CHECK_THROW(info(control->head().block_num() + 1), unknown_block_exception);
+   BOOST_CHECK_THROW(info(control->head().block_num() + 1, false), unknown_block_exception);
+} FC_LOG_AND_RETHROW() /// get_block_info_lists_transactions_only_when_asked
+
 BOOST_AUTO_TEST_CASE( get_consensus_parameters ) try {
    tester t{setup_policy::preactivate_feature_and_new_bios};
    t.produce_block();
