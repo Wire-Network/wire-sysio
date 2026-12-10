@@ -408,8 +408,9 @@ already holds, and takes those bytes out of `sysio`'s share. A later redeploy go
 
 `sysio`'s pool is fully funded at activation, whether or not any node owner has registered. At
 1,144 bytes per account it supports roughly 6.04 million accounts. An account that also uses all of
-its sponsorship allowance takes up to about 4.9 KB more (4,320 bytes moved to it and up to 610 bytes for
-its row in sysio.system), so at full use the pool covers roughly 1.1 million accounts.
+its sponsorship allowance takes about 4.9 KB more: the 4,320 bytes moved to it, plus its row in
+sysio.system at 130 bytes, 16 per sponsored link and 12 per sponsored permission (610 bytes for 30
+links). At full use with 30 links per account, the pool covers roughly 1.1 million accounts.
 
 Rows a node owner causes bill that owner: a policy costs **204 bytes** (a 16-byte key and a 76-byte
 value over `billable_size_v<kv_object>` of 112), a sponsorship **144 bytes** (a 16-byte key and
