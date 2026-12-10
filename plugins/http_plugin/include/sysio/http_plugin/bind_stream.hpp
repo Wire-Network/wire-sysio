@@ -338,6 +338,10 @@ api_entry_stream bind_stream(http_plugin& http, Handle handle,
             deadline = compute_deadline(handle, http);
          }
 
+         // dispatch::async moves `cb` here, shared by `next` and the catch below: a method that throws before it
+         // calls `next` is still answered. Of two answers, the request takes the first (single_response).
+         std::shared_ptr<url_response_stream_callback> async_cb;
+
          try {
             // ---- Parse params (if the method takes any) ----
             // Immediately-invoked initializer so `params` is constructed directly from the
@@ -444,14 +448,15 @@ api_entry_stream bind_stream(http_plugin& http, Handle handle,
                static_assert(std::is_move_constructible_v<payload_t>,
                              "bind_stream::async requires the next_function payload to be move-constructible.");
 
-               auto next = [&http, cb = std::move(cb), body = std::move(body),
+               async_cb = std::make_shared<url_response_stream_callback>(std::move(cb));
+               auto next = [&http, cb = async_cb, body = std::move(body),
                             api_name, call_name, resp_code]
                   (chain::plugin_interface::next_function_variant<payload_t>&& result) mutable {
                      if (std::holds_alternative<fc::exception_ptr>(result)) {
                         try { std::get<fc::exception_ptr>(result)->rethrow(); }
                         catch (...) {
                            http_plugin::handle_exception_stream(
-                              api_name.c_str(), call_name.c_str(), body, cb);
+                              api_name.c_str(), call_name.c_str(), body, *cb);
                         }
                      } else if (std::holds_alternative<payload_t>(result)) {
                         // Same queued-payload reservation as dispatch::sync: the typed result
@@ -459,14 +464,14 @@ api_entry_stream bind_stream(http_plugin& http, Handle handle,
                         // the emitter closure across to the http pool.
                         auto reservation =
                            http.reserve_bytes_in_flight(source_size_estimate(std::get<payload_t>(result)));
-                        cb(resp_code,
-                           [r = std::get<payload_t>(std::move(result)), reservation = std::move(reservation)]
-                           (fc::json_writer& w) mutable { fc::json_emit(r, w); });
+                        (*cb)(resp_code,
+                              [r = std::get<payload_t>(std::move(result)), reservation = std::move(reservation)]
+                              (fc::json_writer& w) mutable { fc::json_emit(r, w); });
                      } else {
                         auto& fwd = std::get<http_fwd_t>(result);
                         auto reservation = deferred_reservation(http, fwd);
                         http.post_http_thread_pool(
-                           [resp_code, cb = std::move(cb), body = std::move(body),
+                           [resp_code, cb, body = std::move(body),
                             api_name, call_name, reservation = std::move(reservation),
                             http_fwd = std::move(fwd)]() mutable {
                               try {
@@ -475,18 +480,18 @@ api_entry_stream bind_stream(http_plugin& http, Handle handle,
                                     try { std::get<fc::exception_ptr>(r)->rethrow(); }
                                     catch (...) {
                                        http_plugin::handle_exception_stream(
-                                          api_name.c_str(), call_name.c_str(), body, cb);
+                                          api_name.c_str(), call_name.c_str(), body, *cb);
                                     }
                                  } else {
-                                    cb(resp_code,
-                                       [v = std::get<payload_t>(std::move(r))]
-                                       (fc::json_writer& w) mutable {
-                                          fc::json_emit(v, w);
-                                       });
+                                    (*cb)(resp_code,
+                                          [v = std::get<payload_t>(std::move(r))]
+                                          (fc::json_writer& w) mutable {
+                                             fc::json_emit(v, w);
+                                          });
                                  }
                               } catch (...) {
                                  http_plugin::handle_exception_stream(
-                                    api_name.c_str(), call_name.c_str(), body, cb);
+                                    api_name.c_str(), call_name.c_str(), body, *cb);
                               }
                            });
                      }
@@ -503,7 +508,7 @@ api_entry_stream bind_stream(http_plugin& http, Handle handle,
             }
          } catch (...) {
             http_plugin::handle_exception_stream(
-               api_name.c_str(), call_name.c_str(), body, cb);
+               api_name.c_str(), call_name.c_str(), body, async_cb ? *async_cb : cb);
          }
       }
    };

@@ -64,6 +64,7 @@ void chain_api_plugin::plugin_startup() {
    auto rw_api = chain.get_read_write_api(max_response_time);
 
    ro_api.set_shorten_abi_errors( !http_plugin::verbose_errors() );
+   ro_api.set_queued_bytes_reserver( [&_http_plugin](size_t bytes) { return _http_plugin.reserve_bytes_in_flight(bytes); } );
 
    using ro = chain_apis::read_only;
    using rw = chain_apis::read_write;

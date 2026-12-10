@@ -33,6 +33,9 @@
 #include <future>
 #include <optional>
 
+#include <sys/socket.h>
+#include <sys/time.h>
+
 #include "test_ports.hpp"
 
 namespace bu = boost::unit_test;
@@ -1304,16 +1307,21 @@ BOOST_FIXTURE_TEST_CASE(raw_handler_exceptions_are_api_errors, quiet_http_plugin
 }
 
 namespace {
-   /// Minimal api handle for driving bind_stream's stored-exception delivery paths end-to-end.
-   /// Both methods deliver a DERIVED exception through the stored fc::exception_ptr alternative
-   /// (never a live throw), which is the path where a `throw *ptr` would slice the dynamic type
-   /// and defeat classify_current_exception's specific-type -> status-code mapping.
+   /// Minimal api handle for driving bind_stream's exception delivery paths end-to-end.
+   /// duplicate_trx and missing_block deliver a DERIVED exception through the stored fc::exception_ptr
+   /// alternative (never a live throw), which is the path where a `throw *ptr` would slice the dynamic
+   /// type and defeat classify_current_exception's specific-type -> status-code mapping.
    struct stored_exception_api {
       /// dispatch::async -- stored tx_duplicate must classify as 409 Conflict.
       void duplicate_trx(sysio::chain::plugin_interface::next_function<int> next) {
          next(sysio::chain::plugin_interface::next_function_variant<int>{
             fc::exception_ptr{std::make_shared<sysio::chain::tx_duplicate>(
                FC_LOG_MESSAGE(error, "duplicate transaction"))}});
+      }
+
+      /// dispatch::async -- a live tx_duplicate thrown before `next` is called must still answer, as 409.
+      void duplicate_before_next(sysio::chain::plugin_interface::next_function<int>) {
+         SYS_THROW(sysio::chain::tx_duplicate, "duplicate transaction");
       }
 
       /// dispatch::post -- Phase-2 call returning a stored unknown_block_exception must
@@ -1345,6 +1353,9 @@ BOOST_FIXTURE_TEST_CASE(stream_stored_exception_status_codes, http_plugin_test_f
       bind_stream<&stored_exception_api::duplicate_trx, dispatch::async>(
          *http_plugin, stored_exception_api{}, "/v1/test/duplicate_trx",
          api_category::node, http_params_types::no_params, 200),
+      bind_stream<&stored_exception_api::duplicate_before_next, dispatch::async>(
+         *http_plugin, stored_exception_api{}, "/v1/test/duplicate_before_next",
+         api_category::node, http_params_types::no_params, 200),
       bind_stream<&stored_exception_api::missing_block, dispatch::post>(
          *http_plugin, stored_exception_api{}, "/v1/test/missing_block",
          api_category::node, http_params_types::no_params, 200),
@@ -1356,6 +1367,9 @@ BOOST_FIXTURE_TEST_CASE(stream_stored_exception_status_codes, http_plugin_test_f
    auto get_status = [&](const char* path) {
       boost::asio::ip::tcp::socket s(ctx, boost::asio::ip::tcp::v4());
       boost::asio::connect(s, resolver.resolve("127.0.0.1", port));
+      // A request left unanswered fails the read instead of hanging the test.
+      const timeval read_timeout{.tv_sec = 30, .tv_usec = 0};
+      BOOST_REQUIRE_EQUAL(::setsockopt(s.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout)), 0);
       boost::beast::http::request<boost::beast::http::empty_body> req(boost::beast::http::verb::get, path, 11);
       req.set(http::field::host, endpoint);
       boost::beast::http::write(s, req);
@@ -1367,6 +1381,7 @@ BOOST_FIXTURE_TEST_CASE(stream_stored_exception_status_codes, http_plugin_test_f
    };
 
    BOOST_CHECK(get_status("/v1/test/duplicate_trx") == boost::beast::http::status::conflict);     // 409
+   BOOST_CHECK(get_status("/v1/test/duplicate_before_next") == boost::beast::http::status::conflict); // 409
    BOOST_CHECK(get_status("/v1/test/missing_block") == boost::beast::http::status::bad_request);  // 400
 }
 

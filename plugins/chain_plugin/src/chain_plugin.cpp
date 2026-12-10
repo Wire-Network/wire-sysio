@@ -3721,11 +3721,16 @@ void read_only::get_block_stream_async(get_block_params params,
       // body; pass time_point::maximum so it's a no-op.
       chain::signed_block_ptr block = get_raw_block(params, fc::time_point::maximum());
 
+      // The block waits on the read-only queue: it stays charged until next() has handed on the deferred call,
+      // which carries its own charge.
+      std::shared_ptr<void> queued_charge =
+         reserve_queued_bytes ? reserve_queued_bytes(block_retained_size(*block)) : nullptr;
+
       // Hop 1:  post the ABI capture onto the read-only queue.  Phase 2 (emit_fn build)
       // returns to the http pool via the deferred alternative of next_function_variant.
       app().executor().post(appbase::priority::medium_low,
                             appbase::exec_queue::read_only,
-         [this, block = std::move(block), next = std::move(next)]() mutable {
+         [this, block = std::move(block), queued_charge = std::move(queued_charge), next = std::move(next)]() mutable {
             try {
                next(prepare_block_stream(std::move(block)));
             } CATCH_AND_CALL(next);

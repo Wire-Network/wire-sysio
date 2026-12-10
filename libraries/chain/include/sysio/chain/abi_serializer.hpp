@@ -880,11 +880,13 @@ namespace impl {
       /// Emit the inline (no begin/end_object) field set for `signed_block`.
       /// Exposed so that callers with extra wrapper fields (eg `convert_block`'s
       /// `id` / `block_num` / `ref_block_prefix`) can interleave them with the
-      /// reflected-block fields inside a single JSON object.
+      /// reflected-block fields inside a single JSON object.  Enters the block's
+      /// recursion scope, so every caller counts nesting depth the same way.
       template<typename Sink, typename Resolver>
       static void emit_signed_block_body( Sink& sink, const signed_block& block, const Resolver& resolver, abi_traverse_context& ctx )
       {
          static_assert(fc::reflector<signed_block>::total_member_count == 13);
+         auto h = ctx.enter_scope();
          add( sink, "timestamp", block.timestamp, resolver, ctx );
          add( sink, "producer", block.producer, resolver, ctx );
          add( sink, "previous", block.previous, resolver, ctx );
@@ -918,7 +920,6 @@ namespace impl {
       template<typename Sink, typename Resolver>
       static void add_value( Sink& sink, const signed_block& block, const Resolver& resolver, abi_traverse_context& ctx )
       {
-         auto h = ctx.enter_scope();
          sink.begin_object();
          emit_signed_block_body( sink, block, resolver, ctx );
          sink.end_object();

@@ -7,6 +7,7 @@
 #include <boost/multiprecision/cpp_int.hpp>
 #include <fc/nullable.hpp>
 #include <fc/time.hpp>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -319,6 +320,12 @@ class read_only : public api_base {
    bool  shorten_abi_errors = true;
    uint64_t max_return_bytes = default_max_return_bytes;
    const trx_finality_status_processing* trx_finality_status_proc;
+public:
+   /// Charges `bytes` against the transport's in-flight budget until the returned token is destroyed.
+   using queued_bytes_reserver = std::function<std::shared_ptr<void>(size_t bytes)>;
+private:
+   /// Charges a block get_block_stream_async holds on the read-only queue; empty charges nothing.
+   queued_bytes_reserver reserve_queued_bytes;
    friend class api_base;
 
    /// Phase-1 result for `get_table_rows` / `get_table_rows_stream`: the raw KV rows
@@ -375,6 +382,9 @@ public:
    }
 
    void set_shorten_abi_errors( bool f ) { shorten_abi_errors = f; }
+
+   /// Charges the blocks get_block_stream_async holds on the read-only queue with `reserver`.
+   void set_queued_bytes_reserver( queued_bytes_reserver reserver ) { reserve_queued_bytes = std::move(reserver); }
 
    /// Bytes of rows one get_table_rows or get_table_by_scope page may copy, whatever the deadline. The page ends with
    /// `more` after the row that reaches it, so a page always holds at least one row. `all_rows` calls are exempt.
@@ -602,7 +612,9 @@ public:
    /// read-only queue.  Threading sequence:
    ///   - Phase 0 (http thread pool): registration uses `add_async_api_stream`, so the api method body runs on the
    ///     http worker that handled the request.  Does only `get_raw_block`, which is thread-safe per controller.
-   ///   - Hop 1: the method posts onto `exec_queue::read_only` for the chainbase abi reads.
+   ///   - Hop 1: the method posts onto `exec_queue::read_only` for the chainbase abi reads.  The block is charged
+   ///     with the queued_bytes_reserver from before it is posted until the Phase-2 deferred call, which
+   ///     bind_stream charges in turn, has been handed on.
    ///   - Phase 1 (read-only queue): `prepare_block_stream(block)` copies the ABIs of the accounts the block names,
    ///     then fires the next callback with the Phase-2 deferred call.
    ///   - Hop 2: bind_stream::async posts the deferred call back to the http thread pool.

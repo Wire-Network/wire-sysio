@@ -248,6 +248,58 @@ BOOST_FIXTURE_TEST_CASE(get_block_streaming_vs_variant_byte_identical, chain_plu
    BOOST_CHECK_EQUAL(variant_path, stream_path);
 } FC_LOG_AND_RETHROW() }
 
+// get_block decodes action data at the recursion boundary as the variant path does: the stream counts the block's
+// own scope too, so an action whose data sits one struct too deep falls back to hex in both.
+BOOST_FIXTURE_TEST_CASE(get_block_streaming_vs_variant_at_recursion_depth, chain_plugin_tester) { try {
+   constexpr uint32_t max_nesting = abi_serializer::max_recursion_depth;
+   const account_name deep        = "deep"_n;
+   create_account(deep);
+
+   // s0 is one uint8; s<k> wraps s<k-1>. Action k takes s<k>, so its one byte of data sits k structs deep.
+   const auto struct_name = [](uint32_t k) { return "s" + std::to_string(k); };
+   const auto action_of   = [](uint32_t k) {
+      return name(std::string("nest") + char('a' + k / 26) + char('a' + k % 26));
+   };
+   abi_def abi;
+   abi.version = "sysio::abi/1.0";
+   abi.structs.push_back(struct_def{struct_name(0), "", {field_def{"v", "uint8"}}});
+   for (uint32_t k = 1; k <= max_nesting; ++k)
+      abi.structs.push_back(struct_def{struct_name(k), "", {field_def{"inner", struct_name(k - 1)}}});
+   for (uint32_t k = 0; k <= max_nesting; ++k)
+      abi.actions.push_back(action_def{action_of(k), struct_name(k), ""});
+   set_abi(deep, fc::json::to_string(fc::variant(abi), fc::time_point::maximum()));
+   produce_block();
+
+   // A block built in memory: the account has no contract to run the actions, and the conversion only reads the ABI.
+   signed_transaction trx;
+   for (uint32_t k = 0; k <= max_nesting; ++k)
+      trx.actions.emplace_back(vector<permission_level>{{deep, config::active_name}}, deep, action_of(k), bytes{0x07});
+   set_transaction_headers(trx);
+   mutable_block_ptr unsigned_block = signed_block::create_mutable_block(signed_block_header{});
+   unsigned_block->transactions.emplace_back(packed_transaction(trx));
+   const signed_block_ptr block = signed_block::create_signed_block(std::move(unsigned_block));
+
+   std::optional<sysio::chain_apis::tracked_votes> _tracked_votes;
+   read_only ro(*control, {}, {}, _tracked_votes, fc::microseconds::maximum(), fc::microseconds::maximum(), {});
+   const sysio::chain_apis::captured_abis abis = sysio::chain_apis::captured_abis::capture(*control, *block);
+
+   const std::string variant_path = fc::json::to_string(ro.convert_block(block, abis), fc::time_point::maximum());
+   std::string stream_path;
+   {
+      fc::json_writer w(stream_path);
+      ro.convert_block_stream(block, abis, w);
+      BOOST_REQUIRE(w.balanced());
+   }
+   BOOST_CHECK_EQUAL(variant_path, stream_path);
+
+   // The shallowest action decodes and the deepest falls back to hex, so the boundary lies inside the block.
+   const fc::variant  parsed  = fc::json::from_string(stream_path);
+   const fc::variants actions = parsed["transactions"][size_t(0)]["trx"]["transaction"]["actions"].get_array();
+   BOOST_REQUIRE_EQUAL(actions.size(), max_nesting + 1);
+   BOOST_CHECK(actions.front()["data"].is_object());
+   BOOST_CHECK(actions.back()["data"].is_string());
+} FC_LOG_AND_RETHROW() }
+
 // get_finalizer_info absent-policy schema: both policy keys are ALWAYS present and emit an
 // explicit JSON null when the policy does not exist (fc::nullable fields).  A fresh chain
 // has an active policy (Savanna activates at genesis) and no pending policy, so this pins
