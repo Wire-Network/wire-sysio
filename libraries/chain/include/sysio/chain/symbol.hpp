@@ -18,9 +18,17 @@ namespace sysio::chain {
          where the integer represents number of decimals. Number of decimals must be larger than zero.
        */
 
-      static constexpr uint64_t string_to_symbol_c(uint8_t precision, std::string_view str) {
+      /// Longest symbol name: one character in each byte of the `uint64_t` encoding above the precision byte.
+      inline constexpr size_t max_symbol_name_length = sizeof(uint64_t) - 1;
+
+      /**
+       * Encode a symbol at compile time. The characters of the name are not validated. A name longer than
+       * `max_symbol_name_length` does not compile.
+       */
+      static consteval uint64_t string_to_symbol_c(uint8_t precision, std::string_view str) {
+         SYS_ASSERT(str.size() <= max_symbol_name_length, symbol_type_exception,
+                    "symbol name is longer than {} characters", max_symbol_name_length);
          uint64_t result = 0;
-         // No validation is done at compile time
          for (size_t i = 0; i < str.size(); ++i) {
             result |= (uint64_t(str[i]) << (8*(1+i)));
          }
@@ -31,8 +39,16 @@ namespace sysio::chain {
 
 #define SY(P,X) ::sysio::chain::string_to_symbol_c(P,#X)
 
+      /**
+       * Encode a symbol.
+       *
+       * @throws symbol_type_exception if the name is longer than `max_symbol_name_length` or has a character outside
+       *         `A`-`Z`
+       */
       static uint64_t string_to_symbol(uint8_t precision, std::string_view str) {
          try {
+            SYS_ASSERT(str.size() <= max_symbol_name_length, symbol_type_exception,
+                       "symbol name is longer than {} characters", max_symbol_name_length);
             uint64_t result = 0;
             for (size_t i = 0; i < str.size(); ++i) {
                // All characters must be upper case alphabets
@@ -49,19 +65,16 @@ namespace sysio::chain {
 
          operator uint64_t()const { return value; }
 
-         /// Decode value as a packed-byte ASCII string (low byte first), e.g. 0x535953 -> "SYS".
-         /// Mirrors the long form `symbol(value << 8).name()` but without going through symbol's
-         /// validating constructor; serialization paths must not throw on already-resident state.
-         std::string to_string() const {
-            uint64_t v = value;
-            std::string result;
-            while (v > 0) {
-               char c = v & 0xFF;
-               result += c;
-               v >>= 8;
-            }
-            return result;
-         }
+         /**
+          * The symbol's uppercase name, independent of precision.
+          *
+          * @throws symbol_type_exception if the value is not the code of a symbol: a character outside `A`-`Z`, or
+          *         a nonzero top byte, which a symbol's precision leaves no room for
+          */
+         string name() const;
+
+         /// The JSON form of a symbol_code: its `name()`. Throws as `name()` does.
+         std::string to_string() const { return name(); }
 
          /// Parse a bare symbol-name string (e.g. "SYS") into a symbol_code.  Routes through
          /// symbol's precision-zero constructor, which validates that all characters are
@@ -73,6 +86,8 @@ namespace sysio::chain {
          public:
 
             static constexpr uint8_t max_precision = 18;
+            /// Width of the precision field in the low bits of the value; the symbol code is the bits above it.
+            static constexpr uint32_t precision_bits = 8;
 
             explicit symbol(uint8_t p, std::string_view s): m_value(string_to_symbol(p, s)) {
                SYS_ASSERT(valid(), symbol_type_exception, "invalid symbol: {}", s);
@@ -80,6 +95,14 @@ namespace sysio::chain {
             explicit symbol(uint64_t v = CORE_SYMBOL): m_value(v) {
                SYS_ASSERT(valid(), symbol_type_exception, "invalid symbol: {}", name());
             }
+            /**
+             * Parse a symbol of the form "4,SYS": the precision, a comma, the name.
+             *
+             * @throws symbol_type_exception if the string is empty or has no comma, the precision is outside
+             *         0..`max_precision`, or the name is longer than `max_symbol_name_length` or has a character
+             *         outside `A`-`Z`
+             * @throws fc::parse_error_exception if the precision is not an integer
+             */
             static symbol from_string(std::string_view from);
             uint64_t value() const { return m_value; }
             bool valid() const
@@ -95,7 +118,8 @@ namespace sysio::chain {
             uint8_t decimals() const { return m_value & 0xFF; }
             uint64_t precision() const
             {
-               SYS_ASSERT( decimals() <= max_precision, symbol_type_exception, "precision {} should be <= 18", decimals() );
+               SYS_ASSERT( decimals() <= max_precision, symbol_type_exception,
+                           "precision {} should be <= {}", decimals(), max_precision );
                uint64_t p10 = 1;
                uint64_t p = decimals();
                while( p > 0  ) {
@@ -103,9 +127,20 @@ namespace sysio::chain {
                }
                return p10;
             }
-            string name() const { return to_symbol_code().to_string(); }
+            string name() const
+            {
+               uint64_t v = m_value;
+               v >>= 8;
+               string result;
+               while (v > 0) {
+                  char c = v & 0xFF;
+                  result += c;
+                  v >>= 8;
+               }
+               return result;
+            }
 
-            symbol_code to_symbol_code()const { return {m_value >> 8}; }
+            symbol_code to_symbol_code()const { return {m_value >> precision_bits}; }
 
             explicit operator string() const
             {
@@ -125,7 +160,8 @@ namespace sysio::chain {
             }
 
             void reflector_init()const {
-               SYS_ASSERT( decimals() <= max_precision, symbol_type_exception, "precision {} should be <= 18", decimals() );
+               SYS_ASSERT( decimals() <= max_precision, symbol_type_exception,
+                           "precision {} should be <= {}", decimals(), max_precision );
                SYS_ASSERT( valid_name(name()), symbol_type_exception, "invalid symbol: {}", name() );
             }
 
@@ -136,6 +172,13 @@ namespace sysio::chain {
 
       inline symbol_code symbol_code::from_string(std::string_view s) {
          return symbol(0, s).to_symbol_code();
+      }
+
+      inline string symbol_code::name() const {
+         const uint64_t symbol_value = value << symbol::precision_bits;
+         SYS_ASSERT( (symbol_value >> symbol::precision_bits) == value, symbol_type_exception,
+                     "symbol code {:#x} is too long", value );
+         return symbol(symbol_value).name();
       }
 
       struct extended_symbol {

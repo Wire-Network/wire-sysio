@@ -19,13 +19,13 @@ plugin_initialize
   |  apply greylist accounts and limit, subjective-billing exclusions
   |  init the implicit production-pause vote tracker
   |  point the snapshot scheduler at snapshots-dir
-  |  snapshot-provider-account: register the snapshot-finalized vote callback
+  |  snapshot-producer-name: register the snapshot-finalized vote callback
   |
 plugin_startup
   |  connect controller signals: accepted_block, accepted_block_header,
   |                              irreversible_block, block_start
   |  producers configured -> also aggregated_vote and voted_block
-  |  provider mode -> auto-schedule snapshots every 25000 blocks
+  |  provider mode -> use startup cadence and replace stale automatic request shapes
   |  read-only-threads > 0 -> start the read-only pool, begin the write window
   |  start the 1-thread production timer
   |  post schedule_production_loop (runs after net_plugin has started)
@@ -77,18 +77,29 @@ irreversible.
 creation, scheduling, and a finalization callback that `snapshot_api_plugin` uses to keep its serving catalog
 current.
 
-Setting `snapshot-provider-account` turns on **provider mode**, which cannot be combined with
-`producer-name`. In provider mode the plugin auto-schedules snapshots on the shared 25,000-block cadence
-(25000, 50000, 75000, ...) so every provider snapshots at identical heights, and submits a `votesnaphash`
-attestation from the configured account each time a scheduled snapshot finalizes. The auto-schedule is
-persisted to `snapshot-schedule.json` in the snapshots directory and reused across restarts rather than
-re-created.
+Setting `snapshot-producer-name` to a producer account turns on **provider mode**, which cannot be
+combined with `producer-name`. Provider mode uses the on-chain `snapconfig.block_spacing` read once by `chain_plugin`
+at startup (25,000 when the row is absent), schedules snapshots at exact multiples, and submits a
+`votesnaphash` attestation when an eligible snapshot finalizes. Contract voting still requires a configured
+nonzero quorum. Configure small test intervals before starting providers, or restart them afterward.
 
-Provider mode needs a signing key of its own. The attestation is signed in-process from the `wire` signature
-providers that carry a local private key, and at least one of them must satisfy the configured account's
-`active` authority. Without one, every attestation is skipped with `Snapshot provider: no signing key
-available for <account>@active votesnaphash transaction` — snapshots are still written, but nothing is
-attested.
+The provider-owned request is persisted to `snapshot-schedule.json` in the snapshots directory. On restart,
+the plugin reuses an exact match, removes stale requests carrying its reserved
+`snapshot-provider auto` description, and leaves operator-created manual schedules untouched. It does not
+refresh cadence while running. Governance can change any positive uint32 interval, but operators must restart
+nodes to adopt it. Small values are for testing; production should use much larger intervals to avoid
+excessive snapshot overhead. Verification grace is `floor(min(block_spacing, 25000) / 2)` blocks,
+so small values shorten it and large values cannot extend it beyond 12,500 blocks.
+
+Block heights end at `UINT32_MAX`. A cadence above `UINT32_MAX / 2` cannot form a recurring range,
+so startup removes provider-owned automatic requests, logs the reason, and schedules nothing.
+Manual requests are preserved. This does not cap or alter the on-chain cadence.
+
+Provider mode needs a signing key of its own. The attestation is signed in-process as `<account>@snapshot`
+from the `wire` signature providers that carry a local private key, and at least one of them must satisfy that
+permission, which the producer links to `votesnaphash` (see `docs/snapshot-attestation.md`). Without one, every
+attestation is skipped with `Snapshot provider: no signing key available for <account>@snapshot votesnaphash
+transaction` — snapshots are still written, but nothing is attested.
 
 A rejected attestation is not always survivable. If `votesnaphash` fails with error code 9001 — this node's
 snapshot hash disagrees with the record already attested on chain — the plugin logs `FATAL: Snapshot hash
@@ -103,9 +114,14 @@ subscribes to in order to decide whether to relay.
 Subjective billing bounds how much CPU a failing account can consume:
 `subjective-account-max-failures` per `subjective-account-max-failures-window-size` blocks,
 `subjective-account-cpu-allowed-us` of extra CPU above an account's own quota, decaying over
-`subjective-account-decay-time-minutes`. Three switches turn the whole mechanism off for a class of traffic —
-contract payers (`disable-subjective-payer-billing`, on by default), P2P transactions, and API transactions —
-and `disable-subjective-account-billing` excludes named accounts.
+`subjective-account-decay-time-minutes`. The CPU of an action paid by a `sysio.*` contract stays charged to its
+first authorizer after the transaction lands: every node reads it from each applied block's receipts
+(`disable-subjective-sysio-authorizer-billing` turns this off). NET is billed the same way, in billable bytes, up to
+`subjective-account-net-allowed-bytes` above an account's own NET. Three switches turn the whole mechanism off for
+a class of traffic — contract payers (`disable-subjective-payer-billing`, on by default), P2P transactions, and
+API transactions — and `disable-subjective-account-billing` excludes named accounts. Every node also excludes
+the accounts chain state names, reloaded every 120 irreversible blocks: the `sysio.system` table `subjexempt`,
+and the active batch and underwriter operators of `sysio.opreg`.
 
 ## Enabling / configuration
 
@@ -141,11 +157,11 @@ snapshots-dir = snapshots
 ```
 
 A snapshot provider — note that provider mode and `producer-name` are mutually exclusive, and that the
-account's `active` authority has to be satisfied by one of the configured `wire` keys:
+producer's `snapshot` permission has to be satisfied by one of the configured `wire` keys:
 
 ```ini
-snapshot-provider-account = <your-account>
-signature-provider = <key-name>,wire,wire,<your-public-key>,KEY:<your-private-key>
+snapshot-producer-name = <your-account>
+signature-provider = <key-name>,wire,wire,<snapshot-public-key>,KEY:<snapshot-private-key>
 snapshots-dir = snapshots
 ```
 
@@ -158,8 +174,8 @@ nodeop --producer-name <your-account> \
        --max-transaction-time 499 \
        --production-pause-vote-timeout-ms 6000
 
-nodeop --snapshot-provider-account <your-account> \
-       --signature-provider <key-name>,wire,wire,<your-public-key>,KEY:<your-private-key> \
+nodeop --snapshot-producer-name <your-account> \
+       --signature-provider <key-name>,wire,wire,<snapshot-public-key>,KEY:<snapshot-private-key> \
        --snapshots-dir snapshots
 
 nodeop --pause-on-startup   # -x; start with production paused
@@ -191,13 +207,16 @@ for `enable-stale-production`, and `-x` for `pause-on-startup`.
 | Option | Default | Meaning |
 |---|---|---|
 | `incoming-transaction-queue-size-mb` | `1024` | Maximum size in MiB of the incoming transaction queue. Beyond it, transactions are subjectively dropped with resource exhaustion. |
+| `incoming-trx-max-signatures` | `256` | Maximum signatures on a transaction received over p2p or the API. A transaction with more is rejected with `tx_too_many_sigs` before its keys are recovered. Transactions applied from blocks are not limited. |
 | `subjective-cpu-leeway-us` | `31000` | Microseconds allowed for a transaction that starts with insufficient CPU quota to complete and cover its CPU usage. |
 | `subjective-account-max-failures` | `3` | Maximum failures allowed for one account per window. |
 | `subjective-account-max-failures-window-size` | `1` | Window size, in blocks, for `subjective-account-max-failures`. |
 | `subjective-account-decay-time-minutes` | `1440` | Time over which an account returns to full subjective CPU. |
 | `subjective-account-cpu-allowed-us` | `300000` | Maximum CPU, above the account's own CPU, that one authorizing account may use within `subjective-account-decay-time-minutes`. |
-| `disable-subjective-account-billing` | unset | Account excluded from subjective CPU billing; may be repeated. |
+| `subjective-account-net-allowed-bytes` | `525000` | Maximum NET bytes, above the account's own NET, that one authorizing account may use within `subjective-account-decay-time-minutes`, counted like `subjective-account-cpu-allowed-us`. The default is 3,000 minimal `sysio.token::transfer`s of 175 bytes, the number the default CPU allowance covers at the 100 us minimum. |
+| `disable-subjective-account-billing` | unset | Account excluded from subjective CPU and NET billing; may be repeated. |
 | `disable-subjective-payer-billing` | `true` | Disable subjective CPU billing for all contract payer accounts. On by default: under contract-pays the payer is the called contract, so billing it for its callers' failures charges the party provisioned to absorb traffic rather than the account causing it. |
+| `disable-subjective-sysio-authorizer-billing` | `false` | Disable keeping the subjective CPU and NET billed to the first authorizer of an action paid by a `sysio.*` contract once its transaction is in a block. Kept by default: `sysio.*` contracts have unlimited CPU and NET, so these charges, read from every block and decaying over `subjective-account-decay-time-minutes`, are what limit their callers to `subjective-account-cpu-allowed-us` and `subjective-account-net-allowed-bytes` plus their own limits. |
 | `disable-subjective-p2p-billing` | `false` | Disable subjective CPU billing for P2P transactions. |
 | `disable-subjective-api-billing` | `false` | Disable subjective CPU billing for API transactions. |
 | `greylist-account` | unset | Account that may not reach extended CPU/NET virtual resources; may be repeated. |
@@ -216,7 +235,7 @@ for `enable-stale-production`, and `-x` for `pause-on-startup`.
 | Option | Default | Meaning |
 |---|---|---|
 | `snapshots-dir` | `snapshots` | Location of the snapshots directory. A relative path resolves against the data dir and is created if it does not exist; an absolute path must already exist, or startup fails with `No such directory '<path>'`. |
-| `snapshot-provider-account` | empty | Account used to sign and submit `votesnaphash` transactions. Setting it enables snapshot provider mode. Cannot be used alongside `producer-name`. |
+| `snapshot-producer-name` | empty | Producer account to vote snapshot hashes for; `votesnaphash` is signed with its `snapshot` permission. Setting it enables snapshot provider mode. Cannot be used alongside `producer-name`. |
 
 ## HTTP API
 
@@ -249,8 +268,9 @@ Lines an operator should recognize:
 - `read-only-threads <n>, max read-only trx time to be enforced: <n> us` and `Read-only max transaction time
   <n>us set to fit in the effective read-only window <n>us.` — the read window sizing that was actually
   applied.
-- `Snapshot provider mode: auto-scheduled snapshots every 25000 blocks (request id <n>)`, or
-  `... reusing persisted auto-schedule ...` on a restart.
+- `Snapshot provider mode: auto-scheduled snapshots every <n> blocks (request id <n>)`, or
+  `... reusing persisted snapshot request ...` on a restart, or
+  `... cadence <n> is too large for recurring snapshots; automatic scheduling disabled` above the recurring range.
 - `Producer paused.` on an explicit pause.
 - `Exception in read-only thread pool, exiting` and `Exception in producer timer thread, exiting` — either
   quits the node.
@@ -260,7 +280,7 @@ Lines an operator should recognize:
 - Startup assertion failures name the conflicting option directly: a node cannot have `producer-name`
   configured with `validation-mode` other than `full`, with neither API nor P2P transactions accepted, or with
   `read-mode = irreversible`; finalizers cannot be configured in `read-mode = irreversible`; and
-  `snapshot-provider-account cannot be used alongside producer-name`.
+  `snapshot-producer-name cannot be used alongside producer-name`.
 - Shutdown: `exit shutdown` at debug level.
 
 ## Tests
@@ -271,9 +291,10 @@ ninja -C build/debug test_producer_plugin
 ```
 
 The suite covers the implicit production-pause vote tracker, full transaction handling, block timing
-calculations, rejection of delayed transactions, and the mockable timers the production loop is built on. It
-does not cover this plugin's option parsing or validation: `test_options.cpp` holds one case, and what it
-checks is that `chain_plugin`'s `--state-dir` is honored.
+calculations, rejection of delayed transactions, and the mockable timers the production loop is built on.
+The snapshot attestation process test covers startup cadence, reuse, replacement and manual-request preservation.
+It does not cover this plugin's option parsing or validation: `test_options.cpp` holds one
+case, and what it checks is that `chain_plugin`'s `--state-dir` is honored.
 
 ## Related plugins
 

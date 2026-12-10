@@ -20,8 +20,12 @@
 #include <thread>
 
 #include "async_action_completion.hpp"
+#include "chain_epochs.hpp"
+#include "economic_clock.hpp"
 #include "group_election.hpp"
 #include "role_config.hpp"
+#include "served_chains.hpp"
+#include "synd_crank.hpp"
 #include "underwriter.hpp"
 #include "yield_cranks.hpp"
 
@@ -31,6 +35,7 @@
 #include <sysio/batch_operator_plugin/outpost_opp_job.hpp>
 #include <sysio/opp/depot/chains_registry.hpp>
 #include <sysio/opp/depot/opreg_status.hpp>
+#include <sysio.opreg/opreg_constants.hpp>
 #include <sysio/chain/abi_serializer.hpp>
 #include <sysio/chain/plugin_interface.hpp>
 #include <sysio/chain/subjective_billing.hpp>
@@ -49,9 +54,13 @@ namespace eth = fc::network::ethereum;
 namespace sol = fc::network::solana;
 
 namespace {
-   constexpr fc::microseconds DELIVERY_TIMEOUT  = fc::seconds(15);
+   /// `--batch-epoch-poll-ms` default: the longest interval between the relay's polls of a chain (the cadence of a
+   /// chain at the default 360 s epoch), and the poll interval of the depot cranks and the underwriter.
    constexpr fc::microseconds EPOCH_POLL        = fc::seconds(15);
-   constexpr fc::microseconds EPOCH_EDGE_BUFFER = fc::milliseconds(2500);
+   /// How often each outpost relay follows what its outpost emits (`--batch-outpost-follow-ms`): a third of a
+   /// 12-second Ethereum slot. Following reads from a block cursor, so the spacing bounds only how stale what it
+   /// holds may be; no block is skipped at any spacing.
+   constexpr fc::microseconds OUTPOST_FOLLOW_POLL = fc::seconds(4);
    /// Minimum spacing between this operator's `sysio.swap::tickyield` pushes per
    /// yield pool (`--batch-yield-tick-interval-ms`).
    constexpr fc::microseconds YIELD_TICK_INTERVAL = fc::minutes(1);
@@ -75,34 +84,46 @@ namespace {
    /// discovered at startup — keeps `epoch_tick` viable so a cold-sync node
    /// that finds outposts later still responds.
    constexpr std::size_t MIN_CRON_THREADS = 5;
-   /// Inbound plus outbound cron entries for each active outpost.
-   constexpr std::size_t OPP_CRON_JOBS_PER_OUTPOST = 2;
+   /// Inbound, outbound, backlog and follow cron entries for each relayed outpost. Each holds a pool thread while
+   /// it runs (the follow entry for up to the delivery timeout on a slow log scan), so the pool has one per entry.
+   constexpr std::size_t OPP_CRON_JOBS_PER_OUTPOST = 4;
    /// The plugin-wide epoch polling cron entry.
    constexpr std::size_t EPOCH_TICK_CRON_JOBS = 1;
+   /// The depot cranks' polling cron entry (disputes, economic clock, yield).
+   constexpr std::size_t CRANK_CRON_JOBS = 1;
    /// The underwriter's polling cron entry.
    constexpr std::size_t UNDERWRITER_CRON_JOBS = 1;
    /// The kick crank's polling cron entry.
    constexpr std::size_t KICK_CRON_JOBS = 1;
    /// Exact secondary-index lookups should return at most the matching row.
    constexpr uint32_t EXACT_LOOKUP_LIMIT = 1;
+   /// Rows per page of a secondary-index range read (`read_index_range`), which pages until the range is done.
+   constexpr uint32_t RANGE_PAGE_ROWS = 50;
    /// How long past the head block's time a pushed transaction stays valid.
    constexpr fc::microseconds PUSH_EXPIRATION = fc::seconds(30);
+   /// How long a depot read, or a depot push tied to no one chain, may take: a push is not waited on past its
+   /// expiration. A chain's own pushes take its delivery timeout (`batch_operator_detail::derive_cadence`).
+   constexpr fc::microseconds DEPOT_CALL_TIMEOUT = PUSH_EXPIRATION;
 
-   /// Work units of the `sysio.synd::crank` the underwriter pushes every pass.
+   /// Work units per `sysio.synd::crank`; the contract clamps its own work and examination budgets.
    constexpr uint32_t UNDERWRITER_CRANK_LIMIT = 16;
-   /// Requests one `sysio.bond::prune`, and envelopes one `sysio.synd::pruneenv`, act on.
+   /// Requests one `sysio.bond::prune` examines (at most sysio.bond's MAX_PRUNE_LIMIT), and envelopes one
+   /// `sysio.synd::pruneenv` acts on.
    constexpr uint32_t UNDERWRITER_PRUNE_LIMIT = 64;
    /// Spacing of the underwriter's housekeeping: its prunes, and its claims of what a forfeited bond earned.
    constexpr fc::microseconds UNDERWRITER_HOUSEKEEPING_INTERVAL = fc::minutes(10);
    /// Spacing of the underwriter's rebuild of its outpost clients from `sysio.chains`.
    constexpr fc::microseconds UNDERWRITER_CLIENTS_INTERVAL = fc::minutes(1);
-   /// Spacing of the underwriter's crank while no envelope request is in play: a bucket refill or a cleared cord
-   /// still lets queued releases move.
+   /// Fallback spacing when no epoch, trace, accept/approve or outcome-sync trigger requests a crank.
    constexpr fc::microseconds UNDERWRITER_IDLE_CRANK_INTERVAL = fc::minutes(5);
    /// What a signer signs at startup to show that its signatures recover to its own key.
    constexpr std::string_view SIGNER_PROBE = "batch_operator_plugin signer probe";
    /// A `kv::global` singleton table holds exactly one row.
    constexpr uint32_t SINGLETON_ROW_LIMIT = 1;
+   /// Why a relay job is dropped: its chain is no longer relayed, or `sysio.msgch::deliver` refuses the operator's own
+   /// status on every chain.
+   constexpr std::string_view JOB_DROP_UNRELAYED      = "unrelayed";
+   constexpr std::string_view JOB_DROP_REFUSED_STATUS = "refused-status";
 
    // ── WIRE contract identifiers (actions, tables, indexes, field names) ──
    // Centralised so a contract rename/refactor shows up as one search hit,
@@ -110,9 +131,10 @@ namespace {
    // renamed to something else.
 
    namespace msgch {
-      constexpr auto account             = "sysio.msgch";
+      constexpr auto account             = batch_operator_detail::consensus::account;
       constexpr auto table_envelopes     = "envelopes";
       constexpr auto table_outenvelopes  = "outenvelopes";
+      constexpr auto table_outpcons      = batch_operator_detail::consensus::table_outpcons;
       constexpr auto action_deliver      = "deliver";
       constexpr auto action_chkcons      = "chkcons";
       /// Field names on `envelope_entry` / `outbound_envelope` rows.
@@ -122,37 +144,18 @@ namespace {
          constexpr auto status         = "status";
          constexpr auto raw_envelope   = "raw_envelope";
          constexpr auto envelope_hash  = "envelope_hash";
-         constexpr auto batch_op_name  = "batch_op_name";
+         constexpr auto batch_op_name  = batch_operator_detail::envelope_batch_op_field;
          constexpr auto data           = "data";
       }
    }
 
-   namespace opreg {
-      constexpr auto account            = "sysio.opreg";
-      constexpr auto table_operators    = "operators";
-      /// Field names on `operator_entry` rows. Used by the awareness poll
-      /// that gates the relay loop on a SLASHED / TERMINATED status flip.
-      namespace field {
-         constexpr auto status = "status";
-      }
-      // `OperatorStatus` enum spellings + the `is_active` decision live
-      // in `sysio/opp/depot/opreg_status.hpp`, beside the other shared depot
-      // row views, so any client reads the same source of truth.
-   }
+   // The awareness poll that gates chkcons, the cranks and the relay jobs reads `operators::status`; the relayed chains
+   // come from this operator's `servchains` rows. The `OperatorStatus` spellings and the `is_active` and delivery
+   // decisions live in `sysio/opp/depot/opreg_status.hpp`.
+   namespace opreg = sysio::opreg_names;
 
-   namespace epoch {
-      constexpr auto account            = "sysio.epoch";
-      constexpr auto table_epochstate   = "epochstate";
-      /// Field names on `epoch_state` singleton.
-      namespace field {
-         constexpr auto current_epoch_index    = "current_epoch_index";
-         constexpr auto current_batch_op_group = "current_batch_op_group";
-         constexpr auto is_paused              = "is_paused";
-         constexpr auto batch_op_groups        = "batch_op_groups";
-         constexpr auto current_epoch_start    = "current_epoch_start";
-         constexpr auto next_epoch_start       = "next_epoch_start";
-      }
-   }
+   /// The per-chain consensus epoch tables (`chain_epochs.hpp`).
+   namespace epoch = batch_operator_detail::epoch;
 
    namespace chalg {
       constexpr auto account           = "sysio.chalg";
@@ -181,7 +184,9 @@ namespace {
    constexpr std::array RELAY_ACTIONS{
       pushed_action{msgch::account, msgch::action_deliver},
       pushed_action{msgch::account, msgch::action_chkcons},
+      pushed_action{batch_operator_detail::backlog::account, batch_operator_detail::backlog::action_reportqueue},
       pushed_action{chalg::account, chalg::action_chkdispute},
+      pushed_action{batch_operator_detail::economy::account, batch_operator_detail::economy::action_tickeconomy},
       pushed_action{batch_operator_detail::swap::account, batch_operator_detail::swap::action_tickyield},
       pushed_action{batch_operator_detail::liq::account, batch_operator_detail::liq::action_queueyield},
    };
@@ -205,20 +210,8 @@ namespace {
                                               batch_operator_detail::liq::account};
 }
 
-// ---------------------------------------------------------------------------
-//  Outpost descriptor — one per registered outpost
-// ---------------------------------------------------------------------------
-struct outpost_descriptor {
-   uint64_t  id          = 0;
-   ChainKind chain_kind  = CHAIN_KIND_UNKNOWN;
-   uint32_t  chain_id    = 0;
-   /// Remote contract identities from the row's nested `outpost` struct. EVM
-   /// rows carry both; an SVM row carries `opp_addr` alone, because the single
-   /// outpost program serves both directions. Either may be empty while the
-   /// remote contract is not yet deployed — `build_opp_jobs` fails closed.
-   std::string opp_addr;
-   std::string opp_inbound_addr;
-};
+using batch_operator_detail::outpost_descriptor;
+using batch_operator_detail::unserviceable_chain;
 
 namespace {
    /// The remote contract identities a relay job or an underwriter client was built for, so a `setoutpost`
@@ -241,12 +234,6 @@ namespace {
    struct built_outpost_client {
       std::shared_ptr<sysio::outpost_client> client;
       outpost_deployment                     deployment;
-   };
-
-   /// A chain this node cannot serve, and why.
-   struct unserviceable_chain {
-      std::string code;
-      std::string why;
    };
 
    /// A `sysio.liq` shadow, as the underwriter uses it.
@@ -298,7 +285,7 @@ struct batch_operator_plugin::impl {
    /// an account was configured. There is no separate enable flag.
    bool         enabled             = false;
    fc::microseconds epoch_poll          = EPOCH_POLL;
-   fc::microseconds delivery_timeout    = DELIVERY_TIMEOUT;
+   fc::microseconds outpost_follow_poll = OUTPOST_FOLLOW_POLL;
    fc::microseconds yield_tick_interval = YIELD_TICK_INTERVAL;
 
    /// `account@permission` the underwriter bonds and claims as (`batch-underwriter-account`).
@@ -306,8 +293,8 @@ struct batch_operator_plugin::impl {
    /// Derived from `underwriter_auth` at plugin_initialize: the underwriter runs iff an account was configured,
    /// with or without the relay.
    bool                    underwriter_enabled = false;
-   /// `batch-underwriter-max-exposure`, by shadow symbol code: the most the underwriter may have bonded at once.
-   std::map<chain::symbol_code, chain::asset> underwriter_caps;
+   /// Explicit exposure policies by shadow symbol code; default-created entries disable underwriting.
+   std::map<chain::symbol_code, batch_operator_detail::exposure_policy> underwriter_exposure_policies;
 
    /// The relay's and the underwriter's signers, resolved by `resolve_signers` once the node is synced.
    std::optional<signer> relay_signer;
@@ -327,11 +314,17 @@ struct batch_operator_plugin::impl {
    std::map<fc::slug_name, built_outpost_client> underwriter_clients;   ///< by outpost chain code
    fc::time_point                           underwriter_clients_at;   ///< last rebuild of `underwriter_clients`
    fc::time_point                           underwriter_housekeeping_at;   ///< last housekeeping
-   fc::time_point                           underwriter_cranked_at;   ///< last crank
+   uw::synd_crank_state                     underwriter_crank;
    /// The lowest `sysio.bond::requests` id the next pass reads (`underwriter::next_scan_start`); 0 reads them all.
    uw::request_id_t                         underwriter_scan_from = 0;
+   /// Where the underwriter's prunes are in their walk of `sysio.bond::requests` (`underwriter::prune_sweep`).
+   uw::prune_sweep                          underwriter_prune_sweep;
    /// Every request the underwriter bonded, until its request row is pruned (`underwriter::remember_bonded`).
    std::set<uw::request_id_t>               underwriter_bonded;
+   /// Submitted accepts not yet accounted for by the irreversible view, including uncertain submissions.
+   uw::pending_accept_map                  underwriter_pending_accepts;
+   /// Startup quarantine in LIB time: transactions from a previous process may still be live.
+   std::optional<fc::time_point_sec>        underwriter_accepts_after;
    /// Which forfeit stops bonding (`underwriter::forfeit_watch`).
    uw::forfeit_watch                        underwriter_forfeits;
    /// `--batch-kick-crank`: whether this operator pushes `sysio.kicker::kick`.
@@ -354,23 +347,35 @@ struct batch_operator_plugin::impl {
    /// Fair bounded traversal of kicker pools across polls.
    batch_operator_detail::kick_pool_scan kick_scan;
 
-   // Epoch state tracked across polls
-   uint32_t                 current_epoch = 0;
-   /// This operator's standing for `current_epoch`. Retained across polls
-   /// because the election is decided in `parse_epoch_state` but reported in
-   /// `do_poll_epoch_state`.
-   batch_operator_detail::group_election election;
-   fc::time_point           epoch_start;
-   fc::time_point           next_epoch_start;
-   std::vector<outpost_descriptor> outposts;
+   // Relay state, written by the epoch tick, and by the deferred startup before the cron service runs. Only
+   // `chain_epochs` is read from other threads: the per-outpost jobs read it through `depot_ops`.
+   /// Each outpost chain's consensus epoch and this operator's election on it, from the last good read.
+   batch_operator_detail::chain_epochs chain_epochs;
+   /// Guards `chain_epochs` between the epoch tick that replaces it and the per-outpost jobs that read it.
+   mutable std::mutex                  chain_epochs_mx;
+   /// This operator's `servchains` memberships, from the last good read.
+   batch_operator_detail::chain_memberships memberships;
+   /// The chains this operator relays (`batch_operator_detail::relayed_chains`), recomputed every read.
+   std::set<uint64_t>                  relayed;
+   /// Every active outpost on `sysio.chains`, from the last good read.
+   std::vector<outpost_descriptor>     outposts;
+   /// When the epoch tick next reads the chains. Its cron entry fires every `epoch_tick_step`; the read waits for the
+   /// shortest poll interval of the relayed chains (`batch_operator_detail::epoch_tick_interval`).
+   fc::time_point                      next_epoch_read;
+   /// When this operator last pushed a paced `chkcons`, a re-tally or a books close, for each chain
+   /// (`batch_operator_detail::chkcons_reason`). Touched only by the epoch tick.
+   batch_operator_detail::paced_pushes paced_chkcons;
 
    // Operator awareness — set by `poll_own_status()` from sysio.opreg::operators.
-   // SLASHED / TERMINATED operators MUST stop relaying: continued deliveries
-   // would be wasted CPU on the WIRE chain (msgch's deliver action will reject
-   // since the operator no longer holds bond) AND a TERMINATED operator's
-   // bond is already remitted, so any continued participation is misleading.
-   /// Written by the epoch tick, read by the kick crank's own cron job.
+   /// Whether `chkcons`, the depot cranks and the kick crank push: false once the operator is SLASHED or TERMINATED.
+   /// Written by the epoch tick, read by the crank and kick cron jobs.
    std::atomic<bool>        is_active{true};
+   /// Whether the relay jobs run: `sysio.msgch::deliver` accepts the operator's status, which only ACTIVE passes.
+   /// False until a read of the status shows ACTIVE. Written and read by the epoch tick, and by the deferred startup
+   /// before the cron service runs.
+   bool                     status_delivers = false;
+   /// Whether `poll_own_status` has read the status once. Same threads as `status_delivers`.
+   bool                     status_read = false;
 
    // Plugin references
    chain_plugin*                     chain_plug = nullptr;
@@ -383,15 +388,22 @@ struct batch_operator_plugin::impl {
    signal<void(const opp::debugging::DebugEnvelopeEvent&)> debug_envelope_signal;
 
    /// Private cron_service owned by this plugin, created by `run_deferred_startup` and sized from the outposts
-   /// discovered then. It runs the relay's epoch_tick and per-outpost jobs, which `refresh_outposts` adds and
-   /// removes as governance changes the active set, and the underwriter's poll. Stopped at plugin_shutdown.
+   /// discovered then. It runs the relay's epoch_tick, cranks and per-outpost jobs, which `refresh_relay` adds and
+   /// removes as the relayed chain set changes, and the underwriter's poll. Stopped at plugin_shutdown.
    sysio::services::cron_service_ptr cron_svc;
    std::vector<cron_service::job_id_t> cron_job_ids;
-   /// Cron job IDs for a scheduled outpost relay pair.
+   /// Cron job IDs for a scheduled outpost relay job's four entries, and the chain's poll interval the outbound,
+   /// inbound and backlog entries run at (the follow entry runs at `outpost_follow_poll`).
    struct scheduled_opp_job_ids {
       cron_service::job_id_t outbound = 0;
       cron_service::job_id_t inbound  = 0;
+      cron_service::job_id_t backlog  = 0;
+      cron_service::job_id_t follow   = 0;
+      fc::microseconds       interval;
    };
+   static_assert(sizeof(scheduled_opp_job_ids) ==
+                    OPP_CRON_JOBS_PER_OUTPOST * sizeof(cron_service::job_id_t) + sizeof(fc::microseconds),
+                 "OPP_CRON_JOBS_PER_OUTPOST sizes the cron pool: one thread for each per-outpost entry held here");
    std::map<uint64_t, scheduled_opp_job_ids> scheduled_opp_jobs;
    std::atomic<bool>                 shutting_down{false};
 
@@ -454,14 +466,42 @@ struct batch_operator_plugin::impl {
          return _impl.has_delivered_envelope(chain_code, epoch_index);
       }
 
-      void deliver_to_depot(uint64_t chain_code,
-                            const std::vector<char>& raw_messages) override {
-         _impl.push_action(
+      push_outcome deliver_to_depot(uint64_t chain_code,
+                                    const std::vector<char>& raw_messages,
+                                    fc::microseconds timeout) override {
+         return _impl.push_action(
             msgch::account, msgch::action_deliver, *_impl.relay_signer,
             fc::mutable_variant_object()
                (msgch::field::batch_op_name, _impl.operator_account.to_string())
                (msgch::field::chain_code,    chain_code)
-               (msgch::field::data,          raw_messages));
+               (msgch::field::data,          raw_messages),
+            timeout);
+      }
+
+      void push_chkcons_if_due(uint64_t chain_code) override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         if (!view || !batch_operator_detail::pushes_chkcons_after_delivery(*view, fc::time_point::now())) return;
+         _impl.push_chkcons(chain_code);
+      }
+
+      bool has_reported_backlog(uint64_t chain_code, uint32_t epoch_index) override {
+         return _impl.has_reported_backlog(chain_code, epoch_index);
+      }
+
+      bool report_backlog(uint64_t chain_code, uint32_t epoch_index, uint32_t pending_count,
+                          uint64_t oldest_pending_ms) override {
+         namespace backlog = batch_operator_detail::backlog;
+         // A refusal is an expected race with the chain's epoch state, read a poll earlier: the epoch moved on, or
+         // its group changed.
+         return _impl.push_action(backlog::account, backlog::action_reportqueue, *_impl.relay_signer,
+                                  fc::mutable_variant_object()
+                                     (backlog::field::batch_op,          _impl.operator_account.to_string())
+                                     (backlog::field::chain_code,        chain_code)
+                                     (backlog::field::epoch_index,       epoch_index)
+                                     (backlog::field::pending_count,     pending_count)
+                                     (backlog::field::oldest_pending_ms, oldest_pending_ms),
+                                  _impl.delivery_timeout_of(chain_code), nullptr,
+                                  batch_operator_detail::refusal_log::info) == push_outcome::accepted;
       }
 
       void emit_debug_envelope(sysio::opp::debugging::DebugEnvelopeEvent event) override {
@@ -473,16 +513,37 @@ struct batch_operator_plugin::impl {
          _impl.debug_envelope_signal(event);
       }
 
-      bool     within_epoch_window() const override { return _impl.within_epoch_window(); }
-      bool     is_elected()         const override { return _impl.election.is_elected; }
-      uint32_t current_epoch()      const override { return _impl.current_epoch; }
-      bool     is_epoch_boundary_past() const override {
-         // `next_epoch_start` is cached on `_impl` from
-         // `sysio.epoch::epochstate`. Empty time_point = no cache yet
-         // (pre-bootstrap) → conservative `false`. Otherwise compare
-         // against wall clock.
-         if (_impl.next_epoch_start == fc::time_point()) return false;
-         return fc::time_point::now() >= _impl.next_epoch_start;
+      // Each query reads the chain's last-read view; a chain without one answers false or 0.
+      bool is_elected(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view && view->election.is_elected;
+      }
+      bool is_on_duty(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view && batch_operator_detail::is_on_duty(*view);
+      }
+      uint32_t current_epoch(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view ? view->epoch_index : 0;
+      }
+      fc::microseconds late_window_left(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view ? batch_operator_detail::late_window_left(*view, fc::time_point::now()) : fc::microseconds();
+      }
+      bool reports_backlog(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view && batch_operator_detail::reports_backlog(*view, fc::time_point::now());
+      }
+      bool is_decided(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view && view->decided;
+      }
+      fc::microseconds minimum_duration(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view ? view->epoch_duration : fc::microseconds();
+      }
+      fc::microseconds delivery_timeout(uint64_t chain_code) const override {
+         return _impl.delivery_timeout_of(chain_code);
       }
    };
 
@@ -507,14 +568,14 @@ struct batch_operator_plugin::impl {
    /// so chainbase iteration runs during the controller's read window instead of racing with block apply.
    sysio::chain_apis::read_only::get_table_rows_result
    read_table(sysio::chain_apis::read_only::get_table_rows_params p) {
-      return chain_plug->read_table_rows(std::move(p), delivery_timeout, "batch_operator", shutting_down);
+      return chain_plug->read_table_rows(std::move(p), DEPOT_CALL_TIMEOUT, "batch_operator", shutting_down);
    }
 
    /// `read_table`, but nullopt when the read failed (logged by chain_plugin), so a caller that must not act on a
    /// partial view can tell a failure from an empty table.
    std::optional<sysio::chain_apis::read_only::get_table_rows_result>
    read_table_checked(sysio::chain_apis::read_only::get_table_rows_params p) {
-      return chain_plug->read_table_rows_checked(std::move(p), delivery_timeout,
+      return chain_plug->read_table_rows_checked(std::move(p), DEPOT_CALL_TIMEOUT,
                                                  chain_plug->get_abi_serializer_max_time(), "batch_operator",
                                                  shutting_down);
    }
@@ -535,73 +596,160 @@ struct batch_operator_plugin::impl {
       return std::move(rows->rows);
    }
 
-   /// Check if this operator already delivered an envelope for the
-   /// given outpost + epoch by querying msgch::envelopes via the
-   /// byoutepoch secondary index.
+   /// Every row of `code::table` whose `index` secondary key lies in `range`, values only, read page by page until the
+   /// range is done; nullopt when a read failed (logged by chain_plugin). A non-unique key spans several rows, which an
+   /// exact-match `find` would cut to its first.
+   std::optional<fc::variants> read_index_range(std::string_view code, std::string_view table, std::string_view index,
+                                                const batch_operator_detail::index_range& range) {
+      return batch_operator_detail::read_range(
+         range, [&](const std::string& lower_bound,
+                    const std::string& upper_bound) -> std::optional<batch_operator_detail::table_page> {
+            sysio::chain_apis::read_only::get_table_rows_params p;
+            p.code        = chain::name(code);
+            p.scope       = std::string(code);
+            p.table       = std::string(table);
+            p.index_name  = std::string(index);
+            p.lower_bound = lower_bound;
+            p.upper_bound = upper_bound;
+            p.limit       = RANGE_PAGE_ROWS;
+            p.values_only = true;
+            std::optional<sysio::chain_apis::read_only::get_table_rows_result> rows = read_table_checked(std::move(p));
+            if (!rows) return std::nullopt;
+            return batch_operator_detail::table_page{
+               .rows = std::move(rows->rows), .more = rows->more, .next_key = std::move(rows->next_key)};
+         });
+   }
+
+   /// Whether this operator already delivered an envelope for outpost `chain_code`'s epoch `epoch_index`: every
+   /// `sysio.msgch::envelopes` row of that chain epoch (its `byoutepoch` range, one row per deliverer), searched for
+   /// this operator. False when the read failed: a delivery the depot already holds is refused as a duplicate.
    bool has_delivered_envelope(uint64_t chain_code, uint32_t epoch_index) {
-      // Canonical (outpost, epoch) packing per sysio.opp.common/opp_keys.hpp —
-      // chain_code (a slug_name, up to 48 bits) occupies bits 32-79, epoch bits 0-31.
-      // The byoutepoch index is uint128; serialize the bound as a decimal string so
-      // the JSON round-trip stays lossless past 2^64.
-      auto op_account = operator_account;
-      // chain_plugin::get_table_rows forwards secondary-index bounds through
-      // be_key_codec::encode_key, which unconditionally calls get_object() on
-      // the JSON-parsed bound. A bare scalar like "5" therefore throws
-      // bad_cast. Wrap the composite key under the `byoutepoch` field to
-      // satisfy the codec. Use `find=` rather than equal lower/upper bounds
-      // because chain_plugin's secondary-index iteration breaks on
-      // `sk >= ub_sv` — `find` mode appends a null byte to the upper bound
-      // so the secondary key compares strictly less than it.
+      const std::optional<fc::variants> rows =
+         read_index_range(msgch::account, msgch::table_envelopes, batch_operator_detail::byoutepoch_index_name,
+                          batch_operator_detail::byoutepoch_range(chain_code, epoch_index));
+      if (!rows) return false;
+      try {
+         return batch_operator_detail::delivered_by(*rows, operator_account);
+      } catch (const fc::exception& e) {
+         wlog("batch_operator: an envelopes row did not decode: {}", e.top_message());
+         return false;
+      }
+   }
+
+   /// Whether this operator's `sysio.msgch::qreports` row for outpost `chain_code` was made in epoch `epoch_index`,
+   /// by an exact lookup of the row. False when the read failed: a report made again is only a re-tally.
+   bool has_reported_backlog(uint64_t chain_code, uint32_t epoch_index) {
+      namespace backlog = batch_operator_detail::backlog;
       sysio::chain_apis::read_only::get_table_rows_params p;
-      p.code        = chain::name(msgch::account);
-      p.scope       = msgch::account;
-      p.table       = msgch::table_envelopes;
-      p.find        = batch_operator_detail::byoutepoch_find_bound(chain_code, epoch_index);
-      p.index_name  = batch_operator_detail::byoutepoch_index_name;
+      p.code        = chain::name(backlog::account);
+      p.scope       = backlog::account;
+      p.table       = backlog::table_qreports;
+      p.find        = batch_operator_detail::queue_report_find_bound(chain_code, operator_account);
+      p.limit       = EXACT_LOOKUP_LIMIT;
       p.values_only = true;
-      p.filter      = [op_account](const fc::variant& row) {
-         return chain::name(row[msgch::field::batch_op_name].as_string()) == op_account;
-      };
-      auto rows = read_table(std::move(p));
-      return !rows.rows.empty();
+      const std::optional<sysio::chain_apis::read_only::get_table_rows_result> rows = read_table_checked(std::move(p));
+      if (!rows) return false;
+      try {
+         return batch_operator_detail::reported_in_epoch(rows->rows, chain_code, operator_account, epoch_index);
+      } catch (const fc::exception& e) {
+         wlog("batch_operator: a qreports row did not decode: {}", e.top_message());
+         return false;
+      }
    }
 
    // -----------------------------------------------------------------------
    //  Epoch state polling
    // -----------------------------------------------------------------------
 
+   /**
+    * The epoch tick. Re-reads every chain's consensus epoch, this operator's memberships and the active outposts,
+    * rebuilds the relay over the chains it relays (`refresh_relay`), then pushes `sysio.msgch::chkcons` for each of
+    * them it is elected on. Its cron entry fires every `epoch_tick_step` (a second); a tick reads only once the
+    * shortest poll interval of the relayed chains has passed since the last read: 1/24 of the shortest relayed
+    * chain epoch, no more often than once a second and at least every `epoch_poll`.
+    *
+    * A chain's genesis advance (epoch 0 -> 1) is not a batch operator's: `sysio.msgch::bootstrap` and `bootchain`
+    * run it under msgch's own authority. From epoch 1 on the elected group TRIGGERS each advance with `chkcons`,
+    * which sends the inline `sysio.epoch::advance` (again under msgch's authority) once the chain's epoch is decided
+    * and the chain is due (`due_at`), and any operator serving the chain does once it has stayed due past the
+    * liveness grace; an operator never authorizes an advance directly.
+    */
    void poll_epoch_state() {
       if (shutting_down || !enabled) return;
+      const fc::time_point now = fc::time_point::now();
+      if (now < next_epoch_read) return;
       try {
-         do_poll_epoch_state();
+         refresh_relay();
       } FC_LOG_AND_DROP();
-      // Awareness: refresh own status from the depot's bond ledger. SLASHED
-      // / TERMINATED operators short-circuit the relay loop below.
-      try {
-         poll_own_status();
-      } FC_LOG_AND_DROP();
+      next_epoch_read = batch_operator_detail::next_epoch_read_at(
+         now, batch_operator_detail::epoch_tick_interval(chain_epochs, relayed, epoch_poll),
+         batch_operator_detail::epoch_tick_step(epoch_poll));
+      // SLASHED / TERMINATED operators push nothing (`refresh_relay` read the status).
       if (!is_active) return;
+      push_chkcons();
+   }
+
+   /// Push `sysio.msgch::chkcons` for every relayed chain `batch_operator_detail::chkcons_chains` names: as an
+   /// elected operator, for a decided epoch once the chain is due (`chkcons` advances it), and at most once per chain
+   /// minimum for an epoch undecided past the chain minimum (`chkcons` re-tallies it) or for previous-epoch books
+   /// open past the late-delivery window (`chkcons` closes them), which the group on duty of a chain a dispute pauses
+   /// pushes too; as any ACTIVE operator serving the chain, for a
+   /// decided epoch that has stayed due past the liveness grace, which its elected group has not advanced. A decided
+   /// epoch on an idle chain whose books have closed needs nothing. The action is permissionless, but a push from every
+   /// batch operator every poll would waste transaction slots. A failed push is logged and the next chain is still
+   /// pushed.
+   void push_chkcons() {
+      using batch_operator_detail::chkcons_reason;
+      const fc::time_point                                   now = fc::time_point::now();
+      const std::vector<batch_operator_detail::chkcons_push> pushes =
+         batch_operator_detail::chkcons_chains(chain_epochs, relayed, now, paced_chkcons, status_delivers);
+      batch_operator_detail::record_paced_pushes(paced_chkcons, pushes, now);
+      for (const batch_operator_detail::chkcons_push& push : pushes) {
+         if (push.reason == chkcons_reason::liveness) {
+            wlog("batch_operator: chain {} has stayed due past the liveness grace without advancing; pushing "
+                 "chkcons as an operator serving it",
+                 fc::slug_name{push.chain_code}.to_string());
+         }
+         push_chkcons(push.chain_code);
+      }
+   }
+
+   /// Push `sysio.msgch::chkcons` for `chain_code`, under the chain's delivery timeout. A failed push is logged.
+   void push_chkcons(uint64_t chain_code) {
+      try {
+         push_action(msgch::account, msgch::action_chkcons, *relay_signer,
+                     fc::mutable_variant_object()(msgch::field::chain_code, chain_code),
+                     delivery_timeout_of(chain_code));
+      } catch (const fc::exception& e) {
+         dlog("batch_operator: chkcons({}): {}", fc::slug_name{chain_code}.to_string(), e.to_string());
+      } catch (const std::exception& e) {
+         dlog("batch_operator: chkcons({}): {}", fc::slug_name{chain_code}.to_string(), e.what());
+      }
+   }
+
+   /**
+    * The depot cranks no election gates: every OPEN envelope dispute, every due economic epoch and the yield cranks.
+    * Runs as its own cron job every `epoch_poll`, so neither its pushes, each of which may wait out
+    * `DEPOT_CALL_TIMEOUT`, nor its cadence follow the epoch tick, which a short chain epoch speeds up. Pushes only for
+    * an ACTIVE operator, as the epoch tick last read it.
+    */
+   void crank_tick() {
+      if (shutting_down || !enabled || !is_active) return;
       if (!relay_signer_valid) report_stale_signer(*relay_signer, "the relay");
 
-      // chkcons advances the epoch on consensus. Only the elected operator
-      // should push it — the contract verifies authorization regardless,
-      // but pushing from every batch op wastes trx slots.
-      if (election.is_elected) {
-         try {
-            push_action(msgch::account, msgch::action_chkcons, *relay_signer,
-                        fc::mutable_variant_object());
-         } catch (const fc::exception& e) {
-            dlog("batch_operator: chkcons: {}", e.to_string());
-         }
-      }
-
-      // Tally any OPEN envelope dispute. Deliberately NOT gated on `is_elected`
+      // Tally any OPEN envelope dispute. Deliberately NOT gated on election
       // — see crank_open_disputes.
       try {
          crank_open_disputes();
       } FC_LOG_AND_DROP();
 
-      // Sell queued yield and queue reported yield. Not gated on `is_elected`
+      // Open every due economic epoch. Not gated on election either — see
+      // crank_economic_clock.
+      try {
+         crank_economic_clock();
+      } FC_LOG_AND_DROP();
+
+      // Sell queued yield and queue reported yield. Not gated on election
       // either — see crank_yield. Idle until both contracts are deployed.
       refresh_yield_contract_presence();
       if (yield_contracts_deployed) {
@@ -617,10 +765,10 @@ struct batch_operator_plugin::impl {
     * `sysio.chalg::opendispute` sends `sysio.epoch::pause`, and `chkdispute` is
     * the ONLY action that tallies the Tier-1 votes, dispatches the winning
     * envelope and lifts that pause. Nothing on chain drives it: an envelope
-    * dispute halts `sysio.epoch::advance` itself, so no inline poke from the
-    * epoch cycle can reach it. Without this crank a
-    * dispute stays OPEN after Tier-1 has already reached quorum, and epoch
-    * advancement is paused indefinitely.
+    * dispute halts the disputed chain's `sysio.epoch::advance` itself, so no
+    * inline poke from the epoch cycle can reach it. Without this crank a
+    * dispute stays OPEN after Tier-1 has already reached quorum, and the
+    * disputed chain's epoch advancement is paused indefinitely.
     *
     * Not gated on `is_elected` (unlike the `chkcons` push above): the elected
     * operator may be the very one that is offline or delivered the
@@ -629,11 +777,8 @@ struct batch_operator_plugin::impl {
     * `chkdispute` asserts the dispute is still OPEN, which makes a redundant
     * push a cheap no-op.
     *
-    * The scan is a full-table filter rather than a `byepoch` index lookup: the
-    * table retains RESOLVED rows as the audit trail, but disputes are rare and
-    * `poll_own_status` already scans a comparably-sized table each tick. If
-    * disputes ever become frequent, bound this by `current_epoch` via the
-    * `byepoch` secondary index.
+    * The scan is a full-table filter: the table retains RESOLVED rows as the
+    * audit trail, but disputes are rare.
     */
    void crank_open_disputes() {
       sysio::chain_apis::read_only::get_table_rows_params p;
@@ -658,11 +803,76 @@ struct batch_operator_plugin::impl {
 
          try {
             push_action(chalg::account, chalg::action_chkdispute, *relay_signer,
-                        fc::mutable_variant_object()(chalg::field::dispute_id, dispute_id));
+                        fc::mutable_variant_object()(chalg::field::dispute_id, dispute_id), DEPOT_CALL_TIMEOUT);
          } catch (const fc::exception& e) {
             // Expected-transient: the dispute resolved between the scan and the push, or
             // another operator's crank won the race.
             dlog("batch_operator: chkdispute({}): {}", dispute_id, e.to_string());
+         }
+      }
+   }
+
+   /**
+    * Crank `sysio.epoch::tickeconomy` for every economic epoch whose grid boundary has passed, oldest
+    * first, at most `economy::ticks_per_poll` per poll (a start time in the past, or a stall, catches
+    * up over successive polls).
+    *
+    * Not gated on `is_elected`: the economic clock never waits on consensus, and a dispute pause
+    * suspends the election while the clock must keep running. Every ACTIVE operator pushes the due
+    * epochs; the contract opens each one once and refuses the rest, so a redundant push costs only
+    * its refusal. Nothing is pushed before the network genesis (the `netgenesis` marker), which the
+    * contract requires. The catch-up stops at the first push that is refused or times out, so one poll
+    * waits on at most one failed tick.
+    */
+   void crank_economic_clock() {
+      using namespace batch_operator_detail;
+      sysio::chain_apis::read_only::get_table_rows_params genesis;
+      genesis.code        = chain::name(economy::account);
+      genesis.scope       = economy::account;
+      genesis.table       = economy::table_netgenesis;
+      genesis.limit       = SINGLETON_ROW_LIMIT;
+      genesis.values_only = true;
+      const auto genesis_rows = read_table_checked(std::move(genesis));
+      if (!genesis_rows) return;   // a failed read is not "no genesis yet"
+      const bool network_genesis_done = !genesis_rows->rows.empty();
+
+      sysio::chain_apis::read_only::get_table_rows_params config;
+      config.code        = chain::name(economy::account);
+      config.scope       = economy::account;
+      config.table       = economy::table_economycfg;
+      config.limit       = SINGLETON_ROW_LIMIT;
+      config.values_only = true;
+      const auto config_rows = read_table_checked(std::move(config));
+      if (!config_rows || config_rows->rows.empty() || !config_rows->rows.front().is_object()) return;
+
+      sysio::chain_apis::read_only::get_table_rows_params state;
+      state.code        = chain::name(economy::account);
+      state.scope       = economy::account;
+      state.table       = economy::table_economystate;
+      state.limit       = SINGLETON_ROW_LIMIT;
+      state.values_only = true;
+      const auto state_rows = read_table_checked(std::move(state));
+      if (!state_rows) return;   // a failed read is not "no ticks yet"
+      const bool has_state = !state_rows->rows.empty() && state_rows->rows.front().is_object();
+
+      const auto clock = decode_economic_clock(
+         config_rows->rows.front().get_object(), has_state ? &state_rows->rows.front().get_object() : nullptr);
+      if (!clock) return;
+
+      for (const uint32_t epoch_index :
+           economic_epochs_due(*clock, network_genesis_done, fc::time_point::now(), economy::ticks_per_poll)) {
+         try {
+            // A later index cannot open before this one, so a refused or timed-out push ends the
+            // catch-up; the next poll re-reads the clock.
+            if (push_action(economy::account, economy::action_tickeconomy, *relay_signer,
+                            fc::mutable_variant_object()(economy::field::epoch_index, epoch_index),
+                            DEPOT_CALL_TIMEOUT) != push_outcome::accepted) {
+               break;
+            }
+         } catch (const fc::exception& e) {
+            // Expected-transient: another operator opened the epoch first.
+            dlog("batch_operator: tickeconomy({}): {}", epoch_index, e.to_string());
+            break;
          }
       }
    }
@@ -763,11 +973,11 @@ struct batch_operator_plugin::impl {
          if (!code) continue;
          const auto queued = queued_by_pool.find(code->value);
          if (queued == queued_by_pool.end() || queued->second <= 0) continue;
-         const auto pool = symbol_code_name(*code);
+         const auto pool = code->name();
          if (!yield_tick_spacing.due(pool, now, yield_tick_interval)) continue;
          try {
             push_action(swap::account, swap::action_tickyield, *relay_signer,
-                        fc::mutable_variant_object()(swap::field::pair_token, *code));
+                        fc::mutable_variant_object()(swap::field::pair_token, *code), DEPOT_CALL_TIMEOUT);
             yield_tick_spacing.mark(pool, now);
          } catch (const fc::exception& e) {
             // Expected-transient: another operator's tick sold the clip first, or the
@@ -792,18 +1002,18 @@ struct batch_operator_plugin::impl {
          if (!code || !value || asset_amount(*value, liq::field::quantity) <= 0) continue;
          try {
             push_action(liq::account, liq::action_queueyield, *relay_signer,
-                        fc::mutable_variant_object()(liq::field::sym, *code));
+                        fc::mutable_variant_object()(liq::field::sym, *code), DEPOT_CALL_TIMEOUT);
          } catch (const fc::exception& e) {
             // Expected-transient: another operator queued it first. Persistent while
             // the shadow has no yield pool yet (`regliqpool` still to come).
-            dlog("batch_operator: queueyield({}): {}", symbol_code_name(*code), e.to_string());
+            dlog("batch_operator: queueyield({}): {}", code->name(), e.to_string());
          }
       }
    }
 
    /**
     * One pass of the kick crank, run by its own cron job (`batch_operator_kick`) so that its pushes -- each may
-    * wait out a full `delivery_timeout` -- never hold up the epoch tick and the election state the per-outpost jobs
+    * wait out a full `DEPOT_CALL_TIMEOUT` -- never hold up the epoch tick and the election state the per-outpost jobs
     * read. Pushes only for an ACTIVE operator whose relay key still signs, like the epoch tick's own cranks, and
     * idles until `sysio.kicker` runs code.
     */
@@ -891,160 +1101,208 @@ struct batch_operator_plugin::impl {
       using namespace batch_operator_detail;
       try {
          push_action(kicker::account, kicker::action_kick, *relay_signer,
-                     fc::mutable_variant_object()(kicker::field::sym, code));
+                     fc::mutable_variant_object()(kicker::field::sym, code), DEPOT_CALL_TIMEOUT);
       } catch (const fc::exception& e) {
          // Expected-transient: governance removed the pool between the scan and
          // the push. Persistent while the pool's LIQ/WIRE swap pair is missing or
          // invalid, which only governance can repair.
-         dlog("batch_operator: kick({}): {}", symbol_code_name(code), e.to_string());
+         dlog("batch_operator: kick({}): {}", code.name(), e.to_string());
       }
    }
 
    /**
-    * Refresh `is_active` from `sysio.opreg::operators[operator_account]`.
-    *
-    * Reads the row's `status` field and sets `is_active` per:
-    *   * OPERATOR_STATUS_ACTIVE      -> true  (relay loop runs normally)
-    *   * OPERATOR_STATUS_SLASHED     -> false (halt; operator forfeit bond)
-    *   * OPERATOR_STATUS_TERMINATED  -> false (halt; bond remitted, slot freed)
-    *   * other / row missing         -> retain previous value (don't toggle on
-    *                                    transient table-read failure)
-    *
-    * Logs once per status transition so cluster operators can see the flip
-    * in the batch-op log without grep'ing every poll.
+    * Refresh the two gates set by this operator's own `sysio.opreg::operators` status, read by an exact lookup of its
+    * row:
+    *   * `is_active` (`opreg_status::compute_is_active`): `chkcons` and the cranks push; false once SLASHED or
+    *     TERMINATED, kept on any other status.
+    *   * `status_delivers` (`opreg_status::compute_delivers`): the relay jobs run; true only while
+    *     `sysio.msgch::deliver` accepts the status, which needs ACTIVE. The jobs start at the first read of ACTIVE;
+    *     `refresh_relay` stops them on every chain once the status is refused and rebuilds them once it reads ACTIVE
+    *     again.
+    * An operator with no row reads as UNKNOWN (`batch_operator_detail::own_status_of`). A failed read changes neither
+    * gate. Logs the first read's relay decision and each flip after it.
     */
    void poll_own_status() {
-      // `sysio.opreg::operators` is a KV table whose PK is a struct
-      // `{account: name}`; the chain_plugin's `lower_bound` / `upper_bound`
-      // expects JSON-shaped key bounds for KV tables, not the bare name
-      // string the v5 multi_index path accepted. Easiest robust fix: scan
-      // all rows and filter in-plugin — the operator count stays bounded
-      // by `op_config.max_available_*` (capped at ~100 for the lifetime
-      // of this plugin), so a linear scan once per `poll_own_status`
-      // period is cheap.
       sysio::chain_apis::read_only::get_table_rows_params p;
       p.code        = chain::name(opreg::account);
       p.scope       = opreg::account;
       p.table       = opreg::table_operators;
-      p.all_rows    = true;
+      p.find        = batch_operator_detail::operator_find_bound(operator_account);
+      p.limit       = EXACT_LOOKUP_LIMIT;
       p.values_only = true;
-      auto rows = read_table(std::move(p));
-      if (rows.rows.empty()) return;
+      const std::optional<sysio::chain_apis::read_only::get_table_rows_result> rows = read_table_checked(std::move(p));
+      if (!rows) return;
+      const std::string status = batch_operator_detail::own_status_of(rows->rows, operator_account);
 
-      auto self = operator_account.to_string();
-      fc::variant_object obj;
-      bool found = false;
-      for (auto& r : rows.rows) {
-         auto row_obj = r.get_object();
-         auto acct_it = row_obj.find("account");
-         if (acct_it != row_obj.end() && acct_it->value().as_string() == self) {
-            obj = row_obj;
-            found = true;
-            break;
-         }
-      }
-      if (!found) return;
-      auto status = obj[opreg::field::status].as_string();
-
-      bool was_active = is_active;
+      const bool was_active = is_active;
       is_active = sysio::opp::depot::opreg_status::compute_is_active(status, was_active);
-
       if (was_active && !is_active) {
-         elog("batch_operator: own status flipped to {} — halting relay loop", status);
+         elog("batch_operator: own status flipped to {} — halting chkcons and crank pushes", status);
       } else if (!was_active && is_active) {
-         ilog("batch_operator: own status flipped to ACTIVE — resuming relay loop");
+         ilog("batch_operator: own status flipped to ACTIVE — resuming chkcons and crank pushes");
+      }
+
+      const bool was_delivering = status_delivers;
+      status_delivers = sysio::opp::depot::opreg_status::compute_delivers(status, was_delivering);
+      if (!status_read) {
+         status_read = true;
+         if (status_delivers) {
+            ilog("batch_operator: own status reads ACTIVE — starting the relay jobs");
+         } else {
+            wlog("batch_operator: own status {} is refused by sysio.msgch::deliver — the relay jobs start once it "
+                 "reads ACTIVE", status);
+         }
+      } else if (was_delivering && !status_delivers) {
+         elog("batch_operator: own status {} is refused by sysio.msgch::deliver — stopping the relay jobs", status);
+      } else if (!was_delivering && status_delivers) {
+         ilog("batch_operator: own status flipped to ACTIVE — restarting the relay jobs");
+      }
+   }
+
+   /// Every chain's consensus epoch from all `epochstate` and `epochcfg` rows, and whether its current epoch is decided
+   /// from all `sysio.msgch::outpcons` rows, or nullopt when any of the three tables could not be read. A row that does
+   /// not decode is logged and left out.
+   std::optional<batch_operator_detail::chain_epochs> read_chain_epochs() {
+      const std::optional<fc::variants> states =
+         read_all_rows(epoch::account, epoch::account, epoch::table_epochstate);
+      if (!states) return std::nullopt;
+      const std::optional<fc::variants> configs = read_all_rows(epoch::account, epoch::account, epoch::table_epochcfg);
+      if (!configs) return std::nullopt;
+      const std::optional<fc::variants> consensus_rows =
+         read_all_rows(msgch::account, msgch::account, msgch::table_outpcons);
+      if (!consensus_rows) return std::nullopt;
+      batch_operator_detail::decoded_chain_epochs decoded = batch_operator_detail::decode_chain_epochs(
+         *states, *configs, *consensus_rows, operator_account, epoch_poll);
+      for (const std::string& why : decoded.skipped) {
+         wlog("batch_operator: chain epoch left out: {}", why);
+      }
+      return std::move(decoded.views);
+   }
+
+   /// This operator's `servchains` memberships, one per chain, read as its range of the `byaccount` index, or nullopt
+   /// when the table could not be read or a row did not decode.
+   std::optional<batch_operator_detail::chain_memberships> read_memberships() {
+      const std::optional<fc::variants> rows =
+         read_index_range(opreg::account, opreg::table_servchains, opreg::index_byaccount,
+                          batch_operator_detail::membership_range(operator_account));
+      if (!rows) return std::nullopt;
+      try {
+         return batch_operator_detail::decode_memberships(*rows, operator_account);
+      } catch (const fc::exception& e) {
+         wlog("batch_operator: memberships left as last read: a servchains row did not decode: {}", e.top_message());
+         return std::nullopt;
+      }
+   }
+
+   /// How long `chain_code`'s outpost calls and depot pushes may take, from its last-read epoch duration.
+   fc::microseconds delivery_timeout_of(uint64_t chain_code) const {
+      std::lock_guard<std::mutex> lock(chain_epochs_mx);
+      return batch_operator_detail::delivery_timeout_of(chain_epochs, chain_code);
+   }
+
+   /// `chain_code`'s last-read consensus epoch, or nullopt before its epoch state has been read.
+   std::optional<batch_operator_detail::chain_epoch_view> chain_epoch_of(uint64_t chain_code) const {
+      std::lock_guard<std::mutex> lock(chain_epochs_mx);
+      const auto view = chain_epochs.find(chain_code);
+      if (view == chain_epochs.end()) return std::nullopt;
+      return view->second;
+   }
+
+   /// The chain codes of `chains` as slugs, or "none".
+   static std::string describe_chains(const std::set<uint64_t>& chains) {
+      std::string names;
+      for (const uint64_t chain_code : chains) {
+         if (!names.empty()) names += ", ";
+         names += fc::slug_name{chain_code}.to_string();
+      }
+      return names.empty() ? std::string("none") : names;
+   }
+
+   /// Log, for each chain in `now_relayed`, what changed between the last-read `chain_epochs` and `views`: a new
+   /// epoch or a chain newly relayed (this operator's election on it), and a dispute pause starting or ending.
+   void report_epoch_changes(const batch_operator_detail::chain_epochs& views,
+                             const std::set<uint64_t>& now_relayed) const {
+      for (const uint64_t chain_code : now_relayed) {
+         const auto view = views.find(chain_code);
+         if (view == views.end()) continue;
+         const batch_operator_detail::chain_epoch_view& current = view->second;
+         const auto previous = chain_epochs.find(chain_code);
+         const bool known    = previous != chain_epochs.end() && relayed.contains(chain_code);
+         const std::string code = fc::slug_name{chain_code}.to_string();
+
+         if (current.is_paused && !(known && previous->second.is_paused)) {
+            ilog("batch_operator: chain {} epoch {} is paused by a dispute; nobody is elected on it until it resumes",
+                 code, current.epoch_index);
+         } else if (!current.is_paused && known && previous->second.is_paused) {
+            ilog("batch_operator: chain {} epoch {} resumed", code, current.epoch_index);
+         }
+
+         if (known && previous->second.epoch_index == current.epoch_index) {
+            if (current.election.is_elected) {
+               dlog("batch_operator: chain {} epoch {} elected", code, current.epoch_index);
+            }
+            continue;
+         }
+         if (current.election.is_elected) {
+            ilog("batch_operator: chain {} ELECTED for epoch {} (group {}, {} members)", code, current.epoch_index,
+                 current.election.my_group, current.election.current_group_members.size());
+         } else {
+            ilog("{}", batch_operator_detail::not_elected_message(chain_code, current.epoch_index, current.election));
+         }
       }
    }
 
    /**
-    * Parse epoch state into local fields.
-    * Returns {true, epoch_index} on success, {false, 0} if state is unavailable.
+    * Re-read what the relay acts on and rebuild it: this operator's own status (`poll_own_status`), every chain's
+    * consensus epoch, its memberships and the active outposts, then the chains it relays (active, and served per
+    * `batch_operator_detail::relays_chain`) and their jobs, which run only while `sysio.msgch::deliver` accepts its
+    * status. A read that fails keeps that table's last good reading, so a transient failure neither drops a chain
+    * nor clears an election. `build_opp_jobs` and `schedule_opp_jobs` are idempotent, so a chain this operator joins,
+    * or governance activates, starts relaying without a restart, and the jobs a refused status stopped restart once
+    * it reads ACTIVE again.
     */
-   std::pair<bool, uint32_t> parse_epoch_state() {
-      sysio::chain_apis::read_only::get_table_rows_params p;
-      p.code        = chain::name(epoch::account);
-      p.scope       = epoch::account;
-      p.table       = epoch::table_epochstate;
-      p.limit       = 1;
-      p.values_only = true;
-      auto state_rows = read_table(std::move(p));
-      if (state_rows.rows.empty()) return {false, 0};
-
-      auto obj = state_rows.rows[0].get_object();
-      uint32_t epoch_index = static_cast<uint32_t>(obj[epoch::field::current_epoch_index].as_uint64());
-      uint8_t  cur_group   = static_cast<uint8_t>(obj[epoch::field::current_batch_op_group].as_uint64());
-      bool     paused      = obj[epoch::field::is_paused].as_bool();
-
-      if (paused) {
-         if (election.is_elected) {
-            ilog("batch_operator: epoch paused, suspending");
-            election.is_elected = false;
-         }
-         return {false, 0};
+   void refresh_relay() {
+      try {
+         poll_own_status();
+      } FC_LOG_AND_DROP();
+      std::optional<batch_operator_detail::chain_epochs> views = read_chain_epochs();
+      if (std::optional<batch_operator_detail::chain_memberships> read = read_memberships()) {
+         memberships = std::move(*read);
+      }
+      if (std::optional<std::vector<outpost_descriptor>> active = read_active_outposts()) {
+         outposts = std::move(*active);
+         dlog("batch_operator: loaded {} outposts (sysio.chains)", outposts.size());
       }
 
-      // Determine group assignment
-      election = batch_operator_detail::evaluate_group_election(
-         cur_group, obj[epoch::field::batch_op_groups].get_array(), operator_account);
+      const std::vector<outpost_descriptor> relay_outposts = batch_operator_detail::relayed_outposts(
+         outposts, batch_operator_detail::relayed_chains(memberships, views ? *views : chain_epochs));
+      std::set<uint64_t> now_relayed;
+      for (const outpost_descriptor& op : relay_outposts) now_relayed.insert(op.id);
 
-      // Parse epoch timing
-      fc::from_variant(obj[epoch::field::current_epoch_start], epoch_start);
-      fc::from_variant(obj[epoch::field::next_epoch_start],    next_epoch_start);
-
-      if (election.is_elected) {
-         ilog("batch_operator: current_epoch={}", epoch_index);
+      if (views) {
+         report_epoch_changes(*views, now_relayed);
+         std::lock_guard<std::mutex> lock(chain_epochs_mx);
+         chain_epochs = std::move(*views);
       }
-
-      return {true, epoch_index};
-   }
-
-   void do_poll_epoch_state() {
-      auto [ok, epoch_index] = parse_epoch_state();
-      if (!ok) return;
-
-      // The genesis advance (epoch 0 -> 1) is a SYSTEM responsibility, not a
-      // batch operator's: `sysio.msgch::bootstrap` gates on
-      // `require_auth(get_self())`, so only the holder of `sysio.msgch`'s own
-      // authority (the genesis / bootstrap process) can trigger it. A batch
-      // operator signs with its own account authority, so an operator-side push
-      // fails unconditionally with `missing authority of sysio.msgch` before the
-      // epoch check — it never advanced anything, it only produced boot-window
-      // error-log noise. From epoch 1 onward batch operators still TRIGGER
-      // advancement — the elected operator's poll cranks `msgch::chkcons`
-      // (see poll_epoch_state), which sends the inline `sysio.epoch::advance`
-      // (again under msgch's own authority) once the per-outpost consensus
-      // recorded during `evalcons` dispatch and the epoch time gate are met —
-      // but they never AUTHORIZE bootstrap or advance directly.
-
-      if (!election.is_elected) {
-         if (epoch_index != current_epoch) {
-            ilog("{}", batch_operator_detail::not_elected_message(epoch_index, election));
-         }
-         // Keep current_epoch fresh even when not elected: per-outpost jobs
-         // consult it via depot_ops, and they bail on !is_elected anyway.
-         current_epoch = epoch_index;
-         return;
+      if (now_relayed != relayed) {
+         ilog("batch_operator: relaying {} of {} active chain(s): {}", now_relayed.size(), outposts.size(),
+              describe_chains(now_relayed));
       }
+      relayed = std::move(now_relayed);
 
-      if (epoch_index != current_epoch) {
-         ilog("batch_operator: ELECTED for epoch {} (group {}, {} members)",
-              epoch_index, election.my_group, election.current_group_members.size());
-      }
-      current_epoch = epoch_index;
-      // Refresh the outpost list so governance-added outposts become visible.
-      // `build_opp_jobs` and `schedule_opp_jobs` are idempotent, so newly
-      // active outposts start relaying without a batch-operator restart.
-      refresh_outposts();
+      const std::vector<outpost_descriptor> job_outposts =
+         batch_operator_detail::relay_job_outposts(relay_outposts, status_delivers);
+      prune_stale_opp_jobs(job_outposts, status_delivers ? JOB_DROP_UNRELAYED : JOB_DROP_REFUSED_STATUS);
+      build_opp_jobs(job_outposts);
+      schedule_opp_jobs();
    }
 
    // -----------------------------------------------------------------------
    //  Outpost registry
    // -----------------------------------------------------------------------
 
-   /// The active outposts on `sysio.chains::chains`, or nullopt when the table cannot be read.
-   ///
-   /// Each row carries the chain's slug_name + kind + external_chain_id + is_depot + active. Outposts are the
-   /// non-depot, active rows; the single is_depot=true row is the WIRE chain itself and is skipped.
+   /// The active outposts on `sysio.chains::chains` (`batch_operator_detail::decode_active_outposts`), or nullopt when
+   /// the table cannot be read or a row does not decode.
    ///
    /// Startup race: in a multi-node cluster the batch-op node replays blocks from the producer asynchronously.
    /// There's a brief window where `sysio.chains` exists on the producer but the local node hasn't replayed far
@@ -1056,56 +1314,13 @@ struct batch_operator_plugin::impl {
          wlog("batch_operator: outpost refresh deferred: sysio.chains could not be read");
          return std::nullopt;
       }
-      std::vector<outpost_descriptor> active;
-      for (const fc::variant& row : *rows) {
-         const fc::variant_object& obj = row.get_object();
-         // `code` is a `slug_name`. fc::slug_name's own from_variant reads the
-         // decoded slug string ("" for zero) and the transitional
-         // `{value: <uint64>}` object, so the shape is not probed here.
-         uint64_t code_val = 0;
-         if (auto code_obj = obj.find(chains::field::code); code_obj != obj.end()) {
-            code_val = code_obj->value().as<fc::slug_name>().value;
-         }
-         bool is_depot = obj[chains::field::is_depot].as_bool();
-         bool is_active = obj[chains::field::active].as_bool();
-         if (is_depot || !is_active) continue;
-         outpost_descriptor od;
-         od.id         = code_val;  // slug_name uint64 doubles as outpost id
-         od.chain_kind = obj[chains::field::kind].as<ChainKind>();
-         od.chain_id   = static_cast<uint32_t>(obj[chains::field::external_chain_id].as_uint64());
-         // The remote contract identities live in a nested struct on the row.
-         // Absent (pre-upgrade row) reads as empty, which fails closed in
-         // `make_outpost_client` exactly like a row governance has not configured yet.
-         if (auto out_it = obj.find(chains::field::outpost);
-             out_it != obj.end() && out_it->value().is_object()) {
-            const fc::variant_object& out_obj = out_it->value().get_object();
-            if (auto a = out_obj.find(chains::field::outpost_addr::opp_addr); a != out_obj.end())
-               od.opp_addr = a->value().as_string();
-            if (auto a = out_obj.find(chains::field::outpost_addr::opp_inbound_addr); a != out_obj.end())
-               od.opp_inbound_addr = a->value().as_string();
-         }
-         active.push_back(std::move(od));
+      try {
+         return batch_operator_detail::decode_active_outposts(*rows);
+      } catch (const fc::exception& e) {
+         wlog("batch_operator: outposts left as last read: a sysio.chains row did not decode: {}", e.top_message());
+         return std::nullopt;
       }
-      return active;
    }
-
-   void refresh_outposts() {
-      std::optional<std::vector<outpost_descriptor>> active = read_active_outposts();
-      if (!active) return;   // keep the last-known set; jobs built from it continue to work
-      outposts = std::move(*active);
-      ilog("batch_operator: loaded {} outposts (sysio.chains)", outposts.size());
-      prune_stale_opp_jobs();
-      build_opp_jobs();
-      schedule_opp_jobs();
-   }
-
-   /// An outpost client, or why there is none.
-   struct client_build {
-      std::shared_ptr<sysio::outpost_client> client;
-      /// Why this node cannot serve the chain at all; empty when `client` is set, or when the row only lacks
-      /// its remote contract address or is awaiting Ethereum chain-ID discovery.
-      std::string                            unserviceable;
-   };
 
    /// Build the outpost client for `op` with the chain-specific plugin factories, for `role` (which Solana IDL
    /// declarations it validates at boot).
@@ -1114,7 +1329,7 @@ struct batch_operator_plugin::impl {
    /// operator can fix, reported as `unserviceable`. Missing CONTRACT ADDRESSES are governance state on the row,
    /// fixable with `sysio.chains::setoutpost` without touching any node, so the chain is skipped (no client, no
    /// reason) and picked up on a later refresh. Pending Ethereum discovery is likewise retried by either role.
-   client_build make_outpost_client(const outpost_descriptor& op, solana_outpost_role role) {
+   batch_operator_detail::client_build make_outpost_client(const outpost_descriptor& op, solana_outpost_role role) {
       const std::string code_str = fc::slug_name{op.id}.to_string();
       try {
          if (op.chain_kind == CHAIN_KIND_EVM) {
@@ -1175,77 +1390,68 @@ struct batch_operator_plugin::impl {
       }
    }
 
-   /// Build, with `wrap(op, client)`, what `built` lacks for each chain in `active`, the clients made for `role`.
-   /// Returns the chains this node cannot serve; a chain whose row has no remote address yet is skipped until
-   /// `setoutpost` supplies one. Pending Ethereum clients wait for discovery on a later refresh.
+   /// `batch_operator_detail::build_missing` with each client made for `role` by `make_outpost_client`.
    template <typename Key, typename Built, typename Wrap>
    std::vector<unserviceable_chain> build_missing(std::map<Key, Built>& built,
-                                                  const std::vector<outpost_descriptor>& active,
+                                                  const std::vector<outpost_descriptor>& chains,
                                                   solana_outpost_role role, Wrap&& wrap) {
-      std::vector<unserviceable_chain> unserviceable;
-      for (const outpost_descriptor& op : active) {
-         const Key key{op.id};
-         if (built.contains(key)) continue;
-         client_build made = make_outpost_client(op, role);
-         if (!made.unserviceable.empty()) {
-            unserviceable.push_back({fc::slug_name{op.id}.to_string(), std::move(made.unserviceable)});
-            continue;
-         }
-         if (!made.client) continue;   // remote address or Ethereum discovery is still pending
-         built.emplace(key, wrap(op, made.client));
-      }
-      return unserviceable;
+      return batch_operator_detail::build_missing(
+         built, chains, [&](const outpost_descriptor& op) { return make_outpost_client(op, role); },
+         std::forward<Wrap>(wrap));
    }
 
-   /// Drop what `built` holds for a chain that left `active`, or whose deployment moved (`setoutpost`), calling
-   /// `on_drop(chain_code, why)` for each, so the next `build_missing` builds it again for the new address.
+   /// Drop what `built` holds for a chain that left `chains`, or whose deployment moved (`setoutpost`), calling
+   /// `on_drop(chain_code, why)` for each, `why` being `absent_why` or "redeployed", so the next `build_missing` builds
+   /// it again for the new address.
    template <typename Key, typename Built, typename OnDrop>
-   static void drop_stale(std::map<Key, Built>& built, const std::vector<outpost_descriptor>& active,
-                          OnDrop&& on_drop) {
+   static void drop_stale(std::map<Key, Built>& built, const std::vector<outpost_descriptor>& chains,
+                          std::string_view absent_why, OnDrop&& on_drop) {
       for (auto it = built.begin(); it != built.end();) {
-         const outpost_descriptor* current = find_outpost(active, it->first);
+         const outpost_descriptor* current = find_outpost(chains, it->first);
          if (current != nullptr && it->second.deployment.matches(*current)) {
             ++it;
             continue;
          }
-         on_drop(it->first, current == nullptr ? "inactive" : "redeployed");
+         on_drop(it->first, current == nullptr ? absent_why : std::string_view{"redeployed"});
          it = built.erase(it);
       }
    }
 
-   /// Name the chains this node cannot serve and shut it down, so the failure is visible to a supervisor
+   /// Name the relayed chains this node cannot serve and shut it down, so the failure is visible to a supervisor
    /// instead of hiding behind a running process. Only the operator can fix it (it is local config).
-   void quit_unserviceable(const std::vector<unserviceable_chain>& unserviceable, size_t active_count,
+   void quit_unserviceable(const std::vector<unserviceable_chain>& unserviceable, size_t relayed_count,
                            std::string_view why_every_chain) {
       for (const auto& [code, why] : unserviceable) {
-         elog("batch_operator: cannot serve active chain {}: {}", code, why);
+         elog("batch_operator: cannot relay chain {}: {}", code, why);
       }
-      elog("batch_operator: cannot serve {} of {} active chain(s), shutting down node ({})",
-           unserviceable.size(), active_count, why_every_chain);
+      elog("batch_operator: cannot relay {} of the {} chain(s) this operator serves, shutting down node ({})",
+           unserviceable.size(), relayed_count, why_every_chain);
       app().quit();
    }
 
-   /// Construct an `outpost_opp_job` per registered outpost. Idempotent: already-built jobs stay.
-   /// Called from `refresh_outposts`; scheduling is handled separately so
-   /// startup-created jobs and governance-added jobs share the same path.
+   /// Construct an `outpost_opp_job` per relayed outpost. Idempotent: already-built jobs stay.
+   /// Called from `refresh_relay`; scheduling is handled separately so
+   /// startup-created jobs and later-relayed jobs share the same path.
    ///
-   /// An elected group fans the epoch cycle out across EVERY active chain, so a
-   /// batch operator that cannot reach one of them cannot do its job — it would
-   /// simply withhold deliveries for that chain and drag its group below
-   /// consensus. An unserviceable chain is therefore FATAL, not skippable; this
+   /// A chain this operator serves seats it in that chain's groups, so an
+   /// operator that cannot reach the chain cannot do its job — it would simply
+   /// withhold deliveries for that chain and drag its group below consensus.
+   /// An unserviceable relayed chain is therefore FATAL, not skippable; a chain
+   /// the operator does not serve is never built, so it is never refused. This
    /// runs after the sync gate, where `sysio.chains` is actually readable.
-   void build_opp_jobs() {
+   void build_opp_jobs(const std::vector<outpost_descriptor>& relay_outposts) {
       if (!depot_ops_backing) return; // plugin not initialized yet
       const std::vector<unserviceable_chain> unserviceable = build_missing(
-         opp_jobs, outposts, solana_outpost_role::batch_operator,
+         opp_jobs, relay_outposts, solana_outpost_role::batch_operator,
          [&](const outpost_descriptor& op, const std::shared_ptr<sysio::outpost_client>& client) {
             std::shared_ptr<sysio::outpost_opp_job> job =
-               std::make_shared<sysio::outpost_opp_job>(client, *depot_ops_backing, delivery_timeout);
+               std::make_shared<sysio::outpost_opp_job>(client, *depot_ops_backing);
             ilog("batch_operator: built outpost_opp_job for {}", client->to_string());
             return built_opp_job{std::move(job), outpost_deployment{op}};
          });
       if (!unserviceable.empty()) {
-         quit_unserviceable(unserviceable, outposts.size(), "an elected group must deliver on every active chain");
+         quit_unserviceable(unserviceable, relay_outposts.size(),
+                            "a group member must deliver on every chain it serves");
       }
    }
 
@@ -1255,39 +1461,46 @@ struct batch_operator_plugin::impl {
                          cron_job_ids.end());
    }
 
-   /// Cancel the inbound/outbound cron entries for one outpost, if they exist.
+   /// Cancel the outbound, inbound, backlog and follow cron entries for one outpost, if they exist.
    void cancel_scheduled_opp_job(uint64_t chain_code) {
       auto sched_it = scheduled_opp_jobs.find(chain_code);
       if (sched_it == scheduled_opp_jobs.end()) return;
       if (cron_svc) {
          cron_svc->cancel(sched_it->second.outbound);
          cron_svc->cancel(sched_it->second.inbound);
+         cron_svc->cancel(sched_it->second.backlog);
+         cron_svc->cancel(sched_it->second.follow);
       }
       forget_cron_job_id(sched_it->second.outbound);
       forget_cron_job_id(sched_it->second.inbound);
+      forget_cron_job_id(sched_it->second.backlog);
+      forget_cron_job_id(sched_it->second.follow);
       scheduled_opp_jobs.erase(sched_it);
    }
 
-   /// Drop relay jobs that no longer match `sysio.chains`: the chain went
-   /// inactive, or governance moved its remote deployment with `setoutpost`.
+   /// Drop relay jobs that no longer match `job_outposts`: the chain went
+   /// inactive or is no longer relayed (left with no seat, evicted), the
+   /// operator's own status is refused by `sysio.msgch::deliver` (`absent_why`
+   /// names which), or governance moved its remote deployment with `setoutpost`.
    /// `build_opp_jobs` rebuilds what is dropped here on the same refresh, so an
    /// address change costs one tick rather than an operator restart — without
    /// it a redeployed outpost would keep receiving deliveries at a dead
    /// address, and inbound reads would keep polling the old contract.
-   void prune_stale_opp_jobs() {
-      drop_stale(opp_jobs, outposts, [&](uint64_t chain_code, std::string_view why) {
+   void prune_stale_opp_jobs(const std::vector<outpost_descriptor>& job_outposts, std::string_view absent_why) {
+      drop_stale(opp_jobs, job_outposts, absent_why, [&](uint64_t chain_code, std::string_view why) {
          cancel_scheduled_opp_job(chain_code);
          ilog("batch_operator: removed outpost_opp_job for {} outpost {}", why, fc::slug_name{chain_code}.to_string());
       });
    }
 
-   /// Schedule one cron direction for an outpost relay job.
+   /// Schedule one cron direction for an outpost relay job, every `interval`.
    cron_service::job_id_t schedule_opp_job_direction(uint64_t chain_code,
                                                      const std::shared_ptr<sysio::outpost_opp_job>& job,
                                                      std::string_view direction,
-                                                     void (sysio::outpost_opp_job::*runner)()) {
+                                                     void (sysio::outpost_opp_job::*runner)(),
+                                                     fc::microseconds interval) {
       sysio::services::cron_service::job_schedule sched;
-      sched.milliseconds = {sysio::services::cron_service::job_schedule::step_value{whole_milliseconds(epoch_poll)}};
+      sched.milliseconds = {sysio::services::cron_service::job_schedule::step_value{whole_milliseconds(interval)}};
       sysio::services::cron_service::job_metadata_t meta;
       meta.label         = std::format("outpost_opp_{}_{}", direction, chain_code);
       meta.one_at_a_time = true;
@@ -1298,45 +1511,44 @@ struct batch_operator_plugin::impl {
                               meta);
       cron_job_ids.push_back(id);
       ilog("batch_operator_plugin: scheduled {} for {} (id={}, every {}ms)",
-           meta.label, job->client().to_string(), id, whole_milliseconds(epoch_poll));
+           meta.label, job->client().to_string(), id, whole_milliseconds(interval));
       return id;
    }
 
-   /// Schedule inbound and outbound cron jobs for a single active outpost.
-   void schedule_opp_job(uint64_t chain_code, const std::shared_ptr<sysio::outpost_opp_job>& job) {
-      if (!cron_svc || shutting_down || scheduled_opp_jobs.contains(chain_code)) return;
-      auto outbound_id = schedule_opp_job_direction(chain_code, job, "outbound",
-                                                    &sysio::outpost_opp_job::run_outbound);
-      auto inbound_id = schedule_opp_job_direction(chain_code, job, "inbound",
-                                                   &sysio::outpost_opp_job::run_inbound);
+   /// Schedule the outbound, inbound and backlog cron jobs for a single relayed outpost, every `interval`, and its
+   /// follow job every `outpost_follow_poll`. Jobs already scheduled at another interval (the chain's epoch duration
+   /// changed) are rescheduled; the job's own mutex serializes a run of the old entries with one of the new.
+   void schedule_opp_job(uint64_t chain_code, const std::shared_ptr<sysio::outpost_opp_job>& job,
+                         fc::microseconds interval) {
+      if (!cron_svc || shutting_down) return;
+      if (const auto scheduled = scheduled_opp_jobs.find(chain_code); scheduled != scheduled_opp_jobs.end()) {
+         if (scheduled->second.interval == interval) return;
+         cancel_scheduled_opp_job(chain_code);
+      }
+      const cron_service::job_id_t outbound_id = schedule_opp_job_direction(
+         chain_code, job, "outbound", &sysio::outpost_opp_job::run_outbound, interval);
+      const cron_service::job_id_t inbound_id = schedule_opp_job_direction(
+         chain_code, job, "inbound", &sysio::outpost_opp_job::run_inbound, interval);
+      const cron_service::job_id_t backlog_id = schedule_opp_job_direction(
+         chain_code, job, "backlog", &sysio::outpost_opp_job::run_backlog, interval);
+      const cron_service::job_id_t follow_id = schedule_opp_job_direction(
+         chain_code, job, "follow", &sysio::outpost_opp_job::run_follow, outpost_follow_poll);
       scheduled_opp_jobs.emplace(chain_code, scheduled_opp_job_ids{
          .outbound = outbound_id,
          .inbound  = inbound_id,
+         .backlog  = backlog_id,
+         .follow   = follow_id,
+         .interval = interval,
       });
    }
 
-   /// Schedule every built active outpost job that does not already have cron entries.
+   /// Schedule every built relay job at its chain's poll interval.
    void schedule_opp_jobs() {
       for (const auto& [chain_code, built] : opp_jobs) {
-         schedule_opp_job(chain_code, built.job);
+         schedule_opp_job(chain_code, built.job,
+                          batch_operator_detail::poll_interval_of(chain_epochs, chain_code, epoch_poll));
       }
    }
-
-   /// Returns true if we are within the safe operating window for this epoch.
-   /// Blocks operations only in the narrow buffer zones at epoch boundaries.
-   /// Once past next_epoch_start, operations are allowed (epoch is overdue).
-   bool within_epoch_window() const {
-      const fc::time_point now = fc::time_point::now();
-      if (now < epoch_start + EPOCH_EDGE_BUFFER) return false;  // too close to epoch start
-      // Only block in the narrow window BEFORE next_epoch_start.
-      // Once past next_epoch_start, the epoch is overdue — allow operations.
-      if (next_epoch_start != fc::time_point() &&
-          now > next_epoch_start - EPOCH_EDGE_BUFFER &&
-          now < next_epoch_start) return false;
-      return true;
-   }
-
-
 
    // -----------------------------------------------------------------------
    //  Signers
@@ -1371,24 +1583,9 @@ struct batch_operator_plugin::impl {
               "{}@{}, found {}", role, level.actor.to_string(), level.permission.to_string(), choice.matches);
          return std::nullopt;
       }
-      if (!signs_for_its_key(role, **choice.chosen) || !linked) return std::nullopt;
-      return signer{.auth = level, .provider = *choice.chosen};
-   }
-
-   /// Whether `provider`'s signature over a probe digest recovers to its own key, which is how the chain checks a
-   /// transaction signature. Logs why not.
-   static bool signs_for_its_key(std::string_view role, const fc::crypto::signature_provider_t& provider) {
       const fc::sha256 probe = fc::sha256::hash(SIGNER_PROBE.data(), SIGNER_PROBE.size());
-      try {
-         if (fc::crypto::public_key::recover(provider.sign(probe), probe) == provider.public_key) return true;
-         elog("batch_operator: {}'s signature provider {} makes signatures that do not recover to its key", role,
-              provider.key_name);
-      } catch (const fc::exception& e) {
-         elog("batch_operator: {}'s signature provider {} cannot sign: {}", role, provider.key_name, e.top_message());
-      } catch (const std::exception& e) {
-         elog("batch_operator: {}'s signature provider {} cannot sign: {}", role, provider.key_name, e.what());
-      }
-      return false;
+      if (!batch_operator_detail::signs_for_its_key(role, **choice.chosen, probe) || !linked) return std::nullopt;
+      return signer{.auth = level, .provider = *choice.chosen};
    }
 
    /// Resolve the signer of every enabled role. False when one cannot be resolved, after both are reported.
@@ -1415,15 +1612,15 @@ struct batch_operator_plugin::impl {
    /**
     * One pass of the underwriter, run by its own cron job: bond each OPEN `sysio.synd` envelope request whose
     * envelope the outpost has confirmed, crank `sysio.synd`, then approve, claim and prune what it bonded.
-    * `underwriter::plan_actions` makes every decision; this reads its inputs and pushes its actions, all signed by
-    * `underwriter_signer`.
+    * `underwriter::plan_actions` plans underwriting actions and `synd_crank_state` schedules cranks. This reads
+    * their inputs and pushes their actions, all signed by `underwriter_signer`.
     *
-    * Bonding is what releases an envelope's syndications, so a request is bonded only when its outpost's own record
-    * of the envelope it emitted for the statement's epoch carries the statement's digest, within the token's exposure
-    * cap and the account's balance, while the andon cord is clear, and while no bond of the underwriter's has been
-    * ruled INVALID since the node started. A pass whose table reads fail does nothing: planning from part of the state
-    * could exceed a cap or miss a freeze. What it cannot act on waits for a later pass and is logged on every pass
-    * it holds; deduplicating those lines is left to log tooling.
+    * Bonding is what releases an envelope's syndications, so a request is bonded only when its outpost authenticates
+    * its digest directly or authenticates a later WIRE-accepted checkpoint covering its accepted envelope, within
+    * the token's exposure cap and the account's balance, while the andon cord is clear, and while no bond of the
+    * underwriter's has been ruled INVALID since the node started. A pass whose funding or freeze reads fail does
+    * nothing: planning from part of that state could exceed a cap or miss a freeze. What it cannot act on waits for
+    * a later pass and is logged on every pass it holds; deduplicating those lines is left to log tooling.
     */
    void underwriter_tick() {
       if (shutting_down || !underwriter_enabled) return;
@@ -1440,7 +1637,7 @@ struct batch_operator_plugin::impl {
          report_stale_signer(*underwriter_signer, "the underwriter");
          return;
       }
-      // Chain time, which the contracts judge windows by; the wall clock only spaces this node's own housekeeping.
+      // Chain time governs contract windows and reservation expiry; wall time also guards startup after failover.
       const fc::time_point head_time = underwriter_head_time.load();
       if (head_time == fc::time_point()) return;
       const fc::time_point now = fc::time_point::now();
@@ -1453,6 +1650,8 @@ struct batch_operator_plugin::impl {
       if (!tokens) return;
       std::optional<uw::plan_inputs> in = read_underwriter_state(*tokens, head_time);
       if (!in || shutting_down) return;
+      const std::optional<batch_operator_detail::chain_epoch_indexes> current_epochs = read_underwriter_epochs();
+      if (shutting_down) return;
       uw::remember_bonded(underwriter_bonded, in->bonds, in->requests);
       if (underwriter_forfeits.note(uw::forfeited_requests(in->requests, underwriter_bonded))) {
          elog("batch_operator: underwriter stops bonding until the node is restarted: request {} was ruled INVALID "
@@ -1460,11 +1659,24 @@ struct batch_operator_plugin::impl {
       }
       in->bonded = underwriter_bonded;
       in->halted = underwriter_forfeits.halted_by.has_value();
-      if (!in->frozen && !in->halted) in->emitted = read_emitted_digests(in->requests);
+      if (!underwriter_accepts_after) {
+         underwriter_accepts_after = uw::startup_accept_deadline(in->now, now, PUSH_EXPIRATION);
+      }
+      in->accepts_after = underwriter_accepts_after;
+      in->pending_accepts = underwriter_pending_accepts;
+      if (!in->frozen && !in->halted) {
+         read_accepted_prefixes(*in);
+         in->emitted = read_emitted_digests(*in);
+      }
       const uw::plan plan = uw::plan_actions(*in);
+      underwriter_pending_accepts = plan.pending_accepts;
       report_plan(*in, plan);
-      push_plan(plan, uw::synd_has_work(in->requests), now);
-      underwriter_scan_from = uw::next_scan_start(underwriter_scan_from, in->requests, in->bonds, underwriter_bonded);
+      const fc::time_point crank_now = fc::time_point::now();
+      const bool crank_due = underwriter_crank.due(plan, in->requests, current_epochs, crank_now,
+                                                   UNDERWRITER_IDLE_CRANK_INTERVAL);
+      push_plan(plan, crank_due, current_epochs, crank_now);
+      underwriter_scan_from = uw::next_scan_start(underwriter_scan_from, in->requests, in->bonds, underwriter_bonded,
+                                                underwriter_pending_accepts);
 
       if (now - underwriter_housekeeping_at >= UNDERWRITER_HOUSEKEEPING_INTERVAL) {
          underwriter_housekeeping_at = now;
@@ -1511,10 +1723,14 @@ struct batch_operator_plugin::impl {
 
    /// Push one action as the underwriter. True when the transaction was accepted; a refusal is logged by the push
    /// callback.
-   bool underwriter_push(const char* contract, const char* action, const fc::variant_object& data) {
+   /// `submitted_until` is set once queued, even if acceptance later times out or fails.
+   bool underwriter_push(const char* contract, const char* action, const fc::variant_object& data,
+                          std::optional<fc::time_point_sec>* submitted_until = nullptr,
+                          std::shared_ptr<batch_operator_detail::async_action_completion>* completion = nullptr) {
       if (shutting_down) return false;
       try {
-         return push_action(contract, action, *underwriter_signer, data);
+         return push_action(contract, action, *underwriter_signer, data, DEPOT_CALL_TIMEOUT, submitted_until,
+                            batch_operator_detail::refusal_log::error, completion) == push_outcome::accepted;
       } catch (const fc::exception& e) {
          wlog("batch_operator: underwriter {}::{}: {}", contract, action, e.to_string());
       } catch (const std::exception& e) {
@@ -1524,26 +1740,32 @@ struct batch_operator_plugin::impl {
    }
 
    /// Push what the plan decided: accepts first, so their releases start this pass, then the crank, approves and
-   /// claims. A push the irreversible view does not show yet is planned, and refused, again next pass. `synd_busy`
-   /// says `sysio.synd` has an envelope request in play or an outcome to acknowledge.
-   void push_plan(const uw::plan& plan, bool synd_busy, fc::time_point now) {
+   /// claims. Reserve each submitted accept until the irreversible view accounts for it or its transaction expires;
+   /// a partial accept leaves the request OPEN, so the contract cannot refuse a repeated contribution for us.
+   /// `crank_due` includes chain epoch changes, prior inline work, accepts/approvals, outcome synchronization and idle
+   /// recovery. Keep the decision's clock even when accepts wait for their delivery callbacks.
+   void push_plan(const uw::plan& plan, bool crank_due,
+                  const std::optional<batch_operator_detail::chain_epoch_indexes>& current_epochs,
+                  fc::time_point crank_now) {
       for (const uw::accept_action& accept : plan.accepts) {
-         // Accepted by this node only: it can still fail where it lands, so the bond is known from its row.
-         if (underwriter_push(uw::bond::account, uw::bond::action_accept,
+         std::optional<fc::time_point_sec> submitted_until;
+         const bool accepted = underwriter_push(uw::bond::account, uw::bond::action_accept,
                               fc::mutable_variant_object()
                                  (uw::bond::field::underwriter, underwriter_auth.actor)
                                  (uw::bond::field::request_id,  accept.request_id)
-                                 (uw::bond::field::amount,      accept.amount.get_amount()))) {
+                                 (uw::bond::field::amount,      accept.amount.get_amount()), &submitted_until);
+         // A timeout does not cancel the queued submission. Reserve it regardless of the callback result.
+         uw::remember_submitted_accept(underwriter_pending_accepts, accept, submitted_until);
+         if (accepted) {
             ilog("batch_operator: underwriter pushed an accept of request {} ({})", accept.request_id,
                  accept.amount.to_string());
          }
       }
-      // One crank moves a bounded amount of work. Every pass while synd is busy; otherwise now and then, for what a
-      // bucket refill or a cleared cord lets through.
-      if (synd_busy || now - underwriter_cranked_at >= UNDERWRITER_IDLE_CRANK_INTERVAL) {
-         underwriter_cranked_at = now;
+      if (crank_due) {
+         underwriter_crank.note(current_epochs, crank_now);
          underwriter_push(uw::synd::account, uw::synd::action_crank,
-                          fc::mutable_variant_object()(uw::synd::field::limit, UNDERWRITER_CRANK_LIMIT));
+                          fc::mutable_variant_object()(uw::synd::field::limit, UNDERWRITER_CRANK_LIMIT), nullptr,
+                          &underwriter_crank.completion);
       }
       for (const uw::request_id_t id : plan.approves) {
          underwriter_push(uw::bond::account, uw::bond::action_approve,
@@ -1561,7 +1783,7 @@ struct batch_operator_plugin::impl {
    }
 
    /// Report what the plan leaves to people: a freeze, a halt, challenged and forfeited requests, and requests left
-   /// unbonded.
+   /// awaiting further coverage.
    void report_plan(const uw::plan_inputs& in, const uw::plan& plan) {
       std::map<uw::request_id_t, const uw::request*> by_id;
       for (const uw::request& r : in.requests) by_id.emplace(r.id, &r);
@@ -1583,7 +1805,7 @@ struct batch_operator_plugin::impl {
       }
       for (const uw::request_id_t id : plan.blocked) {
          elog("batch_operator: underwriter {} was challenged (HELD) before it was bonded: its pair releases nothing "
-              "until sysio rules it", name_of(id));
+              "until a judge rules it", name_of(id));
       }
       for (const uw::request_id_t id : plan.forfeited) {
          elog("batch_operator: underwriter {} was ruled INVALID: our bond on it is forfeited", name_of(id));
@@ -1593,8 +1815,13 @@ struct batch_operator_plugin::impl {
             report_contradiction(in, waiting.request_id);
             continue;
          }
-         wlog("batch_operator: underwriter left {} unbonded: {}", name_of(waiting.request_id),
-              magic_enum::enum_name(waiting.reason));
+         if (waiting.reason == uw::wait_reason::PENDING_ACCEPT || waiting.reason == uw::wait_reason::STARTUP_FINALITY) {
+            ilog("batch_operator: underwriter left the rest of {} awaiting coverage: {}", name_of(waiting.request_id),
+                 magic_enum::enum_name(waiting.reason));
+         } else {
+            wlog("batch_operator: underwriter left the rest of {} awaiting coverage: {}", name_of(waiting.request_id),
+                 magic_enum::enum_name(waiting.reason));
+         }
       }
    }
 
@@ -1611,13 +1838,21 @@ struct batch_operator_plugin::impl {
            describe(*r), s->digest.str(), s->chain_code.to_string(), emitted->second.str(), s->epoch_index);
    }
 
-   /// `sysio.bond::prune` from the first request, and `sysio.synd::pruneenv` for every shadow's pair. Both are
-   /// permissionless and act on at most UNDERWRITER_PRUNE_LIMIT rows.
+   /// The next `sysio.bond::prune` of `underwriter_prune_sweep`, and `sysio.synd::pruneenv` for every shadow's pair.
+   /// Both are permissionless and bounded by UNDERWRITER_PRUNE_LIMIT.
    void underwriter_prune(const std::map<fc::slug_name, liq_token>& tokens) {
-      underwriter_push(uw::bond::account, uw::bond::action_prune,
-                       fc::mutable_variant_object()
-                          (uw::bond::field::from_id, 0)
-                          (uw::bond::field::limit,   UNDERWRITER_PRUNE_LIMIT));
+      uw::prune_sweep& sweep = underwriter_prune_sweep;
+      if (!sweep.last) {
+         const std::optional<uw::request_id_page> newest = read_bond_request_ids(0, 1, true);
+         if (newest) sweep.last = newest->ids.empty() ? 0 : newest->ids.front();
+      }
+      const std::optional<uw::request_id_page> page =
+         read_bond_request_ids(sweep.from, UNDERWRITER_PRUNE_LIMIT + 1, false);
+      const bool pruned = underwriter_push(uw::bond::account, uw::bond::action_prune,
+                                           fc::mutable_variant_object()
+                                              (uw::bond::field::from_id, sweep.from)
+                                              (uw::bond::field::limit,   UNDERWRITER_PRUNE_LIMIT));
+      if (pruned && page && sweep.last) sweep.advance(*page, UNDERWRITER_PRUNE_LIMIT);
       for (const auto& [token_code, token] : tokens) {
          underwriter_push(uw::synd::account, uw::synd::action_pruneenv,
                           fc::mutable_variant_object()
@@ -1633,7 +1868,7 @@ struct batch_operator_plugin::impl {
       try {
          const std::optional<std::vector<outpost_descriptor>> active = read_active_outposts();
          if (!active) return;
-         drop_stale(underwriter_clients, *active, [](fc::slug_name chain_code, std::string_view why) {
+         drop_stale(underwriter_clients, *active, "inactive", [](fc::slug_name chain_code, std::string_view why) {
             ilog("batch_operator: underwriter dropped its client for {} outpost {}", why, chain_code.to_string());
          });
          const std::vector<unserviceable_chain> unserviceable = build_missing(
@@ -1655,6 +1890,8 @@ struct batch_operator_plugin::impl {
    std::optional<uw::plan_inputs> read_underwriter_state(const std::map<fc::slug_name, liq_token>& tokens,
                                                          fc::time_point now) {
       uw::plan_inputs in;
+      // Separate LIB read windows: time must precede requests, then bonds, then balances so retiring a reservation
+      // on request state or expiry cannot omit its landed contribution from the later exposure and balance reads.
       in.now        = now;
       std::optional<std::vector<uw::request>> requests = read_bond_requests(underwriter_scan_from, symbols_of(tokens));
       if (!requests) return std::nullopt;
@@ -1663,7 +1900,7 @@ struct batch_operator_plugin::impl {
          read_own_bonds(underwriter_scan_from, in.requests);
       if (!bonds) return std::nullopt;
       in.bonds = std::move(*bonds);
-      in.caps  = caps_by_token(tokens);
+      in.exposure_policies = exposure_policies_by_token(tokens);
       std::optional<std::map<fc::slug_name, chain::asset>> balances = read_own_balances(tokens);
       if (!balances) return std::nullopt;
       in.balances                     = std::move(*balances);
@@ -1671,6 +1908,19 @@ struct batch_operator_plugin::impl {
       if (!frozen) return std::nullopt;
       in.frozen = *frozen;
       return in;
+   }
+
+   /// Every chain's consensus epoch index, one `epochstate` row per chain; empty before any chain's genesis advance.
+   /// A failed read, or a row that does not decode, omits only the epoch trigger.
+   std::optional<batch_operator_detail::chain_epoch_indexes> read_underwriter_epochs() {
+      const std::optional<fc::variants> rows = read_all_rows(epoch::account, epoch::account, epoch::table_epochstate);
+      if (!rows) return std::nullopt;
+      try {
+         return batch_operator_detail::epoch_indexes_of(*rows);
+      } catch (const fc::exception& error) {
+         elog("batch_operator: underwriter cannot read the chains' consensus epochs: {}", error.top_message());
+         return std::nullopt;
+      }
    }
 
    /// The symbol of every token a request can be bonded in: each `sysio.liq` shadow, and WIRE.
@@ -1697,6 +1947,30 @@ struct batch_operator_plugin::impl {
          elog("batch_operator: underwriter skips {} sysio.bond::requests row(s) that do not decode", undecodable);
       }
       return out;
+   }
+
+   /// The ids of at most `count` `sysio.bond::requests` rows from id `from`, newest first if `newest_first`, or nullopt
+   /// when the read failed or a row carries no id.
+   std::optional<uw::request_id_page> read_bond_request_ids(uw::request_id_t from, uint32_t count, bool newest_first) {
+      sysio::chain_apis::read_only::get_table_rows_params p;
+      p.code        = chain::name(uw::bond::account);
+      p.scope       = uw::bond::account;
+      p.table       = uw::bond::table_requests;
+      p.lower_bound = fc::json::to_string(fc::mutable_variant_object()(uw::bond::field::id, from),
+                                          fc::json::yield_function_t{});
+      p.limit       = count;
+      p.reverse     = newest_first;
+      p.values_only = true;
+      const std::optional<sysio::chain_apis::read_only::get_table_rows_result> rows = read_table_checked(std::move(p));
+      if (!rows) return std::nullopt;
+      uw::request_id_page page{.more = rows->more};
+      try {
+         for (const fc::variant& r : rows->rows) page.ids.push_back(r.get_object()[uw::bond::field::id].as_uint64());
+      } catch (const fc::exception& e) {
+         elog("batch_operator: underwriter cannot read sysio.bond::requests ids: {}", e.top_message());
+         return std::nullopt;
+      }
+      return page;
    }
 
    /// The underwriter's `sysio.bond::bonds` rows on requests from id `from`, by request id, each in its request's
@@ -1750,28 +2024,23 @@ struct batch_operator_plugin::impl {
       return out;
    }
 
-   /// The configured exposure caps keyed by registry token code. A cap whose precision differs from its shadow's is
-   /// not applied, so that token's requests wait with no cap until the configuration is fixed; a cap that names no
-   /// shadow is reported.
-   std::map<fc::slug_name, chain::asset> caps_by_token(const std::map<fc::slug_name, liq_token>& tokens) {
-      std::map<fc::slug_name, chain::asset> out;
-      std::set<chain::symbol_code>          named;   // the caps that name a shadow
+   /// Exposure policies keyed by registry token code, preserving explicit unlimited entries. A finite cap whose
+   /// precision differs from its shadow's is not applied; a policy that names no shadow is reported.
+   std::map<fc::slug_name, batch_operator_detail::exposure_policy>
+   exposure_policies_by_token(const std::map<fc::slug_name, liq_token>& tokens) {
+      std::map<fc::slug_name, chain::symbol> shadows;
       for (const auto& [token_code, token] : tokens) {
-         const auto cap = underwriter_caps.find(token.symbol.to_symbol_code());
-         if (cap == underwriter_caps.end()) continue;
-         named.insert(cap->first);
-         if (cap->second.get_symbol() != token.symbol) {
+         shadows.emplace(token_code, token.symbol);
+      }
+      return batch_operator_detail::resolve_exposure_policies(
+         underwriter_exposure_policies, shadows,
+         [](const chain::asset& cap, const chain::symbol& shadow) {
             elog("batch_operator: batch-underwriter-max-exposure {} does not match the shadow's symbol {}; not "
-                 "underwriting it", cap->second.to_string(), token.symbol.to_string());
-            continue;
-         }
-         out.emplace(token_code, cap->second);
-      }
-      for (const auto& [code, cap] : underwriter_caps) {
-         if (named.contains(code)) continue;
-         wlog("batch_operator: batch-underwriter-max-exposure {} names no sysio.liq shadow", cap.to_string());
-      }
-      return out;
+                 "underwriting it", cap.to_string(), shadow.to_string());
+         },
+         [](const char* option, const std::string& value) {
+            wlog("batch_operator: {} {} names no sysio.liq shadow", option, value);
+         });
    }
 
    /// The underwriter's `sysio.liq` balances by registry token code, or nullopt when the read failed.
@@ -1821,19 +2090,75 @@ struct batch_operator_plugin::impl {
       }
    }
 
-   /// The digest each outpost recorded for the envelope it emitted, for every (chain, epoch) an OPEN envelope request
-   /// names, read at each outpost client's settled commitment. A chain whose read fails is reported and leaves only
-   /// its own requests waiting.
-   std::map<uw::envelope_key, fc::sha256> read_emitted_digests(const std::vector<uw::request>& requests) {
-      return uw::collect_emitted(
-         uw::wanted_envelopes(requests),
+   /// Read WIRE's irreversible stream tips and bind each older OPEN request to its original accepted syndication
+   /// row. `sysio.msgch` enforces every predecessor link; `sysio.synd` creates these immutable identities only from
+   /// its accepted dispatch. `sysio.bond` assigns the request id and `sysio.synd` records it by statement lookup.
+   /// No historical body or audit log is needed.
+   /// Missing/malformed rows provide no prefix proof; direct outpost verification remains available.
+   void read_accepted_prefixes(uw::plan_inputs& in) {
+      const auto wanted = uw::wanted_envelopes(in.requests);
+      if (wanted.empty()) return;
+      const auto tips = read_all_rows(msgch::account, msgch::account, msgch::table_outpcons);
+      if (!tips) return;
+      for (const auto& value : *tips) {
+         try {
+            const auto checkpoint = uw::decode_checkpoint(value.get_object());
+            if (checkpoint) in.checkpoints.emplace(*checkpoint);
+         } catch (const fc::exception& e) {
+            wlog("batch_operator: underwriter cannot decode an accepted stream tip: {}", e.top_message());
+         }
+      }
+      for (const auto& request : in.requests) {
+         if (request.state != uw::request_state::OPEN || !uw::is_envelope_request(request) ||
+             request.bonded >= request.covered) continue;
+         const auto s = uw::decode_statement(request.statement);
+         if (!s || s->token_code != request.token_code) continue;
+         const auto tip = in.checkpoints.find(s->chain_code);
+         if (tip == in.checkpoints.end() || s->epoch_index > tip->second.epoch_index) continue;
+         sysio::chain_apis::read_only::get_table_rows_params p;
+         p.code = chain::name(uw::synd::account);
+         p.scope = uw::synd::account;
+         p.table = uw::synd::table_envelopes;
+         p.find = fc::json::to_string(fc::mutable_variant_object()
+            (uw::synd::field::chain_code, s->chain_code.value)
+            (uw::synd::field::token_code, s->token_code.value)
+            (uw::synd::field::epoch_index, s->epoch_index), fc::json::yield_function_t{});
+         p.limit = EXACT_LOOKUP_LIMIT;
+         p.values_only = true;
+         const auto rows = read_table_checked(std::move(p));
+         if (!rows || rows->rows.empty()) continue;
+         const auto accepted = uw::decode_accepted_envelope(rows->rows.front().get_object());
+         if (accepted && accepted->first == request.id) in.accepted.emplace(*accepted);
+      }
+   }
+
+   /// Independently read a recent checkpoint per chain at the outpost client's settled commitment. If it matches
+   /// WIRE, older accepted requests need no historical outpost record; otherwise try each exact requested epoch.
+   /// A chain whose read fails is reported and leaves only its own requests waiting.
+   std::map<uw::envelope_key, fc::sha256> read_emitted_digests(const uw::plan_inputs& in) {
+      auto emitted = uw::collect_emitted(
+         uw::wanted_envelopes(in.requests),
          [&](fc::slug_name chain_code, uint32_t epoch) -> std::optional<fc::sha256> {
             if (shutting_down) return std::nullopt;
             const auto client = underwriter_clients.find(chain_code);
             FC_ASSERT(client != underwriter_clients.end(), "this node has no client for it");
-            return client->second.client->read_emitted_envelope_digest(epoch, delivery_timeout);
+            return client->second.client->read_emitted_envelope_digest(epoch, delivery_timeout_of(chain_code.value));
          },
-         [](fc::slug_name chain_code, const std::string& why) { report_unreadable(chain_code, why); });
+         [](fc::slug_name chain_code, const std::string& why) { report_unreadable(chain_code, why); },
+         in.checkpoints, in.accepted);
+      for (const auto& [chain_code, checkpoint] : in.checkpoints) {
+         const auto record = emitted.find({chain_code, checkpoint.epoch_index});
+         if (record == emitted.end()) continue;
+         if (uw::checkpoint_verified(chain_code, checkpoint, emitted)) {
+            ilog("batch_operator: underwriter verified accepted checkpoint for outpost {} epoch {} digest {}",
+                 chain_code.to_string(), checkpoint.epoch_index, checkpoint.digest.str());
+         } else {
+            elog("batch_operator: underwriter: outpost {} epoch {} accepted checkpoint digest {}, but source "
+                 "recorded {}; direct request verification required",
+                 chain_code.to_string(), checkpoint.epoch_index, checkpoint.digest.str(), record->second.str());
+         }
+      }
+      return emitted;
    }
 
    /// Report that `chain_code`'s outpost could not be read this pass, and why.
@@ -1857,15 +2182,16 @@ struct batch_operator_plugin::impl {
                                               const chain::permission_level& auth, const fc::variant_object& data) {
       const chain::controller& chain = chain_plug->chain();
       try {
-         auto resolver = make_resolver(chain, delivery_timeout, throw_on_yield::no);
-         std::optional<chain::abi_serializer> abis_opt = resolver(chain::name(contract));
-         if (!abis_opt) {
+         const fc::microseconds abi_time = chain_plug->get_abi_serializer_max_time();
+         auto resolver = make_resolver(chain, abi_time, throw_on_yield::no);
+         const chain::abi_serializer_ptr abis = resolver(chain::name(contract));
+         if (!abis) {
             elog("batch_operator: no ABI found for {}", contract);
             return std::nullopt;
          }
-         const chain::type_name action_type = abis_opt->get_action_type(chain::name(action_name));
-         chain::bytes action_data = abis_opt->variant_to_binary(
-            action_type, fc::variant(data), chain::abi_serializer::create_yield_function(delivery_timeout));
+         const chain::type_name action_type = abis->get_action_type(chain::name(action_name));
+         chain::bytes action_data = abis->variant_to_binary(
+            action_type, fc::variant(data), chain::abi_serializer::create_yield_function(abi_time));
          unsigned_trx out;
          out.trx.actions.emplace_back(std::vector<chain::permission_level>{auth}, chain::name(contract),
                                       chain::name(action_name), std::move(action_data));
@@ -1881,16 +2207,17 @@ struct batch_operator_plugin::impl {
       return std::nullopt;
    }
 
-   /// Submit a signed transaction through `read_write::push_transaction`, completing `completion`. Resolves ABIs:
-   /// call on the main thread.
+   /// Submit a signed transaction through `read_write::push_transaction`, completing `completion`, within `timeout`.
+   /// Resolves ABIs: call on the main thread.
    void submit(const std::shared_ptr<batch_operator_detail::async_action_completion>& completion,
-               const std::string& contract, const std::string& action_name, const fc::variant& packed_var) {
+               const std::string& contract, const std::string& action_name, const fc::variant& packed_var,
+               fc::microseconds timeout, batch_operator_detail::refusal_log refusal) {
       try {
          std::shared_ptr<read_write> rw =
-            std::make_shared<read_write>(chain_plug->get_read_write_api(delivery_timeout));
+            std::make_shared<read_write>(chain_plug->get_read_write_api(timeout));
          rw->push_transaction(
             packed_var.get_object(),
-            batch_operator_detail::create_push_action_callback(rw, completion, contract, action_name));
+            batch_operator_detail::create_push_action_callback(rw, completion, contract, action_name, refusal));
       } catch (const fc::exception& e) {
          completion->complete([&] { elog(batch_operator_detail::push_action_log::failure, contract, action_name,
                                          e.to_string()); });
@@ -1913,18 +2240,27 @@ struct batch_operator_plugin::impl {
       }
    }
 
-   /// Build, sign and submit a depot action, declaring `by.auth` and signed by `by.provider`. True when the node
-   /// accepted the transaction within `delivery_timeout`; a refusal is logged by the push callback.
+   /// Build, sign and submit a depot action, declaring `by.auth` and signed by `by.provider`. Accepted when the node
+   /// accepted the transaction within `timeout`, refused when the contract refused it, otherwise unconfirmed; a refusal
+   /// or failure is logged by the push callback, at `refusal`'s level.
    ///
    /// Called from cron threads, which may not read chain state: the build runs in a read window and the submission
    /// on the main thread, while the signature, possibly a remote signer, stays here. The waits do not cancel
-   /// anything: each posted task owns what it uses, so returning on a timeout is safe.
-   bool push_action(const std::string& contract,
-                    const std::string& action_name,
-                    const signer& by,
-                    const fc::variant_object& data) {
-      if (shutting_down) return false;
-      const fc::time_point deadline = fc::time_point::now() + delivery_timeout;
+   /// anything: each posted task owns what it uses, so returning on a timeout is safe. `submitted_until`, when
+   /// supplied, records the exact signed expiration before submission and remains set on a callback timeout.
+   /// `result`, when supplied, receives the push's completion once submitted, still readable after a timeout.
+   push_outcome push_action(const std::string& contract,
+                            const std::string& action_name,
+                            const signer& by,
+                            const fc::variant_object& data,
+                            fc::microseconds timeout,
+                            std::optional<fc::time_point_sec>* submitted_until = nullptr,
+                            batch_operator_detail::refusal_log refusal = batch_operator_detail::refusal_log::error,
+                            std::shared_ptr<batch_operator_detail::async_action_completion>* result = nullptr) {
+      if (submitted_until) submitted_until->reset();
+      if (result) result->reset();
+      if (shutting_down) return push_outcome::unconfirmed;
+      const fc::time_point deadline = fc::time_point::now() + timeout;
       const bool           on_main  = std::this_thread::get_id() == app().executor().get_main_thread_id();
 
       std::optional<unsigned_trx> trx;
@@ -1946,12 +2282,13 @@ struct batch_operator_plugin::impl {
          if (!ready_by(built_future, deadline)) {
             if (shutting_down) wlog("batch_operator: push {}::{} abandoned on shutdown", contract, action_name);
             else elog("batch_operator: push {}::{} timed out before signing", contract, action_name);
-            return false;
+            return push_outcome::unconfirmed;
          }
          trx = built_future.get();
       }
-      if (!trx) return false;
+      if (!trx) return push_outcome::unconfirmed;
       trx->trx.signatures.push_back(by.provider->sign(trx->digest));
+      const fc::time_point_sec expiration = trx->trx.expiration;
 
       fc::variant packed_var;
       chain::to_variant(
@@ -1959,21 +2296,23 @@ struct batch_operator_plugin::impl {
          packed_var);
       std::shared_ptr<batch_operator_detail::async_action_completion> completion =
          std::make_shared<batch_operator_detail::async_action_completion>();
+      if (result) *result = completion;
       std::future<void> future = completion->get_future();
+      if (submitted_until) *submitted_until = expiration;
       if (on_main) {
-         submit(completion, contract, action_name, packed_var);
+         submit(completion, contract, action_name, packed_var, timeout, refusal);
       } else {
          app().executor().post(appbase::priority::medium, appbase::exec_queue::read_write,
-                               [this, completion, contract, action_name, packed_var = std::move(packed_var)] {
-                                  submit(completion, contract, action_name, packed_var);
-                               });
+                               [this, completion, contract, action_name, packed_var = std::move(packed_var), timeout,
+                                refusal] { submit(completion, contract, action_name, packed_var, timeout, refusal); });
       }
       if (!ready_by(future, deadline)) {
          if (shutting_down) wlog("batch_operator: push {}::{} abandoned on shutdown", contract, action_name);
          else elog("batch_operator: push {}::{} timed out", contract, action_name);
-         return false;
+         return push_outcome::unconfirmed;
       }
-      return completion->succeeded();
+      if (completion->succeeded()) return push_outcome::accepted;
+      return completion->refused_by_contract() ? push_outcome::refused : push_outcome::unconfirmed;
    }
 
    // -----------------------------------------------------------------------
@@ -1999,11 +2338,11 @@ struct batch_operator_plugin::impl {
          return;
       }
 
-      // Discover outposts before the private cron_service starts. Later refresh
-      // ticks add/remove per-outpost cron jobs as the active chain set changes.
+      // Discover the relayed outposts before the private cron_service starts. Later epoch
+      // ticks add/remove per-outpost cron jobs as the relayed chain set changes.
       if (enabled) {
          try {
-            refresh_outposts();
+            refresh_relay();
          } catch (const fc::exception& e) {
             wlog("batch_operator_plugin: initial outpost discovery failed: {}. "
                  "Starting with 0 per-outpost jobs; refresh ticks will retry after "
@@ -2011,12 +2350,12 @@ struct batch_operator_plugin::impl {
          }
       }
 
-      // Size the pool for startup outposts. Later dynamic outposts are added to
-      // the same queued cron service; the minimum keeps the polls viable even
-      // when no outposts are known yet.
-      const std::size_t outpost_count    = opp_jobs.size();
+      // Size the pool for every active outpost, not only the ones relayed now: a chain this operator joins later
+      // gets its relay jobs on the same queued cron service. The minimum keeps the polls viable even when no
+      // outposts are known yet.
+      const std::size_t outpost_count    = outposts.size();
       const std::size_t relay_jobs =
-         enabled ? outpost_count * OPP_CRON_JOBS_PER_OUTPOST + EPOCH_TICK_CRON_JOBS +
+         enabled ? outpost_count * OPP_CRON_JOBS_PER_OUTPOST + EPOCH_TICK_CRON_JOBS + CRANK_CRON_JOBS +
                       (kick_crank_enabled ? KICK_CRON_JOBS : 0)
                  : 0;
       const std::size_t underwriter_jobs = underwriter_enabled ? UNDERWRITER_CRON_JOBS : 0;
@@ -2028,28 +2367,35 @@ struct batch_operator_plugin::impl {
       svc_opts.autostart   = true;
 
       cron_svc = sysio::services::cron_service::create(svc_opts);
-      ilog("batch_operator_plugin: cron_service started with {} thread(s) ({} outpost(s) discovered)",
-           thread_count, outpost_count);
+      ilog("batch_operator_plugin: cron_service started with {} thread(s) ({} active outpost(s), {} relayed)",
+           thread_count, outpost_count, opp_jobs.size());
 
-      const uint32_t poll_ms = whole_milliseconds(epoch_poll);
-      auto schedule_poll = [&](std::string label, std::function<void()> poll) {
+      auto schedule_poll = [&](std::string label, std::function<void()> poll, fc::microseconds interval) {
+         const uint32_t interval_ms = whole_milliseconds(interval);
          sysio::services::cron_service::job_schedule sched;
-         sched.milliseconds = {sysio::services::cron_service::job_schedule::step_value{poll_ms}};
+         sched.milliseconds = {sysio::services::cron_service::job_schedule::step_value{interval_ms}};
          sysio::services::cron_service::job_metadata_t meta;
          meta.label          = std::move(label);
          meta.one_at_a_time  = true;
          sysio::services::cron_service::job_id_t id = cron_svc->add(sched, std::move(poll), meta);
          cron_job_ids.push_back(id);
-         ilog("batch_operator_plugin: scheduled {} (id={}, every {}ms)", meta.label, id, poll_ms);
+         ilog("batch_operator_plugin: scheduled {} (id={}, every {}ms)", meta.label, id, interval_ms);
       };
 
-      // epoch_tick: refresh epoch state + election. Keeps `current_epoch`
-      // and `within_epoch_window` accurate for every per-outpost job.
-      if (enabled) schedule_poll("batch_operator_epoch_tick", [this]() { poll_epoch_state(); });
-      if (underwriter_enabled) schedule_poll("batch_operator_underwriter", [this]() { underwriter_tick(); });
-      // The kick crank pushes serially and each push may wait out `delivery_timeout`: its own job keeps that off
+      // epoch_tick: refresh every chain's epoch state and election, and the relayed set. Keeps the per-chain
+      // epoch, election and window accurate for every per-outpost job. It fires often enough for the shortest
+      // chain epoch and reads at the relayed chains' cadence (see poll_epoch_state).
+      if (enabled) {
+         schedule_poll("batch_operator_epoch_tick", [this]() { poll_epoch_state(); },
+                       batch_operator_detail::epoch_tick_step(epoch_poll));
+         schedule_poll("batch_operator_cranks", [this]() { crank_tick(); }, epoch_poll);
+      }
+      if (underwriter_enabled) {
+         schedule_poll("batch_operator_underwriter", [this]() { underwriter_tick(); }, epoch_poll);
+      }
+      // The kick crank pushes serially and each push may wait out `DEPOT_CALL_TIMEOUT`: its own job keeps that off
       // the epoch tick.
-      if (enabled && kick_crank_enabled) schedule_poll("batch_operator_kick", [this]() { kick_tick(); });
+      if (enabled && kick_crank_enabled) schedule_poll("batch_operator_kick", [this]() { kick_tick(); }, epoch_poll);
 
       if (enabled) schedule_opp_jobs();
    }
@@ -2092,6 +2438,7 @@ signal<void(const opp::debugging::DebugEnvelopeEvent&)>& batch_operator_plugin::
 void batch_operator_plugin::set_program_options(options_description& cli,
                                                  options_description& cfg) {
    auto opts = cfg.add_options();
+   // Help texts must stay ASCII with no " --" sequence: PerformanceHarness splits nodeop --help output on that token.
    // Presence of this option IS the enable switch (mirrors producer_plugin's
    // producer-name): the relay runs when an account is configured. Keying off
    // the account rather than the plugin being listed matters because
@@ -2099,25 +2446,15 @@ void batch_operator_plugin::set_program_options(options_description& cli,
    // would otherwise silently promote a debug node to a batch operator.
    opts("batch-operator-account", bpo::value<std::string>(),
         "WIRE account name for this batch operator. Configuring an account enables the relay.");
+   // The relay polls each chain it serves every 1/24 of that chain's epoch (15 s at the default 360 s epoch), no
+   // more often than once a second; this option caps that interval (`batch_operator_detail::derive_cadence`).
    opts("batch-epoch-poll-ms", bpo::value<uint32_t>()->default_value(whole_milliseconds(EPOCH_POLL)),
-        "How often to check epoch state (ms)");
-   // SIZING RULE for batch-delivery-timeout-ms: it bounds the WHOLE outbound
-   // delivery, a sequence of confirmed transactions. Ethereum sends the envelope
-   // in ONE `epochIn` plus one continuation per dispatch spill (a handful at
-   // most for a full-cap envelope), and each receipt wait may use whatever of
-   // this budget is left; Solana chunks the envelope at 672 bytes. Size it as
-   //     expected transactions x (target block time + confirmation margin)
-   // for the largest expected envelope; the 15000 ms default covers a 1 s block
-   // time with wide margin. Undersizing is not fatal: the relay resumes from the
-   // outpost's on-chain cursor on the next cron tick. SHARED KNOB: this value
-   // also bounds the depot push_action completion wait (see push_action above).
-   // A timeout there is safe (the async_action_completion callback retains its
-   // own state), but raising this lengthens BOTH waits, so raise it deliberately
-   // rather than as a blanket tuning step.
-   // Help text below must stay ASCII with no " --" sequence (PerformanceHarness
-   // splits nodeop --help output on that token).
-   opts("batch-delivery-timeout-ms", bpo::value<uint32_t>()->default_value(whole_milliseconds(DELIVERY_TIMEOUT)),
-        "Max time for one outbound delivery, every transaction and confirmation wait included (ms)");
+        "Longest interval between the relay's polls of a chain, which it polls every 1/24 of the chain's epoch but "
+        "no more often than once a second, and the interval of the depot cranks and the underwriter's poll (ms)");
+   opts("batch-outpost-follow-ms", bpo::value<uint32_t>()->default_value(whole_milliseconds(OUTPOST_FOLLOW_POLL)),
+        "How often each outpost relay follows what its outpost emits, elected or not (ms). Following reads from a "
+        "block cursor, so this bounds only how stale the relay's view may be; no block is skipped at any spacing. "
+        "Must be at least 1");
    opts("batch-yield-tick-interval-ms",
         bpo::value<uint32_t>()->default_value(whole_milliseconds(YIELD_TICK_INTERVAL)),
         "Minimum spacing between this operator's sysio.swap::tickyield pushes per yield pool (ms)");
@@ -2129,7 +2466,11 @@ void batch_operator_plugin::set_program_options(options_description& cli,
         "It signs with the one configured WIRE signature provider whose key alone satisfies that permission.");
    opts("batch-underwriter-max-exposure", bpo::value<std::vector<std::string>>()->composing(),
         "Most the underwriter may have bonded at once in one shadow token, as an asset such as "
-        "100.000000000 LIQETH. Repeat for each token; requests in a token without one are not bonded.");
+        "100.000000000 LIQETH. Repeat for each token; cannot name the same token as unlimited exposure.");
+   opts("batch-underwriter-unlimited-exposure", bpo::value<std::vector<std::string>>()->composing(),
+        "Allow unlimited exposure in one shadow token, as a symbol code such as LIQETH. Repeat for each token; "
+        "balance and verification checks still apply. Cannot name the same token as max exposure. "
+        "Tokens without either exposure option are not bonded.");
    opts("batch-kick-crank", bpo::value<bool>()->default_value(KICK_CRANK_ENABLED),
         "Push sysio.kicker::kick for every kicker pool that could pay");
    opts("batch-kick-interval-ms", bpo::value<uint32_t>()->default_value(whole_milliseconds(KICK_INTERVAL)),
@@ -2141,7 +2482,9 @@ void batch_operator_plugin::plugin_initialize(const variables_map& options) {
    if (options.count("batch-operator-account"))
       _impl->operator_account = chain::name(options["batch-operator-account"].as<std::string>());
    _impl->epoch_poll          = fc::milliseconds(options["batch-epoch-poll-ms"].as<uint32_t>());
-   _impl->delivery_timeout    = fc::milliseconds(options["batch-delivery-timeout-ms"].as<uint32_t>());
+   const auto outpost_follow_ms = options["batch-outpost-follow-ms"].as<uint32_t>();
+   FC_ASSERT(outpost_follow_ms > 0, "batch-outpost-follow-ms must be at least 1, got {}", outpost_follow_ms);
+   _impl->outpost_follow_poll = fc::milliseconds(outpost_follow_ms);
    _impl->yield_tick_interval = fc::milliseconds(options["batch-yield-tick-interval-ms"].as<uint32_t>());
    _impl->enabled             = _impl->operator_account.good();
    if (options.count("batch-underwriter-account")) {
@@ -2151,17 +2494,23 @@ void batch_operator_plugin::plugin_initialize(const variables_map& options) {
       } FC_RETHROW_EXCEPTIONS(error, "invalid batch-underwriter-account '{}'", spec)
    }
    _impl->underwriter_enabled = _impl->underwriter_auth.actor.good();
-   if (options.count("batch-underwriter-max-exposure")) {
+   if (options.count("batch-underwriter-max-exposure") || options.count("batch-underwriter-unlimited-exposure")) {
       try {
-         _impl->underwriter_caps = batch_operator_detail::parse_exposure_caps(
-            options["batch-underwriter-max-exposure"].as<std::vector<std::string>>());
-      } FC_RETHROW_EXCEPTIONS(error, "invalid batch-underwriter-max-exposure")
+         _impl->underwriter_exposure_policies = batch_operator_detail::parse_exposure_policies(
+            options.count("batch-underwriter-max-exposure")
+               ? options["batch-underwriter-max-exposure"].as<std::vector<std::string>>()
+               : std::vector<std::string>{},
+            options.count("batch-underwriter-unlimited-exposure")
+               ? options["batch-underwriter-unlimited-exposure"].as<std::vector<std::string>>()
+               : std::vector<std::string>{});
+      } FC_RETHROW_EXCEPTIONS(error, "invalid batch-underwriter exposure options")
    }
-   if (_impl->underwriter_enabled && _impl->underwriter_caps.empty()) {
-      wlog("batch_operator_plugin: batch-underwriter-account without batch-underwriter-max-exposure bonds nothing");
+   if (_impl->underwriter_enabled && _impl->underwriter_exposure_policies.empty()) {
+      wlog("batch_operator_plugin: batch-underwriter-account without batch-underwriter-max-exposure or "
+           "batch-underwriter-unlimited-exposure bonds nothing");
    }
-   if (!_impl->underwriter_enabled && !_impl->underwriter_caps.empty()) {
-      wlog("batch_operator_plugin: batch-underwriter-max-exposure has no effect without batch-underwriter-account");
+   if (!_impl->underwriter_enabled && !_impl->underwriter_exposure_policies.empty()) {
+      wlog("batch_operator_plugin: exposure options have no effect without batch-underwriter-account");
    }
    _impl->kick_crank_enabled = options["batch-kick-crank"].as<bool>();
    const uint32_t kick_interval_ms = options["batch-kick-interval-ms"].as<uint32_t>();

@@ -40,7 +40,7 @@ parse_params<chain_apis::read_only::get_transaction_status_params, http_params_t
    }
 }
 
-// if actions.data & actions.hex_data provided, use the hex_data since only currently support unexploded data
+/// Converts the body with read_only::to_get_transaction_id_params, reporting any failure as an invalid request.
 template<>
 chain_apis::read_only::get_transaction_id_params
 parse_params<chain_apis::read_only::get_transaction_id_params, http_params_types::params_required>(const std::string& body) {
@@ -49,43 +49,7 @@ parse_params<chain_apis::read_only::get_transaction_id_params, http_params_types
    }
 
    try {
-      fc::variant trx_var =  fc::json::from_string( body );
-      if( trx_var.is_object() ) {
-         fc::variant_object& vo = trx_var.get_object();
-         if( vo.contains("actions") && vo["actions"].is_array() ) {
-            fc::mutable_variant_object mvo{vo};
-            fc::variants& action_variants = mvo["actions"].get_array();
-            for( auto& action_v : action_variants ) {
-               if( action_v.is_object() ) {
-                 fc::variant_object& action_vo = action_v.get_object();
-                  if( action_vo.contains( "data" ) && action_vo.contains( "hex_data" ) ) {
-                     fc::mutable_variant_object maction_vo{action_vo};
-                     maction_vo["data"] = maction_vo["hex_data"];
-                     action_vo = maction_vo;
-                     vo = mvo;
-                  } else if( action_vo.contains( "data" ) ) {
-                     if( !action_vo["data"].is_string() ) {
-                        SYS_THROW(chain::invalid_http_request, "Request supports only un-exploded 'data' (hex form)");
-                     }
-                  }
-               }
-               else {
-                  SYS_THROW(chain::invalid_http_request, "Transaction contains invalid or empty action");
-               }
-            }
-         }
-         else {
-            SYS_THROW(chain::invalid_http_request, "Transaction actions are missing or invalid");
-         }
-      }
-      else {
-         SYS_THROW(chain::invalid_http_request, "Transaction object is missing or invalid");
-      }
-      auto trx = trx_var.as<chain_apis::read_only::get_transaction_id_params>();
-      if( trx.id() == transaction().id() ) {
-         SYS_THROW(chain::invalid_http_request, "Invalid transaction object");
-      }
-      return trx;
+      return chain_apis::read_only::to_get_transaction_id_params( fc::json::from_string( body ) );
    } SYS_RETHROW_EXCEPTIONS(chain::invalid_http_request, "Invalid transaction");
 }
 
@@ -112,9 +76,10 @@ void chain_api_plugin::plugin_startup() {
          _http_plugin, ro_api, "/v1/chain/get_info", cat::node, pt::no_params, 200),
    });
 
+   // Transaction calls run in parallel on the read_only queue until keys are recovered, then post to the
+   // trx_read_write queue. Their response reports the transaction's execution, so the bytes-in-flight budget refuses
+   // them only on intake.
    _http_plugin.add_api_stream({
-      // transaction related APIs will be posted to read_write queue after keys are recovered, they are safe to run
-      // in parallel until they post to the read_write queue
       bind_stream<&ro::compute_transaction, dispatch::async>(
          _http_plugin, ro_api, "/v1/chain/compute_transaction", cat::chain_ro, pt::params_required, 200),
       bind_stream<&rw::push_transaction, dispatch::async>(
@@ -125,7 +90,7 @@ void chain_api_plugin::plugin_startup() {
          _http_plugin, rw_api, "/v1/chain/send_transaction", cat::chain_rw, pt::params_required, 202),
       bind_stream<&rw::send_transaction2, dispatch::async>(
          _http_plugin, rw_api, "/v1/chain/send_transaction2", cat::chain_rw, pt::params_required, 202),
-   }, appbase::exec_queue::read_only);
+   }, appbase::exec_queue::read_only, appbase::priority::medium_low, http_response_policy::always_sent);
 
    _http_plugin.add_api_stream({
       bind_stream<&ro::get_activated_protocol_features, dispatch::sync>(
@@ -158,8 +123,6 @@ void chain_api_plugin::plugin_startup() {
          _http_plugin, ro_api, "/v1/chain/get_producer_schedule", cat::chain_ro, pt::no_params, 200),
       bind_stream<&ro::get_required_keys, dispatch::sync>(
          _http_plugin, ro_api, "/v1/chain/get_required_keys", cat::chain_ro, pt::params_required, 200),
-      bind_stream<&ro::get_transaction_id, dispatch::sync>(
-         _http_plugin, ro_api, "/v1/chain/get_transaction_id", cat::chain_ro, pt::params_required, 200),
       // get_account returns Phase-2 closure (function<t_or_exception<get_account_results>()>)
       bind_stream<&ro::get_account, dispatch::post>(
          _http_plugin, ro_api, "/v1/chain/get_account", cat::chain_ro, pt::params_required, 200),
@@ -184,14 +147,16 @@ void chain_api_plugin::plugin_startup() {
       // queue internally for the abi capture; see read_only::get_block_stream_async.
       bind_stream<&ro::get_block_stream_async, dispatch::async>(
          _http_plugin, ro_api, "/v1/chain/get_block", cat::chain_ro, pt::params_required, 200),
-      // get_block_info is fully off the read-only queue: fetch_block_header_by_number is
-      // thread-safe and the rest is CPU; see read_only::get_block_info_async.
-      bind_stream<&ro::get_block_info_async, dispatch::async>(
+      // reads blocks, not chain state, so it runs on the http thread pool
+      bind_stream<&ro::get_block_info, dispatch::sync>(
          _http_plugin, ro_api, "/v1/chain/get_block_info", cat::chain_ro, pt::params_required, 200),
       bind_stream<&ro::get_raw_block, dispatch::sync>(
          _http_plugin, ro_api, "/v1/chain/get_raw_block", cat::chain_ro, pt::params_required, 200),
       bind_stream<&ro::get_block_header, dispatch::sync>(
          _http_plugin, ro_api, "/v1/chain/get_block_header", cat::chain_ro, pt::params_required, 200),
+      // reads no chain state, so it runs on the http thread pool
+      bind_stream<&ro::get_transaction_id, dispatch::sync>(
+         _http_plugin, ro_api, "/v1/chain/get_transaction_id", cat::chain_ro, pt::params_required, 200),
    });
 
    if (chain.transaction_finality_status_enabled()) {

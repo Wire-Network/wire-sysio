@@ -25,7 +25,6 @@
 #include <sysio/chain/subjective_billing.hpp>
 #include <sysio/chain/chain_snapshot.hpp>
 #include <sysio/chain/snapshot_detail.hpp>
-#include <sysio/chain/thread_utils.hpp>
 #include <sysio/chain/platform_timer.hpp>
 #include <sysio/chain/deep_mind.hpp>
 #include <sysio/chain/contract_action_match.hpp>
@@ -42,6 +41,7 @@
 #include <fc/io/json.hpp>
 #include <fc/log/logger_config.hpp>
 #include <fc/scoped_exit.hpp>
+#include <fc/thread_utils.hpp>
 #include <fc/variant_object.hpp>
 
 #include <future>
@@ -71,7 +71,6 @@ using controller_index_set = index_set<
 >;
 
 // Legacy contract_database_index_set removed — all contract data uses kv_database_index_set.
-// SHiP "contract_table" deltas are synthesized from KV data in create_deltas.cpp.
 
 using kv_database_index_set = index_set<
    kv_index,
@@ -79,74 +78,54 @@ using kv_database_index_set = index_set<
 >;
 
 namespace detail {
-   // ------------------------------------------------------------------
-   // snapshot_row_traits for kv_object  (shared_blob → vector<char>)
-   // ------------------------------------------------------------------
-   template<>
-   struct snapshot_row_traits<kv_object> {
-      using value_type   = kv_object;
-      using snapshot_type = snapshot_kv_object;
+   /// The snapshot form of a KV row. A row with an empty key would write a snapshot that cannot be read back.
+   snapshot_kv_object to_snapshot_row(const kv_row& row) {
+      SYS_ASSERT(!row.key.empty(), snapshot_exception, "kv_object has empty key during snapshot write");
+      return {row.code,
+              row.payer,
+              {row.key.begin(), row.key.end()},
+              {row.value.begin(), row.value.end()},
+              row.table_id};
+   }
 
-      static snapshot_kv_object to_snapshot_row(const kv_object& obj, const chainbase::database&) {
-         snapshot_kv_object row;
-         row.code     = obj.code;
-         row.payer    = obj.payer;
-         row.table_id = obj.table_id;
-         SYS_ASSERT(obj.key.size() > 0, snapshot_exception, "kv_object has empty key during snapshot write");
-         row.key.assign(obj.key.data(), obj.key.data() + obj.key.size());
-         if (obj.value.size() > 0)
-            row.value.assign(obj.value.data(), obj.value.data() + obj.value.size());
-         return row;
-      }
+   snapshot_kv_index_object to_snapshot_row(const kv_index_entry& entry) {
+      SYS_ASSERT(!entry.sec_key.empty(), snapshot_exception,
+                 "kv_index_object has empty secondary key during snapshot write");
+      SYS_ASSERT(!entry.pri_key.empty(), snapshot_exception,
+                 "kv_index_object has empty primary key during snapshot write");
+      return {entry.code, entry.payer, {entry.sec_key.begin(), entry.sec_key.end()},
+              {entry.pri_key.begin(), entry.pri_key.end()}, entry.table_id};
+   }
 
-      static void from_snapshot_row(snapshot_kv_object&& row, kv_object& obj, chainbase::database&) {
-         SYS_ASSERT(!row.key.empty(), snapshot_validation_exception, "kv_object has empty key");
-         SYS_ASSERT(row.key.size() <= config::max_kv_key_size_limit, snapshot_validation_exception,
-                    "kv_object key size ({}) exceeds absolute limit ({})", row.key.size(), config::max_kv_key_size_limit);
-         SYS_ASSERT(row.value.size() <= config::max_kv_value_size_limit, snapshot_validation_exception,
-                    "kv_object value size ({}) exceeds absolute limit ({})", row.value.size(), config::max_kv_value_size_limit);
-         obj.code     = row.code;
-         obj.payer    = row.payer;
-         obj.table_id = row.table_id;
-         obj.key.assign(row.key.data(), row.key.size());
-         obj.value.assign(row.value.data(), row.value.size());
-      }
-   };
+   void store_snapshot_row(kv_store& store, const snapshot_kv_object& row) {
+      SYS_ASSERT(!row.key.empty(), snapshot_validation_exception, "kv_object has empty key");
+      SYS_ASSERT(row.key.size() <= config::max_kv_key_size_limit, snapshot_validation_exception,
+                 "kv_object key size ({}) exceeds absolute limit ({})", row.key.size(), config::max_kv_key_size_limit);
+      SYS_ASSERT(row.value.size() <= config::max_kv_value_size_limit, snapshot_validation_exception,
+                 "kv_object value size ({}) exceeds absolute limit ({})", row.value.size(),
+                 config::max_kv_value_size_limit);
+      const bool stored = store
+                             .insert_row(row.code, row.table_id, row.payer, {row.key.data(), row.key.size()},
+                                         {row.value.data(), row.value.size()})
+                             .has_value();
+      SYS_ASSERT(stored, snapshot_validation_exception, "kv_object key appears twice in table {}", row.table_id);
+   }
 
-   // ------------------------------------------------------------------
-   // snapshot_row_traits for kv_index_object  (shared_blob → vector<char>)
-   // ------------------------------------------------------------------
-   template<>
-   struct snapshot_row_traits<kv_index_object> {
-      using value_type   = kv_index_object;
-      using snapshot_type = snapshot_kv_index_object;
-
-      static snapshot_kv_index_object to_snapshot_row(const kv_index_object& obj, const chainbase::database&) {
-         snapshot_kv_index_object row;
-         row.code     = obj.code;
-         row.payer    = obj.payer;
-         row.table_id = obj.table_id;
-         SYS_ASSERT(obj.sec_key.size() > 0, snapshot_exception, "kv_index_object has empty secondary key during snapshot write");
-         SYS_ASSERT(obj.pri_key.size() > 0, snapshot_exception, "kv_index_object has empty primary key during snapshot write");
-         row.sec_key.assign(obj.sec_key.data(), obj.sec_key.data() + obj.sec_key.size());
-         row.pri_key.assign(obj.pri_key.data(), obj.pri_key.data() + obj.pri_key.size());
-         return row;
-      }
-
-      static void from_snapshot_row(snapshot_kv_index_object&& row, kv_index_object& obj, chainbase::database&) {
-         SYS_ASSERT(!row.sec_key.empty(), snapshot_validation_exception, "kv_index_object has empty secondary key");
-         SYS_ASSERT(!row.pri_key.empty(), snapshot_validation_exception, "kv_index_object has empty primary key");
-         SYS_ASSERT(row.sec_key.size() <= config::max_kv_key_size_limit, snapshot_validation_exception,
-                    "kv_index_object secondary key size ({}) exceeds absolute limit ({})", row.sec_key.size(), config::max_kv_key_size_limit);
-         SYS_ASSERT(row.pri_key.size() <= config::max_kv_key_size_limit, snapshot_validation_exception,
-                    "kv_index_object primary key size ({}) exceeds absolute limit ({})", row.pri_key.size(), config::max_kv_key_size_limit);
-         obj.code     = row.code;
-         obj.payer    = row.payer;
-         obj.table_id = row.table_id;
-         obj.sec_key.assign(row.sec_key.data(), row.sec_key.size());
-         obj.pri_key.assign(row.pri_key.data(), row.pri_key.size());
-      }
-   };
+   void store_snapshot_row(kv_store& store, const snapshot_kv_index_object& row) {
+      SYS_ASSERT(!row.sec_key.empty(), snapshot_validation_exception, "kv_index_object has empty secondary key");
+      SYS_ASSERT(!row.pri_key.empty(), snapshot_validation_exception, "kv_index_object has empty primary key");
+      SYS_ASSERT(row.sec_key.size() <= config::max_kv_key_size_limit, snapshot_validation_exception,
+                 "kv_index_object secondary key size ({}) exceeds absolute limit ({})", row.sec_key.size(),
+                 config::max_kv_key_size_limit);
+      SYS_ASSERT(row.pri_key.size() <= config::max_kv_key_size_limit, snapshot_validation_exception,
+                 "kv_index_object primary key size ({}) exceeds absolute limit ({})", row.pri_key.size(),
+                 config::max_kv_key_size_limit);
+      const bool stored = store.insert_index_entry(row.code, row.table_id, row.payer,
+                                                   {row.sec_key.data(), row.sec_key.size()},
+                                                   {row.pri_key.data(), row.pri_key.size()});
+      SYS_ASSERT(stored, snapshot_validation_exception, "kv_index_object position appears twice in table {}",
+                 row.table_id);
+   }
 } // namespace detail
 
 class maybe_session {
@@ -486,6 +465,9 @@ struct building_block {
       return bb.parent.pending_producers();
    }
 
+   /// QC data for a block built on `parent`: the best QC of the nearest ancestor that has one, when it advances
+   /// the parent's claim and passes the structural checks receiving nodes apply; otherwise the parent's claim with
+   /// no QC.
    qc_data_t get_qc_data(fork_database_t& fork_db, const block_state& parent) {
       // find most recent ancestor block that has a QC by traversing fork db
       // branch from parent
@@ -499,6 +481,14 @@ struct building_block {
                         qc->block_num, block_header::num_from_id(parent.id()) );
             auto qc_claim = qc->to_qc_claim();
             if( parent.is_needed(qc_claim) ) {
+               // receiving nodes run the same check against the same parent
+               try {
+                  parent.verify_qc_basic(*qc);
+               } catch( const fc::exception& e ) {
+                  elog( "Omitting QC for block #{} from block #{}, QC fails basic verification: {}",
+                        qc->block_num, parent.block_num() + 1, e.to_detail_string() );
+                  return qc_data_t{ {},  parent.core.latest_qc_claim() };
+               }
                return qc_data_t{ *qc, qc_claim };
             } else {
                // no new qc info, repeat existing
@@ -525,7 +515,7 @@ struct building_block {
       auto [transaction_mroot, action_mroot] = std::visit(
          overloaded{[&](digests_t& trx_receipts) {
                        // calculate_merkle takes 3.2ms for 50,000 digests (legacy version took 11.1ms)
-                       auto trx_f = post_async_task(ioc, [&]() { return calculate_merkle(trx_receipts); });
+                       auto trx_f = fc::post_async_task(ioc, [&]() { return calculate_merkle(trx_receipts); });
                        auto act_mroot = calculate_merkle(action_receipts.digests_s);
                        return std::make_pair(trx_f.get(), act_mroot);
                     },
@@ -725,6 +715,7 @@ struct controller_impl {
    std::function<void()>           shutdown;
    std::function<bool()>           check_shutdown;
    chainbase::database             db;
+   std::shared_ptr<kv_store>       kv;
    block_log                       blog;
    std::optional<pending_state>    pending;
    block_handle                    chain_head;
@@ -771,7 +762,7 @@ struct controller_impl {
    bool                            trusted_producer_light_validation = false;
    uint32_t                        snapshot_head_block = 0;
    struct chain; // chain is a namespace so use an embedded type for the named_thread_pool tag
-   named_thread_pool<chain>        thread_pool;
+   fc::named_thread_pool<chain>    thread_pool;
    deep_mind_handler*              deep_mind_logger = nullptr;
    bool                            okay_to_print_integrity_hash_on_stop = false;
    bool                            testing_allow_voting = false; // used in unit tests to create long forks or simulate not getting votes
@@ -781,6 +772,15 @@ struct controller_impl {
    std::atomic<bool>               writing_snapshot = false;
    block_root_processor_ptr        merkle_processor;
    std::atomic<bool>               applying_block = false;
+   /// Set by an all_trx or apply_block_trx interrupt, cleared when the pending block is aborted and when
+   /// apply_blocks() returns or throws. While it is set, every block trx that starts is interrupted.
+   std::atomic<bool>               apply_block_interrupt_requested = false;
+   /// The deadline given to the apply_blocks() call in progress, maximum outside one. A block trx that starts once it
+   /// has passed is interrupted. Main thread only.
+   fc::time_point                  apply_deadline = fc::time_point::maximum();
+   /// Set while a failed fork switch re-applies the branch it popped. Those blocks were validated before, and neither
+   /// an apply-block interrupt request nor the deadline stops their trxs. Main thread only.
+   bool                            restoring_branch = false;
    platform_timer&                 main_thread_timer;
    peer_keys_db_t                  peer_keys_db;
 
@@ -1033,6 +1033,7 @@ struct controller_impl {
     db( cfg.state_dir,
         cfg.read_only ? database::read_only : database::read_write,
         cfg.state_size, false, cfg.db_map_mode ),
+    kv( make_chainbase_kv_store(db) ),
     blog( cfg.blocks_dir, cfg.blog ),
     fork_db_(cfg.blocks_dir / config::reversible_blocks_dir_name),
     resource_limits( db, [&s](bool is_trx_transient) { return s.get_deep_mind_logger(is_trx_transient); }),
@@ -1075,6 +1076,7 @@ struct controller_impl {
    SET_APP_HANDLER( sysio, sysio, deleteauth );
    SET_APP_HANDLER( sysio, sysio, linkauth );
    SET_APP_HANDLER( sysio, sysio, unlinkauth );
+   SET_APP_HANDLER( sysio, sysio, retireacct );
 
    }
 
@@ -1548,6 +1550,7 @@ struct controller_impl {
          trx_dedup.set_revision(static_cast<uint64_t>(db.revision()));
       }
       db.add_undo_participant(std::make_unique<dedup_undo_index>(trx_dedup));
+      kv->join_undo_sessions(db);
       // The dedup is now registered and consistent with the database; from here a clean shutdown (or
       // an abort after this point) may safely persist it. Before this point trx_dedup is empty at
       // revision 0 and must never be written over a good file.
@@ -1578,13 +1581,12 @@ struct controller_impl {
       // Furthermore, fork_db.root()->block_num() <= lib_num.
       // Also, even though blog.head() may still be nullptr, blog.first_block_num() is guaranteed to be lib_num + 1.
 
-      // At startup, we want to provide to our local finalizers the correct safety information
-      // to use if they don't already have one.
-      // If we start at a block after the IF transition, we need to provide this information
-      // at startup.
-      // -------------------------------------------------------------------------------------------
-      // we are past the IF transition.
       auto lib = fork_db_.root();
+      // Seed the vote processor with LIB and the fork database head: they bound the votes it parks and size its limits.
+      vote_processor.notify_lib(lib->block_num());
+      vote_processor.notify_new_block(fork_db_.head(include_root_t::yes), async_t::no);
+
+      // Local finalizers without safety information of their own start locked on LIB.
       my_finalizers.set_default_safety_information(
          finalizer_safety_information{.last_vote                = {},
                                       .lock                     = lib->make_block_ref(),
@@ -1625,29 +1627,39 @@ struct controller_impl {
       db.undo_all();
    }
 
-   void add_kv_rows_to_snapshot( const snapshot_writer_ptr& snapshot, snapshot_written_row_counter& row_counter ) const {
-      kv_database_index_set::walk_indices([this, &snapshot, &row_counter]( auto utils ) {
-         using value_t = typename decltype(utils)::index_t::value_type;
-         snapshot->write_section<value_t>([this, &row_counter]( auto& section ) {
-            decltype(utils)::walk(db, [this, &section, &row_counter]( const auto& row ) {
-               section.add_row(row, db);
-               row_counter.progress();
-            });
-         });
+   /// Writes one KV section in key order, so that the hashes covering it do not depend on insertion history or on the
+   /// storage engine. A row's id only records that history: two chains can hold the same rows under different ids.
+   template<typename Object, typename Cursor>
+   void add_kv_section_to_snapshot( const snapshot_writer_ptr& snapshot, Cursor&& cursor,
+                                    snapshot_written_row_counter& row_counter ) const {
+      snapshot->write_section<Object>([&]( auto& section ) {
+         typename std::remove_cvref_t<decltype(*cursor)>::row_type row;
+         for (bool more = cursor->seek_lower({}, row); more; more = cursor->next(row)) {
+            section.add_row(detail::to_snapshot_row(row));
+            row_counter.progress();
+         }
       });
    }
 
+   void add_kv_rows_to_snapshot(const snapshot_writer_ptr& snapshot, snapshot_written_row_counter& row_counter) const {
+      add_kv_section_to_snapshot<kv_object>(snapshot, kv->open_row_cursor(), row_counter);
+      add_kv_section_to_snapshot<kv_index_object>(snapshot, kv->open_index_cursor(), row_counter);
+   }
+
+   /// Each section loads in its own task, so an engine must take row and index entry writes at once during a load.
    void read_kv_rows_from_snapshot( const snapshot_reader_ptr& snapshot, std::atomic_size_t& read_row_count, boost::asio::io_context& ctx ) {
       kv_database_index_set::walk_indices_via_post(ctx, [this, &snapshot, &read_row_count]( auto utils ) {
-         using utils_t = decltype(utils);
          using value_t = typename decltype(utils)::index_t::value_type;
+         using row_t =
+            std::conditional_t<std::is_same_v<value_t, kv_object>, snapshot_kv_object, snapshot_kv_index_object>;
          snapshot->read_section<value_t>([this, &read_row_count]( auto& section ) {
-            utils_t::preallocate(db, section.row_count());
+            if constexpr (std::is_same_v<value_t, kv_object>) kv->reserve_rows(section.row_count());
+            else                                              kv->reserve_index_entries(section.row_count());
             bool more = !section.empty();
             while (more) {
-               utils_t::create(db, [this, &section, &more](auto& row) {
-                  more = section.read_row(row, db);
-               });
+               row_t row;
+               more = section.read_row(row);
+               detail::store_snapshot_row(*kv, row);
                read_row_count.fetch_add(1u, std::memory_order_relaxed);
             }
          });
@@ -1660,9 +1672,7 @@ struct controller_impl {
       controller_index_set::walk_indices([this, &ret](auto utils){
          ret += db.get_index<typename decltype(utils)::index_t>().size();
       });
-      kv_database_index_set::walk_indices([this, &ret](auto utils) {
-         ret += db.get_index<typename decltype(utils)::index_t>().size();
-      });
+      ret += kv->row_count() + kv->index_entry_count();
 
       ret += authorization.expected_snapshot_row_count();
       ret += resource_limits.expected_snapshot_row_count();
@@ -1749,7 +1759,7 @@ struct controller_impl {
                   snapshot_head_block, blog_start, blog_end
       );
 
-      sync_threaded_work<struct snapload> snapshot_load_workqueue;
+      fc::sync_threaded_work<struct snapload> snapshot_load_workqueue;
       boost::asio::io_context& snapshot_load_ctx = snapshot_load_workqueue.io_context();
 
       controller_index_set::walk_indices_via_post(snapshot_load_ctx, [this, &snapshot, &rows_loaded]( auto utils ){
@@ -1867,9 +1877,7 @@ struct controller_impl {
       const auto& active_permission = authorization.create_permission(name, sysio::chain::config::active_name, owner_permission.id,
                                                                       active, false, initial_timestamp );
 
-      ram_delta += 2 * config::billable_size_v<permission_object>;
-      ram_delta += owner_permission.auth.get_billable_size();
-      ram_delta += active_permission.auth.get_billable_size();
+      ram_delta += billable_ram_size(owner_permission) + billable_ram_size(active_permission);
 
       ram_delta += resource_limits.initialize_account(name, false);
 
@@ -1967,8 +1975,7 @@ struct controller_impl {
              || (code == contract_whitelist_exception::code_value)
              || (code == contract_blacklist_exception::code_value)
              || (code == action_blacklist_exception::code_value)
-             || (code == key_blacklist_exception::code_value)
-             || (code == sig_variable_size_limit_exception::code_value);
+             || (code == key_blacklist_exception::code_value);
    }
 
    bool scheduled_failure_is_subjective( const fc::exception& e ) const {
@@ -2031,7 +2038,11 @@ struct controller_impl {
          auto& bb = std::get<building_block>(pending->_block_stage);
 
          const signed_transaction& trn = trx->packed_trx()->get_signed_transaction();
-         transaction_checktime_timer trx_timer(timer);
+         // a requested apply-block interrupt and the apply_blocks() deadline stop the block's trxs, not the read-only
+         // ones run during its setup or those of a branch restored after a failed fork switch
+         const bool interruptible = applying_block && !trx->is_read_only() && !restoring_branch;
+         transaction_checktime_timer trx_timer(timer, interruptible ? &apply_block_interrupt_requested : nullptr,
+                                               interruptible ? apply_deadline : fc::time_point::maximum());
          transaction_context trx_context(self,
                                          *trx->packed_trx(),
                                          std::move(trx_timer),
@@ -2411,7 +2422,7 @@ struct controller_impl {
                bsp->set_valid(true);
                fork_db_.add( bsp, ignore_duplicate_t::no );
                emit( accepted_block_header, std::tie(bsp->block, bsp->id()), __FILE__, __LINE__ );
-               vote_processor.notify_new_block(async_aggregation);
+               vote_processor.notify_new_block(bsp, async_aggregation);
             } else {
                assert(s != controller::block_status::irreversible);
                auto existing = fork_db_.get_block(bsp->id());
@@ -2957,9 +2968,9 @@ struct controller_impl {
    controller::accepted_block_result create_block_state_i( const block_id_type& id, const signed_block_ptr& b, const block_state& prev,
                                                            fc::time_point received_time ) {
       std::optional<qc_t> qc = verify_basic_block_invariants(id, b, prev);
-      log_and_drop_future<void> verify_qc_future;
+      fc::log_and_drop_future<void> verify_qc_future;
       if (qc) {
-         verify_qc_future = post_async_task(thread_pool.get_executor(), [&qc, &prev] {
+         verify_qc_future = fc::post_async_task(thread_pool.get_executor(), [&qc, &prev] {
             // do both signature verification and basic checks in the async task
             prev.verify_qc(*qc);
          });
@@ -3005,7 +3016,10 @@ struct controller_impl {
       }
 
       fork_db_add_t add_result = fork_db_.add(bsp, ignore_duplicate_t::yes);
-      vote_processor.notify_new_block(async_aggregation);
+      // When the fork database already holds this block id, bsp is a second copy that it did not keep; the call that
+      // added the kept copy notifies the vote processor.
+      if (add_result != fork_db_add_t::duplicate)
+         vote_processor.notify_new_block(bsp, async_aggregation);
 
       return controller::accepted_block_result{add_result, block_handle{std::move(bsp)}};
    }
@@ -3127,7 +3141,11 @@ struct controller_impl {
       } FC_LOG_AND_RETHROW( )
    }
 
-   controller::apply_blocks_result_t apply_blocks(const forked_callback_t& cb, const trx_meta_cache_lookup& trx_lookup) {
+   controller::apply_blocks_result_t apply_blocks(const forked_callback_t& cb, const trx_meta_cache_lookup& trx_lookup,
+                                                  fc::time_point deadline) {
+      // clear interrupt request on exit, interrupted or not, so it does not carry over to the next call
+      auto clear_interrupt = fc::make_scoped_exit([this]() { apply_block_interrupt_requested = false; });
+      fc::scoped_set_value set_deadline(apply_deadline, deadline);
       try {
          if( !irreversible_mode() ) {
             return maybe_apply_blocks( cb, trx_lookup );
@@ -3156,6 +3174,11 @@ struct controller_impl {
 
       bool switch_fork = !old_head_branch.empty();
       if( switch_fork ) {
+         // checked before the current branch is popped, so an interrupt requested already, or a deadline already
+         // passed, leaves the head in place
+         if (apply_block_interrupt_requested || fc::time_point::now() >= apply_deadline)
+            SYS_THROW(interrupt_exception, "interrupt before switching forks from {} to {}",
+                      chain_head.id(), new_head->id());
          auto head_fork_comp_str = log_fork_comparison(*chain_head.internal());
          ilog("switching forks from {} (block number {} {}) {} to {} (block number {} {}) {}",
               chain_head.id(), chain_head.block_num(), chain_head.producer(), head_fork_comp_str,
@@ -3259,6 +3282,7 @@ struct controller_impl {
                            "loss of sync between fork_db and chainbase during fork switch reversal" ); // _should_ never fail
 
                // re-apply good blocks
+               fc::scoped_set_value restoring(restoring_branch, true);
                for( auto ritr = old_head_branch.rbegin(); ritr != old_head_branch.rend(); ++ritr ) {
                   apply_block( *ritr, controller::block_status::validated /* we previously validated these blocks*/, trx_lookup );
                }
@@ -3287,6 +3311,8 @@ struct controller_impl {
    }
 
    deque<transaction_metadata_ptr> abort_block() {
+      // clear interrupt request, since block is aborting
+      apply_block_interrupt_requested = false;
       deque<transaction_metadata_ptr> applied_trxs;
       if( pending ) {
          applied_trxs = pending->extract_trx_metas();
@@ -3302,13 +3328,21 @@ struct controller_impl {
       // This is to allow killing a long-running transaction in a block being validated during apply block.
       // This also allows killing a trx when a block is received to prioritize block validation.
       if (!replaying) {
+         const bool apply_block_interrupt = interrupt == controller::interrupt_t::all_trx ||
+                                            interrupt == controller::interrupt_t::apply_block_trx;
+         // Set before the timer is interrupted, for a block trx that starts its timer after this point: an interrupt
+         // between block trxs, or before the block application starts, is not lost.
+         if (apply_block_interrupt)
+            apply_block_interrupt_requested = true;
          if (applying_block) {
-            if (interrupt == controller::interrupt_t::all_trx || interrupt == controller::interrupt_t::apply_block_trx) {
+            if (apply_block_interrupt || interrupt == controller::interrupt_t::running_trx) {
                dlog("Interrupting apply block trx...");
                main_thread_timer.interrupt_timer();
             }
          } else {
-            if (interrupt == controller::interrupt_t::all_trx || interrupt == controller::interrupt_t::speculative_block_trx) {
+            if (interrupt == controller::interrupt_t::all_trx ||
+                interrupt == controller::interrupt_t::speculative_block_trx ||
+                interrupt == controller::interrupt_t::running_trx) {
                dlog("Interrupting speculative block trx...");
                main_thread_timer.interrupt_timer();
             }
@@ -3522,7 +3556,7 @@ struct controller_impl {
    {
       action on_block_act;
       on_block_act.account = sysio::chain::config::system_account_name;
-      on_block_act.name = "onblock"_n;
+      on_block_act.name = sysio::chain::config::onblock_action_name;
       on_block_act.authorization = vector<permission_level>{{sysio::chain::config::system_account_name, sysio::chain::config::active_name}};
       on_block_act.data = fc::raw::pack(chain_head.header());
 
@@ -3765,7 +3799,7 @@ subjective_billing& controller::get_mutable_subjective_billing() {
    return my->subjective_bill;
 }
 
-std::tuple<int64_t, bool, bool> controller::get_cpu_limit(account_name a) const {
+std::tuple<int64_t, bool, bool> controller::get_cpu_limit(account_name a, const std::optional<block_timestamp_type>& current_time) const {
    static constexpr int64_t large_number_no_overflow = std::numeric_limits<int64_t>::max()/2;
    // Calculate the new highest network usage and CPU time that the billed account can afford to be billed
    const auto& rl = get_resource_limits_manager();
@@ -3781,7 +3815,7 @@ std::tuple<int64_t, bool, bool> controller::get_cpu_limit(account_name a) const 
          greylist_limit = specified_greylist_limit;
       }
    }
-   auto [cpu_limit, cpu_was_greylisted] = rl.get_account_cpu_limit(a, greylist_limit);
+   auto [cpu_limit, cpu_was_greylisted] = rl.get_account_cpu_limit(a, greylist_limit, current_time);
    if( cpu_limit >= 0 ) {
       account_cpu_limit = cpu_limit;
       greylisted_cpu = cpu_was_greylisted;
@@ -3832,6 +3866,12 @@ void controller::startup(std::function<void()> shutdown, std::function<bool()> c
 }
 
 const chainbase::database& controller::db()const { return my->db; }
+
+const kv_store& controller::kv()const { return *my->kv; }
+
+kv_store& controller::mutable_kv()const { return *my->kv; }
+
+void controller::testing_set_kv_store(std::shared_ptr<kv_store> store) { my->kv = std::move(store); }
 
 chainbase::database& controller::mutable_db()const { return my->db; }
 
@@ -4017,9 +4057,11 @@ void controller::set_async_aggregation(async_t val) {
    my->async_aggregation = val;
 }
 
-controller::apply_blocks_result_t controller::apply_blocks(const forked_callback_t& cb, const trx_meta_cache_lookup& trx_lookup) {
+controller::apply_blocks_result_t controller::apply_blocks(const forked_callback_t& cb,
+                                                           const trx_meta_cache_lookup& trx_lookup,
+                                                           fc::time_point deadline) {
    validate_db_available_size();
-   return my->apply_blocks(cb, trx_lookup);
+   return my->apply_blocks(cb, trx_lookup, deadline);
 }
 
 
@@ -4278,17 +4320,25 @@ std::vector<char> controller::fetch_serialized_block_by_number( uint32_t block_n
    return my->blog.read_serialized_block_by_num(block_num);
 } FC_CAPTURE_AND_RETHROW( "{}", block_num ) }
 
-std::vector<std::vector<char>> controller::fetch_serialized_blocks_by_number( uint32_t first_block_num, uint32_t count)const  { try {
-   auto result = my->blog.read_serialized_blocks_by_num(first_block_num, count);
+std::vector<std::vector<char>> controller::fetch_serialized_blocks_by_number( uint32_t first_block_num, uint32_t count,
+                                                                              uint64_t max_bytes )const  { try {
+   auto result = my->blog.read_serialized_blocks_by_num(first_block_num, count, max_bytes);
+   // Carry the block log's byte budget into the fork_db fill
+   serialized_block_batch_budget budget(max_bytes);
+   for (const auto& block : result)
+      budget.admit(block.size());
    // Fill remainder from fork_db (near-head blocks during catchup)
    for (uint32_t i = result.size(); i < count; ++i) {
-      if (signed_block_ptr b = my->fork_db_fetch_block_on_best_branch_by_num(first_block_num + i))
-         result.push_back(b->packed_signed_block());
-      else
+      signed_block_ptr b = my->fork_db_fetch_block_on_best_branch_by_num(first_block_num + i);
+      if (!b)
          break;
+      std::vector<char> packed = b->packed_signed_block();
+      if (!budget.admit(packed.size()))
+         break;
+      result.push_back(std::move(packed));
    }
    return result;
-} FC_CAPTURE_AND_RETHROW( "{}, {}", first_block_num, count ) }
+} FC_CAPTURE_AND_RETHROW( "{}, {}, {}", first_block_num, count, max_bytes ) }
 
 std::optional<signed_block_header> controller::fetch_block_header_by_number( uint32_t block_num )const  { try {
    auto b = my->fork_db_fetch_block_on_best_branch_by_num(block_num);
@@ -4347,6 +4397,10 @@ void controller::apply_trx_block_context(trx_block_context& trx_blk_context) {
 void controller::process_vote_message( uint32_t connection_id, const vote_message_ptr& vote ) {
    my->process_vote_message( connection_id, vote );
 };
+
+void controller::notify_vote_connection_closed( uint32_t connection_id ) {
+   my->vote_processor.notify_connection_closed( connection_id );
+}
 
 bool controller::is_block_missing_finalizer_votes(const block_handle& bh) const {
    return my->is_block_missing_finalizer_votes(bh);
@@ -4519,10 +4573,6 @@ bool controller::is_speculative_block()const {
 
 bool controller::is_producing_block() const {
    return my->is_producing_block();
-}
-
-uint32_t controller::configured_subjective_signature_length_limit()const {
-   return my->conf.maximum_variable_signature_length;
 }
 
 void controller::validate_expiration( const transaction& trx )const { try {
@@ -4703,11 +4753,11 @@ void controller::replace_account_keys( name account, name permission, const publ
    auto* perm = db().find<permission_object, by_owner>(boost::make_tuple(account, permission));
    if (!perm)
       return;
-   int64_t old_size = (int64_t)(chain::config::billable_size_v<permission_object> + perm->auth.get_billable_size());
+   int64_t old_size = billable_ram_size(*perm);
    mutable_db().modify(*perm, [&](auto& p) {
       p.auth = authority(key);
    });
-   int64_t new_size = (int64_t)(chain::config::billable_size_v<permission_object> + perm->auth.get_billable_size());
+   int64_t new_size = billable_ram_size(*perm);
    rlm.add_pending_ram_usage(account, new_size - old_size, false); // false for doing dm logging
    rlm.verify_account_ram_usage(account);
 }
@@ -4718,6 +4768,10 @@ void controller::set_producer_node(bool is_producer_node) {
 
 bool controller::is_producer_node()const {
    return my->is_producer_node;
+}
+
+bool controller::is_finalizer_node() const {
+   return !my->my_finalizers.empty();
 }
 
 void controller::set_pause_at_block_num(block_num_type block_num) {

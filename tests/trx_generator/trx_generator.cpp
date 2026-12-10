@@ -7,13 +7,45 @@
 #include <sysio/chain/name.hpp>
 #include <fc/bitutil.hpp>
 #include <fc/io/raw.hpp>
-#include <regex>
+#include <fmt/format.h>
+#include <filesystem>
+#include <span>
+#include <string_view>
 
 namespace sysio::testing {
    using namespace chain::literals;
    namespace chain = sysio::chain;
 
    constexpr chain::name noop_account_name = "sysio.noop"_n;
+   constexpr chain::name noop_nonce_action_name = "nonce"_n;
+
+   /// Characters `is_inline_json` skips before the first significant one: the whitespace the JSON parser skips.
+   constexpr std::string_view inline_json_leading_blanks = " \t\n\r";
+   /// First characters of JSON text that `is_inline_json` accepts: an object or an array.
+   constexpr std::string_view inline_json_openers = "{[";
+   /// Joins account names in log lines.
+   constexpr std::string_view account_name_separator = ", ";
+   /// Stands in, in the log, for the accounts of actions auths that are not a JSON object.
+   constexpr std::string_view actions_auths_not_an_object = "<not a JSON object>";
+
+   namespace {
+      /// Parses one private key. The error does not quote a key that does not parse: a mistyped key is still mostly
+      /// the real key, and fc's own messages (such as the base58 decoder's) quote it whole.
+      /// @param text  the key
+      /// @param owner what the key belongs to, for the error
+      /// @throws chain::private_key_type_exception when the key does not parse
+      fc::crypto::private_key parse_private_key(const std::string& text, std::string_view owner) {
+         try {
+            return fc::crypto::private_key::from_string(text);
+         } catch (const fc::exception& e) {
+            SYS_THROW(chain::private_key_type_exception, "The private key of {} does not parse ({}); it is not logged",
+                      owner, e.name());
+         } catch (const std::exception&) {
+            SYS_THROW(chain::private_key_type_exception, "The private key of {} does not parse; it is not logged",
+                      owner);
+         }
+      }
+   } // namespace
 
    void trx_generator_base::set_transaction_headers(chain::transaction& trx, const chain::block_id_type& last_irr_block_id, const fc::microseconds& expiration, uint32_t delay_sec) {
       trx.expiration = fc::time_point_sec{fc::time_point::now() + expiration};
@@ -30,11 +62,24 @@ namespace sysio::testing {
       chain::signed_transaction trx;
       set_transaction_headers(trx, last_irr_block_id, trx_expiration);
       trx.actions = std::move(acts);
-      trx.context_free_actions.emplace_back(std::vector<chain::permission_level>(), noop_account_name, chain::name("nonce"),
-         fc::raw::pack(std::to_string(_config._generator_id) + ":" + std::to_string(nonce_prefix) + ":" + std::to_string(++nonce) + ":" + std::to_string(fc::time_point::now().time_since_epoch().count())));
+      add_noop_nonce_action(trx, nonce_prefix, nonce);
 
       trx.sign(priv_key, chain_id);
       return signed_transaction_w_signer(trx, priv_key);
+   }
+
+   chain::bytes trx_generator_base::make_noop_nonce_data(uint64_t& nonce_prefix, uint64_t& nonce) const {
+      const auto nonce_data = fmt::format("{}:{}:{}:{}", _config._generator_id, nonce_prefix, ++nonce,
+                                          fc::time_point::now().time_since_epoch().count());
+      return fc::raw::pack(nonce_data);
+   }
+
+   void trx_generator_base::add_noop_nonce_action(chain::transaction& trx, uint64_t& nonce_prefix, uint64_t& nonce) {
+      if (!_config._noop_nonce) {
+         return;
+      }
+      trx.actions.emplace_back(std::vector<chain::permission_level>(), noop_account_name, noop_nonce_action_name,
+                               make_noop_nonce_data(nonce_prefix, nonce));
    }
 
    void transfer_trx_generator::create_initial_transfer_transactions(uint64_t& nonce_prefix, uint64_t& nonce) {
@@ -49,14 +94,30 @@ namespace sysio::testing {
       }
    }
 
-   void trx_generator_base::update_resign_transaction(chain::signed_transaction& trx, const fc::crypto::private_key& priv_key, uint64_t& nonce_prefix, uint64_t& nonce,
-                                                      const fc::microseconds& trx_expiration, const chain::chain_id_type& chain_id, const chain::block_id_type& last_irr_block_id) {
-      trx.context_free_actions.clear();
-      trx.context_free_actions.emplace_back(std::vector<chain::permission_level>(), noop_account_name, chain::name("nonce"),
-         fc::raw::pack(std::to_string(_config._generator_id) + ":" + std::to_string(nonce_prefix) + ":" + std::to_string(++nonce) + ":" + std::to_string(fc::time_point::now().time_since_epoch().count())));
+   void trx_generator_base::refresh_noop_nonce_action(chain::transaction& trx, uint64_t& nonce_prefix, uint64_t& nonce) {
+      if (!_config._noop_nonce) {
+         return;
+      }
+      // create_trx_w_actions_and_signer appended the nonce action last.
+      SYS_ASSERT(!trx.actions.empty(), chain::transaction_exception, "the transaction has no sysio.noop nonce action");
+      auto& nonce_action = trx.actions.back();
+      SYS_ASSERT(nonce_action.account == noop_account_name && nonce_action.name == noop_nonce_action_name,
+                 chain::transaction_exception, "the last action is not the sysio.noop nonce action");
+      nonce_action.data = make_noop_nonce_data(nonce_prefix, nonce);
+   }
+
+   void trx_generator_base::resign_transaction(chain::signed_transaction& trx, const fc::crypto::private_key& priv_key,
+                                               const fc::microseconds& trx_expiration, const chain::chain_id_type& chain_id,
+                                               const chain::block_id_type& last_irr_block_id) {
       set_transaction_headers(trx, last_irr_block_id, trx_expiration);
       trx.signatures.clear();
       trx.sign(priv_key, chain_id);
+   }
+
+   void trx_generator_base::update_resign_transaction(chain::signed_transaction& trx, const fc::crypto::private_key& priv_key, uint64_t& nonce_prefix, uint64_t& nonce,
+                                                      const fc::microseconds& trx_expiration, const chain::chain_id_type& chain_id, const chain::block_id_type& last_irr_block_id) {
+      refresh_noop_nonce_action(trx, nonce_prefix, nonce);
+      resign_transaction(trx, priv_key, trx_expiration, chain_id, last_irr_block_id);
    }
 
    chain::bytes transfer_trx_generator::make_transfer_data(const chain::name& from, const chain::name& to, const chain::asset& quantity, const std::string& memo) {
@@ -119,32 +180,159 @@ namespace sysio::testing {
       return true;
    }
 
-   fc::variant json_from_file_or_string(const std::string& file_or_str, fc::json::parse_type ptype) {
-      std::regex r("^[ \t]*[\{\[]");
-      if ( !regex_search(file_or_str, r) && std::filesystem::is_regular_file(file_or_str) ) {
-         try {
-            return fc::json::from_file(file_or_str, ptype);
-         } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from file: {}", file_or_str);
-
-      } else {
-         try {
-            return fc::json::from_string(file_or_str, ptype);
-         } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from string: {}", file_or_str);
-      }
+   bool is_inline_json(std::string_view file_or_str) {
+      const auto first = file_or_str.find_first_not_of(inline_json_leading_blanks);
+      return first != std::string_view::npos && inline_json_openers.find(file_or_str[first]) != std::string_view::npos;
    }
 
-   void locate_key_words_in_action_mvo(std::vector<std::string>& acct_gen_fields_out, const fc::mutable_variant_object& action_mvo, const std::string& key_word) {
-      for (const fc::mutable_variant_object::entry& e: action_mvo) {
-         if (e.value().is_string() && e.value() == key_word) {
-            acct_gen_fields_out.push_back(e.key());
-         } else if (e.value().get_type() == fc::variant::object_type) {
-            auto inner_mvo = fc::mutable_variant_object(e.value());
-            locate_key_words_in_action_mvo(acct_gen_fields_out, inner_mvo, key_word);
+   bool names_json_file(const std::string& file_or_str) {
+      std::error_code ec;
+      return !is_inline_json(file_or_str) && std::filesystem::is_regular_file(file_or_str, ec);
+   }
+
+   fc::variant json_from_file_or_string(const std::string& file_or_str, fc::json::parse_type ptype,
+                                        json_error_text error_text) {
+      const bool from_file = names_json_file(file_or_str);
+      const auto parse = [&]() {
+         return from_file ? fc::json::from_file(file_or_str, ptype) : fc::json::from_string(file_or_str, ptype);
+      };
+
+      if (error_text == json_error_text::omit) {
+         // The parser's own messages may quote the text, so the new exception carries none of them.
+         try {
+            return parse();
+         } catch (const fc::exception& e) {
+            if (from_file) {
+               SYS_THROW(chain::json_parse_exception, "Fail to parse JSON from file: {} ({}); its text is not logged",
+                         file_or_str, e.name());
+            }
+            SYS_THROW(chain::json_parse_exception, "Fail to parse JSON from string ({}); its text is not logged",
+                      e.name());
+         } catch (const std::exception&) {
+            if (from_file) {
+               SYS_THROW(chain::json_parse_exception, "Fail to parse JSON from file: {}; its text is not logged",
+                         file_or_str);
+            }
+            SYS_THROW(chain::json_parse_exception, "Fail to parse JSON from string; its text is not logged");
          }
       }
+
+      if (from_file) {
+         try {
+            return parse();
+         } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from file: {}", file_or_str);
+      }
+      try {
+         return parse();
+      } SYS_RETHROW_EXCEPTIONS(chain::json_parse_exception, "Fail to parse JSON from string: {}", file_or_str);
    }
 
-   void locate_key_words_in_action_array(std::map<int, std::vector<std::string>>& acct_gen_fields_out, const fc::variants& action_array, const std::string& key_word) {
+   std::vector<chain::name> parse_account_names(const std::vector<std::string>& name_strings) {
+      std::vector<chain::name> names;
+      names.reserve(name_strings.size());
+      for (size_t i = 0; i < name_strings.size(); ++i) {
+         const size_t position = i + 1;
+         // Checked without the name constructor, whose error quotes the text: an entry that is not an account name
+         // may be a private key given in the wrong place.
+         SYS_ASSERT(chain::name::is_valid_literal(name_strings[i]), chain::name_type_exception,
+                    "--accounts entry {} of {} is not an account name; it is not logged", position,
+                    name_strings.size());
+         ilog("Initializing account {} of {}: {}", position, name_strings.size(), name_strings[i]);
+         names.emplace_back(name_strings[i]);
+      }
+      return names;
+   }
+
+   std::vector<fc::crypto::private_key> parse_private_keys(const std::vector<std::string>& key_strings,
+                                                           const std::vector<chain::name>& account_names) {
+      std::vector<fc::crypto::private_key> keys;
+      keys.reserve(key_strings.size());
+      for (size_t i = 0; i < key_strings.size(); ++i) {
+         const size_t position = i + 1;
+         std::string owner;
+         if (i < account_names.size()) {
+            ilog("Initializing private key {} of {} for account {}", position, key_strings.size(), account_names[i]);
+            owner = fmt::format("--priv-keys entry {} (account {})", position, account_names[i]);
+         } else {
+            ilog("Initializing private key {} of {}, which has no matching account", position, key_strings.size());
+            owner = fmt::format("--priv-keys entry {}", position);
+         }
+         keys.emplace_back(parse_private_key(key_strings[i], owner));
+      }
+      return keys;
+   }
+
+   namespace {
+      /// Appends the path of every string under `node` equal to `key_word`; `path` leads from the action to `node`.
+      void locate_key_words(std::vector<key_word_path>& paths_out, const fc::variant& node, const std::string& key_word,
+                            key_word_path& path) {
+         if (node.is_string()) {
+            if (node.get_string() == key_word)
+               paths_out.push_back(path);
+         } else if (node.is_object()) {
+            for (const auto& e : node.get_object()) {
+               path.emplace_back(e.key());
+               locate_key_words(paths_out, e.value(), key_word, path);
+               path.pop_back();
+            }
+         } else if (node.is_array()) {
+            const auto& elements = node.get_array();
+            for (size_t i = 0; i < elements.size(); ++i) {
+               path.emplace_back(i);
+               locate_key_words(paths_out, elements[i], key_word, path);
+               path.pop_back();
+            }
+         }
+      }
+
+      /// Returns a copy of `node` with the field at `path` set to `replacement`.
+      fc::variant replace_at_path(const fc::variant& node, std::span<const key_word_path_step> path,
+                                  const std::string& replacement) {
+         if (path.empty())
+            return fc::variant(replacement);
+         return std::visit(chain::overloaded{
+            [&](const std::string& key) {
+               fc::mutable_variant_object object(node.get_object());
+               object.set(key, replace_at_path(object[key], path.subspan(1), replacement));
+               return fc::variant(std::move(object));
+            },
+            [&](size_t index) {
+               fc::variants elements = node.get_array();
+               elements.at(index) = replace_at_path(elements.at(index), path.subspan(1), replacement);
+               return fc::variant(std::move(elements));
+            }}, path.front());
+      }
+
+      /// The accounts an actions-auths object maps to private keys, for the log; never the keys. A property name is
+      /// shown only when it is an account name: anything else, such as a key in a reversed mapping, is described by
+      /// its position.
+      std::string actions_auths_accounts(const fc::variant& actions_auths) {
+         if (!actions_auths.is_object()) {
+            return std::string(actions_auths_not_an_object);
+         }
+         std::string accounts;
+         size_t      position = 0;
+         for (const auto& entry : actions_auths.get_object()) {
+            ++position;
+            if (!accounts.empty()) {
+               accounts += account_name_separator;
+            }
+            if (chain::name::is_valid_literal(entry.key())) {
+               accounts += entry.key();
+            } else {
+               accounts += fmt::format("<entry {} is not an account name>", position);
+            }
+         }
+         return accounts;
+      }
+   } // namespace
+
+   void locate_key_words_in_action_mvo(std::vector<key_word_path>& acct_gen_fields_out, const fc::mutable_variant_object& action_mvo, const std::string& key_word) {
+      key_word_path path;
+      locate_key_words(acct_gen_fields_out, fc::variant(action_mvo), key_word, path);
+   }
+
+   void locate_key_words_in_action_array(std::map<int, std::vector<key_word_path>>& acct_gen_fields_out, const fc::variants& action_array, const std::string& key_word) {
       for (size_t i = 0; i < action_array.size(); ++i) {
          auto action_mvo = fc::mutable_variant_object(action_array[i]);
          locate_key_words_in_action_mvo(acct_gen_fields_out[i], action_mvo, key_word);
@@ -154,37 +342,39 @@ namespace sysio::testing {
       }
    }
 
-   void update_key_word_fields_in_sub_action(const std::string& key, fc::mutable_variant_object& action_mvo, const std::string& action_inner_key,
-                                                            const std::string& key_word) {
-      if (action_mvo.find(action_inner_key) != action_mvo.end()) {
-         const auto& inner = action_mvo[action_inner_key].get_object();
-         if (inner.find(key) != inner.end()) {
-            fc::mutable_variant_object inner_mvo = fc::mutable_variant_object(inner);
-            inner_mvo.set(key, key_word);
-            action_mvo.set(action_inner_key, std::move(inner_mvo));
-         }
+   void update_key_word_fields_in_action(const std::vector<key_word_path>& acct_gen_fields, fc::mutable_variant_object& action_mvo, const std::string& replacement) {
+      for (const auto& path : acct_gen_fields) {
+         action_mvo = fc::mutable_variant_object(replace_at_path(fc::variant(action_mvo), path, replacement));
       }
    }
 
-   void update_key_word_fields_in_action(std::vector<std::string>& acct_gen_fields, fc::mutable_variant_object& action_mvo, const std::string& key_word) {
-      for (const auto& key: acct_gen_fields) {
-         if (action_mvo.find(key) != action_mvo.end()) {
-            action_mvo.set(key, key_word);
-         } else {
-            for (const auto& e: action_mvo) {
-               if (e.value().get_type() == fc::variant::object_type) {
-                  update_key_word_fields_in_sub_action(key, action_mvo, e.key(), key_word);
-               }
-            }
-         }
+   std::string key_word_path_to_string(const key_word_path& path) {
+      std::string out;
+      for (const auto& step : path) {
+         std::visit(chain::overloaded{
+            [&](const std::string& key) {
+               if (!out.empty())
+                  out += '.';
+               out += key;
+            },
+            [&](size_t index) { out += fmt::format("[{}]", index); }}, step);
       }
+      return out;
+   }
+
+   bool trx_generator::acct_gen_fields_change_actions() {
+      if (_acct_gen_fields.empty()) {
+         return false;
+      }
+      return fc::raw::pack(generate_actions()) != fc::raw::pack(generate_actions());
    }
 
    void trx_generator::update_resign_transaction(chain::signed_transaction& trx, const fc::crypto::private_key& priv_key, uint64_t& nonce_prefix, uint64_t& nonce,
                                                  const fc::microseconds& trx_expiration, const chain::chain_id_type& chain_id, const chain::block_id_type& last_irr_block_id) {
-      trx.actions.clear();
+      // The rebuilt actions replace the nonce action too, so append a new one.
       trx.actions = generate_actions();
-      trx_generator_base::update_resign_transaction(trx, priv_key, nonce_prefix, nonce, trx_expiration, chain_id, last_irr_block_id);
+      add_noop_nonce_action(trx, nonce_prefix, nonce);
+      resign_transaction(trx, priv_key, trx_expiration, chain_id, last_irr_block_id);
    }
 
    trx_generator::trx_generator(const trx_generator_base_config& trx_gen_base_config, const provider_base_config& provider_config, const user_specified_trx_config& usr_trx_config)
@@ -239,11 +429,11 @@ namespace sysio::testing {
       ilog("Create Initial Transaction with action data.");
       _abi = chain::abi_serializer(fc::json::from_file(_usr_trx_config._abi_data_file_path).as<chain::abi_def>(), chain::abi_serializer::create_yield_function( abi_serializer_max_time ));
       fc::variant unpacked_actions_data_json = json_from_file_or_string(_usr_trx_config._actions_data_json_file_or_str);
-      fc::variant unpacked_actions_auths_data_json = json_from_file_or_string(_usr_trx_config._actions_auths_json_file_or_str);
+      // The actions auths map accounts to private keys: only the account names are ever logged.
+      fc::variant unpacked_actions_auths_data_json = json_from_file_or_string(
+         _usr_trx_config._actions_auths_json_file_or_str, fc::json::parse_type::legacy_parser, json_error_text::omit);
       ilog("Loaded actions data: {}", fc::json::to_pretty_string(unpacked_actions_data_json));
-      ilog("Loaded actions auths data: {}", fc::json::to_pretty_string(unpacked_actions_auths_data_json));
-
-      const std::string gen_acct_name_per_trx("ACCT_PER_TRX");
+      ilog("Loaded actions auths for accounts: {}", actions_auths_accounts(unpacked_actions_auths_data_json));
 
       const auto& action_array = unpacked_actions_data_json.get_array();
       _unpacked_actions.reserve(action_array.size());
@@ -251,20 +441,30 @@ namespace sysio::testing {
                      [&](const auto& var) {
                         return fc::mutable_variant_object(var);
                      });
-      locate_key_words_in_action_array(_acct_gen_fields, action_array, gen_acct_name_per_trx);
+      locate_key_words_in_action_array(_acct_gen_fields, action_array, std::string(acct_per_trx_key_word));
 
       if (!_acct_gen_fields.empty()) {
          ilog("Located the following account names that need to be generated and populated in each transaction:");
-         for (const auto& e: _acct_gen_fields) {
-            ilog("acct_gen_fields entry: {}", e);
+         for (const auto& [action_index, paths] : _acct_gen_fields) {
+            for (const auto& path : paths) {
+               ilog("acct_gen_fields entry: action {} field {}", action_index, key_word_path_to_string(path));
+            }
          }
          ilog("Priming name generator for trx generator prefix.");
          _acct_name_generator.setPrefix(_config._generator_id);
       }
 
+      if (!_config._noop_nonce && !acct_gen_fields_change_actions()) {
+         elog("Without the sysio.noop nonce action, the actions data needs an {} field that the ABI serializes, "
+              "so each transaction is unique.", acct_per_trx_key_word);
+         return false;
+      }
+
       ilog("Setting up transaction signer.");
-      fc::crypto::private_key signer_key;
-      signer_key = fc::crypto::private_key::from_string(unpacked_actions_auths_data_json.get_object()[_unpacked_actions.at(0)["actionAuthAcct"].as_string()].as_string());
+      const std::string signer_account = _unpacked_actions.at(0)["actionAuthAcct"].as_string();
+      const fc::crypto::private_key signer_key =
+         parse_private_key(unpacked_actions_auths_data_json.get_object()[signer_account].as_string(),
+                           fmt::format("actions-auths account {}", signer_account));
 
       ilog("Setting up initial transaction actions.");
       auto actions = generate_actions();

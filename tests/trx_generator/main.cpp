@@ -58,7 +58,8 @@ int main(int argc, char** argv) {
          ("monitor-max-lag-percent", bpo::value<uint32_t>(&max_lag_per)->default_value(5), "Max percentage off from expected transactions sent before being in violation. Defaults to 5.")
          ("monitor-max-lag-duration-us", bpo::value<int64_t>(&max_lag_duration_us)->default_value(1000000), "Max microseconds that transaction generation can be in violation before quitting. Defaults to 1000000 (1s).")
          ("log-dir", bpo::value<std::string>(&trx_gen_base_config._log_dir), "set the logs directory")
-         ("stop-on-trx-failed", bpo::value<bool>(&trx_gen_base_config._stop_on_trx_failed)->default_value(true), "stop transaction generation if sending fails.")
+         ("stop-on-trx-failed", bpo::value<bool>(&trx_gen_base_config._stop_on_trx_failed)->default_value(true), "stop transaction generation if the generator cannot create, sign or hand a transaction to its provider. Failures reported after a transaction is sent, such as an HTTP error or a transaction the node rejects, are logged and counted as errors but do not stop generation.")
+         ("noop-nonce", bpo::value<bool>(&trx_gen_base_config._noop_nonce)->default_value(true), "add a sysio.noop::nonce action, with no authorization, to make each transaction unique. Needs a contract on sysio.noop; set false for chains without one, which requires actions data with an ACCT_PER_TRX field.")
          ("abi-file", bpo::value<std::string>(&user_trx_config._abi_data_file_path), "The path to the contract abi file to use for the supplied transaction action data")
          ("actions-data", bpo::value<std::string>(&user_trx_config._actions_data_json_file_or_str), "The json actions data file or json actions data description string to use")
          ("actions-auths", bpo::value<std::string>(&user_trx_config._actions_auths_json_file_or_str), "The json actions auth file or json actions auths description string to use, containting authAcctName to activePrivateKey pairs.")
@@ -83,6 +84,14 @@ int main(int argc, char** argv) {
          transaction_specified = true;
       } else if(user_trx_config.partially_configured()) {
          ilog("Initialization error: If using abi-file, actions-data, and actions-auths to specify a transaction type to generate, must provide all inputs.");
+         cli.print(std::cerr);
+         return INITIALIZE_FAIL;
+      }
+
+      if(!trx_gen_base_config._noop_nonce && !transaction_specified) {
+         ilog("Initialization error: noop-nonce false requires abi-file, actions-data, and actions-auths with an {} "
+              "field; transfer generation has no other way to make each transaction unique.",
+              et::acct_per_trx_key_word);
          cli.print(std::cerr);
          return INITIALIZE_FAIL;
       }
@@ -124,10 +133,8 @@ int main(int argc, char** argv) {
          cli.print(std::cerr);
          return INITIALIZE_FAIL;
       } else if (!accts.empty() && !account_str_vector.empty()) {
-         for(const std::string& account_name: account_str_vector) {
-            ilog("Initializing accounts. Attempt to create name for {}", account_name);
-            accts_config._acct_name_vec.emplace_back(account_name);
-         }
+         // Logs each entry only once it is known to be an account name, never a key given in the wrong place.
+         accts_config._acct_name_vec = et::parse_account_names(account_str_vector);
       }
 
       std::vector<std::string> private_keys_str_vector;
@@ -137,11 +144,8 @@ int main(int argc, char** argv) {
          cli.print(std::cerr);
          return INITIALIZE_FAIL;
       } else if (!p_keys.empty() && !private_keys_str_vector.empty()) {
-         for(const std::string& private_key: private_keys_str_vector) {
-            ilog("Initializing private keys. Attempt to create private_key for {} : gen key {}",
-                 private_key, fc::json::to_log_string(fc::crypto::private_key::from_string(private_key)));
-            accts_config._priv_keys_vec.emplace_back(fc::crypto::private_key::from_string(private_key));
-         }
+         // Logs the account of each key, never the key.
+         accts_config._priv_keys_vec = et::parse_private_keys(private_keys_str_vector, accts_config._acct_name_vec);
       }
 
       if(trx_gen_base_config._generator_id > generator_id_max) {

@@ -1,14 +1,16 @@
 #include <sysio/producer_plugin/producer_plugin.hpp>
 #include <sysio/producer_plugin/block_timing_util.hpp>
 #include <sysio/producer_plugin/production_pause_vote_tracker.hpp>
+#include <sysio/producer_plugin/round_block_status.hpp>
+#include <sysio/producer_plugin/subjective_exempt_db.hpp>
 #include <sysio/producer_plugin/trx_priority_db.hpp>
+#include <sysio/chain_plugin/mebibytes.hpp>
 #include <sysio/chain/authorization_manager.hpp>
 #include <sysio/chain/plugin_interface.hpp>
 #include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/snapshot.hpp>
 #include <sysio/chain/snapshot_scheduler.hpp>
 #include <sysio/chain/subjective_billing.hpp>
-#include <sysio/chain/thread_utils.hpp>
 #include <sysio/chain/unapplied_transaction_queue.hpp>
 #include <sysio/chain/fork_database.hpp>
 #include <sysio/chain/platform_timer.hpp>
@@ -19,6 +21,7 @@
 #include <fc/system_timer.hpp>
 #include <fc/log/logger_config.hpp>
 #include <fc/scoped_exit.hpp>
+#include <fc/thread_utils.hpp>
 #include <fc/time.hpp>
 
 #include <boost/asio.hpp>
@@ -27,6 +30,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <algorithm>
 #include <mutex>
 
@@ -92,6 +96,13 @@ using namespace sysio::chain;
 using namespace sysio::chain::plugin_interface;
 
 namespace {
+
+/// Option setting the byte limit, in MiB, of the incoming transaction queue.
+constexpr auto option_name_incoming_transaction_queue_size = "incoming-transaction-queue-size-mb";
+/// Default of incoming-transaction-queue-size-mb.
+constexpr int32_t default_incoming_transaction_queue_size_mb = 1024;
+/// Largest incoming-transaction-queue-size-mb accepted.
+constexpr uint64_t max_incoming_transaction_queue_size_mb = std::numeric_limits<uint16_t>::max();
 
 // track multiple failures on unapplied transactions
 class account_failures {
@@ -169,7 +180,7 @@ private:
                reason += "other";
             }
             fc_dlog(_log, "Failed {} trxs, account: {}, sub bill: {}us, reason: {}",
-                    e.second.num_failures, e.first, sub_bill.get_subjective_bill(e.first, now), reason);
+                    e.second.num_failures, e.first, sub_bill.get_subjective_bill(e.first, now).cpu, reason);
          }
       }
    }
@@ -476,7 +487,6 @@ struct implicit_production_pause_vote_tracker {
       case vote_result_t::unknown_public_key:
       case vote_result_t::invalid_signature:
       case vote_result_t::max_exceeded:
-      case vote_result_t::unknown_block:
          return;
       default:
          assert(false); // should never happen
@@ -671,9 +681,10 @@ public:
 
    /** Build, sign, and asynchronously submit one finalized snapshot vote. */
    void submit_snapshot_vote(const snapshot_scheduler::snapshot_information& si) {
-      if (_snapshot_provider_account.empty()) return;
+      if (_snapshot_producer_name.empty()) return;
 
-      if (!snapshot_attest::is_scheduled_block(si.head_block_num)) {
+      if (!snapshot_attest::is_scheduled_block(
+             si.head_block_num, chain_plug->get_snapshot_attestation_config().block_spacing)) {
          dlog("Snapshot provider: skipping on-chain vote for unscheduled manual snapshot at block {}",
               si.head_block_num);
          return;
@@ -682,17 +693,19 @@ public:
       try {
          chain::controller& chain = chain_plug->chain();
 
-         auto snap_account_name = chain::name(_snapshot_provider_account);
+         const auto producer_name = chain::name(_snapshot_producer_name);
+         const auto vote_permission = chain::name(snapshot_attest::permission_snapshot);
 
-         // Build the votesnaphash action
+         // Build the votesnaphash action, signed by the producer's snapshot permission so the producer's
+         // other keys stay off this node.
          chain::action vote_action;
          vote_action.account = chain::config::system_account_name;
          vote_action.name = chain::name(snapshot_attest::action_votesnaphash);
-         vote_action.authorization = {{snap_account_name, chain::config::active_name}};
+         vote_action.authorization = {{producer_name, vote_permission}};
          // Parameter order must match votesnaphash(name, checksum256, checksum256) in snapshot_attest.hpp.
          // root_hash is fc::crypto::blake3 (32 bytes) which is binary-compatible with checksum256.
          vote_action.data = fc::raw::pack(
-            std::make_tuple(snap_account_name, si.head_block_id, si.root_hash));
+            std::make_tuple(producer_name, si.head_block_id, si.root_hash));
 
          // Build the transaction
          chain::signed_transaction trx;
@@ -701,7 +714,7 @@ public:
             chain.head().block_time() + fc::seconds(_snapshot_vote_expiration_seconds));
          trx.set_reference_block(chain.head().id());
 
-         // Determine the required signing keys for the snapshot provider account's active authority
+         // Determine the required signing keys for the producer's snapshot permission
          auto& sig_plug = app().get_plugin<signature_provider_manager_plugin>();
          auto wire_sig_providers = sig_plug.query_providers(
             std::nullopt, std::nullopt, chain::crypto::chain_key_type_wire);
@@ -716,13 +729,13 @@ public:
             }
          }
 
-         // Use authorization_manager to find which keys satisfy snap_account@active
+         // Use authorization_manager to find which keys satisfy <producer>@snapshot
          auto required_keys = chain.get_authorization_manager().get_required_keys(
             trx, candidate_keys);
 
          if (required_keys.empty()) {
-            elog("Snapshot provider: no signing key available for {}@active votesnaphash transaction",
-                 _snapshot_provider_account);
+            elog("Snapshot provider: no signing key available for {}@{} votesnaphash transaction",
+                 _snapshot_producer_name, snapshot_attest::permission_snapshot);
             return;
          }
 
@@ -798,7 +811,7 @@ public:
    bool                                  _production_enabled = false;
    bool                                  _pause_production   = false;
 
-   sysio::chain::named_thread_pool<struct prod>      _timer_thread;
+   fc::named_thread_pool<struct prod>                _timer_thread;
    // Runs on the real clock in production; a test engages fc's mock clock via
    // fc::mock_time_traits::set_now() and drives production timing deterministically.
    fc::system_timer                                  _timer{_timer_thread.get_executor()};
@@ -811,15 +824,17 @@ public:
    pending_block_mode                                _pending_block_mode = pending_block_mode::speculating;
    // Tracks blocks signed during the current producing round so we can summarize on-head-vs-orphaned at round exit.
    struct producing_round_state {
-      account_name                producer;
-      block_timestamp_type        round_start;
-      block_num_type              first_block_num{};
-      std::vector<block_id_type>  signed_blocks;
+      account_name                    producer;
+      block_timestamp_type            round_start;
+      block_num_type                  first_block_num{};
+      std::vector<round_signed_block> signed_blocks; // oldest first
    };
    std::optional<producing_round_state>              _producing_round;
    unapplied_transaction_queue                       _unapplied_transactions;
    alignas(hardware_destructive_interference_sz)
    std::atomic<int32_t>                              _max_transaction_time_ms; // modified by app thread, read by net_plugin thread pool
+   /// incoming-trx-max-signatures, fixed after initialize
+   uint32_t _incoming_trx_max_signatures = chain::config::default_incoming_trx_max_signatures;
    // Floor for the speculative-retry CPU cap applied in push_transaction(). That cap is normally
    // 2x the transaction's previously measured wall-clock cost, which guards against "producer bombs"
    // (transactions that speculate cheaply but consume large CPU when produced into a block). For very
@@ -832,6 +847,7 @@ public:
    std::atomic<uint32_t>                             _received_block{0};       // modified by net_plugin thread pool
    implicit_production_pause_vote_tracker            _implicit_pause_vote_tracker;
    trx_priority_db                                   _trx_priority_db;
+   subjective_exempt_db                              _subjective_exempt_db;
    fc::microseconds                                  _max_irreversible_block_age_us;
    block_num_type                                    _max_reversible_blocks{3600}; // pause production when reached (30 minutes)
    // produce-block-offset is in terms of the complete round, internally use calculated value for each block of round
@@ -881,11 +897,16 @@ public:
    snapshot_scheduler _snapshot_scheduler;
 
    // snapshot provider configuration
-   std::string _snapshot_provider_account;
+   std::string _snapshot_producer_name;
    /// Lifetime of an automatically submitted provider vote transaction.
    static constexpr uint32_t _snapshot_vote_expiration_seconds = 30;
    /// Description persisted with the automatic provider schedule.
    static constexpr auto _snapshot_provider_schedule_description = "snapshot-provider auto";
+   /// Startup diagnostics for unsupported recurring intervals and persisted request reuse.
+   static constexpr auto _snapshot_provider_no_future_log =
+      "Snapshot provider mode: cadence {} is too large for recurring snapshots; automatic scheduling disabled";
+   static constexpr auto _snapshot_provider_reused_request_log =
+      "Snapshot provider mode: reusing persisted snapshot request {} (cadence {}, start {}, end {})";
 
    std::function<void(speculative_block_metrics)> _update_speculative_block_metrics;
 
@@ -1006,11 +1027,12 @@ public:
    }
 
    void on_irreversible_block(const signed_block_ptr& lib, const block_id_type& block_id) {
-      const chain::controller& chain = chain_plug->chain();
+      chain::controller& chain = chain_plug->chain();
       SYS_ASSERT(chain.is_write_window(), producer_exception, "write window is expected for on_irreversible_block signal");
       _irreversible_block_time = lib->timestamp.to_time_point();
       _snapshot_scheduler.on_irreversible_block(lib, block_id, chain);
       _trx_priority_db.on_irreversible_block(lib, block_id, chain);
+      _subjective_exempt_db.on_irreversible_block(lib, chain);
    }
 
    // called from multiple non-main threads
@@ -1175,6 +1197,29 @@ public:
       bool return_failure_traces;
    };
 
+   /// Report an incoming transaction rejected before execution: log it and call next with the exception, on the main
+   /// thread like every other result. Thread safe.
+   void post_incoming_trx_failure(packed_transaction_ptr trx, std::exception_ptr ex_ptr, bool is_transient,
+                                  next_function<transaction_trace_ptr> next) {
+      // use read_write when read is likely fine; maintains previous behavior of next() always being called from the
+      // main thread
+      app().executor().post(
+              priority::low, exec_queue::read_write,
+              [this, ex_ptr{std::move(ex_ptr)}, trx{std::move(trx)}, is_transient, next{std::move(next)}]() {
+                 auto start       = fc::time_point::now();
+                 auto idle_time   = _time_tracker.add_idle_time(start);
+                 auto trx_tracker = _time_tracker.start_trx(is_transient, start);
+                 fc_tlog(_log, "Time since last trx: {}us", idle_time);
+                 auto ex_handler = [this, is_transient, &next, &trx](fc::exception_ptr ex) {
+                    log_trx_results(trx, nullptr, ex, 0, is_transient);
+                    next(std::move(ex));
+                 };
+                 try {
+                    std::rethrow_exception(ex_ptr);
+                 } CATCH_AND_CALL(ex_handler)
+              });
+   }
+
    void on_incoming_transaction_async(const packed_transaction_ptr&        trx,
                                       bool                                 api_trx,
                                       transaction_metadata::trx_type       trx_type,
@@ -1212,6 +1257,16 @@ public:
          };
       }
 
+      try {
+         const size_t num_signatures = trx->get_signatures().size();
+         SYS_ASSERT(num_signatures <= _incoming_trx_max_signatures, tx_too_many_sigs,
+                    "transaction has {} signatures, exceeding the limit of {}", num_signatures,
+                    _incoming_trx_max_signatures);
+      } catch (...) {
+         post_incoming_trx_failure(trx, std::current_exception(), is_transient, std::move(next));
+         return;
+      }
+
       boost::asio::post(
               chain_plug->chain().get_thread_pool(), // use chain thread pool for key recovery
               [this, trx{trx}, time_limit{max_trx_cpu_usage}, trx_type, is_transient, next{std::move(next)}, api_trx, return_failure_traces]() mutable {
@@ -1220,26 +1275,10 @@ public:
                  transaction_metadata_ptr trx_meta;
                  int priority = priority::low;
                  try {
-                    trx_meta = transaction_metadata::recover_keys(trx, chain.get_chain_id(), time_limit, trx_type,
-                                                                  chain.configured_subjective_signature_length_limit());
+                    trx_meta = transaction_metadata::recover_keys(trx, chain.get_chain_id(), time_limit, trx_type);
                     priority = _trx_priority_db.get_trx_priority(trx->get_transaction());
                  } catch (...) {
-                    // use read_write when read is likely fine; maintains previous behavior of next() always being called from the main thread
-                    app().executor().post(
-                            priority::low, exec_queue::read_write,
-                            [this, ex_ptr{std::current_exception()}, trx{std::move(trx)}, is_transient, next{std::move(next)}]() {
-                               auto start       = fc::time_point::now();
-                               auto idle_time   = _time_tracker.add_idle_time(start);
-                               auto trx_tracker = _time_tracker.start_trx(is_transient, start);
-                               fc_tlog(_log, "Time since last trx: {}us", idle_time);
-                               auto ex_handler = [this, is_transient, &next, &trx](fc::exception_ptr ex) {
-                                  log_trx_results(trx, nullptr, ex, 0, is_transient);
-                                  next(std::move(ex));
-                               };
-                               try {
-                                  std::rethrow_exception(ex_ptr);
-                               } CATCH_AND_CALL(ex_handler)
-                            });
+                    post_incoming_trx_failure(std::move(trx), std::current_exception(), is_transient, std::move(next));
                     return;
                  }
 
@@ -1288,15 +1327,17 @@ public:
          const auto  block_deadline = _pending_block_deadline;
          push_result pr             = push_transaction(block_deadline, trx, api_trx, return_failure_trace, trx_tracker, next);
 
-         if (pr.trx_exhausted) {
-            _unapplied_transactions.add_incoming(trx, api_trx, return_failure_trace, next);
-         }
-
+         // set before the re-queue, which throws tx_resource_exhaustion when the queue is full
          exhausted = pr.block_exhausted;
 
-         if ( !in_producing_mode() && pr.trx_exhausted )
-            exhausted = true;  // report transaction exhausted if trx was exhausted in non-producing mode (so we will restart
-                               // a speculative block to retry it immediately, instead of waiting to receive a new block)
+         if (pr.trx_exhausted) {
+            _unapplied_transactions.add_incoming(trx, api_trx, return_failure_trace, next);
+
+            // report transaction exhausted if trx was exhausted in non-producing mode (so we will restart a speculative
+            // block to retry it immediately, instead of waiting to receive a new block)
+            if (!in_producing_mode())
+               exhausted = true;
+         }
 
       } catch (const guard_exception& e) {
          chain_plugin::handle_guard_exception(e);
@@ -1478,22 +1519,37 @@ void producer_plugin::set_program_options(
           "Sets the time to return full subjective cpu for accounts")
          ("subjective-account-cpu-allowed-us", bpo::value<int64_t>()->default_value( config::default_subjective_cpu_us ),
           "Sets the maximum allowed CPU, above account CPU, that can be used by an authorizing account within subjective-account-decay-time-minutes")
-         ("incoming-transaction-queue-size-mb", bpo::value<uint16_t>()->default_value( 1024 ),
+         ("subjective-account-net-allowed-bytes",
+          bpo::value<uint64_t>()->default_value( config::default_subjective_net_bytes ),
+          "Sets the maximum allowed NET bytes, above account NET, that can be used by an authorizing account within "
+          "subjective-account-decay-time-minutes")
+         (option_name_incoming_transaction_queue_size,
+          bpo::value<int32_t>()->default_value(default_incoming_transaction_queue_size_mb),
           "Maximum size (in MiB) of the incoming transaction queue. Exceeding this value will subjectively drop transaction with resource exhaustion.")
+         ("incoming-trx-max-signatures",
+          bpo::value<uint32_t>()->default_value(chain::config::default_incoming_trx_max_signatures),
+          "Maximum number of signatures on a transaction received over p2p or the API. A transaction with more is "
+          "rejected before its keys are recovered. Transactions applied from blocks are not limited.")
          ("disable-subjective-account-billing", boost::program_options::value<vector<string>>()->composing()->multitoken(),
-          "Account which is excluded from subjective CPU billing")
+          "Account which is excluded from subjective CPU and NET billing")
          ("disable-subjective-payer-billing", bpo::value<bool>()->default_value(true),
           "Disable subjective CPU billing for all contract payer accounts. On by default: under "
           "contract-pays the payer is the called contract, so billing it for its callers' failures "
           "charges the party provisioned to absorb traffic rather than the account causing it")
+         ("disable-subjective-sysio-authorizer-billing", bpo::value<bool>()->default_value(false),
+          "Disable keeping the subjective CPU and NET billed to the first authorizer of an action paid by a sysio.* "
+          "contract once its transaction is in a block. Kept by default: sysio.* contracts have unlimited CPU and NET, "
+          "so these charges, read from every block and decaying over subjective-account-decay-time-minutes, are what "
+          "limit their callers to subjective-account-cpu-allowed-us and subjective-account-net-allowed-bytes plus "
+          "their own limits")
          ("disable-subjective-p2p-billing", bpo::value<bool>()->default_value(false),
           "Disable subjective CPU billing for P2P transactions")
          ("disable-subjective-api-billing", bpo::value<bool>()->default_value(false),
           "Disable subjective CPU billing for API transactions")
          ("snapshots-dir", bpo::value<std::filesystem::path>()->default_value("snapshots"),
           "the location of the snapshots directory (absolute path or relative to application data dir)")
-         ("snapshot-provider-account", bpo::value<std::string>()->default_value(""),
-          "Account name used to sign and submit votesnaphash transactions. When set, enables snapshot provider mode. Cannot be used alongside producer-name.")
+         ("snapshot-producer-name", bpo::value<std::string>()->default_value(""),
+          "Producer account to vote snapshot hashes for; votesnaphash is signed with its snapshot permission. When set, enables snapshot provider mode. Cannot be used alongside producer-name.")
          ("read-only-threads", bpo::value<uint32_t>(),
          ("Number of worker threads in read-only execution thread pool. Defaults to "s +
           std::to_string(producer_plugin_impl::_ro_default_threads_nonproducer) +
@@ -1600,24 +1656,32 @@ void producer_plugin_impl::plugin_initialize(const boost::program_options::varia
 
    _max_transaction_time_ms = options.at("max-transaction-time").as<int32_t>();
 
+   _incoming_trx_max_signatures = options.at("incoming-trx-max-signatures").as<uint32_t>();
+   SYS_ASSERT(_incoming_trx_max_signatures > 0, plugin_config_exception,
+              "incoming-trx-max-signatures must be greater than 0");
+
    _max_irreversible_block_age_us = fc::seconds(options.at("max-irreversible-block-age").as<int32_t>());
    _max_reversible_blocks = options.at("max-reversible-blocks").as<uint32_t>();
 
    _max_reversible_blocks = options.at("max-reversible-blocks").as<uint32_t>();
 
-   auto max_incoming_transaction_queue_size = options.at("incoming-transaction-queue-size-mb").as<uint16_t>() * 1024 * 1024;
-
-   SYS_ASSERT(max_incoming_transaction_queue_size > 0, plugin_config_exception,
-              "incoming-transaction-queue-size-mb {} must be greater than 0", max_incoming_transaction_queue_size);
-
-   _unapplied_transactions.set_max_transaction_queue_size(max_incoming_transaction_queue_size);
+   _unapplied_transactions.set_max_transaction_queue_size(
+      checked_mebibytes(options.at(option_name_incoming_transaction_queue_size).as<int32_t>(),
+                        option_name_incoming_transaction_queue_size, max_incoming_transaction_queue_size_mb));
 
    chain.get_mutable_subjective_billing().set_subjective_account_cpu_allowed(fc::microseconds(options.at("subjective-account-cpu-allowed-us").as<int64_t>()));
+   chain.get_mutable_subjective_billing().set_subjective_account_net_allowed(
+      options.at("subjective-account-net-allowed-bytes").as<uint64_t>());
    _disable_subjective_p2p_billing = options.at("disable-subjective-p2p-billing").as<bool>();
    _disable_subjective_api_billing = options.at("disable-subjective-api-billing").as<bool>();
    chain.get_mutable_subjective_billing().disable_payer_billing(options.at("disable-subjective-payer-billing").as<bool>());
-   dlog("disable-subjective-p2p-billing: {}, disable-subjective-api-billing: {}, disable-subjective-payer-billing: {}",
-        _disable_subjective_p2p_billing, _disable_subjective_api_billing, chain.get_subjective_billing().is_payer_billing_disabled());
+   chain.get_mutable_subjective_billing().disable_sysio_authorizer_billing(
+      options.at("disable-subjective-sysio-authorizer-billing").as<bool>());
+   dlog("disable-subjective-p2p-billing: {}, disable-subjective-api-billing: {}, disable-subjective-payer-billing: {}, "
+        "disable-subjective-sysio-authorizer-billing: {}",
+        _disable_subjective_p2p_billing, _disable_subjective_api_billing,
+        chain.get_subjective_billing().is_payer_billing_disabled(),
+        chain.get_subjective_billing().is_sysio_authorizer_billing_disabled());
    if (_disable_subjective_p2p_billing && _disable_subjective_api_billing) {
       chain.get_mutable_subjective_billing().set_disabled(true);
       ilog("Subjective CPU billing disabled");
@@ -1743,10 +1807,10 @@ void producer_plugin_impl::plugin_initialize(const boost::program_options::varia
    _snapshot_scheduler.set_snapshots_path(_snapshots_dir);
 
    // Snapshot provider configuration
-   _snapshot_provider_account = options.at("snapshot-provider-account").as<std::string>();
-   if (!_snapshot_provider_account.empty()) {
+   _snapshot_producer_name = options.at("snapshot-producer-name").as<std::string>();
+   if (!_snapshot_producer_name.empty()) {
       SYS_ASSERT(!is_configured_producer(), plugin_config_exception,
-                 "snapshot-provider-account cannot be used alongside producer-name");
+                 "snapshot-producer-name cannot be used alongside producer-name");
 
       _snapshot_scheduler.add_snapshot_finalized_callback(
          [this](const snapshot_scheduler::snapshot_information& si) {
@@ -1805,29 +1869,42 @@ void producer_plugin_impl::plugin_startup() {
       }));
 
       // Auto-schedule periodic snapshots for snapshot provider mode.
-      // All providers use the same block_spacing so they snapshot at identical heights.
+      // Every provider keeps the on-chain cadence observed at startup until the node restarts.
       // on_start_block(height) snapshots the current head at height - 1, so start_block_num equal
       // to block_spacing snapshots exact head-height multiples:
-      // blocks 25000, 50000, 75000, ...
-      if (!_snapshot_provider_account.empty()) {
+      // blocks S, 2S, 3S, ...
+      if (!_snapshot_producer_name.empty()) {
+         const auto block_spacing = chain_plug->get_snapshot_attestation_config().block_spacing;
+         constexpr auto maximum_block_num = std::numeric_limits<uint32_t>::max();
+         const bool schedulable = block_spacing <= maximum_block_num - block_spacing;
+
          snapshot_scheduler::snapshot_request_information sri;
-         sri.block_spacing = snapshot_attest::block_spacing;
-         sri.start_block_num = snapshot_attest::block_spacing;
-         sri.end_block_num = std::numeric_limits<uint32_t>::max();
+         sri.block_spacing = block_spacing;
+         sri.start_block_num = block_spacing;
+         sri.end_block_num = maximum_block_num;
          sri.snapshot_description = _snapshot_provider_schedule_description;
+         for (const auto& request : _snapshot_scheduler.get_snapshot_requests().snapshot_requests) {
+            if (request.snapshot_description == _snapshot_provider_schedule_description
+                && (!schedulable || request.block_spacing != sri.block_spacing
+                    || request.start_block_num != sri.start_block_num || request.end_block_num != sri.end_block_num))
+               _snapshot_scheduler.unschedule_snapshot(request.snapshot_request_id);
+         }
 
          // The auto-schedule is persisted to snapshot-schedule.json and reloaded by set_db_path()
          // on restart, so only schedule it when an identical request is not already present;
          // otherwise schedule_snapshot() would throw duplicate_snapshot_request on every restart.
-         if (auto existing = _snapshot_scheduler.find_snapshot_request(sri.block_spacing, sri.start_block_num, sri.end_block_num)) {
-            ilog("Snapshot provider mode: reusing persisted auto-schedule for every {} blocks (request id {})",
-                 snapshot_attest::block_spacing, *existing);
+         if (!schedulable) {
+            ilog(_snapshot_provider_no_future_log, block_spacing);
+         } else if (auto existing = _snapshot_scheduler.find_snapshot_request(
+                       sri.block_spacing, sri.start_block_num, sri.end_block_num)) {
+            ilog(_snapshot_provider_reused_request_log, *existing, block_spacing,
+                 sri.start_block_num, sri.end_block_num);
          } else {
             // scheduled (non create_snapshot) requests store no completion callback; the produced
             // snapshots are observed through add_snapshot_finalized_callback (provider-mode voting)
             auto result = _snapshot_scheduler.schedule_snapshot(sri, {});
             ilog("Snapshot provider mode: auto-scheduled snapshots every {} blocks (request id {})",
-                 snapshot_attest::block_spacing, result.snapshot_request_id);
+                 block_spacing, result.snapshot_request_id);
          }
       }
 
@@ -1870,7 +1947,8 @@ void producer_plugin_impl::plugin_startup() {
             [&](size_t i) {
                chain.init_thread_local_data();
                _ro_timers[i] = &chain.get_thread_local_timer();
-            });
+            },
+            config::contract_thread_stack_size);
 
          _time_tracker.pause(); // start_write_window assumes time_tracker is paused
          start_write_window();
@@ -1983,6 +2061,10 @@ producer_plugin::runtime_options producer_plugin::get_runtime_options() const {
 
 fc::microseconds producer_plugin::get_read_only_max_transaction_time() const {
    return my->_ro_max_trx_time_us;
+}
+
+uint64_t producer_plugin::get_max_incoming_transaction_queue_size() const {
+   return my->_unapplied_transactions.get_max_transaction_queue_size();
 }
 
 fc::time_point producer_plugin::get_read_only_window_deadline() const {
@@ -2285,6 +2367,19 @@ producer_plugin::get_unapplied_transactions_result producer_plugin::get_unapplie
    return my->get_unapplied_transactions(p, deadline);
 }
 
+subjective_bills::ranking producer_plugin::get_subjective_bills(const subjective_bills::params& params,
+                                                                const fc::time_point& deadline) const {
+   const chain::subjective_billing& billing = my->chain_plug->chain().get_subjective_billing();
+   const fc::time_point             start   = fc::time_point::now();
+   subjective_bills::ranking        result  = subjective_bills::rank(billing, params, start);
+   const fc::time_point             end     = fc::time_point::now();
+   if (end > deadline) {
+      fc_wlog(_log, "get_subjective_bills ranked {} bills of {} cached accounts in {} us, {} us past its deadline",
+              result.total, billing.get_account_cache_size(), (end - start).count(), (end - deadline).count());
+   }
+   return result;
+}
+
 block_timestamp_type producer_plugin_impl::calculate_pending_block_time() const {
    const chain::controller& chain = chain_plug->chain();
    // on speculative nodes, always use next block time. On producers, honor current clock time
@@ -2347,7 +2442,8 @@ producer_plugin_impl::determine_pending_block_mode(const fc::time_point& now,
               block_time);
       _pending_block_mode = pending_block_mode::speculating;
       not_producing_when_time = true;
-   } else if (const auto status = _implicit_pause_vote_tracker.check_pause_status(now); status.should_pause()) {
+   } else if (const auto status = _implicit_pause_vote_tracker.check_pause_status(now);
+              status.should_pause() && !head.is_too_old(now)) {
       // "Not producing block because no recent" log message looked for in production_pause_vote_timeout.py
       using pause_reason_t = production_pause_vote_tracker::pause_status::pause_reason;
       const auto pause_reason = status.reason();
@@ -2376,6 +2472,10 @@ producer_plugin_impl::determine_pending_block_mode(const fc::time_point& now,
               _max_reversible_blocks, head_block_num, head.irreversible_blocknum(), block_time);
       _pending_block_mode = pending_block_mode::speculating;
       not_producing_when_time = true;
+   } else if (_implicit_pause_vote_tracker.check_pause_status(now).should_pause()) {
+      // Finalizers vote only on recent blocks, so no vote could arrive on this head to end the pause; a new block can.
+      fc_elog(_log, "Producing block despite no recent votes: head {} is too old for finalizers to vote on, block {}",
+              head_block_num, block_time);
    }
 
    // !not_producing_when_time to avoid tight spin because of error or paused production
@@ -2442,13 +2542,14 @@ producer_plugin_impl::start_block_result producer_plugin_impl::start_block() {
       return r;
 
    auto process_pending_blocks = [&]() -> start_block_result {
-      auto apply_blocks = [&]() -> controller::apply_blocks_result_t {
+      auto apply_blocks = [&](fc::time_point deadline) -> controller::apply_blocks_result_t {
          try {
             return chain.apply_blocks([this](const transaction_metadata_ptr& trx) {
                                          fc_dlog(_trx_log, "adding forked trx {} to unapplied queue", trx->id());
                                          _unapplied_transactions.add_forked(trx);
                                       },
-                                      [this](const transaction_id_type& id) { return _unapplied_transactions.get_trx(id); });
+                                      [this](const transaction_id_type& id) { return _unapplied_transactions.get_trx(id); },
+                                      deadline);
          } catch (...) {} // errors logged in apply_blocks
          return controller::apply_blocks_result_t{.status = controller::apply_blocks_result_t::status_t::incomplete};
       };
@@ -2462,10 +2563,15 @@ producer_plugin_impl::start_block_result producer_plugin_impl::start_block() {
          return chain.fork_db_head().extends(head.id());
       };
       while (in_speculating_mode() || !chain.is_head_descendant_of_pending_lib() || fork_db_ahead_on_same_chain()) {
-         if (is_configured_producer())
-            schedule_delayed_production_loop(this->weak_from_this(), _pending_block_deadline); // interrupt apply_blocks at deadline
+         // a producer stops applying blocks at the deadline: the timer stops the trx running then, and apply_blocks()
+         // the next one to start
+         fc::time_point deadline = fc::time_point::maximum();
+         if (is_configured_producer()) {
+            deadline = _pending_block_deadline;
+            schedule_delayed_production_loop(this->weak_from_this(), deadline);
+         }
 
-         auto result = apply_blocks();
+         auto result = apply_blocks(deadline);
          if (result.num_blocks_applied == 0) {
             // No progress: either nothing to apply (status complete), or apply was interrupted on a block that
             // cannot complete within deadline (e.g., infinite trx). Exit the loop -- retrying would hit the same
@@ -2509,21 +2615,16 @@ producer_plugin_impl::start_block_result producer_plugin_impl::start_block() {
    _time_tracker.clear(); // make sure we start tracking block time after `apply_blocks()`
 
    // Round transition diagnostics: at round-start slots, summarize the previous round (if any) and log entry for the
-   // new one. On-head check uses head.extends, valid for blocks still above LIB which is true at next-round-start;
-   // sub-second fork switches after round end could shift the count by a block or two.
+   // new one. classify_round_blocks checks the signed blocks against the applied chain, including the block log for
+   // blocks that are already final; sub-second fork switches after round end could shift the count by a block or two.
    const bool round_start_slot =
       (block_timestamp_type(block_time).slot % chain::config::producer_repetitions) == 0;
    if (round_start_slot) {
       if (_producing_round) {
-         size_t on_head = 0;
-         for (const auto& id : _producing_round->signed_blocks) {
-            if (head.id() == id || head.extends(id))
-               ++on_head;
-         }
-         const auto signed_count = _producing_round->signed_blocks.size();
-         ilog("Round complete for {} starting #{} at {}: signed {}, on head {}, orphaned {}",
+         const round_block_counts counts = classify_round_blocks(chain, _producing_round->signed_blocks);
+         ilog("Round complete for {} starting #{} at {}: signed {}, on head {}, orphaned {}, unverifiable {}",
               _producing_round->producer, _producing_round->first_block_num, _producing_round->round_start,
-              signed_count, on_head, signed_count - on_head);
+              _producing_round->signed_blocks.size(), counts.on_head, counts.orphaned, counts.unverifiable);
          _producing_round.reset();
       }
       if (in_producing_mode()) {
@@ -3063,7 +3164,7 @@ void producer_plugin_impl::schedule_production_loop() {
       // we failed to start a block, so try again later?
       _timer.async_wait([this, cid = ++_timer_corelation_id](const boost::system::error_code& ec) {
          if (ec != boost::asio::error::operation_aborted && cid == _timer_corelation_id) {
-            interrupt_transaction(controller::interrupt_t::all_trx);
+            interrupt_transaction(controller::interrupt_t::running_trx);
             // Recheck cid in the posted lambda: another schedule_* call may have bumped _timer_corelation_id between the
             // timer firing and the post running. Same pattern as schedule_maybe_produce_block / schedule_delayed_production_loop.
             app().executor().post(priority::high, exec_queue::read_write, [this, cid]() {
@@ -3159,7 +3260,7 @@ void producer_plugin_impl::schedule_delayed_production_loop(const std::weak_ptr<
       _timer.expires_at(fc::system_clock::from_time_point(*wake_up_time));
       _timer.async_wait([this, cid = ++_timer_corelation_id](const boost::system::error_code& ec) {
          if (ec != boost::asio::error::operation_aborted && cid == _timer_corelation_id) {
-            interrupt_transaction(controller::interrupt_t::all_trx);
+            interrupt_transaction(controller::interrupt_t::running_trx);
             // Recheck cid inside the posted lambda: between the timer callback firing and the executor
             // running this lambda, another schedule_* call may have bumped _timer_corelation_id (typically
             // the schedule_maybe_produce_block invoked after the next start_block). If we ran
@@ -3263,7 +3364,7 @@ void producer_plugin_impl::produce_block() {
 
    const signed_block_ptr new_b = chain.head().block();
    if (_producing_round)
-      _producing_round->signed_blocks.push_back(chain.head().id());
+      _producing_round->signed_blocks.push_back({chain.head().id(), new_b->previous});
    fc::time_point now = fc::time_point::now();
    _time_tracker.add_other_time(now);
    _time_tracker.report(new_b->block_num(), new_b->producer, now);

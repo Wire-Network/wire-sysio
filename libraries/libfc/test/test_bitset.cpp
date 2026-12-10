@@ -3,6 +3,7 @@
 #include <fc/utility.hpp>
 
 #include <boost/test/unit_test.hpp>
+#include <limits>
 
 #include <stdexcept>
 
@@ -183,6 +184,31 @@ BOOST_AUTO_TEST_CASE(bitset_to_string_caps_oversize)
    // Boundary: exactly MAX_NUM_ARRAY_ELEMENTS blocks must still succeed.
    fc::bitset bs_at_cap(MAX_NUM_ARRAY_ELEMENTS * fc::bitset::bits_per_block);
    BOOST_CHECK_NO_THROW(bs_at_cap.to_string());
+}
+
+/// Extreme sizes must not wrap the byte count to zero before allocating storage.
+BOOST_AUTO_TEST_CASE(storage_size_overflow) {
+   using size_type = fc::bitset::size_type;
+   constexpr auto max_bits = std::numeric_limits<size_type>::max();
+   constexpr auto max_blocks = size_type{1} << (std::numeric_limits<size_type>::digits - 3);
+   BOOST_CHECK_EQUAL(fc::bitset::calc_num_blocks(max_bits), max_blocks);
+   BOOST_CHECK_EQUAL(fc::bitset::calc_num_blocks(max_bits - 6), max_blocks);
+   BOOST_CHECK_EQUAL(fc::bitset::calc_num_blocks(max_bits - 7), max_blocks - 1);
+
+   // Exercise the same masking path with no block, a partial block, and a full block.
+   fc::bitset bits("111111111");
+   bits.resize(1);
+   bits.resize(9);
+   BOOST_CHECK_EQUAL(bits.to_string(), "000000001");
+   BOOST_CHECK(bits.unused_bits_zeroed());
+   bits.resize(0);
+   bits.flip();
+   BOOST_CHECK_EQUAL(bits.num_blocks(), 0u);
+   BOOST_CHECK(bits.unused_bits_zeroed());
+   bits.resize(8);
+   bits.flip();
+   BOOST_CHECK_EQUAL(bits.to_string(), "11111111");
+   BOOST_CHECK(bits.unused_bits_zeroed());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

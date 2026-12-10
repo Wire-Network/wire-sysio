@@ -27,8 +27,8 @@ using namespace sysio::opp::types;
 using mvo = fc::mutable_variant_object;
 
 /// Minimal fixture: deploy the privileged sysio.tokens registry on a plain
-/// (non-ROA) tester. With no sysio.epoch deployed, `current_epoch_index`
-/// reads as 0 — the bootstrap window — so registrations come up `active`.
+/// (non-ROA) tester. With no sysio.epoch deployed there is no network genesis
+/// marker — the bootstrap window — so registrations come up `active`.
 class sysio_tokens_tester : public tester {
 public:
    static constexpr auto TOKENS_ACCOUNT = "sysio.tokens"_n;
@@ -79,16 +79,12 @@ public:
       const auto target_chain = fc::slug_name{chain_code}.value;
       const auto target_token = fc::slug_name{token_code}.value;
 
-      const auto& db = control->db();
       const auto table_id = chain::compute_table_id("chaintokens"_n.to_uint64_t());
-      const auto& kv_idx = db.get_index<chain::kv_index, chain::by_code_key>();
-      auto itr = kv_idx.lower_bound(boost::make_tuple(TOKENS_ACCOUNT, table_id, std::string_view{}));
-      for (; itr != kv_idx.end()
-             && itr->code == TOKENS_ACCOUNT
-             && itr->table_id == table_id; ++itr) {
-         std::vector<char> raw(itr->value.size());
-         if (!raw.empty())
-            std::memcpy(raw.data(), itr->value.data(), raw.size());
+      auto cursor = control->kv().open_row_cursor();
+      chain::kv_row stored;
+      for (bool more = cursor->seek_lower({TOKENS_ACCOUNT, table_id}, stored);
+           more && stored.code == TOKENS_ACCOUNT && stored.table_id == table_id; more = cursor->next(stored)) {
+         const std::vector<char> raw(stored.value.begin(), stored.value.end());
          try {
             auto row = abi_ser.binary_to_variant(
                "chain_token_row", raw,

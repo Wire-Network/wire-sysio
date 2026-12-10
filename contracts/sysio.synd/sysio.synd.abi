@@ -42,8 +42,30 @@
                     "type": "uint64"
                 },
                 {
-                    "name": "last_epoch",
+                    "name": "last_refill",
+                    "type": "time_point_sec"
+                }
+            ]
+        },
+        {
+            "name": "burn_receipt",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "epoch_index",
                     "type": "uint32"
+                },
+                {
+                    "name": "digest",
+                    "type": "checksum256"
                 }
             ]
         },
@@ -172,6 +194,16 @@
             ]
         },
         {
+            "name": "emitdesynd",
+            "base": "",
+            "fields": [
+                {
+                    "name": "request_id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "envelope_key",
             "base": "",
             "fields": [
@@ -270,16 +302,6 @@
             ]
         },
         {
-            "name": "finishreturn",
-            "base": "",
-            "fields": [
-                {
-                    "name": "request_id",
-                    "type": "uint64"
-                }
-            ]
-        },
-        {
             "name": "import_credit",
             "base": "",
             "fields": [
@@ -313,6 +335,48 @@
                 {
                     "name": "credits",
                     "type": "import_credit[]"
+                }
+            ]
+        },
+        {
+            "name": "intake_receipt",
+            "base": "",
+            "fields": [
+                {
+                    "name": "item_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "digest",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "chain_kind",
+                    "type": "ChainKind"
+                },
+                {
+                    "name": "pubkey",
+                    "type": "bytes"
+                },
+                {
+                    "name": "amount",
+                    "type": "uint64"
                 }
             ]
         },
@@ -439,6 +503,46 @@
                 {
                     "name": "pubkey",
                     "type": "bytes"
+                }
+            ]
+        },
+        {
+            "name": "logburn",
+            "base": "",
+            "fields": [
+                {
+                    "name": "receipt",
+                    "type": "burn_receipt"
+                }
+            ]
+        },
+        {
+            "name": "logintake",
+            "base": "",
+            "fields": [
+                {
+                    "name": "receipt",
+                    "type": "intake_receipt"
+                }
+            ]
+        },
+        {
+            "name": "logparked",
+            "base": "",
+            "fields": [
+                {
+                    "name": "receipt",
+                    "type": "parked_receipt"
+                }
+            ]
+        },
+        {
+            "name": "logrelease",
+            "base": "",
+            "fields": [
+                {
+                    "name": "receipt",
+                    "type": "release_receipt"
                 }
             ]
         },
@@ -593,6 +697,40 @@
             ]
         },
         {
+            "name": "parked_receipt",
+            "base": "",
+            "fields": [
+                {
+                    "name": "batch_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "chain_kind",
+                    "type": "ChainKind"
+                },
+                {
+                    "name": "pubkey",
+                    "type": "bytes"
+                },
+                {
+                    "name": "recipient",
+                    "type": "name"
+                },
+                {
+                    "name": "amount",
+                    "type": "uint64"
+                },
+                {
+                    "name": "unattributed",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "parked_row",
             "base": "",
             "fields": [
@@ -615,6 +753,14 @@
                 {
                     "name": "position",
                     "type": "position"
+                },
+                {
+                    "name": "batch_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "unattributed",
+                    "type": "uint64"
                 }
             ]
         },
@@ -711,6 +857,74 @@
             ]
         },
         {
+            "name": "release_receipt",
+            "base": "",
+            "fields": [
+                {
+                    "name": "item_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "gross",
+                    "type": "uint64"
+                },
+                {
+                    "name": "fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "net",
+                    "type": "uint64"
+                },
+                {
+                    "name": "remaining",
+                    "type": "uint64"
+                },
+                {
+                    "name": "destination",
+                    "type": "release_destination"
+                },
+                {
+                    "name": "recipient",
+                    "type": "name"
+                },
+                {
+                    "name": "parked_batch_id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "retsent",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "request_ids",
+                    "type": "uint64[]"
+                }
+            ]
+        },
+        {
             "name": "return_key",
             "base": "",
             "fields": [
@@ -751,6 +965,10 @@
                 {
                     "name": "amount",
                     "type": "uint64"
+                },
+                {
+                    "name": "sent_epoch",
+                    "type": "uint32"
                 }
             ]
         },
@@ -941,6 +1159,10 @@
                 {
                     "name": "next_request_id",
                     "type": "uint64"
+                },
+                {
+                    "name": "next_batch_id",
+                    "type": "uint64"
                 }
             ]
         },
@@ -1044,8 +1266,8 @@
             "ricardian_contract": ""
         },
         {
-            "name": "finishreturn",
-            "type": "finishreturn",
+            "name": "emitdesynd",
+            "type": "emitdesynd",
             "ricardian_contract": ""
         },
         {
@@ -1061,6 +1283,26 @@
         {
             "name": "linkswept",
             "type": "linkswept",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "logburn",
+            "type": "logburn",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "logintake",
+            "type": "logintake",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "logparked",
+            "type": "logparked",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "logrelease",
+            "type": "logrelease",
             "ricardian_contract": ""
         },
         {
@@ -1091,6 +1333,11 @@
         {
             "name": "refundreturn",
             "type": "refundreturn",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "retsent",
+            "type": "retsent",
             "ricardian_contract": ""
         },
         {
@@ -1182,7 +1429,14 @@
             "index_type": "i64",
             "key_names": ["request_id"],
             "key_types": ["uint64"],
-            "table_id": 25676
+            "table_id": 25676,
+            "secondary_indexes": [
+                {
+                    "name": "bysentepoch",
+                    "key_type": "uint128",
+                    "table_id": 9914
+                }
+            ]
         },
         {
             "name": "syndconfig",
@@ -1315,6 +1569,24 @@
                 {
                     "name": "YIELD",
                     "value": 1
+                }
+            ]
+        },
+        {
+            "name": "release_destination",
+            "type": "uint8",
+            "values": [
+                {
+                    "name": "ACCOUNT",
+                    "value": 0
+                },
+                {
+                    "name": "PARKED",
+                    "value": 1
+                },
+                {
+                    "name": "FEE_ONLY",
+                    "value": 2
                 }
             ]
         },

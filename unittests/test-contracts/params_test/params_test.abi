@@ -39,12 +39,27 @@
             "fields": []
         },
         {
+            "name": "setthrow4",
+            "base": "",
+            "fields": []
+        },
+        {
+            "name": "setthrow5",
+            "base": "",
+            "fields": []
+        },
+        {
             "name": "throwrvia1",
             "base": "",
             "fields": []
         },
         {
             "name": "throwrvia2",
+            "base": "",
+            "fields": []
+        },
+        {
+            "name": "throwstipend",
             "base": "",
             "fields": []
         }
@@ -86,6 +101,16 @@
             "ricardian_contract": ""
         },
         {
+            "name": "setthrow4",
+            "type": "setthrow4",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "setthrow5",
+            "type": "setthrow5",
+            "ricardian_contract": ""
+        },
+        {
             "name": "throwrvia1",
             "type": "throwrvia1",
             "ricardian_contract": ""
@@ -93,6 +118,11 @@
         {
             "name": "throwrvia2",
             "type": "throwrvia2",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "throwstipend",
+            "type": "throwstipend",
             "ricardian_contract": ""
         }
     ],

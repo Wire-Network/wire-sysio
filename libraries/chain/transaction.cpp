@@ -81,6 +81,12 @@ fc::microseconds transaction::get_signature_keys( const vector<signature_type>& 
    return fc::time_point::now() - start;
 } FC_CAPTURE_AND_RETHROW("") }
 
+void assert_signature_variable_size( const signature_type& sig ) {
+   SYS_ASSERT( sig.variable_size() <= config::max_signature_variable_size, sig_variable_size_limit_exception,
+               "signature variable length component size ({}) greater than maximum ({})",
+               sig.variable_size(), config::max_signature_variable_size );
+}
+
 account_name transaction::first_authorizer()const {
    for( const auto& a : actions ) {
       for( const auto& u : a.authorization )
@@ -170,20 +176,12 @@ signed_transaction::get_signature_keys( const chain_id_type& chain_id, fc::time_
 }
 
 uint32_t packed_transaction::get_action_billable_size(size_t action_index)const {
-   assert(action_index < unpacked_trx.total_actions());
+   // transaction_context bills only transactions it accepted, and it rejects any with context-free actions
+   assert(unpacked_trx.context_free_actions.empty());
+   assert(action_index < unpacked_trx.actions.size());
    assert(billable_net_per_action_overhead > 0);
 
-   uint32_t size = billable_net_per_action_overhead;
-   if (action_index < unpacked_trx.context_free_actions.size()) {
-      // init() enforces: context_free_data is empty or its size equals context_free_actions.size()
-      if (unpacked_trx.context_free_data.size() > action_index) {
-         size += unpacked_trx.context_free_data[action_index].size();
-      }
-      size += unpacked_trx.context_free_actions[action_index].get_billable_size();
-   } else {
-      size += unpacked_trx.actions[action_index - unpacked_trx.context_free_actions.size()].get_billable_size();
-   }
-   return size;
+   return billable_net_per_action_overhead + unpacked_trx.actions[action_index].get_billable_size();
 }
 
 size_t packed_transaction::get_estimated_size()const {
@@ -228,7 +226,11 @@ static vector<bytes> unpack_context_free_data(const bytes& data) {
    if( data.size() == 0 )
       return vector<bytes>();
 
-   return fc::raw::unpack< vector<bytes> >(data);
+   vector<bytes> cfd;
+   fc::datastream<const char*> ds(data.data(), data.size());
+   fc::raw::unpack(ds, cfd);
+   SYS_ASSERT( !ds.remaining(), tx_extra_data, "packed_transaction contains extra data beyond context-free data" );
+   return cfd;
 }
 
 static transaction unpack_transaction(const bytes& data) {
@@ -388,9 +390,12 @@ void packed_transaction::reflector_init()
    static_assert(fc::raw::has_feature_reflector_init_on_unpacked_reflected_types,
                  "FC unpack needs to call reflector_init otherwise unpacked_trx will not be initialized");
    SYS_ASSERT( unpacked_trx.expiration == time_point_sec(), tx_decompression_error, "packed_transaction already unpacked" );
+   // The wire format has no compression and no context-free data: p2p messages and blocks never carry them.
+   // Compression is accepted only from HTTP clients, through the constructors.
+   SYS_ASSERT( compression == compression_type::none, tx_compression_not_allowed,
+               "packed transaction cannot be compressed" );
+   SYS_ASSERT( packed_context_free_data.empty(), transaction_exception, "context-free data is not supported" );
    local_unpack_transaction({});
-   local_unpack_context_free_data();
-   decompress();
    init();
 }
 
@@ -426,6 +431,10 @@ void packed_transaction::local_unpack_context_free_data()
          default:
             SYS_THROW( unknown_transaction_compression, "Unknown transaction compression algorithm" );
       }
+      // The JavaScript SDK sends the packed empty list (0x00) with every transaction; clearing it keeps those
+      // transactions valid while no context-free data reaches binary form.
+      if( unpacked_trx.context_free_data.empty() )
+         packed_context_free_data.clear();
    } FC_CAPTURE_AND_RETHROW( "{}", compression.to_string() )
 }
 

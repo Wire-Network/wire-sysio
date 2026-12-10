@@ -3,8 +3,8 @@
 Launch-day chains, tokens, shadow-liq yield pools and pre-launch syndicated
 positions are described by a single human-authored JSON file validated against
 a protobuf schema. The bootstrap tool replays that file onto the chain inside
-the epoch-0 bootstrap window (`sysio.epoch` `current_epoch_index == 0`), where
-every registration is privilege-gated and lands active inline.
+the bootstrap window (before the network genesis: no `sysio.epoch` `netgenesis`
+row), where every registration is privilege-gated and lands active inline.
 
 | Need | Artifact |
 |---|---|
@@ -114,7 +114,7 @@ the outside-the-pool earmark.
 ## Kicker deployment and earmark
 
 Deploy `sysio.kicker` privileged with `sysio.roa::setsyscode`, alongside LIQ and swap.
-After `setemitcfg`/`initt5` and each `regliqpool`, governance (`sysio`) calls
+After `setemitcfg`/`initt5` (which takes its start time from `sysio.epoch::seteconomy`, so the economic clock is set first) and each `regliqpool`, governance (`sysio`) calls
 `sysio.kicker::setconfig({budget_remaining, min_interval_sec, twap_window_sec, max_spot_deviation_bps})`, then
 `addpool(sym, rate_bps, min_gift, max_gift_per_day)` for each LIQ token. The
 C++ defaults are 200 bps and 1,000,000,000 WIRE subunits; all action fields must
@@ -179,7 +179,7 @@ validator in `test_bootstrap_platform_config.cpp` enforces:
 | V5 | exactly one native token per non-depot chain |
 | V6–V9 | retired with the external-reserve and underwriting configuration |
 | V10 | `t5_dex_allocation > 0` when any liq pool is seeded; Σ `liq_pools[].initial_wire_amount` ≤ `t5_dex_allocation` |
-| V11 | each liq pool references a declared `TOKEN_KIND_LIQ` token on its chain and is unique; `pair_symbol` 1..7 characters `[A-Z]`; seeds > 0; `fee ≤ 9999`; `conversion_horizon_sec > 0`; `depth_cap_bps` ∈ 1..10000; `clip_floor > 0` |
+| V11 | each liq pool references a declared `TOKEN_KIND_LIQ` token on its chain and is unique; `pair_symbol` 1..7 characters `[A-Z]`; seeds > 0; `fee ≤ 9999`; `conversion_horizon_sec > 0`; `depth_cap_bps` ∈ 1..`fee` (`sysio.swap::setyield` refuses a cap above the fee); `clip_floor > 0` |
 | V12 | each syndication references a declared liq token on its chain; `pubkey` fits the chain family; `amount > 0` |
 | V13 | a non-zero `custody_total` equals the pool's `initial_chain_amount` plus the sum of that token's `syndications` |
 

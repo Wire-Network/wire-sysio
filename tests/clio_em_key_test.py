@@ -5,7 +5,7 @@
 Exercises, with no running node:
 
   * ``clio create key --em``  -> PVT_EM_/PUB_EM_ keypair, round-tripped through
-    ``clio convert em_private_key`` / ``em_sign`` / ``em_recover``.
+    ``clio convert em_private_key`` / ``clio sign em_digest`` / ``em_digest_recover``.
   * ``clio create key --sol`` -> PVT_ED_/PUB_ED_ (Solana ed25519) keypair.
   * A frozen known-answer vector proving libfc's EM path is byte-for-byte
     identical to the Ethereum ecosystem reference (eth_account / MetaMask
@@ -13,6 +13,9 @@ Exercises, with no running node:
     Wire's EIP-191 envelope, low-s normalization, or recovery-id handling fails
     here, hermetically, with no pip/apt/browser dependency.
   * Flag mutual-exclusion and input-validation error paths.
+  * ``clio wallet import`` of every key form (raw Ethereum secret with or without
+    0x, WIF, PVT_K1_/PVT_R1_/PVT_EM_/PVT_ED_/PVT_BLS_) into a private kiod on a
+    unix socket, and the refusal of malformed or out-of-range secrets.
 
 Known-answer vector provenance (regenerate only by a deliberate, reviewed act):
 
@@ -31,11 +34,14 @@ be edited to match a code change -- a mismatch means clio/libfc diverged from
 the Ethereum ecosystem, which is a bug in libfc, not in this vector.
 """
 
+import contextlib
+import json
 import os
 import re
 import stat
 import subprocess
 import tempfile
+import time
 
 from TestHarness import Utils
 
@@ -65,6 +71,29 @@ KAT_ETH_ADDRESS = "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f"   # EIP-155 examp
 KAT_PVT_K1      = "PVT_K1_Xx4wsMynSZ39WiwEn8wzRL9trcKK33ZzwaZKJmymYx5UTjKvv"
 KAT_PUB_K1      = "PUB_K1_5TrYnZP1RkDSUMzBY4GanCy6AP68kCMdkAb5EACkAwkdc8tm4t"
 
+# --- secp256k1 secrets that are 64 valid hex digits and still no key ---
+# A secret must lie in [1, n-1]; zero and the curve order n itself are the two edges just outside that range.
+ZERO_ETH_SECRET = "0x" + "00" * 32
+SECP256K1_ORDER_ETH_SECRET = "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"
+INVALID_PRIVATE_KEY_MESSAGE = "Invalid private key"
+
+# A ``Label: value`` line, as clio and sys-util print keys.
+LABELLED_LINE_PATTERN = re.compile(r'(\w[^:\n]*): ([^\n]+)')
+
+# --- the private kiod test_wallet_import_key_forms imports into ---
+# kiod listens only on a unix socket in its own temporary directory, so the test takes no TCP port.
+KIOD_DIRECTORY_PREFIX = "kiod-"
+KIOD_SOCKET_NAME = "kiod.sock"
+KIOD_UNLOCK_TIMEOUT_SEC = 999999
+KIOD_READY_TIMEOUT_SEC = 30
+KIOD_POLL_INTERVAL_SEC = 0.2
+# A readiness probe that hangs is cut off after this long, so the probes cannot outlast KIOD_READY_TIMEOUT_SEC.
+KIOD_PROBE_TIMEOUT_SEC = 5
+# Every other clio call to the test's kiod (create, import, keys, lock) is cut off after this long.
+KIOD_COMMAND_TIMEOUT_SEC = 30
+# After a terminate, how long kiod has to exit before it is killed.
+KIOD_STOP_TIMEOUT_SEC = 30
+
 testSuccessful = False
 PERMISSIVE_UMASK = stat.S_IWGRP | stat.S_IWOTH
 SECRET_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
@@ -85,7 +114,7 @@ def assert_owner_only_secret_file(path):
     assert mode == SECRET_FILE_MODE, "expected %s to have mode 0o600, got 0o%03o" % (path, mode)
 
 
-def clio(*args, expect_fail=False, raw=False):
+def clio(*args, expect_fail=False, raw=False, timeout=None):
     """Run the clio binary offline with `args`.
 
     Default: assert exit 0 and return a dict of the ``Label: value`` lines clio
@@ -93,19 +122,28 @@ def clio(*args, expect_fail=False, raw=False):
     thrown libfc exception) and return None. `raw=True`: return the
     ``subprocess.CompletedProcess`` for callers that assert on stderr / exit code
     directly (used for clio's soft-validation paths, which by long-standing
-    convention print ``ERROR:`` and emit nothing but still exit 0).
+    convention print ``ERROR:`` and emit nothing but still exit 0). `timeout`:
+    seconds before clio is killed and ``subprocess.TimeoutExpired`` raised.
     """
     cmd = [Utils.SysClientPath, *args]
     if Utils.Debug:
         Print("cmd: %s" % " ".join(cmd))
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if raw:
         return res
     if expect_fail:
         assert res.returncode != 0, "expected failure but clio succeeded: %s\n%s" % (cmd, res.stdout)
         return None
     assert res.returncode == 0, "clio failed: %s\nstderr: %s\nstdout: %s" % (cmd, res.stderr, res.stdout)
-    return {k: v for k, v in re.findall(r'(\w[^:\n]*): ([^\n]+)', res.stdout)}
+    return dict(LABELLED_LINE_PATTERN.findall(res.stdout))
+
+
+def create_bls_key():
+    """A new BLS key from ``sys-util bls create key``, as a dict of the ``Label: value`` lines it prints."""
+    res = subprocess.run([Utils.SysioClientPath, "bls", "create", "key", "--to-console"], capture_output=True,
+                         text=True)
+    assert res.returncode == 0, "sys-util bls create key failed: %s" % res.stderr
+    return dict(LABELLED_LINE_PATTERN.findall(res.stdout))
 
 
 def test_create_key_em_roundtrip():
@@ -119,9 +157,9 @@ def test_create_key_em_roundtrip():
     assert clio("convert", "em_private_key", "--private-key", priv, "--to-console")["Public key"] == pub
 
     # sign an arbitrary digest with it, then recover -> must yield the same PUB_EM_
-    sig = clio("convert", "em_sign", KAT_DIGEST, "--private-key", priv)["Signature"]
+    sig = clio("sign", "em_digest", KAT_DIGEST, "--private-key", priv)["Signature"]
     assert sig.startswith("SIG_EM_"), sig
-    assert clio("convert", "em_recover", sig, KAT_DIGEST)["Public key"] == pub
+    assert clio("sign", "em_digest_recover", sig, KAT_DIGEST)["Public key"] == pub
 
     # two fresh keys must differ (sanity that generation is not fixed)
     assert clio("create", "key", "--em", "--to-console")["Private key"] != priv
@@ -166,8 +204,8 @@ def test_known_answer_vector():
     """libfc's EM path is byte-for-byte identical to eth_account / MetaMask.
 
     Both the raw-Ethereum-secret import path and the PVT_EM_ path must derive
-    the reference public key; em_sign must reproduce the reference signature
-    (RFC-6979 deterministic, so this is exact); em_recover must invert it.
+    the reference public key; em_digest must reproduce the reference signature
+    (RFC-6979 deterministic, so this is exact); em_digest_recover must invert it.
     """
     # raw Ethereum secret import -> reference PUB_EM_
     assert clio("convert", "em_private_key", "--private-key", KAT_ETH_SECRET,
@@ -177,13 +215,13 @@ def test_known_answer_vector():
                 "--to-console")["Public key"] == KAT_PUB_EM
 
     # signature is deterministic and must match the reference, from either key form
-    assert clio("convert", "em_sign", KAT_DIGEST, "--private-key", KAT_ETH_SECRET)["Signature"] == KAT_SIG_EM
-    assert clio("convert", "em_sign", KAT_DIGEST, "--private-key", KAT_PVT_EM)["Signature"] == KAT_SIG_EM
+    assert clio("sign", "em_digest", KAT_DIGEST, "--private-key", KAT_ETH_SECRET)["Signature"] == KAT_SIG_EM
+    assert clio("sign", "em_digest", KAT_DIGEST, "--private-key", KAT_PVT_EM)["Signature"] == KAT_SIG_EM
     # 0x-prefixed digest is accepted and equivalent
-    assert clio("convert", "em_sign", "0x" + KAT_DIGEST, "--private-key", KAT_PVT_EM)["Signature"] == KAT_SIG_EM
+    assert clio("sign", "em_digest", "0x" + KAT_DIGEST, "--private-key", KAT_PVT_EM)["Signature"] == KAT_SIG_EM
 
     # recover the reference signature back to the reference public key
-    assert clio("convert", "em_recover", KAT_SIG_EM, KAT_DIGEST)["Public key"] == KAT_PUB_EM
+    assert clio("sign", "em_digest_recover", KAT_SIG_EM, KAT_DIGEST)["Public key"] == KAT_PUB_EM
 
 
 def test_recover_is_digest_bound():
@@ -195,7 +233,7 @@ def test_recover_is_digest_bound():
     This is precisely what lets the metamask harness reject a stale or
     wrong-digest paste offline instead of as an opaque unsatisfied_authorization.
     """
-    recovered = clio("convert", "em_recover", KAT_SIG_EM, KAT_WRONG_DIGEST)["Public key"]
+    recovered = clio("sign", "em_digest_recover", KAT_SIG_EM, KAT_WRONG_DIGEST)["Public key"]
     assert recovered.startswith("PUB_EM_"), recovered
     assert recovered != KAT_PUB_EM, "recovery is not digest-bound: wrong digest recovered the reference key"
 
@@ -221,9 +259,15 @@ def test_error_handling():
     assert "PVT_EM_" not in res.stdout, res.stdout
 
     # malformed crypto inputs throw in libfc -> non-zero
-    clio("convert", "em_sign", "deadbeef", "--private-key", KAT_PVT_EM, expect_fail=True)  # 8 hex != 64
-    clio("convert", "em_sign", "z" * 64, "--private-key", KAT_PVT_EM, expect_fail=True)    # 64 chars, not hex
-    clio("convert", "em_recover", "SIG_EM_0xdeadbeef", KAT_DIGEST, expect_fail=True)       # malformed sig
+    clio("sign", "em_digest", "deadbeef", "--private-key", KAT_PVT_EM, expect_fail=True)   # 8 hex != 64
+    clio("sign", "em_digest", "z" * 64, "--private-key", KAT_PVT_EM, expect_fail=True)     # 64 chars, not hex
+    clio("sign", "em_digest_recover", "SIG_EM_0xdeadbeef", KAT_DIGEST, expect_fail=True)   # malformed sig
+
+    # a secret outside [1, n-1] decodes but is no key: refused as an invalid key, not an internal assertion
+    for secret in (ZERO_ETH_SECRET, SECP256K1_ORDER_ETH_SECRET):
+        res = clio("convert", "em_private_key", "--private-key", secret, "--to-console", raw=True)
+        assert res.returncode != 0, "convert em_private_key accepted %s" % secret
+        assert INVALID_PRIVATE_KEY_MESSAGE in res.stderr, res.stderr
 
 
 def test_eth_to_k1():
@@ -261,6 +305,123 @@ def test_eth_to_k1():
     clio("convert", "eth_to_k1_public", "05" + uncompressed[2:], expect_fail=True)  # 65-byte, wrong prefix
 
 
+def wait_for_kiod(process, wallet_url):
+    """Wait until the kiod ``process`` answers on ``wallet_url``; fail if it exits or KIOD_READY_TIMEOUT_SEC passes.
+
+    Each probe is cut off after KIOD_PROBE_TIMEOUT_SEC (or the time left, if less), so a probe that hangs counts as
+    no answer and the deadline still holds.
+    """
+    deadline = time.monotonic() + KIOD_READY_TIMEOUT_SEC
+    while True:
+        assert process.poll() is None, "kiod exited with %s before answering" % process.returncode
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "kiod did not answer on %s within %ss" % (wallet_url, KIOD_READY_TIMEOUT_SEC)
+        try:
+            probe = clio("--no-auto-kiod", "--wallet-url", wallet_url, "wallet", "list", raw=True,
+                         timeout=min(KIOD_PROBE_TIMEOUT_SEC, remaining))
+            if probe.returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            pass  # a probe that timed out is a kiod that has not answered yet
+        time.sleep(KIOD_POLL_INTERVAL_SEC)
+
+
+def stop_kiod(process):
+    """Terminate the kiod ``process``, and kill it if it has not exited KIOD_STOP_TIMEOUT_SEC later."""
+    process.terminate()
+    try:
+        process.wait(timeout=KIOD_STOP_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+@contextlib.contextmanager
+def running_kiod(data_dir):
+    """Run a private kiod on a unix socket in ``data_dir`` (no TCP listener) and yield its wallet URL once it answers.
+
+    The kiod is stopped when the block exits, and also when it never becomes ready, so a failed start leaves no
+    process behind.
+    """
+    socket_file = os.path.join(data_dir, KIOD_SOCKET_NAME)
+    process = subprocess.Popen(
+        [Utils.SysWalletPath, "--data-dir", data_dir, "--config-dir", data_dir, "--wallet-dir", data_dir,
+         "--unix-socket-path", socket_file, "--unlock-timeout", str(KIOD_UNLOCK_TIMEOUT_SEC)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wallet_url = "unix://" + socket_file
+        wait_for_kiod(process, wallet_url)
+        yield wallet_url
+    finally:
+        stop_kiod(process)
+
+
+def wallet_import(wallet_url, wallet_name, private_key, from_prompt):
+    """Import ``private_key`` into a new wallet ``wallet_name``; return the ``CompletedProcess`` of the import.
+
+    ``from_prompt`` feeds the key on stdin, the way the hidden prompt reads it; otherwise it goes in --private-key.
+    """
+    wallet = ["--no-auto-kiod", "--wallet-url", wallet_url, "wallet"]
+    created = clio(*wallet, "create", "-n", wallet_name, "--to-console", raw=True, timeout=KIOD_COMMAND_TIMEOUT_SEC)
+    assert created.returncode == 0, "wallet create failed: %s" % created.stderr
+    import_args = [*wallet, "import", "-n", wallet_name] + ([] if from_prompt else ["--private-key", private_key])
+    return subprocess.run([Utils.SysClientPath, *import_args], capture_output=True, text=True,
+                          input=private_key + "\n" if from_prompt else None, timeout=KIOD_COMMAND_TIMEOUT_SEC)
+
+
+def wallet_public_keys(wallet_url):
+    """The public keys of every unlocked wallet in the kiod at ``wallet_url``."""
+    res = clio("--no-auto-kiod", "--wallet-url", wallet_url, "wallet", "keys", raw=True,
+               timeout=KIOD_COMMAND_TIMEOUT_SEC)
+    assert res.returncode == 0, "wallet keys failed: %s" % res.stderr
+    return json.loads(res.stdout)
+
+
+def test_wallet_import_key_forms():
+    """``wallet import`` takes every form a key is handed over in, and each form yields its reference public key.
+
+    A raw Ethereum secret is read as an EM key, with or without 0x and from the prompt or --private-key (a wallet
+    export has no 0x). WIF and PVT_K1_/PVT_R1_/PVT_EM_/PVT_ED_/PVT_BLS_ keys import as before. A malformed key, and a
+    well-formed secret that is no secp256k1 key (zero, or not below the curve order), are refused without printing
+    them.
+    """
+    bare_eth_secret = KAT_ETH_SECRET[len("0x"):]
+    k1_forms = clio("convert", "k1_private_key", "--private-key", KAT_PVT_K1, "--to-console", raw=True)
+    wif = next(key for key in re.findall(r"Private key: (\S+)", k1_forms.stdout) if not key.startswith("PVT_"))
+    sol = clio("create", "key", "--sol", "--to-console")
+    r1 = clio("create", "key", "--r1", "--to-console")
+    bls = create_bls_key()
+    cases = [
+        ("0x secret at the prompt", KAT_ETH_SECRET, True, KAT_PUB_EM),
+        ("0x secret as --private-key", KAT_ETH_SECRET, False, KAT_PUB_EM),
+        ("bare hex secret at the prompt", bare_eth_secret, True, KAT_PUB_EM),
+        ("0X secret", "0X" + bare_eth_secret, False, KAT_PUB_EM),
+        ("PVT_EM_", KAT_PVT_EM, False, KAT_PUB_EM),
+        ("PVT_K1_", KAT_PVT_K1, False, KAT_PUB_K1),
+        ("WIF", wif, True, KAT_PUB_K1),
+        ("PVT_ED_", sol["Private key"], False, sol["Public key"]),
+        ("PVT_R1_", r1["Private key"], False, r1["Public key"]),
+        ("PVT_BLS_ at the prompt", bls["Private key"], True, bls["Public key"]),
+    ]
+    refused = [
+        ("63 hex digits", KAT_ETH_SECRET[:-1]),
+        ("64 characters, one not hex", KAT_ETH_SECRET[:-1] + "g"),
+        ("zero", ZERO_ETH_SECRET),
+        ("the secp256k1 curve order", SECP256K1_ORDER_ETH_SECRET),
+    ]
+    with tempfile.TemporaryDirectory(prefix=KIOD_DIRECTORY_PREFIX) as data_dir, running_kiod(data_dir) as wallet_url:
+        for index, (label, private_key, from_prompt, public_key) in enumerate(cases):
+            res = wallet_import(wallet_url, "key%d" % index, private_key, from_prompt)
+            assert res.returncode == 0, "%s: import failed: %s" % (label, res.stderr)
+            assert public_key in wallet_public_keys(wallet_url), "%s: %s not in the wallet" % (label, public_key)
+            clio("--no-auto-kiod", "--wallet-url", wallet_url, "wallet", "lock_all", timeout=KIOD_COMMAND_TIMEOUT_SEC)
+        for index, (label, private_key) in enumerate(refused):
+            res = wallet_import(wallet_url, "bad%d" % index, private_key, False)
+            assert res.returncode != 0, "%s: import should have failed" % label
+            assert INVALID_PRIVATE_KEY_MESSAGE in res.stderr, "%s: %s" % (label, res.stderr)
+            assert private_key not in res.stdout + res.stderr, "%s: the rejected key was printed" % label
+
+
 try:
     test_create_key_em_roundtrip()
     test_create_key_sol()
@@ -269,6 +430,7 @@ try:
     test_recover_is_digest_bound()
     test_error_handling()
     test_eth_to_k1()
+    test_wallet_import_key_forms()
     testSuccessful = True
 except Exception as e:
     Print(e)

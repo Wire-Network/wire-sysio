@@ -2,13 +2,15 @@
 
 #include <chainbase/scope_exit.hpp>
 #include <boost/multi_index_container_fwd.hpp>
+#include <boost/multi_index/indexed_by.hpp>
 #include <boost/multi_index/member.hpp>
 #include <boost/intrusive/set.hpp>
 #include <boost/intrusive/avltree.hpp>
 #include <boost/intrusive/slist.hpp>
 #include <boost/container/deque.hpp>
 #include <boost/throw_exception.hpp>
-#include <boost/mpl/fold.hpp>
+
+#include <stdexcept>
 #include <boost/mp11/list.hpp>
 #include <boost/mp11/algorithm.hpp>
 #include <boost/iterator/transform_iterator.hpp>
@@ -28,6 +30,13 @@
 #include <sstream>
 
 namespace chainbase {
+
+   /// A create collided with a key a unique index already holds. A caller that expects collisions catches this alone,
+   /// so that every other logic_error chainbase throws still propagates.
+   class uniqueness_violation : public std::logic_error {
+   public:
+      using std::logic_error::logic_error;
+   };
 
    namespace detail {
       // Types whose value-copy leaves the copy aliasing the source's storage
@@ -443,7 +452,7 @@ namespace chainbase {
          alloc_traits::construct(_allocator, &*p, constructor, constructor_tag());
          auto guard1 = scope_exit{[&]{ alloc_traits::destroy(_allocator, &*p); }};
          if(!insert_impl<1>(p->_item))
-            BOOST_THROW_EXCEPTION( std::logic_error{ "could not insert object, most likely a uniqueness constraint was violated" } );
+            BOOST_THROW_EXCEPTION( uniqueness_violation{ "could not insert object, most likely a uniqueness constraint was violated" } );
          std::get<0>(_indices).push_back(p->_item); // cannot fail and we know that it will definitely insert at the end.
          on_create(p->_item);
          ++_next_id;
@@ -489,6 +498,15 @@ namespace chainbase {
          }
          if(!success)
             BOOST_THROW_EXCEPTION( std::logic_error{ "could not modify object, most likely a uniqueness constraint was violated" } );
+      }
+
+      // For a modifier that leaves every indexed field as it was. The object keeps its place in every index, so none
+      // of them is touched, which saves the comparisons against its neighbors that modify makes on a composite key.
+      template<typename Modifier>
+      void modify_unindexed( const value_type& obj, Modifier&& m ) {
+         on_modify(obj);
+         m(const_cast<value_type&>(obj));
+         assert(in_index_order<1>(obj));
       }
 
       void remove( const value_type& obj ) noexcept {
@@ -660,6 +678,21 @@ namespace chainbase {
                   { _removed_values.begin(), get_removed_values_end(_undo_stack.back()) } };
       }
 
+      /// Calls `f(revision, object)` for each object a session on the undo stack removed, where `revision` is the
+      /// revision that session produced, most recent removal first. An object a session both created and removed is
+      /// not among them.
+      template<typename F>
+      void for_each_removed_value(F&& f) const {
+         auto     begin    = _removed_values.begin();
+         uint64_t revision = _revision;
+         for(auto session = _undo_stack.rbegin(); session != _undo_stack.rend(); ++session, --revision) {
+            const auto end = get_removed_values_end(*session);
+            for(auto removed = begin; removed != end; ++removed)
+               f(revision, *removed);
+            begin = end;
+         }
+      }
+
       auto begin() const { return get<0>().begin(); }
       auto end() const { return get<0>().end(); }
 
@@ -790,6 +823,23 @@ namespace chainbase {
       }
 
       // Moves a modified node into the correct location
+#ifndef NDEBUG
+      // Whether `p` still sorts between its neighbors in index N and every index after it. Only a neighbor on the wrong
+      // side fails this, so an equal neighbor passes.
+      template<int N>
+      bool in_index_order(const value_type& p) const {
+         if constexpr (N < sizeof...(Indices)) {
+            const auto& idx = std::get<N>(_indices);
+            auto itr = idx.iterator_to(p);
+            if (itr != idx.begin() && idx.value_comp()(p, *std::prev(itr))) return false;
+            ++itr;
+            if (itr != idx.end() && idx.value_comp()(*itr, p)) return false;
+            return in_index_order<N+1>(p);
+         }
+         return true;
+      }
+#endif
+
       template<bool unique, int N = 0>
       bool post_modify(value_type& p) {
          if constexpr (N < sizeof...(Indices)) {
@@ -1059,22 +1109,9 @@ namespace chainbase {
    template<typename MultiIndexContainer>
    struct multi_index_to_undo_index_impl;
 
-   template<typename T, typename I, typename A>
-   struct mi_to_ui_ii;
    template<typename T, typename... I, typename A>
-   struct mi_to_ui_ii<T, boost::mp11::mp_list<I...>, A> {
+   struct multi_index_to_undo_index_impl<boost::multi_index_container<T, boost::multi_index::indexed_by<I...>, A>> {
       using type = undo_index<T, A, I...>;
-   };
-
-   struct to_mp11 {
-      template<typename State, typename T>
-      using apply = boost::mpl::identity<boost::mp11::mp_push_back<State, T>>;
-   };
-
-   template<typename T, typename I, typename A>
-   struct multi_index_to_undo_index_impl<boost::multi_index_container<T, I, A>> {
-      using as_mp11 = typename boost::mpl::fold<I, boost::mp11::mp_list<>, to_mp11>::type;
-      using type = typename mi_to_ui_ii<T, as_mp11, A>::type;
    };
 
    // Converts a multi_index_container to a corresponding undo_index.

@@ -6,9 +6,11 @@ set(SYSIO_SYSTEM_SOURCES
    ${CMAKE_CURRENT_SOURCE_DIR}/src/producer_pay.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/ranking.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/limit_auth_changes.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/src/auth_sponsor.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/finalizer_key.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/peer_keys.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/trx_priority.cpp
+   ${CMAKE_CURRENT_SOURCE_DIR}/src/subjective_exempt.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/block_info.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/snapshot_attest.cpp
    ${CMAKE_CURRENT_SOURCE_DIR}/src/emissions.cpp)
@@ -17,6 +19,7 @@ set(SYSIO_SYSTEM_HEADERS
    "sysio.system/sysio.system.hpp"
    "sysio.system/peer_keys.hpp"
    "sysio.system/trx_priority.hpp"
+   "sysio.system/subjective_exempt.hpp"
    "sysio.system/snapshot_attest.hpp")
 
 set(SYSIO_SYSTEM_INCLUDE_DIRS
@@ -56,7 +59,8 @@ if("native-module" IN_LIST SYSIO_WASM_RUNTIMES AND BUILD_SYSTEM_CONTRACTS)
       ABI_FILE       ${CMAKE_BINARY_DIR}/contracts/sysio.system/sysio.system.abi
       EXTRA_DISPATCH "sysiosystem::peer_keys:regpeerkey,delpeerkey,getpeerkeys"
                      "sysiosystem::trx_priority:addtrxp,deltrxp"
-                     "sysiosystem::snapshot_attest:regsnapprov,delsnapprov,votesnaphash,setsnpcfg,getsnaphash"
+                     "sysiosystem::subjective_exempt:addsubjex,delsubjex"
+                     "sysiosystem::snapshot_attest:votesnaphash,setsnpcfg,getsnaphash"
    )
 
    target_link_libraries(sysio.system_native

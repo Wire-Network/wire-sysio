@@ -92,10 +92,10 @@ class PerformanceTestBasic:
 
         @dataclass
         class SpecifiedContract:
-            contractDir: str = "contracts/sysio.system"
-            wasmFile: str = "sysio.system.wasm"
-            abiFile: str = "sysio.system.abi"
-            account: Account = Account("sysio")
+            contractDir: str = "unittests/test-contracts/noop"
+            wasmFile: str = "noop.wasm"
+            abiFile: str = "noop.abi"
+            account: Account = Account("sysio.noop")
 
         producerNodeCount: int = 1
         validationNodeCount: int = 1
@@ -122,6 +122,8 @@ class PerformanceTestBasic:
 
         def __post_init__(self):
             self._totalNodes = self.producerNodeCount + self.validationNodeCount + self.apiNodeCount
+            # The launcher spreads the producers over this many nodes; left at 1, every producer lands on node_00.
+            self._pNodes = self.producerNodeCount
             # Setup Expectations for Producer and Validation Node IDs
             # Producer Nodes are index [0, producerNodeCount) and non-producer nodes (validationNodeCount, apiNodeCount) nodes follow the producer nodes [producerNodeCount, _totalNodes)
             self._producerNodeIds = list(range(0, self.producerNodeCount))
@@ -454,7 +456,13 @@ class PerformanceTestBasic:
             self.userTrxDataDict = json.load(f)
 
     def setupContract(self):
-        if self.clusterConfig.specifiedContract.account.name != self.cluster.sysioAccount.name:
+        """Creates the specified contract's account and publishes the contract to it.
+
+        The bootstrap already deploys a contract to sysio and the noop test contract to sysio.noop, so those two
+        accounts are used as they are.
+        """
+        bootstrapContractAccounts = {self.cluster.sysioAccount.name, self.cluster.noopAccount.name}
+        if self.clusterConfig.specifiedContract.account.name not in bootstrapContractAccounts:
             self.cluster.populateWallet(accountsCount=1, wallet=self.wallet, accountNames=[self.clusterConfig.specifiedContract.account.name], createProducerAccounts=False)
             self.cluster.createAccounts(self.cluster.sysioAccount, stakedDeposit=0, validationNodeIndex=self.validationNodeId)
             self.clusterConfig.specifiedContract.account = self.cluster.accounts[0]
@@ -787,11 +795,12 @@ class PtbArgumentsHandler(object):
                                                                 "to prune from the beginning and end of the range of blocks of interest for evaluation."), default=2)
         ptbBaseParserGroup.add_argument("--signature-cpu-billable-pct", type=int, help=argparse.SUPPRESS if suppressHelp else "Percentage of actual signature recovery cpu to bill. Whole number percentages, e.g. 50 for 50%%", default=0)
         ptbBaseParserGroup.add_argument("--chain-threads", type=int, help=argparse.SUPPRESS if suppressHelp else "Number of worker threads in controller thread pool", default=2)
-        ptbBaseParserGroup.add_argument("--database-map-mode", type=str, help=argparse.SUPPRESS if suppressHelp else "Database map mode (\"mapped\", \"heap\", or \"locked\"). \
+        ptbBaseParserGroup.add_argument("--database-map-mode", type=str, help=argparse.SUPPRESS if suppressHelp else "Database map mode (\"mapped\", \"mapped_private\", \"heap\", or \"locked\"). \
                                                                 In \"mapped\" mode database is memory mapped as a file. \
+                                                                In \"mapped_private\" mode database is memory mapped as a file using a private mapping (no disk writeback until program exit). \
                                                                 In \"heap\" mode database is preloaded in to swappable memory and will use huge pages if available. \
                                                                 In \"locked\" mode database is preloaded, locked in to memory, and will use huge pages if available.",
-                                                                choices=["mapped", "heap", "locked"], default="mapped")
+                                                                choices=["mapped", "mapped_private", "heap", "locked"], default="mapped")
         ptbBaseParserGroup.add_argument("--cluster-log-lvl", type=str, help=argparse.SUPPRESS if suppressHelp else "Cluster log level (\"all\", \"debug\", \"info\", \"warn\", \"error\", or \"off\"). \
                                                                 Performance Harness Test Basic relies on some logging at \"info\" level, so it is recommended lowest logging level to use. \
                                                                 However, there are instances where more verbose logging can be useful.",
@@ -811,10 +820,10 @@ class PtbArgumentsHandler(object):
         ptbBaseParserGroup.add_argument("--quiet", help=argparse.SUPPRESS if suppressHelp else "Whether to quiet printing intermediate results and reports to stdout", action='store_true')
         ptbBaseParserGroup.add_argument("--prods-enable-trace-api", help=argparse.SUPPRESS if suppressHelp else "Determines whether producer nodes should have sysio::trace_api_plugin enabled", action='store_true')
         ptbBaseParserGroup.add_argument("--print-missing-transactions", type=bool, help=argparse.SUPPRESS if suppressHelp else "Print missing transactions upon test completion.", default=True)
-        ptbBaseParserGroup.add_argument("--account-name", type=str, help=argparse.SUPPRESS if suppressHelp else "Name of the account to create and assign a contract to", default="sysio")
-        ptbBaseParserGroup.add_argument("--contract-dir", type=str, help=argparse.SUPPRESS if suppressHelp else "Path to contract dir", default="contracts/sysio.system")
-        ptbBaseParserGroup.add_argument("--wasm-file", type=str, help=argparse.SUPPRESS if suppressHelp else "WASM file name for contract", default="sysio.system.wasm")
-        ptbBaseParserGroup.add_argument("--abi-file", type=str, help=argparse.SUPPRESS if suppressHelp else "ABI file name for contract", default="sysio.system.abi")
+        ptbBaseParserGroup.add_argument("--account-name", type=str, help=argparse.SUPPRESS if suppressHelp else "Name of the account to create and assign a contract to. sysio and sysio.noop keep the contracts the bootstrap deploys", default="sysio.noop")
+        ptbBaseParserGroup.add_argument("--contract-dir", type=str, help=argparse.SUPPRESS if suppressHelp else "Path to contract dir", default="unittests/test-contracts/noop")
+        ptbBaseParserGroup.add_argument("--wasm-file", type=str, help=argparse.SUPPRESS if suppressHelp else "WASM file name for contract", default="noop.wasm")
+        ptbBaseParserGroup.add_argument("--abi-file", type=str, help=argparse.SUPPRESS if suppressHelp else "ABI file name for contract", default="noop.abi")
         ptbBaseParserGroup.add_argument("--user-trx-data-file", type=str, help=argparse.SUPPRESS if suppressHelp else "Path to transaction data JSON file")
         supportedWasmRuntimeHelp=", ".join(Utils.supportedWasmRuntimes())
         ptbBaseParserGroup.add_argument("--wasm-runtime", type=str, help=argparse.SUPPRESS if suppressHelp else f"Override default WASM runtime ({supportedWasmRuntimeHelp}).\

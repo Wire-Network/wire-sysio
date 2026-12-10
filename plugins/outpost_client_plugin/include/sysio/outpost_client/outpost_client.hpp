@@ -21,13 +21,30 @@ namespace sysio {
 /// `OPPCommon.MAX_ENVELOPE_BYTES`, and the depot's `sysio.msgch` packing cap —
 /// the e2e-supported WIRE / Ethereum / Solana envelope boundary.
 ///
-/// MIRROR DUTY — never let one side differ. Reduced 65'536 -> 32'768: a cold
-/// near-64-KiB `emitOutboundEnvelope` on Ethereum costs ~45 M gas, roughly 2.7x
-/// EIP-7825's 16'777'216 per-transaction cap, so an envelope that large is
-/// undeliverable by construction. Every derived guard in the clients (hex
-/// bounds, JSON-RPC response ceilings, Solana chunk counts) follows from this
-/// single declaration.
+/// MIRROR DUTY — never let one side differ. Bound on Solana by the BPF heap the
+/// receiving chain's finalize path uses, and on Ethereum by EIP-7825's
+/// 16'777'216-gas per-transaction cap on the inbound delivery that carries an
+/// envelope. Every derived guard in the clients (hex bounds, JSON-RPC response
+/// ceilings, Solana chunk counts) follows from this single declaration.
 inline constexpr size_t OPP_MAX_ENVELOPE_BYTES = 32'768;
+
+/**
+ * @brief What an outpost has queued for WIRE and not yet emitted, read at one block or slot.
+ *
+ * The relay reports it to the depot (`sysio.msgch::reportqueue`) as the chain's outbound traffic, once the outpost has
+ * emitted the envelope of the depot's current epoch.
+ */
+struct outbound_backlog {
+   /// The latest WIRE epoch the outpost emitted an outbound envelope for (Ethereum: finalized at its consensus tip,
+   /// published or not); 0 before its first emit.
+   uint32_t outbound_epoch    = 0;
+   /// Messages (Ethereum) or attestations (Solana) queued for the next emit.
+   uint32_t pending_count     = 0;
+   /// When the backlog began, in milliseconds since the Unix epoch; 0 while nothing is queued, or when the outpost does
+   /// not date it, which the depot counts as the report's time. Ethereum estimates it from the oldest pending
+   /// message's block, at 12 seconds a slot; Solana reports 0.
+   uint64_t oldest_pending_ms = 0;
+};
 
 /**
  * @brief Chain-agnostic facade for OPP delivery on a single external outpost.
@@ -104,9 +121,13 @@ public:
     * @param deadline        Upper bound on the total time spent talking to the
     *                        remote chain for this call.
     * @return Chain-native transaction id / signature suitable for logs, or
-    *         EMPTY when the relay found nothing to send and the epoch counts
-    *         as handled (the outpost had already finalized it, or it settled
-    *         on another relay's envelope).
+    *         EMPTY when the relay found nothing to send (the outpost had already
+    *         settled it, it settled on another relay's envelope, or this relay's
+    *         delivery is already recorded and awaits the rest of the group).
+    *         Neither a signature nor an empty return marks the job complete: it
+    *         calls again each cron tick until the depot records this operator's
+    *         inbound delivery of the epoch, so a recorded delivery must send
+    *         nothing.
     * @throws chain::outpost_delivery_incomplete_exception when the epoch is
     *         left open for THIS relay to finish on a later tick; the job does
     *         not mark it handled.
@@ -120,18 +141,26 @@ public:
     * @brief OPP INBOUND — pull the envelope the remote chain has produced for
     *        this epoch and return its raw protobuf bytes.
     *
-    * Filters by `epoch_index` internally. Ethereum and Solana each expose a
-    * single latest-outbound storage slot, so a poll may still observe the
-    * preceding epoch until the delivery that emits this one overwrites it.
-    * Delivering that stale envelope to `sysio.msgch::deliver` trips an
-    * `envelope epoch_index mismatch` assertion.
+    * Filters by `epoch_index` internally. Solana exposes a single latest-outbound
+    * storage slot, so a poll may still observe the preceding epoch until the
+    * delivery that emits this one overwrites it; `sysio.msgch::deliver` takes
+    * that stale envelope only as a late delivery of the preceding epoch's
+    * accepted envelope from the group that served it, within the chain's late
+    * window, and refuses it otherwise. A client may have work to do before the
+    * envelope can be read — the Ethereum outpost publishes an envelope only when
+    * a relay hands it the epoch's messages, which its client does from here —
+    * and returns empty until it can. The bytes need not come from a settled
+    * block: on Ethereum the envelope is fixed once the outpost's record closing
+    * it is settled, and any publication of it carries the same bytes, so the
+    * client delivers a publication from the head once it matches that settled
+    * record.
     *
     * @param epoch_index  Only envelopes whose `epoch_index` field matches this
     *                     value are returned; all others are silently dropped.
     * @param deadline     Upper bound on the total time spent talking to the
     *                     remote chain for this call.
     * @return Raw `opp::Envelope` bytes ready for `sysio.msgch::deliver`, or an
-    *         empty vector if the latest slot did not match.
+    *         empty vector while this epoch's envelope is not yet readable.
     * @throws fc::exception on RPC failure or deadline expiry.
     */
    virtual std::vector<char> read_inbound_envelope(uint32_t         epoch_index,
@@ -152,14 +181,25 @@ public:
                                                                   fc::microseconds deadline) = 0;
 
    /**
+    * @brief The outpost's outbound backlog and the latest epoch it emitted for, from ONE read at one block or slot,
+    *        so the count, its age and the epoch cannot disagree. Read at `confirmed` on Solana and at the client's
+    *        read confirmation on Ethereum.
+    *
+    * @param deadline  Upper bound on the total time spent talking to the remote chain for this call.
+    * @throws fc::exception on RPC failure, deadline expiry, or an outpost account or view that does not decode.
+    */
+   virtual outbound_backlog read_outbound_backlog(fc::microseconds deadline) = 0;
+
+   /**
     * @brief OUTPOST CRANKS — drive the outpost's permissionless per-epoch
     *        instructions that nothing on the outpost schedules.
     *
-    * Called by the outbound relay job once per epoch, right after this
-    * operator's envelope delivery for that epoch lands, so the cranks ride the
-    * same cadence and the same operator key as the delivery. Best-effort: a
-    * failure is logged by the job and retried at the next epoch, and it never
-    * travels back into the delivery result.
+    * Called by the outbound relay job after its delivery call, at most once
+    * per chain minimum while this operator is elected on the chain, whether
+    * or not the chain advances, so what the outpost accrues on an idle chain
+    * is still queued. It rides the same operator key as the delivery, after
+    * it. Best-effort: a failure is logged by the job and tried again a chain
+    * minimum later, and it never travels back into the delivery result.
     *
     * The default cranks nothing. The Solana relay overrides it with the liqSOL
     * pool's `report_liq_yield` (PostLaunch only; a no-op on chain when nothing
@@ -168,7 +208,7 @@ public:
     * `DESYNDICATE_LIQ` handler (idle until one is, and quiet when the pool has
     * nothing to report).
     *
-    * @param epoch_index  The WIRE epoch whose delivery just landed.
+    * @param epoch_index  The chain's current WIRE epoch.
     * @param deadline     Upper bound on the total time spent talking to the
     *                     remote chain for this call.
     * @throws fc::exception on RPC failure, tx revert, or deadline expiry.
@@ -177,6 +217,22 @@ public:
       (void)epoch_index;
       (void)deadline;
    }
+
+   /**
+    * @brief OUTPOST FOLLOWING — keep up with what the outpost emits, as it emits it.
+    *
+    * Called on its own cadence (`batch-outpost-follow-ms`), whether or not this operator is elected, so the
+    * operator elected for an epoch already holds what the outpost emitted toward it. Following is a cache: it
+    * never decides what is delivered, and a client that follows nothing loses only latency.
+    *
+    * The default follows nothing. The Ethereum relay overrides it to collect the outpost's `OutboundMessage`
+    * events from a block cursor, so no block is skipped however late a call comes, and the messages of the
+    * pending outbound epochs are in hand when the epoch is published.
+    *
+    * @param deadline  Upper bound on the total time spent talking to the remote chain for this call.
+    * @throws fc::exception on RPC failure or deadline expiry.
+    */
+   virtual void follow_outpost(fc::microseconds deadline) { (void)deadline; }
 
 protected:
    /// Throw `fc::timeout_exception` if the wall-clock has crossed `deadline_abs`.

@@ -1,3 +1,5 @@
+#include "../src/trx_admission.hpp"
+
 #include <boost/test/unit_test.hpp>
 
 #include <sysio/net_plugin/protocol.hpp>
@@ -86,8 +88,8 @@ BOOST_AUTO_TEST_CASE(test_transaction_message_wire_roundtrip) {
    BOOST_CHECK( unpacked_pt.id() == expected_id );
 }
 
-// Same test with zlib compression — the peeked ID must still work
-// because the ID is outside the compressed payload.
+// A zlib-compressed transaction is rejected when its payload is unpacked; the peeked ID, outside the payload, still
+// reads.
 BOOST_AUTO_TEST_CASE(test_transaction_message_zlib) {
    auto pt = make_packed_trx( packed_transaction::compression_type::zlib );
    const auto expected_id = pt.id();
@@ -116,8 +118,7 @@ BOOST_AUTO_TEST_CASE(test_transaction_message_zlib) {
 
    // Full unpack.
    packed_transaction unpacked_pt;
-   fc::raw::unpack( peek_ds, unpacked_pt );
-   BOOST_CHECK( unpacked_pt.id() == expected_id );
+   BOOST_CHECK_THROW( fc::raw::unpack( peek_ds, unpacked_pt ), tx_compression_not_allowed );
 }
 
 // Multiple k1 signatures — verify larger payload doesn't affect peek.
@@ -184,6 +185,20 @@ BOOST_AUTO_TEST_CASE(test_trx_buffer_factory_format) {
    fc::raw::unpack( ds, unpacked_pt );
    BOOST_CHECK( unpacked_pt.id() == expected_id );
    BOOST_CHECK_EQUAL( ds.remaining(), 0u );
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(trx_admission)
+
+/// An exact fit is accepted. An oversized transaction or a saturated balance is rejected.
+BOOST_AUTO_TEST_CASE(in_flight_budget_boundary) {
+   constexpr auto limit = net_utils::def_max_trx_in_progress_size;
+   constexpr uint32_t trx_size = 256;
+   BOOST_CHECK(net_utils::fits_trx_in_progress_budget(limit - trx_size, trx_size));
+   BOOST_CHECK(!net_utils::fits_trx_in_progress_budget(limit - trx_size + 1, trx_size));
+   BOOST_CHECK(!net_utils::fits_trx_in_progress_budget(limit, trx_size));
+   BOOST_CHECK(!net_utils::fits_trx_in_progress_budget(limit + 1, trx_size));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

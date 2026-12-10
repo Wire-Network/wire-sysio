@@ -110,8 +110,6 @@ BOOST_AUTO_TEST_CASE(call_pattern_independence) {
 BOOST_FIXTURE_TEST_CASE(twap_after_trade_and_current_supply, kicker_tester) {
    wait(math::day_sec);
    const auto old_gift = expected();
-   BOOST_REQUIRE_EQUAL(success(), openext("bob"_n, "bob"_n, extended_symbol{WIRE_SYM, TOKEN_ACCOUNT}));
-   BOOST_REQUIRE_EQUAL(success(), openext("bob"_n, "bob"_n, extended_symbol{LIQSOL_SYM, LIQ_ACCOUNT}));
    BOOST_REQUIRE_EQUAL(success(), transfer_wire(SYSIO_ACCOUNT, "bob"_n, seed));
    BOOST_REQUIRE_EQUAL(success(), transfer_wire("bob"_n, SWAP_ACCOUNT, seed));
    BOOST_REQUIRE_EQUAL(success(), exchange("bob"_n, POOL_SYM, extended_asset{asset(seed, WIRE_SYM), TOKEN_ACCOUNT},
@@ -137,8 +135,6 @@ BOOST_FIXTURE_TEST_CASE(twap_after_trade_and_current_supply, kicker_tester) {
 BOOST_FIXTURE_TEST_CASE(large_same_block_trade_cannot_amplify_gift, kicker_tester) {
    constexpr uint64_t attack = 10'000'000 * UNIT;
    wait(3 * math::day_sec);
-   BOOST_REQUIRE_EQUAL(success(), openext("bob"_n, "bob"_n, extended_symbol{WIRE_SYM, TOKEN_ACCOUNT}));
-   BOOST_REQUIRE_EQUAL(success(), openext("bob"_n, "bob"_n, extended_symbol{LIQSOL_SYM, LIQ_ACCOUNT}));
    BOOST_REQUIRE_EQUAL(success(), transfer_wire(SYSIO_ACCOUNT, "bob"_n, attack));
    BOOST_REQUIRE_EQUAL(success(), transfer_wire("bob"_n, SWAP_ACCOUNT, attack));
    const auto baseline = expected();
@@ -269,9 +265,10 @@ BOOST_FIXTURE_TEST_CASE(budget_shortfall_then_refund, kicker_tester) {
    BOOST_CHECK_EQUAL(0, pool()["shortfall_amount"].as_uint64());
 }
 
-/// Reserve the next pay epoch as well as pending and claims; the old guard would strand advance.
+/// Reserve the next pay epoch as well as pending and claims; the old guard would hold the payout.
 BOOST_FIXTURE_TEST_CASE(reserve_guard_and_emissions_gate, kicker_tester) {
    wait(86'400);
+   BOOST_REQUIRE_EQUAL(success(), reach_the_grid());
    constexpr uint64_t pending = 100 * UNIT, claims = 50 * UNIT, ceiling = 5 * UNIT, available = UNIT;
    auto cfg = mvo(treasury("emitcfg"_n, "emission_config").get_object());
    cfg("t5_distributable", 125'000'000 * UNIT + pending + ceiling);
@@ -285,9 +282,10 @@ BOOST_FIXTURE_TEST_CASE(reserve_guard_and_emissions_gate, kicker_tester) {
    // The old reserve allows this entire available gift, leaving less than the next emission.
    BOOST_REQUIRE_LT(gift, ceiling + available);
    BOOST_REQUIRE_GT(gift, available);
-   // Independent control applies the old permitted transfer and observes the fatal readiness block.
+   // Independent control applies the old permitted transfer and observes the first pay epoch that spends held.
    kicker_tester old;
    old.wait(86'400);
+   BOOST_REQUIRE_EQUAL(old.success(), old.reach_the_grid());
    auto old_cfg = mvo(old.treasury("emitcfg"_n, "emission_config").get_object());
    old_cfg("t5_distributable", 125'000'000 * UNIT + pending + ceiling);
    old.write_global("emitcfg"_n, "emission_config", old_cfg);
@@ -296,12 +294,9 @@ BOOST_FIXTURE_TEST_CASE(reserve_guard_and_emissions_gate, kicker_tester) {
    const auto old_balance = old.wire_balance(SYSIO_ACCOUNT);
    BOOST_REQUIRE_EQUAL(old.success(), old.transfer_wire(SYSIO_ACCOUNT, "carol"_n,
       old_balance - pending - claims - ceiling - available + old_gift));
-   BOOST_REQUIRE_EQUAL(old.success(), old.push(EPOCH, old.epoch_ser, EPOCH, "advance"_n, mvo()));
-   const auto blocked = old.decode(old.epoch_ser, "epoch_state",
-      old.get_row_by_id(EPOCH, EPOCH, "epochstate"_n, "epochstate"_n.value));
-   BOOST_CHECK(blocked.is_null());
+   BOOST_REQUIRE_EQUAL(old.success(), old.open_first_spending_pay_epoch());
    const auto log = old.decode(old.epoch_ser, "blocklog_entry",
-      old.get_row_by_id(EPOCH, EPOCH, "blocklog"_n, 1));
+      old.get_row_by_id(EPOCH, EPOCH, "blocklog"_n, FIRST_SPENDING_EPOCH));
    EmissionsBlockReason reason;
    BOOST_REQUIRE(EmissionsBlockReason_Parse(log["reason"].as_string(), &reason));
    BOOST_CHECK_EQUAL(EMISSIONS_BLOCK_REASON_BALANCE_INSUFFICIENT, reason);
@@ -312,10 +307,8 @@ BOOST_FIXTURE_TEST_CASE(reserve_guard_and_emissions_gate, kicker_tester) {
    BOOST_CHECK_EQUAL(2 * pending + claims + ceiling, wire_balance(SYSIO_ACCOUNT));
    BOOST_CHECK_EQUAL(static_cast<uint64_t>(wide(span) * available / gift),
       (kick_clock() - base).count());
-   BOOST_REQUIRE_EQUAL(success(), push(EPOCH, epoch_ser, EPOCH, "advance"_n, mvo()));
-   const auto epoch = decode(epoch_ser, "epoch_state",
-      get_row_by_id(EPOCH, EPOCH, "epochstate"_n, "epochstate"_n.value));
-   BOOST_CHECK_EQUAL(1, epoch["current_epoch_index"].as_uint64());
+   BOOST_REQUIRE_EQUAL(success(), open_first_spending_pay_epoch());
+   BOOST_CHECK(get_row_by_id(EPOCH, EPOCH, "blocklog"_n, FIRST_SPENDING_EPOCH).empty());
    BOOST_CHECK_EQUAL(0, treasury("t5state"_n, "t5_state")["pending_emission_amount"].as_int64());
 }
 
@@ -460,12 +453,11 @@ BOOST_FIXTURE_TEST_CASE(missing_emitcfg_fails_closed, kicker_tester) {
    constexpr auto table = "emitcfg"_n;
    char key[chain::kv_pri_key_size];
    chain::kv_encode_be64(key, table.value);
-   auto& db = const_cast<chainbase::database&>(control->db());
-   const auto& index = db.get_index<chain::kv_index, chain::by_code_key>();
-   const auto it = index.find(boost::make_tuple(SYSIO_ACCOUNT, chain::compute_table_id(table.value),
-                                               std::string_view(key, sizeof(key))));
-   BOOST_REQUIRE(it != index.end());
-   db.remove(*it);
+   auto& store = const_cast<chain::kv_store&>(control->kv());
+   const auto row =
+      store.find_row(SYSIO_ACCOUNT, chain::compute_table_id(table.value), std::string_view(key, sizeof(key)));
+   BOOST_REQUIRE(row);
+   store.erase_row(*row);
    BOOST_REQUIRE(treasury(table, "emission_config").is_null());
    BOOST_REQUIRE(!treasury("t5state"_n, "t5_state").is_null());
    const auto gift = expected();
@@ -744,8 +736,6 @@ BOOST_AUTO_TEST_CASE(one_block_spike_cashed_in_one_block_pays_the_inflated_gift)
          BOOST_REQUIRE_EQUAL(t.success(), t.change(200, 1, cap));
          BOOST_REQUIRE_EQUAL(t.success(), t.configure(t.budget, 1, t.SYSIO_ACCOUNT, math::min_twap_window_sec,
                                                       tightest));
-         BOOST_REQUIRE_EQUAL(t.success(), t.openext("bob"_n, "bob"_n, extended_symbol{t.WIRE_SYM, t.TOKEN_ACCOUNT}));
-         BOOST_REQUIRE_EQUAL(t.success(), t.openext("bob"_n, "bob"_n, extended_symbol{t.LIQSOL_SYM, t.LIQ_ACCOUNT}));
          BOOST_REQUIRE_EQUAL(t.success(), t.transfer_wire(t.SYSIO_ACCOUNT, "bob"_n, pump));
          BOOST_REQUIRE_EQUAL(t.success(), t.transfer_wire("bob"_n, t.SWAP_ACCOUNT, pump));
          t.wait(math::min_twap_window_sec);
@@ -827,7 +817,7 @@ BOOST_AUTO_TEST_CASE(spot_deviation_threshold_is_inclusive) {
             BOOST_CHECK_EQUAL(0, t.paid());
             BOOST_CHECK(after.deviation);
             BOOST_CHECK_EQUAL(gift, after.shortfall);
-            BOOST_CHECK(after.observed == t.control->head_block_time());
+            BOOST_CHECK(after.observed == t.control->head().block_time());
             // The clock and the observation are held.
             BOOST_CHECK(after.clock == observation.clock);
             BOOST_CHECK(after.price_time == observation.price_time);
@@ -872,8 +862,6 @@ BOOST_FIXTURE_TEST_CASE(pump_straddling_a_checkpoint_funds_no_payout, kicker_tes
    };
    BOOST_REQUIRE_EQUAL(success(), configure(budget, 1, SYSIO_ACCOUNT, window));
    BOOST_REQUIRE_EQUAL(100'000 * UNIT, supply());
-   BOOST_REQUIRE_EQUAL(success(), openext("bob"_n, "bob"_n, extended_symbol{WIRE_SYM, TOKEN_ACCOUNT}));
-   BOOST_REQUIRE_EQUAL(success(), openext("bob"_n, "bob"_n, extended_symbol{LIQSOL_SYM, LIQ_ACCOUNT}));
    BOOST_REQUIRE_EQUAL(success(), transfer_wire(SYSIO_ACCOUNT, "bob"_n, pump));
    BOOST_REQUIRE_EQUAL(success(), transfer_wire("bob"_n, SWAP_ACCOUNT, pump));
 

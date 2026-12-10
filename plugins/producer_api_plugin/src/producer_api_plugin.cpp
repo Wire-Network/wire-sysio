@@ -39,6 +39,9 @@ void producer_api_plugin::plugin_startup() {
       bind_stream<&pp::get_unapplied_transactions, dispatch::sync>(
          _http_plugin, std::ref(producer), "/v1/producer/get_unapplied_transactions",
          cat::producer_ro, pt::possible_no_params, 200),
+      bind_stream<&pp::get_subjective_bills, dispatch::sync>(
+         _http_plugin, std::ref(producer), "/v1/producer/get_subjective_bills",
+         cat::producer_ro, pt::possible_no_params, 200),
       bind_stream<&pp::get_snapshot_requests, dispatch::sync>(
          _http_plugin, std::ref(producer), "/v1/producer/get_snapshot_requests",
          cat::producer_ro, pt::no_params, 201),

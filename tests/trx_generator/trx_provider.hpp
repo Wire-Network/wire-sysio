@@ -2,7 +2,7 @@
 
 #include<sysio/chain/transaction.hpp>
 #include<sysio/chain/block.hpp>
-#include<sysio/chain/thread_utils.hpp>
+#include <fc/thread_utils.hpp>
 
 #include<boost/asio/ip/tcp.hpp>
 #include<boost/asio/strand.hpp>
@@ -35,12 +35,17 @@ namespace sysio::testing {
          _trx_id(trx_id), _timestamp(time_of_interest) {}
    };
 
+   /// Node API the HTTP provider sends transactions to by default.
+   inline constexpr std::string_view send_transaction2_api_endpoint = "/v1/chain/send_transaction2";
+   /// Node API for read-only transactions; the HTTP provider records trace details only for these.
+   inline constexpr std::string_view send_read_only_transaction_api_endpoint = "/v1/chain/send_read_only_transaction";
+
    struct provider_base_config {
       std::string    _peer_endpoint_type = "p2p";
       std::string    _peer_endpoint      = "127.0.0.1";
       unsigned short _port               = 9876;
       // Api endpoint not truly used for p2p connections as transactions are streamed directly to p2p endpoint
-      std::string    _api_endpoint       = "/v1/chain/send_transaction2";
+      std::string    _api_endpoint       = std::string(send_transaction2_api_endpoint);
 
       std::string to_string() const {
          std::ostringstream ss;
@@ -66,9 +71,48 @@ namespace sysio::testing {
       }
    };
 
+   /// What a node's HTTP answer says happened to one transaction.
+   struct http_trx_response {
+      /// The node did not execute the transaction: its trace holds an exception or has no receipt, the answer has an
+      /// error status, or the answer cannot be read.
+      bool failed = false;
+      /// Why the transaction failed, for the log: the trace's exception, or the status and body of the answer. Empty
+      /// when it did not fail.
+      std::string failure_reason;
+      /// Block, CPU and NET usage of an executed read-only transaction, the only kind whose details the provider
+      /// records. `_valid` is set only then.
+      acked_trx_trace_info trace_info;
+   };
+
+   /**
+    * Reads a node's answer to one transaction sent to `/v1/chain/send_transaction2` or
+    * `/v1/chain/send_read_only_transaction`. Both answer `{"transaction_id", "processed"}`, where `processed` is the
+    * transaction trace. The provider asks `send_transaction2` for failure traces, so a transaction it rejects, such as
+    * one terminated at the subjective CPU limit, comes back as 202 Accepted with a trace whose `except` is set and
+    * whose `receipt` is null. `send_read_only_transaction` never returns failure traces: it answers a rejection with an
+    * error status, whose body names the exception.
+    *
+    * @param status_code HTTP status of the answer, as sent (Beast's status enum maps codes it does not know, such as
+    *                    520, to `unknown`); only 200 OK and 202 Accepted carry a trace
+    * @param body        body of the answer
+    * @param read_only   whether the transaction was read-only. Only then are the trace's details read into
+    *                    `trace_info`, with its `elapsed` time as the CPU usage; a missing detail is then a failure
+    * @return the outcome; never throws for a malformed answer, which comes back as failed
+    */
+   http_trx_response parse_http_trx_response(unsigned status_code, std::string_view body, bool read_only);
+
+   /**
+    * Describes the `except` of a failed transaction trace for the log: `name (code): message`, followed by the
+    * messages of its log stack, which carry the specific reason (for example `Subjectively terminated trx ...`).
+    *
+    * @param except the trace's `except` field, an fc::exception serialized as JSON
+    * @return the description; the JSON text of `except` when it is not an object
+    */
+   std::string describe_trace_exception(const fc::variant& except);
+
    struct provider_connection {
       const provider_base_config&                                 _config;
-      sysio::chain::named_thread_pool<struct provider_connection> _connection_thread_pool;
+      fc::named_thread_pool<struct provider_connection>           _connection_thread_pool;
 
       std::mutex _trx_ack_map_lock;
       std::map<sysio::chain::transaction_id_type, fc::time_point> _trxs_ack_time_map;
@@ -103,8 +147,12 @@ namespace sysio::testing {
       std::mutex                                                     _trx_info_map_lock;
       std::map<sysio::chain::transaction_id_type, acked_trx_trace_info> _acked_trx_trace_info_map;
 
+      /// Requests the node answered, whatever the answer said.
       std::atomic<uint64_t> _acknowledged{0};
+      /// Requests sent.
       std::atomic<uint64_t> _sent{0};
+      /// Requests that failed: no answer, or an answer saying the node did not execute the transaction (see
+      /// `parse_http_trx_response`). Each one is logged with its transaction id and reason.
       std::atomic<uint64_t> _errors{0};
 
       explicit http_connection(const provider_base_config& provider_config)
@@ -114,6 +162,18 @@ namespace sysio::testing {
       void record_trx_info(const sysio::chain::transaction_id_type& trx_id, uint32_t block_num, uint32_t cpu_usage_us,
                            uint32_t net_usage_words, const std::string& block_time);
       acked_trx_trace_info get_acked_trx_trace_info(const sysio::chain::transaction_id_type& trx_id) override final;
+
+      /**
+       * Handles the node's answer to one transaction. Every answer counts as acknowledged. A failed transaction (see
+       * `parse_http_trx_response`) is logged with its id and reason and counted in `_errors`, whatever the endpoint.
+       * Trace details are recorded only when `needs_response_trace_info()`.
+       *
+       * @param trx_id      id of the transaction the answer is for
+       * @param status_code HTTP status of the answer, as sent (see `parse_http_trx_response`)
+       * @param body        body of the answer
+       */
+      void handle_response(const sysio::chain::transaction_id_type& trx_id, unsigned status_code,
+                           std::string_view body);
 
     private:
       void connect(const sysio::chain::chain_id_type& chain_id,

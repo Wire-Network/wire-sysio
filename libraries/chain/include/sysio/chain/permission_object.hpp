@@ -103,6 +103,11 @@ namespace sysio { namespace chain {
          static_assert(sizeof(permission_object) <= value, "billable_size<permission_object> must be >= sizeof(permission_object)");
       };
    }
+
+   /// RAM billed to the owner of a permission: its row plus its authority.
+   inline int64_t billable_ram_size( const permission_object& permission ) {
+      return static_cast<int64_t>( config::billable_size_v<permission_object> + permission.auth.get_billable_size() );
+   }
 } } // sysio::chain
 
 CHAINBASE_SET_INDEX_TYPE(sysio::chain::permission_object, sysio::chain::permission_index)

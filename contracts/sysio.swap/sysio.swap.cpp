@@ -16,16 +16,6 @@ namespace {
 
 namespace sysio {
 
-void swap::openext( const name& user, const name& payer, const extended_symbol& ext_symbol) {
-    check( is_account( user ), "user account does not exist" );
-    require_auth( payer );
-    evodexacnts acnts( get_self(), user.value );
-    const auto key = key_of(ext_symbol);
-    if( !acnts.contains(key) ) {
-        acnts.emplace( payer, key, evodex_account{ extended_asset{0, ext_symbol} } );
-    }
-}
-
 void swap::closeext( const name& user, const name& to, const extended_symbol& ext_symbol, string memo) {
     require_auth( user );
     evodexacnts acnts( get_self(), user.value );
@@ -167,7 +157,7 @@ void swap::add_signed_liq(name user, asset to_add, bool is_buying,
 
     add_signed_ext_balance(user, -to_pay1);
     add_signed_ext_balance(user, -to_pay2);
-    (to_add.amount > 0)? add_balance(user, to_add, user) : sub_balance(user, -to_add);
+    (to_add.amount > 0)? add_balance(user, to_add) : sub_balance(user, -to_add);
     update_price_accumulators(token);
     statstable.modify( name{}, key, [&]( auto& a ) {
       a.supply += to_add;
@@ -210,6 +200,10 @@ int64_t swap::quote_out(int64_t pool_in, int64_t pool_out, int64_t amount_in, in
 
 int64_t swap::min_fee_bearing_output(int fee) {
     return fee > 0 ? FEE_DENOMINATOR / fee : 1;
+}
+
+bool swap::cap_within_fee(uint32_t depth_cap_bps, int fee) {
+    return int64_t(depth_cap_bps) <= int64_t(fee);
 }
 
 extended_asset swap::process_exch(symbol_code pair_token,
@@ -282,7 +276,7 @@ void swap::setconfig(name fee_authority, extended_symbol system_token) {
     check( is_account( system_token.get_contract() ), "system token contract does not exist" );
     check( system_token.get_symbol().is_valid(), "invalid system token symbol" );
     swapconfig_t config( get_self() );
-    config.set( swap_config{ fee_authority, system_token }, get_self() );
+    config.set( swap_config{ fee_authority, system_token }, RAM_PAYER );
 }
 
 swap::swap_config swap::configured() const {
@@ -326,7 +320,7 @@ std::optional<extended_symbol> yield_leg)
         // shadow can have.
         check( *yield_leg == initial_pool1.get_extended_symbol(), "yield_leg must be the pair's first leg" );
         reservoirs reservoir_table( get_self() );
-        reservoir_table.emplace( user, key, reservoir{ extended_asset{ 0, *yield_leg } } );
+        reservoir_table.emplace( RAM_PAYER, key, reservoir{ extended_asset{ 0, *yield_leg } } );
     }
     check( 0 <= initial_fee && initial_fee <= MAX_FEE, "fee out of range" );
     if (fee_authority == name{}) {
@@ -335,7 +329,7 @@ std::optional<extended_symbol> yield_leg)
         check( is_account( fee_authority ), "fee authority account does not exist" );
     }
 
-    statstable.emplace( user, key, currency_stats{
+    statstable.emplace( RAM_PAYER, key, currency_stats{
         .supply        = new_token,
         .max_supply    = asset{MAX, new_symbol},
         .issuer        = get_self(),
@@ -348,19 +342,18 @@ std::optional<extended_symbol> yield_leg)
     } );
 
     priceaccums accums( get_self() );
-    accums.emplace( user, key, price_accumulator{ .last_update = current_time_point() } );
+    accums.emplace( RAM_PAYER, key, price_accumulator{ .last_update = current_time_point() } );
 
-    placeindex(user, new_symbol, initial_pool1, initial_pool2 );
+    placeindex(new_symbol, initial_pool1, initial_pool2);
     // The locked shares count toward supply but are credited to nobody.
-    add_balance(user, new_token - locked_shares, user);
+    add_balance(user, new_token - locked_shares);
     add_signed_ext_balance(user, -initial_pool1);
     add_signed_ext_balance(user, -initial_pool2);
 }
 
-void swap::placeindex(name user, symbol evo_symbol,
-  extended_asset pool1, extended_asset pool2 ) {
+void swap::placeindex(symbol evo_symbol, const extended_asset& pool1, const extended_asset& pool2) {
     evoindexes indextable( get_self() );
-    indextable.emplace( user, identity_of(pool1.get_extended_symbol(), pool2.get_extended_symbol()),
+    indextable.emplace( RAM_PAYER, identity_of(pool1.get_extended_symbol(), pool2.get_extended_symbol()),
                         pair_index{ evo_symbol }, "the pool is already indexed" );
 }
 
@@ -427,7 +420,7 @@ swap::currency_stats swap::accrue(const pair_key& key, const currency_stats& tok
     const extended_asset payout{ asset{ int64_t(owed), payout_symbol.get_symbol() }, payout_symbol.get_contract() };
 
     yieldpayouts payouts( get_self() );
-    payouts.emplace( get_self(), contract_key{ shadow.get_contract() },
+    payouts.emplace( RAM_PAYER, contract_key{ shadow.get_contract() },
                      payout_receipt{ token.supply.symbol.code(), payout },
                      "a yield payout from this contract is still pending" );
     // The pool changes: close the accumulators' interval at the old price first.
@@ -450,11 +443,9 @@ void swap::fundyield(name from, symbol_code pair_token, asset quantity) {
     const extended_symbol& shadow = require_yield_leg(*token);
     check( quantity.symbol == shadow.get_symbol(), "quantity must be in the pair's shadow symbol" );
     check( quantity.amount > 0, "quantity must be positive" );
-    // Billed to `from`: only the matching transfer erases the row, so an
-    // announcement nobody delivers would otherwise sit on the contract's RAM,
-    // one per account that ever called this. cancelyield refunds it.
+    // One row per funder, erased by the matching transfer or by cancelyield.
     yieldfunds funds( get_self() );
-    funds.upsert( from, funder_key{ from },
+    funds.upsert( RAM_PAYER, funder_key{ from },
                   fund_receipt{ pair_token, extended_asset{ quantity, shadow.get_contract() } } );
 }
 
@@ -483,7 +474,10 @@ void swap::setyield(symbol_code pair_token, uint32_t conversion_horizon_sec, uin
     check ( token.has_value(), "pair token does not exist" );
     require_auth(token->fee_authority);
     const extended_symbol& shadow = require_yield_leg(*token);
-    check( depth_cap_bps <= opp::amm::BPS_TOTAL, "depth_cap_bps out of range" );
+    // A cap within the fee leaves no sandwich of one tick worth running (see the
+    // header). The fee is at most MAX_FEE, so this also keeps the cap under the
+    // whole side.
+    check( cap_within_fee( depth_cap_bps, token->fee ), "depth_cap_bps cannot exceed the pair's fee" );
     check( clip_floor >= 0 && clip_floor <= MAX, "clip_floor out of range" );
     const int64_t shadow_depth = pool_of( *token, shadow ).quantity.amount;
     statstable.modify( name{}, key, [&]( auto& a ) {
@@ -530,7 +524,10 @@ void swap::tickyield(symbol_code pair_token) {
     // genuinely shrinks, and lets genuine growth through one tick later.
     const uint128_t cap_depth = std::min( uint128_t( pool_of( token, shadow ).quantity.amount ),
                                           uint128_t( token.last_tick_depth ) );
-    const uint128_t cap = cap_depth * token.depth_cap_bps / opp::amm::BPS_TOTAL;
+    // The fee bounds the cap here as well as in setyield and changefee, so the sale
+    // keeps that bound whatever the row holds.
+    const uint128_t cap_bps = std::min( token.depth_cap_bps, uint32_t(token.fee) );
+    const uint128_t cap = cap_depth * cap_bps / opp::amm::BPS_TOTAL;
     uint128_t clip = ( uint128_t(queued) * elapsed_us ) / horizon_us;
     clip = std::min( { clip, cap, uint128_t(queued) } );
     // Below the floor there is nothing worth selling yet, so return WITHOUT
@@ -590,6 +587,8 @@ void swap::changefee(symbol_code pair_token, int newfee) {
     check ( token.has_value(), "pair token does not exist" );
     require_auth(token->fee_authority);
     check( 0 <= newfee && newfee <= MAX_FEE, "fee out of range" );
+    // A plain pool, or a yield pool that has never set a cap, carries a cap of 0.
+    check( cap_within_fee( token->depth_cap_bps, newfee ), "fee cannot go below the pair's depth_cap_bps" );
     statstable.modify( name{}, key, [&]( auto& a ) {
       a.fee = newfee;
     } );
@@ -611,13 +610,19 @@ swap::pair_identity_key swap::identity_of(const extended_symbol& a, const extend
 void swap::add_signed_ext_balance( const name& user, const extended_asset& to_add )
 {
     check( to_add.quantity.is_valid(), "invalid asset" );
+    if (to_add.quantity.amount == 0) return;
     evodexacnts acnts( get_self(), user.value );
     const auto key = key_of(to_add.get_extended_symbol());
-    check( acnts.contains(key), "extended_symbol not registered for this user,\
- please run openext action or write exchange details in the memo of your transfer");
-    acnts.modify( name{}, key, [&]( auto& a ) {
-        a.balance += to_add;
-        check( a.balance.quantity.amount >= 0, "insufficient funds");
-    });
+    if (acnts.contains(key)) {
+        acnts.modify( RAM_PAYER, key, [&]( auto& a ) {
+            a.balance += to_add;
+            check( a.balance.quantity.amount >= 0, "insufficient funds");
+        });
+        return;
+    }
+    // The first credit creates the row; a debit with no row has nothing to draw on.
+    check( to_add.quantity.amount > 0, "insufficient funds" );
+    check( is_account( user ), "user account does not exist" );
+    acnts.emplace( RAM_PAYER, key, evodex_account{ to_add } );
 }
 } // namespace sysio

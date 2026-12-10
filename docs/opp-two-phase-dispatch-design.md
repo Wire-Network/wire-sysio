@@ -100,7 +100,6 @@ if epoch_deliveries.dispatched_count < total_attestations {
 
 config.next_epoch_index = envelope.epoch_index.checked_add(1)?;
 config.previous_epoch_hash = digest;
-config.current_epoch_started_at = now_ts;
 emit_outbound_inner(...)?;               // the depot's only completion signal
 ```
 
@@ -111,15 +110,18 @@ depot would believe remits landed when they had not. That is a worse defect than
 any this design fixes, and it is the single most important thing to get right in
 the split.
 
-Four things ride the draining call, all of them today gated the same way:
+Four effects depend on the draining call:
 
 1. `config.next_epoch_index` advances.
-2. `previous_epoch_hash` / `current_epoch_started_at` are stamped.
+2. `previous_epoch_hash` is stamped.
 3. `emit_outbound_inner` fires — the outpost→depot envelope.
-4. The chunk buffer self-closes (`epoch_in.rs:335-343`), already deliberately
-   gated on `next_epoch_index` moving past the epoch because a partially
-   dispatched envelope needs those bytes again. The crank reads the envelope from
-   that buffer, so it must stay open until drain.
+4. The chunk buffer becomes eligible for cleanup once `next_epoch_index` has
+   moved past its epoch and the outbound envelope has been emitted. It stays
+   open after drain until the relay calls `cleanup_envelope_chunks`, returning
+   rent to its uploader. The crank needs the buffered bytes until drain. The
+   epoch's `EpochDeliveries` tally becomes eligible under the same conditions and
+   is closed by `cleanup_epoch_deliveries`, returning rent to the operator whose
+   `epoch_in` created it.
 
 Because the depot learns of resolution *only* via the outbound envelope, and that
 emit is gated on drain, the invariant "the OPP flow does not resolve until every
@@ -154,11 +156,11 @@ The crank runs behind the existing `outpost_client` SPI, entirely inside
 - `read_inbound_envelope` = drain-then-read. `run_inbound` already calls it
   every tick for exactly as long as the epoch's outbound envelope is missing
   -- and that envelope only exists once the cursor drains -- so the read path
-  is the standing recovery driver. `within_epoch_window()` stays open when the
-  epoch is overdue, and every elected operator ticks it, so any group
-  operator's tick can unstick a wedged cursor. The envelope bytes come from a
-  client-side delivered-envelope memo, repopulated after a restart by the next
-  outbound tick's redelivery.
+  is the standing recovery driver. Every operator elected on the chain ticks
+  it however long the epoch runs, so any group operator's tick can unstick a
+  wedged cursor. The envelope bytes come from a client-side delivered-envelope
+  memo, repopulated after a restart by the next outbound tick, which finds the
+  delivery recorded and sends nothing.
 
 `_last_outbound_epoch` semantics are unchanged from master: it advances on
 successful **delivery**, which is its actual job (do not re-upload chunks).

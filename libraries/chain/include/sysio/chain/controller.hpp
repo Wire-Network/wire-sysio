@@ -2,6 +2,7 @@
 #include <sysio/chain/block_state.hpp>
 #include <sysio/chain/block_handle.hpp>
 #include <sysio/chain/block_log.hpp>
+#include <sysio/chain/kv_store.hpp>
 #include <sysio/chain/trace.hpp>
 #include <sysio/chain/genesis_state.hpp>
 #include <chainbase/pinnable_mapped_file.hpp>
@@ -153,7 +154,6 @@ namespace sysio::chain {
             bool                     disable_replay_opts    =  false;
             bool                     contracts_console      =  false;
             bool                     allow_ram_billing_in_notify = false;
-            uint32_t                 maximum_variable_signature_length = chain::config::default_max_variable_signature_length;
             uint32_t                 terminate_at_block     = 0;
             uint32_t                 truncate_at_block      = 0;
             uint32_t                 num_configured_p2p_peers = 0;
@@ -221,7 +221,10 @@ namespace sysio::chain {
          deque<transaction_metadata_ptr> abort_block();
 
          /// Expected to be called from signal handler or producer_plugin
-         enum class interrupt_t { all_trx, apply_block_trx, speculative_block_trx };
+         enum class interrupt_t { all_trx, apply_block_trx, speculative_block_trx, running_trx };
+         /// all_trx and apply_block_trx stop the block application in progress, or else the next one, at its next
+         /// transaction. The request holds until the pending block is aborted or apply_blocks() returns or throws.
+         /// running_trx stops only the transaction running now, speculative or in a block, and leaves no request.
          void interrupt_transaction(interrupt_t interrupt);
 
          transaction_trace_ptr push_transaction( const transaction_metadata_ptr& trx,
@@ -238,6 +241,8 @@ namespace sysio::chain {
          void sign_block( const signer_callback_type& signer_callback );
          void commit_block();
          void testing_allow_voting(bool val);
+         /// Runs this controller on another KV engine. Call before startup. Only the test harness calls this.
+         void testing_set_kv_store(std::shared_ptr<kv_store> store);
          bool get_testing_allow_voting_flag();
          void set_async_voting(async_t val);
          void set_async_aggregation(async_t val);
@@ -263,11 +268,17 @@ namespace sysio::chain {
             status_t status = status_t::complete;
             size_t   num_blocks_applied = 0;
          };
-         apply_blocks_result_t apply_blocks(const forked_callback_t& cb, const trx_meta_cache_lookup& trx_lookup);
+         /// A block transaction that starts once `deadline` has passed is interrupted, which leaves its block in the
+         /// fork database to be applied again. One already running stops only on an interrupt.
+         apply_blocks_result_t apply_blocks(const forked_callback_t& cb, const trx_meta_cache_lookup& trx_lookup,
+                                            fc::time_point deadline = fc::time_point::maximum());
 
          boost::asio::io_context& get_thread_pool();
 
          const chainbase::database& db()const;
+
+         /// The engine holding KV rows and index entries. All reads of KV state go through it.
+         const kv_store& kv()const;
 
          const account_object&                 get_account( account_name n )const;
          const account_object*                 find_account( account_name n )const;
@@ -282,8 +293,9 @@ namespace sysio::chain {
          const subjective_billing&             get_subjective_billing()const;
          subjective_billing&                   get_mutable_subjective_billing();
 
-         //        limit,greylisted,unlimited
-         std::tuple<int64_t, bool, bool> get_cpu_limit(account_name a) const;
+         /// CPU limit of `a` as (limit_us, greylisted, unlimited). `current_time` decays the account's usage to that
+         /// time first, for an account whose usage window was not updated in this block.
+         std::tuple<int64_t, bool, bool> get_cpu_limit(account_name a, const std::optional<block_timestamp_type>& current_time = {}) const;
 
          const flat_set<account_name>&   get_actor_whitelist() const;
          const flat_set<account_name>&   get_actor_blacklist() const;
@@ -390,8 +402,11 @@ namespace sysio::chain {
          signed_block_ptr fetch_block_by_id( const block_id_type& id )const;
          // thread-safe, retrieves serialized signed block
          std::vector<char> fetch_serialized_block_by_number( uint32_t block_num)const;
-         // thread-safe, batch retrieves serialized signed blocks starting at first_block_num
-         std::vector<std::vector<char>> fetch_serialized_blocks_by_number( uint32_t first_block_num, uint32_t count)const;
+         // thread-safe, batch retrieves serialized signed blocks starting at first_block_num, from the block log then
+         // fork_db, within max_bytes (see serialized_block_batch_budget)
+         std::vector<std::vector<char>> fetch_serialized_blocks_by_number(
+            uint32_t first_block_num, uint32_t count,
+            uint64_t max_bytes = serialized_block_batch_budget::unlimited)const;
          // thread-safe
          bool block_exists(const block_id_type& id) const;
          bool validated_block_exists(const block_id_type& id) const;
@@ -423,11 +438,6 @@ namespace sysio::chain {
          // returns true for block_status::incomplete block
          bool is_producing_block()const;
 
-         //This is only an accessor to the user configured subjective limit: i.e. it does not do a
-         // check similar to is_ram_billing_in_notify_allowed() to check if controller is currently
-         // producing a block
-         uint32_t configured_subjective_signature_length_limit()const;
-
          void add_resource_greylist(const account_name &name);
          void remove_resource_greylist(const account_name &name);
          bool is_resource_greylisted(const account_name &name) const;
@@ -451,6 +461,8 @@ namespace sysio::chain {
 
          // called from net threads
          void process_vote_message( uint32_t connection_id, const vote_message_ptr& msg );
+         /// Called from net threads when a connection closes. Discards the votes from it parked for unknown blocks.
+         void notify_vote_connection_closed( uint32_t connection_id );
          // thread safe, for testing
          bool is_block_missing_finalizer_votes(const block_handle& bh) const;
 
@@ -527,6 +539,8 @@ namespace sysio::chain {
 
       void set_producer_node(bool is_producer_node);
       bool is_producer_node()const; // thread safe, set at program initialization
+      /// Whether this node has finalizer keys configured. Thread safe, set at program initialization.
+      bool is_finalizer_node() const;
 
       void set_pause_at_block_num(block_num_type block_num);
       block_num_type get_pause_at_block_num()const;
@@ -561,6 +575,7 @@ namespace sysio::chain {
          friend class savanna_cluster::node_t;
 
          chainbase::database& mutable_db()const;
+         kv_store& mutable_kv()const;
 
          std::unique_ptr<controller_impl> my;
    }; // controller

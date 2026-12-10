@@ -8,8 +8,10 @@
 
 #include <sysio/trace_api/test_common.hpp>
 #include <sysio/trace_api/chain_extraction.hpp>
+#include <sysio/trace_api/store_provider.hpp>
 
 #include <fc/bitutil.hpp>
+#include <fc/filesystem.hpp>
 
 using namespace sysio;
 using namespace sysio::trace_api;
@@ -99,12 +101,29 @@ namespace {
       });
       result.receiver = receiver;
       result.act = std::move(act);
-      // chain::action_trace::cpu_usage_us / net_usage are populated for input actions;
+      // chain::action_trace::cpu_usage_us / net_usage are populated for input actions (cpu_usage_us also for a
+      // frame whose billing switched to its receiver);
       // the block_extraction fixtures expect these to round-trip as fc::unsigned_int{0}
       // on every action, so set them here rather than at every call site.
       result.cpu_usage_us = fc::unsigned_int{0};
       result.net_usage    = fc::unsigned_int{0};
       return result;
+   }
+
+   /// The implicit onblock transaction of a block. The block number in its data makes its ID unique per block.
+   chain::packed_transaction make_onblock_trx( uint32_t block_num ) {
+      chain::action act( {{chain::config::system_account_name, chain::config::active_name}},
+                         chain::config::system_account_name, chain::config::onblock_action_name,
+                         fc::raw::pack( block_num ) );
+      return make_packed_trx( { std::move(act) } );
+   }
+
+   /// The trace the controller emits for a block's onblock transaction.
+   chain::transaction_trace_ptr make_onblock_trace( const chain::packed_transaction& onblock, uint32_t block_num,
+                                                    uint64_t global_sequence ) {
+      return make_transaction_trace( onblock.id(), block_num, block_num, chain::transaction_receipt_header::executed,
+            { make_action_trace( global_sequence, onblock.get_transaction().actions.at(0),
+                                 chain::config::system_account_name ) } );
    }
 
 }
@@ -398,6 +417,93 @@ BOOST_AUTO_TEST_SUITE(block_extraction)
       BOOST_REQUIRE(data_log.size() == 1u);
       BOOST_REQUIRE(std::holds_alternative<block_trace_v0>(data_log.at(0)));
       BOOST_REQUIRE_EQUAL(std::get<block_trace_v0>(data_log.at(0)), expected_block_trace);
+   }
+
+   /// The onblock ID leads the block's transaction ID record, in the same order as the block trace.
+   BOOST_FIXTURE_TEST_CASE(onblock_id_recorded_in_trx_id_log, extraction_test_fixture) {
+      const packed_transaction onblock = make_onblock_trx( 1 );
+      const chain::action act1 = make_transfer_action( "alice"_n, "bob"_n, "0.0001 SYS"_t, "Memo!" );
+      const packed_transaction ptrx1 = make_packed_trx( { act1 } );
+
+      signal_applied_transaction( make_onblock_trace( onblock, 1, 0 ), std::make_shared<packed_transaction>( onblock ) );
+      signal_applied_transaction(
+            make_transaction_trace( ptrx1.id(), 1, 1, chain::transaction_receipt_header::executed,
+                  { make_action_trace( 1, act1, "sysio.token"_n ) } ),
+            std::make_shared<packed_transaction>( ptrx1 ) );
+      signal_accepted_block( make_block( chain::block_id_type(), 1, 1, "bp.one"_n, { packed_transaction( ptrx1 ) } ) );
+
+      BOOST_REQUIRE_EQUAL( data_log.size(), 1u );
+      const block_trace_v0& bt = std::get<block_trace_v0>( data_log.at(0) );
+      BOOST_REQUIRE_EQUAL( bt.transactions.size(), 2u );
+      BOOST_CHECK( bt.transactions[0].id == onblock.id() );
+      BOOST_CHECK( bt.transactions[1].id == ptrx1.id() );
+
+      const std::vector<chain::transaction_id_type> expected_ids{ onblock.id(), ptrx1.id() };
+      BOOST_CHECK( id_log.at(1) == expected_ids );
+   }
+
+   /// A block with no transactions still records its onblock ID.
+   BOOST_FIXTURE_TEST_CASE(empty_block_records_onblock_id, extraction_test_fixture) {
+      const packed_transaction onblock = make_onblock_trx( 1 );
+
+      signal_applied_transaction( make_onblock_trace( onblock, 1, 0 ), std::make_shared<packed_transaction>( onblock ) );
+      signal_accepted_block( make_block( chain::block_id_type(), 1, 1, "bp.one"_n, {} ) );
+
+      const std::vector<chain::transaction_id_type> expected_ids{ onblock.id() };
+      BOOST_CHECK( id_log.at(1) == expected_ids );
+   }
+
+   /// A failed onblock has no receipt and appears in neither the block trace nor the ID record.
+   BOOST_FIXTURE_TEST_CASE(failed_onblock_not_recorded, extraction_test_fixture) {
+      const packed_transaction onblock = make_onblock_trx( 1 );
+      const chain::transaction_trace_ptr failed = make_onblock_trace( onblock, 1, 0 );
+      failed->receipt.reset();
+
+      signal_applied_transaction( failed, std::make_shared<packed_transaction>( onblock ) );
+      signal_accepted_block( make_block( chain::block_id_type(), 1, 1, "bp.one"_n, {} ) );
+
+      BOOST_REQUIRE_EQUAL( data_log.size(), 1u );
+      BOOST_CHECK( std::get<block_trace_v0>( data_log.at(0) ).transactions.empty() );
+      BOOST_CHECK( id_log.at(1).empty() );
+   }
+
+   /// An onblock applied for a block that was then abandoned is not recorded for the block accepted at that height.
+   BOOST_FIXTURE_TEST_CASE(abandoned_onblock_not_recorded, extraction_test_fixture) {
+      // Different data stands in for the different parent of the replacement block.
+      const packed_transaction abandoned = make_onblock_trx( 1 );
+      const packed_transaction accepted  = make_onblock_trx( 2 );
+
+      signal_block_start( 1 );
+      signal_applied_transaction( make_onblock_trace( abandoned, 1, 0 ),
+                                  std::make_shared<packed_transaction>( abandoned ) );
+      signal_block_start( 1 );
+      signal_applied_transaction( make_onblock_trace( accepted, 1, 0 ),
+                                  std::make_shared<packed_transaction>( accepted ) );
+      signal_accepted_block( make_block( chain::block_id_type(), 1, 1, "bp.one"_n, {} ) );
+
+      const std::vector<chain::transaction_id_type> expected_ids{ accepted.id() };
+      BOOST_CHECK( id_log.at(1) == expected_ids );
+   }
+
+   /// When the replacement block's onblock fails, nothing replaces the abandoned onblock, so only the block start
+   /// clearing it keeps it out of the accepted block.
+   BOOST_FIXTURE_TEST_CASE(failed_onblock_after_abandoned_block_not_recorded, extraction_test_fixture) {
+      // Different data stands in for the different parent of the replacement block.
+      const packed_transaction abandoned   = make_onblock_trx( 1 );
+      const packed_transaction replacement = make_onblock_trx( 2 );
+      const chain::transaction_trace_ptr failed = make_onblock_trace( replacement, 1, 0 );
+      failed->receipt.reset();
+
+      signal_block_start( 1 );
+      signal_applied_transaction( make_onblock_trace( abandoned, 1, 0 ),
+                                  std::make_shared<packed_transaction>( abandoned ) );
+      signal_block_start( 1 );
+      signal_applied_transaction( failed, std::make_shared<packed_transaction>( replacement ) );
+      signal_accepted_block( make_block( chain::block_id_type(), 1, 1, "bp.one"_n, {} ) );
+
+      BOOST_REQUIRE_EQUAL( data_log.size(), 1u );
+      BOOST_CHECK( std::get<block_trace_v0>( data_log.at(0) ).transactions.empty() );
+      BOOST_CHECK( id_log.at(1).empty() );
    }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -846,6 +952,87 @@ BOOST_FIXTURE_TEST_CASE(fork_switch_retriggers_lazy_fetch, abi_capture_fixture)
    BOOST_TEST(abi_calls[0].account    == "x"_n);
    BOOST_TEST(abi_calls[0].global_seq == 0u);
    BOOST_TEST(abi_calls[0].abi_bytes  == abi_b);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+
+// ---------------------------------------------------------------------------
+// Transaction ID lookup of onblock traces through a real store
+// ---------------------------------------------------------------------------
+
+namespace {
+   /// Exposes the slice directory so a test can finalize a slice's transaction ID index.
+   struct lookup_test_store : store_provider {
+      lookup_test_store( const std::filesystem::path& slice_dir, uint32_t width )
+      : store_provider( slice_dir, width, std::nullopt, std::nullopt, 0 ) {}
+      using store_provider::_slice_directory;
+   };
+
+   /// Forwards the extraction's store calls to a store_provider the test keeps for lookups.
+   struct store_forwarder {
+      store_provider& store;
+
+      template <typename BlockTrace>
+      void append( const BlockTrace& bt ) { store.append( bt ); }
+      void append_lib( uint32_t lib ) { store.append_lib( lib ); }
+      void append_trx_ids( block_trxs_entry tt ) { store.append_trx_ids( std::move(tt) ); }
+      std::optional<std::pair<uint32_t,uint32_t>> first_and_last_recorded_blocks() const {
+         return store.first_and_last_recorded_blocks();
+      }
+      std::optional<std::pair<uint32_t,uint32_t>> find_index_slice_gap() const {
+         return store.find_index_slice_gap();
+      }
+      void append_abi( uint32_t block_num, chain::name account, uint64_t global_seq, std::vector<char> abi_bytes ) {
+         store.append_abi( block_num, account, global_seq, std::move(abi_bytes) );
+      }
+      void rollback_abis( uint32_t block_num ) { store.rollback_abis( block_num ); }
+      bool has_abi_entry( chain::name account ) const { return store.has_abi_entry( account ); }
+   };
+}
+
+BOOST_AUTO_TEST_SUITE(onblock_trx_id_lookup)
+
+/// An onblock ID resolves to its block while its slice is live and after the slice's index is finalized.
+BOOST_AUTO_TEST_CASE(onblock_id_resolves_in_live_and_finalized_slices) {
+   constexpr uint32_t slice_width = 10;
+   constexpr uint32_t head_block  = slice_width + 1; // LIB at the head finalizes the first slice only
+   constexpr auto     finalized_index = "trace_trx_idx_0000000000-0000000010.log";
+
+   fc::temp_directory tempdir;
+   lookup_test_store store( tempdir.path(), slice_width );
+   bool extraction_failed = false;
+   chain_extraction_impl_type<store_forwarder> extraction(
+      store_forwarder{ store }, [&extraction_failed]( const exception_with_context& ) { extraction_failed = true; } );
+
+   std::map<uint32_t, chain::transaction_id_type> onblock_ids;
+   for( uint32_t block_num = 1; block_num <= head_block; ++block_num ) {
+      const packed_transaction onblock = make_onblock_trx( block_num );
+      extraction.signal_block_start( block_num );
+      extraction.signal_applied_transaction( make_onblock_trace( onblock, block_num, block_num ),
+                                             std::make_shared<packed_transaction>( onblock ) );
+      const chain::signed_block_ptr block = make_block( chain::block_id_type(), block_num, block_num, "bp.one"_n, {} );
+      extraction.signal_accepted_block( block, block->calculate_id() );
+      onblock_ids.emplace( block_num, onblock.id() );
+   }
+   BOOST_REQUIRE( !extraction_failed );
+
+   // Both slices are live, so the in-memory IDs answer.
+   for( const auto& [block_num, id] : onblock_ids )
+      BOOST_CHECK( store.get_trx_block_number( id ) == block_num );
+
+   // Finalize the first slice, then remove its ID log so only the mapped index and the stored
+   // block trace can answer for it.
+   extraction.signal_irreversible_block( head_block );
+   store._slice_directory.run_maintenance_tasks( head_block, {} );
+   BOOST_REQUIRE( std::filesystem::exists( tempdir.path() / finalized_index ) );
+   fc::cfile log;
+   BOOST_REQUIRE( store._slice_directory.find_trx_id_slice( 0, slice_directory::open_state::read, log, false ) );
+   BOOST_REQUIRE( std::filesystem::remove( log.get_file_path() ) );
+
+   for( const auto& [block_num, id] : onblock_ids )
+      BOOST_CHECK( store.get_trx_block_number( id ) == block_num );
+   BOOST_REQUIRE( !extraction_failed );
 }
 
 BOOST_AUTO_TEST_SUITE_END()

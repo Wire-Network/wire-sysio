@@ -4,6 +4,7 @@
 #include <sysio/dispatcher.hpp>
 
 #include <cmath>
+#include <string>
 
 namespace sysiosystem {
 
@@ -16,7 +17,8 @@ namespace sysiosystem {
     _finalizers(get_self()),
     _last_prop_finalizers(get_self()),
     _fin_key_id_generator(get_self()),
-    _global(get_self())
+    _global(get_self()),
+    _prodstate(get_self())
    {}
 
    sysio_global_state default_global_state() {
@@ -51,7 +53,7 @@ namespace sysiosystem {
 #ifndef SYSTEM_BLOCKCHAIN_PARAMETERS
       set_blockchain_parameters( params );
 #else
-      constexpr size_t param_count = 19;
+      constexpr size_t param_count = 18;
       // an upper bound on the serialized size
       char buf[1 + sizeof(params) + param_count];
       datastream<char*> stream(buf, sizeof(buf));
@@ -61,24 +63,24 @@ namespace sysiosystem {
              << uint8_t(1) << params.target_block_net_usage_pct
              << uint8_t(2) << params.max_transaction_net_usage
              << uint8_t(3) << params.net_usage_leeway
-             << uint8_t(4) << params.context_free_discount_net_usage_num
-             << uint8_t(5) << params.context_free_discount_net_usage_den
 
-             << uint8_t(6) << params.max_block_cpu_usage
-             << uint8_t(7) << params.target_block_cpu_usage_pct
-             << uint8_t(8) << params.max_transaction_cpu_usage
-             << uint8_t(9) << params.min_transaction_cpu_usage
+             << uint8_t(4) << params.max_block_cpu_usage
+             << uint8_t(5) << params.target_block_cpu_usage_pct
+             << uint8_t(6) << params.max_transaction_cpu_usage
+             << uint8_t(7) << params.min_transaction_cpu_usage
 
-             << uint8_t(10) << params.max_transaction_lifetime
-             << uint8_t(11) << params.max_transaction_delay
-             << uint8_t(12) << params.max_inline_action_size
-             << uint8_t(13) << params.max_inline_action_depth
-             << uint8_t(14) << params.max_authority_depth
+             << uint8_t(8) << params.max_transaction_lifetime
+             << uint8_t(9) << params.max_transaction_delay
+             << uint8_t(10) << params.max_inline_action_size
+             << uint8_t(11) << params.max_inline_action_depth
+             << uint8_t(12) << params.max_authority_depth
 
-             << uint8_t(15) << params.max_action_return_value_size
-             << uint8_t(16) << params.max_kv_key_size
-             << uint8_t(17) << params.max_kv_value_size
-             << uint8_t(18) << params.max_kv_secondary_key_size;
+             << uint8_t(13) << params.max_action_return_value_size
+             << uint8_t(14) << params.max_kv_key_size
+             << uint8_t(15) << params.max_kv_value_size
+             << uint8_t(16) << params.max_kv_secondary_key_size
+
+             << uint8_t(17) << params.notify_cpu_stipend;
 
       set_parameters_packed(buf, stream.tellp());
 #endif
@@ -100,6 +102,9 @@ namespace sysiosystem {
       uint32_t max_call_depth;
    };
 
+   /// Largest wasm module, and largest function body, `setcode` accepts under every preset.
+   static constexpr uint32_t max_wasm_bytes = 4*1024*1024;
+
    static constexpr wasm_parameters default_limits = {
        .max_mutable_global_bytes = 1024,
        .max_table_elements = 1024,
@@ -108,8 +113,8 @@ namespace sysiosystem {
        .max_func_local_bytes = 8192,
        .max_nested_structures = 1024,
        .max_symbol_bytes = 8192,
-       .max_module_bytes = 20*1024*1024,
-       .max_code_bytes = 20*1024*1024,
+       .max_module_bytes = max_wasm_bytes,
+       .max_code_bytes = max_wasm_bytes,
        .max_pages = 528,
        .max_call_depth = 251
    };
@@ -122,8 +127,8 @@ namespace sysiosystem {
        .max_func_local_bytes = 8192,
        .max_nested_structures = 1024,
        .max_symbol_bytes = 8192,
-       .max_module_bytes = 20*1024*1024,
-       .max_code_bytes = 20*1024*1024,
+       .max_module_bytes = max_wasm_bytes,
+       .max_code_bytes = max_wasm_bytes,
        .max_pages = 528,
        .max_call_depth = 1024
    };
@@ -226,6 +231,22 @@ namespace sysiosystem {
       rescore_producer( producer );
    }
 
+   void check_ram_within_quota( const name& account ) {
+      const int64_t ram_bytes = ram_limit( account );
+      if( ram_bytes < 0 )
+         return;
+      const int64_t ram_usage = get_ram_usage( account );
+      if( ram_usage > ram_bytes )
+         check( false, "account " + account.to_string() + " has insufficient ram; needs " +
+                       std::to_string( ram_usage ) + " bytes has " + std::to_string( ram_bytes ) + " bytes" );
+   }
+
+   int64_t ram_limit( const name& account ) {
+      int64_t ram_bytes = 0, net_weight = 0, cpu_weight = 0;
+      get_resource_limits( account, ram_bytes, net_weight, cpu_weight );
+      return ram_bytes;
+   }
+
    void transfer_ram( const name& from, const name& to, uint64_t bytes ) {
       int64_t from_current_ram, from_current_net, from_current_cpu;
       get_resource_limits( from, from_current_ram, from_current_net, from_current_cpu );
@@ -255,6 +276,7 @@ namespace sysiosystem {
 
    void native::setabi( const name& acnt, const std::vector<char>& abi,
                         const binary_extension<std::string>& memo ) {
+      check_ram_within_quota( acnt );
       record_abi( get_self(), acnt, abi );
    }
 

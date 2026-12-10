@@ -14,6 +14,9 @@
 #include <fc/network/json_rpc/json_rpc_client.hpp>
 #include <fc/task/retry.hpp>
 
+#include <algorithm>
+#include <iterator>
+
 namespace fc::network::ethereum {
 using namespace fc::crypto;
 using namespace fc::crypto::ethereum;
@@ -175,7 +178,7 @@ struct ethereum_read_block {
  * @brief A transaction signed for `eth_sendRawTransaction`, and the hash the network knows it by
  */
 struct signed_transaction {
-   /// The signed typed encoding (`0x02 || rlp(...)`) as hex, as `send_raw_transaction` takes it.
+   /// The signed typed encoding (`0x02 || rlp(...)`) as `0x`-prefixed hex, as `eth_sendRawTransaction` takes it.
    std::string raw_hex;
    /// `keccak256` of that encoding as `0x`-hex (EIP-2718): the hash nodes report and key receipts by.
    std::string tx_hash;
@@ -208,7 +211,11 @@ struct ethereum_event_data {
    /**
     * @brief Decodes the non-indexed event parameters into the requested type
     *
-    * Special handling for fc::variant and fc::variant_object: returns the ABI-decoded
+    * Indexed parameters are carried in `topics`, not in `data`, and are left out. The parameters
+    * decode as one object keyed by name, a lone named parameter included; unnamed parameters
+    * decode positionally, as `contract_decode_data` returns them.
+    *
+    * Special handling for fc::variant and fc::variant_object: returns that decoded
     * result directly. For other types, decodes to fc::variant first, then converts
     * via fc::from_variant<T>.
     *
@@ -446,6 +453,11 @@ public:
     */
    virtual fc::variant execute_idempotent(const std::string& method, const fc::variant& params);
 
+   /**
+    * Execute an ABI-encoded view at the supplied block using `eth_call`.
+    * Calldata is serialized as a `0x`-prefixed JSON-RPC byte string.
+    * @return The raw JSON-RPC result, without ABI decoding.
+    */
    fc::variant execute_contract_view_fn(const address& contract_address, const abi::contract& abi,
                                         const block_number_or_tag_t& block, const contract_invoke_data_items& params);
 
@@ -469,7 +481,8 @@ public:
 
    /**
     * @brief Retrieves the latest block number.
-    * @return The block number as a string in hexadecimal format.
+    * @return The latest block number.
+    * @throws ethereum_transaction_policy_exception if the answer is not a canonical QUANTITY.
     */
    fc::uint256 get_block_number();
 
@@ -551,9 +564,10 @@ public:
    std::string send_transaction(const std::string& raw_tx_data);
 
    /**
-    * @brief Sends a raw encoded transaction.
-    * @param raw_tx_data The raw transaction data.
-    * @return The transaction hash (if successful),
+    * @brief Submit a signed, RLP-encoded transaction using `eth_sendRawTransaction`.
+    * The RPC boundary supplies a `0x` prefix when absent without changing the transaction bytes.
+    * @param raw_tx_data Signed transaction hex, with or without a prefix.
+    * @return The transaction hash if successful.
     * @throws fc::network::json_rpc::json_rpc_exception if the RPC call fails or returns an error.
     */
    std::string send_raw_transaction(const std::string& raw_tx_data);
@@ -618,6 +632,8 @@ public:
     * @return The `eth_getTransactionReceipt` object, as the node returned it.
     * @throws fc::timeout_exception on deadline expiry, fc::exception on an
     *         on-chain revert (`status == 0`).
+    * @throws ethereum_transaction_policy_exception when a confirmation depth over one
+    *         reads a receipt `blockNumber` that is not a canonical QUANTITY.
     */
    fc::variant wait_for_receipt(const std::string& tx_hash,
                                 const ethereum_confirm_options& opts = ethereum_confirm_option_defaults);
@@ -643,6 +659,8 @@ public:
     * @param to_block Ending block for the query range
     * @return Vector of ethereum_event_data structs sorted by block number and log index
     * @throws fc::network::json_rpc::json_rpc_exception if the RPC call fails
+    * @throws ethereum_transaction_policy_exception if a log's `blockNumber`, `logIndex` or
+    *         `transactionIndex` is not a canonical QUANTITY, or an index exceeds uint32
     */
    std::vector<ethereum_event_data> get_events(const address_compat_type& contract_address,
                                                 const std::vector<std::string>& event_names,
@@ -871,15 +889,21 @@ std::expected<T, fc::ethereum_abi_decode_exception> ethereum_event_data::decode(
       FC_ASSERT(event_abi.has_value(), "No event ABI available for decoding");
       FC_ASSERT(!data.empty(), "No event data to decode");
 
-      // Build a temporary function ABI with the event inputs as outputs
-      // so contract_decode_data can decode the non-indexed parameters
+      // Build a temporary function ABI with the event's non-indexed inputs as outputs, so
+      // contract_decode_data decodes exactly what the log's data holds.
       abi::contract decode_abi;
       decode_abi.name = event_abi->name;
       decode_abi.type = abi::invoke_target_type::function;
-      decode_abi.outputs = event_abi->inputs;
+      std::ranges::copy_if(event_abi->inputs, std::back_inserter(decode_abi.outputs),
+                           [](const abi::component_type& input) { return !input.indexed; });
+      FC_ASSERT(!decode_abi.outputs.empty(), "Event {} has no non-indexed parameters to decode", event_abi->name);
 
       auto data_hex = fc::to_hex(data, true);
       auto decoded = contract_decode_data(decode_abi, data_hex);
+      // contract_decode_data returns a lone output bare; an event's parameters read by name.
+      if (decode_abi.outputs.size() == 1 && !decode_abi.outputs.front().name.empty()) {
+         decoded = fc::mutable_variant_object(decode_abi.outputs.front().name, std::move(decoded));
+      }
 
       if constexpr (std::is_same_v<std::decay_t<T>, fc::variant>) {
          return decoded;

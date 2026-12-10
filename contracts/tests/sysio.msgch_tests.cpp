@@ -189,23 +189,41 @@ BOOST_FIXTURE_TEST_CASE(queueout_basic, sysio_msgch_tester) { try {
    BOOST_REQUIRE_EQUAL(chain_code, attest["chain_code"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
-BOOST_FIXTURE_TEST_CASE(buildenv_basic, sysio_msgch_tester) { try {
-   // buildenv looks up the chain row in sysio.chains before doing any
-   // packing work; without a registered chain it would fail with "key not
-   // found". The empty-queue early-return happens before that lookup, so
-   // an unregistered chain_code still returns success when there are no
-   // candidate attestations. This test pins THAT invariant.
+/// An outpost takes the depot's epochs in sequence, so an epoch with nothing READY still ships an envelope, with no
+/// attestations.
+BOOST_FIXTURE_TEST_CASE(buildenv_ships_an_envelope_with_nothing_ready, sysio_msgch_tester) { try {
    const uint64_t chain_code = fc::slug_name{"ETH"}.value;
+   BOOST_REQUIRE_EQUAL(success(), regchain(opp::types::CHAIN_KIND_EVM, "ETH", 1));
    BOOST_REQUIRE_EQUAL(success(), buildenv(chain_code));
+
+   const fc::variant row = get_outbound_envelope(1);
+   BOOST_REQUIRE(!row.is_null());
+   BOOST_REQUIRE_EQUAL(chain_code, row["chain_code"].as_uint64());
+   const std::vector<char> raw = row["raw_envelope"].as<std::vector<char>>();
+   opp::Envelope env;
+   BOOST_REQUIRE(env.ParseFromArray(raw.data(), static_cast<int>(raw.size())));
+   BOOST_REQUIRE_EQUAL(env.messages_size(), 1);
+   BOOST_REQUIRE_EQUAL(env.messages(0).payload().attestations_size(), 0);
+   // The outposts refuse a message of any other payload version, an empty one included.
+   constexpr uint32_t supported_payload_version = 1;
+   BOOST_REQUIRE_EQUAL(env.messages(0).payload().version(), supported_payload_version);
+} FC_LOG_AND_RETHROW() }
+
+/// `buildenv` stamps the envelope's destination from the chain's `sysio.chains` row, so it refuses a chain that has
+/// none, even with nothing READY.
+BOOST_FIXTURE_TEST_CASE(buildenv_refuses_an_unregistered_chain, sysio_msgch_tester) { try {
+   const uint64_t chain_code = fc::slug_name{"ETH"}.value;
+   BOOST_REQUIRE_EXCEPTION(buildenv(chain_code), sysio_assert_message_exception,
+                           sysio_assert_message_is("sysio.msgch::buildenv: chain_code is not registered"));
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()
 
 // ---------------------------------------------------------------------------
 //  envelope_log tests — exercises the audit-trail row + cap-and-evict
-//  behaviour of `buildenv`. The fixture also deploys `sysio.epoch` so we
-//  can register an outpost and the `write_envelope_log` helper can derive
-//  `active_outposts × 2 × cfg.epoch_retention_envelope_log_count`.
+//  behaviour of `buildenv`. The fixture also deploys `sysio.epoch` so the
+//  `write_envelope_log` helper can read each outpost's
+//  `2 × cfg.epoch_retention_envelope_log_count` cap.
 // ---------------------------------------------------------------------------
 class sysio_msgch_envlog_tester : public tester {
 public:
@@ -250,20 +268,24 @@ public:
       }
    }
 
-   /// Bring `epoch_config` to a known retention value and register `n`
-   /// outposts so the `write_envelope_log` cap derivation has a stable
-   /// `active_outposts` to read.
+   /// Bring both outposts' `epoch_config` to a known retention value, the per-outpost
+   /// `write_envelope_log` cap.
    void bootstrap_epoch_config(uint32_t retention_count) {
       // setconfig: allow any group/operator-count combination; we don't
       // exercise group rotation here, just the outpost roster.
-      BOOST_REQUIRE_EQUAL(success(),
-         push_action(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "setconfig"_n, mvo()
-            ("epoch_duration_sec", 60)
-            ("operators_per_epoch", 1)
-            ("batch_operator_minimum_active", 3)
-            ("batch_op_groups", 3)
-            ("epoch_retention_envelope_log_count", retention_count)
-         ));
+      for (const std::string_view chain : {"ETH", "SOL"}) {
+         BOOST_REQUIRE_EQUAL(success(),
+            push_action(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "setconfig"_n, mvo()
+               ("chain_code", chain)
+               ("epoch_duration_sec", 60)
+               ("traffic_wait_sec", 0)
+               ("late_window_sec", 0)
+               ("operators_per_epoch", 1)
+               ("batch_operator_minimum_active", 1)
+               ("batch_op_groups", 1)
+               ("epoch_retention_envelope_log_count", retention_count)
+            ));
+      }
    }
 
    /// Replacement for `regoutpost` — register a chain row in sysio.chains.
@@ -393,6 +415,18 @@ public:
       return n;
    }
 
+   /// The `envlog` rows of outpost `chain_code` in the id range `[0, max_id_exclusive)`, in id order.
+   std::vector<fc::variant> envlog_rows_of(uint64_t chain_code, uint64_t max_id_exclusive) {
+      std::vector<fc::variant> rows;
+      for (uint64_t id = 0; id < max_id_exclusive; ++id) {
+         const auto data = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "envlog"_n, id);
+         if (data.empty()) continue;
+         auto row = msgch_abi.binary_to_variant("envelope_log_entry", data, fixture_abi_yield_function());
+         if (row["chain_code"].as_uint64() == chain_code) rows.push_back(std::move(row));
+      }
+      return rows;
+   }
+
    /// Count populated `envlog` rows in the id range `[0, max_id_exclusive)`.
    /// Cheap enough for the test scales here (≤ a few thousand probes).
    uint32_t envlog_row_count_until(uint64_t max_id_exclusive) {
@@ -419,8 +453,10 @@ constexpr uint64_t ETH_OUTPOST_ID = "ETH"_s.value;
 
 constexpr auto EVM_TEST_ATTESTATION_TYPE       = opp::types::ATTESTATION_TYPE_OPERATORS;
 
+using sysio_system::test_support::envelope_limits::MAX_ENVELOPE_ATTESTATIONS;
+using sysio_system::test_support::envelope_limits::MAX_ENVELOPE_BYTES;
+
 /// Mirrors of the envelope sizing in `sysio.msgch.hpp` (contract headers are not host-compilable).
-constexpr size_t MAX_ENVELOPE_BYTES         = 32'768;
 constexpr size_t ENVELOPE_BASELINE_BYTES    = 512;
 constexpr size_t ATTESTATION_OVERHEAD_BYTES = 24;
 /// The largest attestation `data` `queueout` accepts: what an otherwise empty envelope carries.
@@ -428,14 +464,12 @@ constexpr size_t MAX_ATTESTATION_DATA_BYTES =
    MAX_ENVELOPE_BYTES - ENVELOPE_BASELINE_BYTES - ATTESTATION_OVERHEAD_BYTES;
 
 /// Mirrors of the outbound queue bounds in `sysio.msgch.hpp`.
-constexpr size_t   MAX_ENVELOPE_ATTESTATIONS = 64;
 constexpr uint32_t MAX_QUEUED_ATTESTATIONS   = 512;
 constexpr size_t   SCHEDULE_LANE_BYTES       = 24 * 1024;
 constexpr size_t   MAX_GENERAL_ATTESTATION_DATA_BYTES =
    MAX_ENVELOPE_BYTES - ENVELOPE_BASELINE_BYTES - SCHEDULE_LANE_BYTES - ATTESTATION_OVERHEAD_BYTES;
 
-/// Mirrors of the window ceilings `sysio.epoch::setconfig` enforces in `sysio.epoch.hpp`.
-constexpr uint32_t MAX_BATCH_OP_GROUPS     = 8;
+/// Mirror of the group-size ceiling `sysio.epoch::setconfig` enforces in `sysio.epoch.hpp`.
 constexpr uint32_t MAX_OPERATORS_PER_EPOCH = 7;
 
 /// `register_outpost(CHAIN_KIND_SVM, ...)` registers the spelling `"SOL"`.
@@ -469,6 +503,8 @@ BOOST_FIXTURE_TEST_CASE(buildenv_writes_envlog_row, sysio_msgch_envlog_tester) {
       "envelope_log_entry", data,
       fixture_abi_yield_function());
    BOOST_REQUIRE_EQUAL(1u, row["id"].as_uint64());
+   BOOST_REQUIRE_EQUAL(ETH_OUTPOST_ID, row["chain_code"].as_uint64());
+   BOOST_REQUIRE_EQUAL(1u, row["chain_seq"].as_uint64());
    // start = WIRE/1, end = ETH/31337. ABI serializer reflects the
    // ChainKind enum back as its symbolic name; the `chain_id` field is a
    // `vuint32_t` and surfaces as `{"value": N}`.
@@ -480,80 +516,66 @@ BOOST_FIXTURE_TEST_CASE(buildenv_writes_envlog_row, sysio_msgch_envlog_tester) {
    BOOST_REQUIRE_EQUAL(31337u, row["endpoints"]["end"]["id"]["value"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
-/// Eviction at the boundary. Set `retention=2` and one outpost →
-/// `cap = 1*2*2 = 4`. After 5 buildenv rounds (5 rows inserted), the
-/// oldest full epoch (`per_epoch = 1*2 = 2` rows) gets evicted; final
-/// row count is 4.
-BOOST_FIXTURE_TEST_CASE(envlog_evicts_oldest_epoch_on_overflow, sysio_msgch_envlog_tester) { try {
+/// Eviction at the boundary. With `retention=2` an outpost keeps `2 * 2 = 4` rows, so the fifth
+/// write evicts the outpost's oldest row and leaves ids 2..5.
+BOOST_FIXTURE_TEST_CASE(envlog_evicts_oldest_rows_on_overflow, sysio_msgch_envlog_tester) { try {
    bootstrap_epoch_config(/*retention=*/2);
    register_outpost(opp::types::CHAIN_KIND_EVM, 31337);
    produce_blocks();
 
-   // Drive 5 queueout+buildenv rounds → 5 envlog rows inserted, last
-   // overflow triggers a 2-row head drop. Final survivors: ids 2,3,4
-   // (or higher set, depending on cap arithmetic). cap = 1*2*2 = 4 →
-   // when live_count = 5 (after 5th insert) the helper drops 2 rows.
    for (uint32_t i = 0; i < 5; ++i) {
       BOOST_REQUIRE_EQUAL(success(), queueout(ETH_OUTPOST_ID, EVM_TEST_ATTESTATION_TYPE));
       BOOST_REQUIRE_EQUAL(success(), buildenv(ETH_OUTPOST_ID));
       produce_blocks();
    }
 
-   // Count surviving rows in [0..5].
-   uint32_t alive = 0;
-   uint64_t oldest_alive_id = std::numeric_limits<uint64_t>::max();
-   for (uint64_t id = 0; id < 10; ++id) {
-      auto data = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "envlog"_n, id);
-      if (data.empty()) continue;
-      ++alive;
-      if (id < oldest_alive_id) oldest_alive_id = id;
+   const auto rows = envlog_rows_of(ETH_OUTPOST_ID, 10);
+   BOOST_REQUIRE_EQUAL(4u, rows.size());
+   for (uint64_t i = 0; i < rows.size(); ++i) {
+      BOOST_REQUIRE_EQUAL(i + 2, rows[i]["id"].as_uint64());
+      BOOST_REQUIRE_EQUAL(i + 2, rows[i]["chain_seq"].as_uint64());
    }
-   // After 5 inserts (ids 1..5) and a 2-row head eviction (on the 5th
-   // insert when live_count crossed cap=4), 3 rows remain: ids 3, 4, 5.
-   BOOST_REQUIRE_EQUAL(3u, alive);
-   BOOST_REQUIRE_EQUAL(3u, oldest_alive_id);
 } FC_LOG_AND_RETHROW() }
 
-/// Roster change updates the cap. Start with 1 outpost (cap = 1*2*2 =
-/// 4). Drive 4 rounds → 4 rows. Register a second outpost (cap now
-/// 2*2*2 = 8). Drive 4 more rounds → 8 rows. No eviction yet because
-/// each round only writes for outpost 0; the second outpost was added
-/// but never received traffic. The cap math reads the current
-/// outposts table size on every write.
-BOOST_FIXTURE_TEST_CASE(envlog_cap_tracks_outpost_count, sysio_msgch_envlog_tester) { try {
-   bootstrap_epoch_config(/*retention=*/2);
+/// Retention is per outpost. SOL logs two rows first, so they hold the lowest ids; ETH then logs far
+/// past its own cap. ETH evicts only its own oldest rows, keeping its newest four, and SOL's rows
+/// survive untouched.
+BOOST_FIXTURE_TEST_CASE(envlog_retention_is_per_outpost, sysio_msgch_envlog_tester) { try {
+   constexpr uint32_t kRetention    = 2;
+   constexpr uint32_t kRowsPerEpoch = 2;   ///< mirror of ENVELOPE_LOG_ROWS_PER_EPOCH
+   constexpr uint32_t kCap          = kRetention * kRowsPerEpoch;
+   constexpr uint32_t kSolWrites    = 2;
+   constexpr uint32_t kEthWrites    = 10;
+   constexpr uint64_t kScan         = kSolWrites + kEthWrites + 4;
+   bootstrap_epoch_config(kRetention);
    register_outpost(opp::types::CHAIN_KIND_EVM, 31337);
-   produce_blocks();
-
-   for (uint32_t i = 0; i < 4; ++i) {
-      BOOST_REQUIRE_EQUAL(success(), queueout(ETH_OUTPOST_ID, EVM_TEST_ATTESTATION_TYPE));
-      BOOST_REQUIRE_EQUAL(success(), buildenv(ETH_OUTPOST_ID));
-      produce_blocks();
-   }
-   // After 4 rounds with cap=4, no eviction yet.
-   uint32_t alive = 0;
-   for (uint64_t id = 0; id < 10; ++id) {
-      auto data = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "envlog"_n, id);
-      if (!data.empty()) ++alive;
-   }
-   BOOST_REQUIRE_EQUAL(4u, alive);
-
-   // Add a second outpost — cap doubles to 8.
    register_outpost(opp::types::CHAIN_KIND_SVM, 0);
    produce_blocks();
 
-   // Three more rounds on outpost 0 → 7 rows total, still under cap=8.
-   for (uint32_t i = 0; i < 3; ++i) {
+   for (uint32_t i = 0; i < kSolWrites; ++i) {
+      BOOST_REQUIRE_EQUAL(success(), queueout_with_data(SOL_OUTPOST_ID, EVM_TEST_ATTESTATION_TYPE, indexed_payload(i)));
+      BOOST_REQUIRE_EQUAL(success(), buildenv(SOL_OUTPOST_ID));
+      produce_blocks();
+   }
+   for (uint32_t i = 0; i < kEthWrites; ++i) {
       BOOST_REQUIRE_EQUAL(success(), queueout(ETH_OUTPOST_ID, EVM_TEST_ATTESTATION_TYPE));
       BOOST_REQUIRE_EQUAL(success(), buildenv(ETH_OUTPOST_ID));
       produce_blocks();
    }
-   alive = 0;
-   for (uint64_t id = 0; id < 10; ++id) {
-      auto data = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "envlog"_n, id);
-      if (!data.empty()) ++alive;
+
+   const auto sol_rows = envlog_rows_of(SOL_OUTPOST_ID, kScan);
+   BOOST_REQUIRE_EQUAL(kSolWrites, sol_rows.size());
+   for (uint64_t i = 0; i < sol_rows.size(); ++i) {
+      BOOST_REQUIRE_EQUAL(i + 1, sol_rows[i]["id"].as_uint64());
+      BOOST_REQUIRE_EQUAL(i + 1, sol_rows[i]["chain_seq"].as_uint64());
    }
-   BOOST_REQUIRE_EQUAL(7u, alive);
+
+   const auto eth_rows = envlog_rows_of(ETH_OUTPOST_ID, kScan);
+   BOOST_REQUIRE_EQUAL(kCap, eth_rows.size());
+   for (uint64_t i = 0; i < eth_rows.size(); ++i) {
+      BOOST_REQUIRE_EQUAL(kEthWrites - kCap + 1 + i, eth_rows[i]["chain_seq"].as_uint64());
+      BOOST_REQUIRE_EQUAL(kSolWrites + kEthWrites - kCap + 1 + i, eth_rows[i]["id"].as_uint64());
+   }
 } FC_LOG_AND_RETHROW() }
 
 /// WNS-18 / WIRE-348: without inbound consensus nothing is acknowledged, so `buildenv` keeps every
@@ -837,42 +859,40 @@ BOOST_FIXTURE_TEST_CASE(buildenv_ships_only_its_own_outposts_rows, sysio_msgch_e
    BOOST_REQUIRE_EQUAL(0u, queued_attestations(SOL_OUTPOST_ID));
 } FC_LOG_AND_RETHROW() }
 
-/// WIRE-415: the largest window's schedule rows fit SCHEDULE_LANE_BYTES, so a general row at
+/// WIRE-415: the largest group's schedule rows fit SCHEDULE_LANE_BYTES, so a general row at
 /// MAX_GENERAL_ATTESTATION_DATA_BYTES always ships beside them. Built at the extremes `sysio.epoch` allows:
-/// 8 groups of 7, 13-character names, and an EVM and an SVM link on every operator.
-BOOST_AUTO_TEST_CASE(the_largest_windows_schedule_fits_its_lane_budget) { try {
+/// one group of 7, 13-character names, and an EVM and an SVM link on every operator.
+BOOST_AUTO_TEST_CASE(the_largest_groups_schedule_fits_its_lane_budget) { try {
    constexpr size_t EVM_KEY_BYTES = 33;   // a compressed EM key, as authex stores it
    constexpr size_t SVM_KEY_BYTES = 32;   // an ED key
    const std::string longest_name = "zzzzzzzzzzzzj";
 
    opp::attestations::Operators           roster;
    opp::attestations::BatchOperatorGroups groups;
-   groups.set_active_group_index(MAX_BATCH_OP_GROUPS - 1);
+   groups.set_active_group_index(0);
    groups.set_epoch_index(std::numeric_limits<uint32_t>::max());
    groups.set_epoch_duration_sec(std::numeric_limits<uint32_t>::max());
-   for (uint32_t g = 0; g < MAX_BATCH_OP_GROUPS; ++g) {
-      auto* group = groups.add_groups();
-      for (uint32_t m = 0; m < MAX_OPERATORS_PER_EPOCH; ++m) {
-         auto* member = group->add_operators();
-         member->set_kind(opp::types::CHAIN_KIND_WIRE);
-         member->set_address(longest_name);
+   auto* group = groups.add_groups();
+   for (uint32_t m = 0; m < MAX_OPERATORS_PER_EPOCH; ++m) {
+      auto* member = group->add_operators();
+      member->set_kind(opp::types::CHAIN_KIND_WIRE);
+      member->set_address(longest_name);
 
-         auto* entry = roster.add_operators();
-         entry->mutable_account()->set_name(longest_name);
-         entry->set_type(opp::types::OPERATOR_TYPE_BATCH);
-         entry->set_status(opp::types::OPERATOR_STATUS_SLASHED);   // the widest status varint
-         auto* evm = entry->add_addresses();
-         evm->set_kind(opp::types::CHAIN_KIND_EVM);
-         evm->set_address(std::string(EVM_KEY_BYTES, '\xff'));
-         auto* svm = entry->add_addresses();
-         svm->set_kind(opp::types::CHAIN_KIND_SVM);
-         svm->set_address(std::string(SVM_KEY_BYTES, '\xff'));
-      }
+      auto* entry = roster.add_operators();
+      entry->mutable_account()->set_name(longest_name);
+      entry->set_type(opp::types::OPERATOR_TYPE_BATCH);
+      entry->set_status(opp::types::OPERATOR_STATUS_SLASHED);   // the widest status varint
+      auto* evm = entry->add_addresses();
+      evm->set_kind(opp::types::CHAIN_KIND_EVM);
+      evm->set_address(std::string(EVM_KEY_BYTES, '\xff'));
+      auto* svm = entry->add_addresses();
+      svm->set_kind(opp::types::CHAIN_KIND_SVM);
+      svm->set_address(std::string(SVM_KEY_BYTES, '\xff'));
    }
 
    const size_t schedule_bytes =
       2 * ATTESTATION_OVERHEAD_BYTES + roster.ByteSizeLong() + groups.ByteSizeLong();
-   BOOST_TEST_MESSAGE("largest window's schedule lane = " << schedule_bytes << " bytes");
+   BOOST_TEST_MESSAGE("largest group's schedule lane = " << schedule_bytes << " bytes");
    BOOST_REQUIRE_LE(schedule_bytes, SCHEDULE_LANE_BYTES);
 } FC_LOG_AND_RETHROW() }
 

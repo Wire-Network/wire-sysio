@@ -59,7 +59,8 @@ each one:
 sysio.opreg::deposit(account, token_code, amount)
 ```
 
-Signed by your WIRE account, one `token_code` per call: `WIRE` or a shadow LIQ symbol such as
+Signed by your WIRE account's `active` permission (`owner` or a permission beneath `active` is
+refused), one `token_code` per call: `WIRE` or a shadow LIQ symbol such as
 `LIQETH` or `LIQSOL`. The action requires an existing non-bootstrapped operator row, transfers the
 token into `sysio.opreg` inline, and credits your balance. Collateral is held only on WIRE;
 nothing is deposited on the outpost chains.
@@ -68,8 +69,9 @@ When every required token is at or above its minimum, your operator status flips
 its own. No producer rank exists yet: the first score is written only after the producer row and
 active finalizer key are created in steps 4 and 5.
 
-You can top up at any time. Once your producer row exists, every balance change rescores it, so
-additional collateral raises your rank as soon as it lands.
+You can top up at any time. Your bond multiplies your score, so collateral above the minimum raises
+your rank as soon as it lands. Once your producer row exists, every balance change rescores it, so
+falling below a minimum costs you your rank at once.
 
 ## Step 4 — Register your block-signing key
 
@@ -85,6 +87,16 @@ rank or on the per-block rate. To move, repeat the registration action you used,
 `regproducer2`, with your current URL and signing key or authority and the new `location`. The
 change applies the next time the set of scheduled producers changes; a running schedule is never
 reordered on its own.
+
+Your first registration also takes a **registration order** from a chain-wide counter, which breaks
+ties between equal scores. Registering again, or parking and returning, keeps it.
+
+It also moves 4,576 bytes of RAM from the system pool to your account. The keys producers usually add
+(a claim key for `claimpay` and `claimremit`, the snapshot key a provider node votes with, an operations
+key) are permissions and action links, which sysio sponsors for every account up to 10 of each. The
+grant pays for the rest: extra `owner`/`active` keys, the `regpeerkey` and `limitauthchg` rows, links
+past 10, and WebAuthn or BLS key bytes. Producer rows are never erased, so the grant comes once per
+account; genesis producers, which keep a single key, receive none.
 
 Creating a producer row, or reactivating one parked with `unregprod`, succeeds only after
 `sysio.opreg` reports your account as an `ACTIVE` producer that meets the live minimums. Calling
@@ -126,6 +138,199 @@ Start `nodeop` with your producer name and both keys available to it, the block-
 finalizer key. The node must be peered into the network and caught up before its first slot
 arrives, or it will simply miss the round.
 
+## Taking the steps from the command line
+
+The Hub can take these steps for an account it created. Any account can also take them itself with
+`clio`. None of them needs CPU, NET or RAM beyond what account creation gave the account: the rows
+are billed to the system contracts, and the optional permissions at the end use the RAM
+`regproducer` grants. Start your node first (step 6) and let it catch up, because the schedule can
+pick you up within about a minute of your finalizer key landing.
+
+**Signing.** Every action is signed by your account's `active` permission. An account the Hub
+creates is controlled by the key of the Ethereum wallet that created it, which the wallet exports as
+64 hex characters, with or without `0x`. Import it into a kiod wallet at `clio wallet import`'s
+hidden prompt, which keeps it out of your shell history and off disk:
+
+```bash
+clio wallet import      # paste the 64 hex characters at the prompt
+```
+
+**Before you start**, read what the chain requires and what the account holds. At launch,
+`req_prod_collat` requires 0.2 `LIQETH` and 5 `LIQSOL`, both of them:
+
+```bash
+clio get table sysio.opreg opconfig -S sysio.opreg   # req_prod_collat: LIQETH 200000000 and LIQSOL 5000000000 at launch
+clio get currency balance sysio.liq myproducer1 LIQETH
+clio get currency balance sysio.liq myproducer1 LIQSOL
+```
+
+Stake syndicated before launch waits for the Ethereum and Solana keys that syndicated it, and the
+`createlink` of step 1 delivers it to the account, so until then these balances can read zero.
+
+**The actions**, in this order, each signed by `myproducer1@active`. Amounts are in atomic units;
+shadow LIQ has 9 decimals, so `200000000` is 0.2. Bonding a token's whole balance is common, since
+your bond multiplies your score.
+
+| # | Action | Data |
+|---|---|---|
+| 1 | `sysio.authex::createlink` | once per active outpost the account is not linked to yet (see below) |
+| 2 | `sysio.opreg::regoperator` | `{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}` |
+| 3 | `sysio.opreg::deposit` | one per required token: `{"account":"myproducer1","token_code":"LIQETH","amount":"200000000"}` |
+| 4 | `sysio::regproducer` | `{"producer":"myproducer1","producer_key":"PUB_K1_...","url":"","location":0}` |
+| 5 | `sysio::regfinkey` | `{"finalizer_name":"myproducer1","finalizer_key":"PUB_BLS_...","proof_of_possession":"SIG_BLS_..."}` |
+| 6 | `sysio::updateauth` + `sysio::linkauth` | optional: a `snapshot` permission holding your provider node's key, linked to `votesnaphash` |
+| 7 | `sysio::updateauth` + `sysio::linkauth` | optional: a permission holding a key that can only call `unregprod`, here `unreg` |
+
+The permissions in 6 and 7 come after `regproducer` because they are paid from its RAM grant. The
+`unreg` permission lets a monitor holding only that key park you with `unregprod` when your node
+stops producing, before missed rounds demote you.
+
+`clio system createlink` builds the `createlink` action with its proof signed by the Ethereum or
+Solana key you give it at its prompt. Give the Ethereum key as its 64 hex characters, with or
+without `0x`. Give the Solana key as `PVT_ED_` followed by the base58 encoding of the 64-byte
+Solana secret key, the form a Solana wallet exports: without the prefix, clio reads the key as an
+Ethereum one and refuses it. With `-s -d -u -j` it prints the action instead of sending it; the
+proof's nonce is the head block time, and the chain accepts it for ten minutes:
+
+```bash
+clio system createlink myproducer1 -s -d -u -j | jq '.actions[0]'
+```
+
+**All in one transaction.** The actions can go in one transaction, which applies all of them or
+none: a refused deposit leaves no half-registered producer behind, and a link delivers stake that a
+deposit later in the same transaction bonds. Put the actions in a file, `register.json`:
+
+```json
+{
+  "actions": [
+    "...each createlink action printed above...",
+    {"account": "sysio.opreg", "name": "regoperator",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "type": "OPERATOR_TYPE_PRODUCER", "is_bootstrapped": false}},
+    {"account": "sysio.opreg", "name": "deposit",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "token_code": "LIQETH", "amount": "200000000"}},
+    {"account": "sysio.opreg", "name": "deposit",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "token_code": "LIQSOL", "amount": "5000000000"}},
+    {"account": "sysio", "name": "regproducer",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"producer": "myproducer1", "producer_key": "PUB_K1_...", "url": "", "location": 0}},
+    {"account": "sysio", "name": "regfinkey",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"finalizer_name": "myproducer1", "finalizer_key": "PUB_BLS_...", "proof_of_possession": "SIG_BLS_..."}},
+    {"account": "sysio", "name": "updateauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "permission": "snapshot", "parent": "active",
+              "auth": {"threshold": 1, "keys": [{"key": "PUB_K1_...", "weight": 1}], "accounts": [], "waits": []}}},
+    {"account": "sysio", "name": "linkauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "code": "sysio", "type": "votesnaphash", "requirement": "snapshot"}},
+    {"account": "sysio", "name": "updateauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "permission": "unreg", "parent": "active",
+              "auth": {"threshold": 1, "keys": [{"key": "PUB_K1_...", "weight": 1}], "accounts": [], "waits": []}}},
+    {"account": "sysio", "name": "linkauth",
+     "authorization": [{"actor": "myproducer1", "permission": "active"}],
+     "data": {"account": "myproducer1", "code": "sysio", "type": "unregprod", "requirement": "unreg"}}
+  ]
+}
+```
+
+Replace the first entry with the `createlink` actions, leave out the actions you do not need, and
+run it once with `--dry-run` before sending it. The dry run executes every action against the
+current state and commits nothing, so a refusal shows before anything is sent. It does not check
+signatures.
+
+```bash
+clio push transaction register.json --dry-run
+clio push transaction register.json
+```
+
+**Or one action per transaction.** The same actions can be sent one at a time. Each needs the one
+before it to be in a block; waiting for it to become irreversible is the safest choice. Start with
+one `clio system createlink`, without `-s -d`, for each outpost the account is not linked to yet:
+`regoperator` refuses an account that lacks a link, with `missing authex link for outpost chain`.
+The permission keys are public keys, set in shell variables first: the provider node's snapshot key
+and the monitor's key.
+
+```bash
+clio system createlink myproducer1     # once per missing link, with that wallet's key at the prompt
+clio push action sysio.opreg regoperator \
+  '{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}' -p myproducer1@active
+clio push action sysio.opreg deposit \
+  '{"account":"myproducer1","token_code":"LIQETH","amount":"200000000"}' -p myproducer1@active
+clio push action sysio.opreg deposit \
+  '{"account":"myproducer1","token_code":"LIQSOL","amount":"5000000000"}' -p myproducer1@active
+clio push action sysio regproducer \
+  '{"producer":"myproducer1","producer_key":"PUB_K1_...","url":"","location":0}' -p myproducer1@active
+clio push action sysio regfinkey \
+  '{"finalizer_name":"myproducer1","finalizer_key":"PUB_BLS_...","proof_of_possession":"SIG_BLS_..."}' \
+  -p myproducer1@active
+PROVIDER_NODE_PUBLIC_KEY=PUB_K1_...
+MONITOR_PUBLIC_KEY=PUB_K1_...
+clio set account permission myproducer1 snapshot "$PROVIDER_NODE_PUBLIC_KEY" active -p myproducer1@active
+clio set action permission myproducer1 sysio votesnaphash snapshot -p myproducer1@active
+clio set account permission myproducer1 unreg "$MONITOR_PUBLIC_KEY" active -p myproducer1@active
+clio set action permission myproducer1 sysio unregprod unreg -p myproducer1@active
+```
+
+**Checking.** If you are unsure whether a transaction landed, read the chain before sending it
+again, because a second `deposit` bonds its amount twice. Read your own rows: these tables key on
+the account name as a 64-bit number, which `clio convert name` prints.
+
+```bash
+ID=$(clio convert name myproducer1 | awk '{print $NF}')
+clio get table sysio.authex links -S sysio.authex --index byname -L "{\"byname\":\"$ID\"}" -l 5   # your outpost links
+clio get table sysio.opreg operators -S sysio.opreg -f "{\"account\":\"$ID\"}"   # OPERATOR_STATUS_ACTIVE and balances
+clio get table sysio producers -S sysio -f "{\"owner\":\"$ID\"}"                 # producer row, block-signing key
+clio get table sysio finkeys -S sysio --index byfinname -L "{\"byfinname\":\"$ID\"}" -l 5   # your finalizer key
+clio get account myproducer1                                                     # the permissions and their links
+```
+
+`-f` returns exactly your row, or none. The `links` and `finkeys` reads start at your account, so
+your rows come first; a row whose `username` or `finalizer_name` is another account means you have
+no more. These reads also show which steps are done, so a sequence that stopped part way resumes at
+the first one that is not. Once you rank, `clio get schedule` lists you in the active schedule, and
+your node starts producing in its slot.
+
+Replacing the snapshot key later must also revoke the old one; see
+[snapshot attestation](snapshot-attestation.md).
+
+Replacing the monitor's key works the same way. Rotation alone does not revoke a compromised key:
+native authorization lets `unreg` manage itself, so it can create permissions under itself and,
+since it satisfies the current link, move the `unregprod` link onto one of them or onto `owner`. A
+delegate keeps the power to park you after the `unreg` key changes. Revoke the key in one
+transaction: replace the `unreg` key and remove the `unregprod` link, even when the link still
+names `unreg`, because it can move after you look. Sign with authority that satisfies the link's
+current requirement, which `clio get account myproducer1` shows: `active`, or `owner` if the link
+now names `owner`. If the link moved in the meantime, the transaction fails as a whole; look again
+and resend. Leave out the `unlinkauth` only when `clio get account myproducer1` shows no `unregprod`
+link, as when setup stopped before linking it: `unlinkauth` refuses a link that does not exist, and
+would take the key change down with it. Without a link, `unregprod` already needs `active`, and so
+does linking it, so the `updateauth` alone replaces the key.
+
+```bash
+clio push transaction '{"actions": [
+  {"account": "sysio", "name": "updateauth",
+   "authorization": [{"actor": "myproducer1", "permission": "active"}],
+   "data": {"account": "myproducer1", "permission": "unreg", "parent": "active",
+            "auth": {"threshold": 1, "keys": [{"key": "<new_monitor_public_key>", "weight": 1}], "accounts": []}}},
+  {"account": "sysio", "name": "unlinkauth",
+   "authorization": [{"actor": "myproducer1", "permission": "active"}],
+   "data": {"account": "myproducer1", "code": "sysio", "type": "unregprod"}}]}'
+```
+
+Once that transaction applies, `unregprod` needs `active`, so neither the old key nor its delegates
+can park you or link the action again. Then delete the delegates, deepest first, and restore the
+link:
+
+```bash
+DELEGATE=...   # a permission under unreg, as clio get account myproducer1 lists it
+clio set account permission myproducer1 "$DELEGATE" null -p myproducer1@active
+clio set action permission myproducer1 sysio unregprod unreg -p myproducer1@active
+```
+
 ## What happens next
 
 Nothing. That is the point.
@@ -158,8 +363,8 @@ be picked back up.
 
 ## How your rank is scored
 
-The score is a weighted sum of normalised factors, ordered **within a tier**. Tier always beats
-score, so no amount of collateral lifts a producer out of the tier it is in.
+A score orders producers **within a tier**. Tier always beats score, so no amount of seniority or
+collateral lifts a producer out of the tier it is in.
 
 There are three, and they sort in this order:
 
@@ -176,20 +381,50 @@ community producer that qualifies outranks all of them. They fill the schedule o
 too few community producers to fill it, and they yield those slots automatically as real producers
 arrive. Nobody has to vote them out, and there is no flag day.
 
-| Factor | What it measures |
+```
+score = M x (seniority + snapshot credit + base)
+```
+
+| Term | What it is |
 |---|---|
-| Collateral | Your bond divided by the required minimum, taken as the **minimum** across every required token. Linear and uncapped, so more collateral always outranks less. |
-| Participation | Falls with each consecutive unserved round and recovers when you serve one. |
-| Snapshot service | Snapshot attestations that reached quorum in the current pay period. Weighted at a tenth of collateral, so it separates producers the bond has left tied rather than outranking a larger bond. |
+| M | Your bond divided by the required minimum, taken as the **minimum** across every required token, counted in hundredths. Linear and uncapped, so bonding above the minimum raises your rank; below 1x you hold no rank at all. Bootstrapped producers hold no bond and count as 1x. |
+| Seniority | Your time in the schedule, counted in whole hours. Each round that pay counts adds the scheduled time since the last round it counted, up to one rotation of the schedule, so a day in the schedule is a day of seniority at any schedule size and a reordered schedule never credits a rotation twice. A round you do not serve costs a penalty, seven days by default, down to zero. |
+| Snapshot credit | Snapshot attestations that reached quorum in the current pay period, worth three days at full credit by default. |
+| Base | Seven days by default, the same for everyone, so a producer with no seniority still scores and standbys rank by stake. |
+
+Everything in the parentheses is multiplied by M, so snapshot credit is worth more at a larger stake
+and a miss costs M times the penalty. Ranking by M gives the same order as ranking by each producer's
+share of the total stake, since every producer would be divided by the same total.
+
+A standby at k_s times the minimum overtakes an incumbent at k_i with seniority S only when
+k_s x base > k_i x (S + base). With the 7-day base, a standby needs this multiple of the
+incumbent's stake:
+
+| Incumbent seniority | Stake needed to overtake |
+|---|---|
+| 30 days | about 5.3x |
+| 1 year | about 53x |
+| 2 years | about 105x |
+
+Stake moving producers around inside the top 21 changes nothing: membership changes only when a
+producer crosses the 21st position, and a running schedule keeps its order.
+
+Equal scores rank by registration order, earliest first.
+
+Seniority is kept while you are parked, on standby or demoted, but it grows only in rounds you are
+scheduled for. Termination or slashing resets it to zero and clears your registration order. A
+terminated producer that bonds again takes a new order with `regproducer`, and accrues no seniority
+until it does.
 
 Three further factors, relay, API and benchmark service, exist in the configuration at zero weight.
 They stay at zero until the chain can observe them; a self-declared factor would only be a source
 of free points.
 
-Snapshot service is optional. If you want it, register a snapshot provider account with
-`regsnapprov` and vote snapshot hashes with `votesnaphash`; `delsnapprov` retires the delegation
-again and frees the registration slot it held. Only votes that reach quorum are
-credited, so registering alone earns nothing. The credit is a rating of the CURRENT pay period and
+Snapshot service is optional. While you hold one of the top 30 rank positions you can vote snapshot
+hashes, with no registration: give your provider node the key of a `snapshot` permission linked to
+`votesnaphash`, and it votes for you. Vote rows are billed to `sysio`, and sysio sponsors the
+permission and its link (see [snapshot attestation](snapshot-attestation.md)). Only votes that reach quorum are
+credited, so running a provider node alone earns nothing. The credit is a rating of the CURRENT pay period and
 is stamped with it, so it expires at the period boundary rather than being consumed when you leave:
 attestations you earned this period still count if you park and come back inside it, and none of
 them survive into the next one. Blocks already counted toward your pay behave the opposite way,
@@ -216,10 +451,11 @@ Termination does not forfeit them either, but re-registering alone does not make
 termination credits your whole bond to your `claimremit` claim, and `regoperator` starts a new
 `UNKNOWN` registration with no bond. Cancel any withdrawal still queued from before termination with
 `cancelwtdw`: the queue is per account, so it would reserve part of the new bond and be paid out of
-it when it matures. Then post every required bond again, and call `regproducer` if your producer row
-was parked; the held blocks are paid at the first payout after that. Slashing is the exception: a
-slashed producer can never be payable again, so any blocks it produced and was not yet paid for are
-forfeited.
+it when it matures. Then post every required bond again, and call `regproducer`: termination reset
+your seniority and registration order, and you accrue seniority again only once you register again.
+If your producer row was parked, the call is also what makes you payable. The held blocks are paid
+at the first payout after that. Slashing is the exception: a slashed producer can never be payable
+again, so any blocks it produced and was not yet paid for are forfeited.
 
 The one bound worth stating: a payout walks the ranking from the top and stops after a fixed number
 of rows, far below which no producer is paid anything anyway. Settling held blocks therefore
@@ -243,8 +479,8 @@ Only rounds you were actually scheduled for count, so time spent off the schedul
 hurts you. The streak is consecutive rather than a rate, so it measures whether you are down right
 now, not what your record looked like last week.
 
-Demotion is categorical: it moves you into a tier that no amount of collateral climbs out of, and
-the next rebuild drops you from the schedule.
+Demotion is categorical: it moves you into a tier that no amount of seniority or collateral climbs
+out of, and the next rebuild drops you from the schedule.
 
 There are two ways back, and which one applies depends on whether you still hold a slot:
 
@@ -258,16 +494,17 @@ There are two ways back, and which one applies depends on whether you still hold
    producer row was parked, reactivation also rechecks operator status and the live collateral
    minimum, so top up before calling it when the bar has moved.
 
+Neither door returns the seniority the unserved rounds cost.
+
 The schedule check is what keeps the second door honest. `regproducer` costs nothing but a
 signature and can be repeated, so if a scheduled producer could call it to erase a demotion, an
 absent operator would simply run it on a timer and hold its slot without ever producing.
 
-One subtlety worth planning around: even a single unserved round short of demotion lowers your
-participation factor, and if that drops you below the last scheduled position you stop being
-scheduled — without being demoted. You are then in the first case's blind spot and the second
-case's reach: no slot to serve, so `regproducer` is the lever, and it restores your score along
-with your tier. Collateral works from outside the schedule too — post enough to outrank whoever
-displaced you and the next rebuild puts you back.
+One subtlety worth planning around: even a single unserved round short of demotion costs the miss
+penalty, and if that drops you below the last scheduled position you stop being scheduled — without
+being demoted. Off the schedule you accrue nothing, so you return when your score again outranks
+the last scheduled producer: when one leaves or loses seniority, or when more collateral or snapshot
+credit lifts you.
 
 Changing either threshold re-derives every producer's standing as the rescore sweep drains, so a
 lowered limit binds on streaks that already breach it and a raised one releases the producers now
@@ -276,12 +513,12 @@ under it. It is not applied only to rounds missed from that point on.
 ## Leaving, voluntarily or otherwise
 
 - **Park** with `unregprod`. Your bond is untouched and your operator status stays `ACTIVE`; you
-  simply hold no schedule position. `regproducer` brings you back at the position your collateral
-  earns after rechecking current admission; a minimum raised while you were parked requires a
-  top-up first.
+  simply hold no schedule position. `regproducer` brings you back at the position your bond,
+  seniority and registration order earn after rechecking current admission; a minimum raised while you were
+  parked requires a top-up first. Parked time adds no seniority.
 - **Withdraw** with `sysio.opreg::withdraw(account, token_code, amount)`. The request is queued
-  rather than immediate (`cancelwtdw` cancels it before it flushes); once it flushes at an epoch
-  advance, the funds are credited to a per-token claim that you pull with
+  rather than immediate (`cancelwtdw` cancels it before it flushes); once it flushes at an economic
+  epoch tick, the funds are credited to a per-token claim that you pull with
   `sysio.opreg::claimremit(account, token_code)`. Once your balance falls below the minimum for
   any required token you leave `ACTIVE` and the schedule drops you at the next rebuild.
 - **Collect shadow yield.** Bonded shadow LIQ keeps earning WIRE yield: each bonded unit earns
@@ -301,7 +538,7 @@ under it. It is not applied only to rounds missed from that point on.
   Yield is shared first come, first served: rounding can leave the last claimant up to a few
   atomic WIRE short, and that dust is paid only when later slack covers it.
 - **Slashing** is punitive and permanent. A slashed operator's row is never pruned and the registry
-  refuses to re-register it, so a slashed account cannot come back.
+  refuses to re-register it, so a slashed account cannot come back. Its seniority is reset.
 
 ## A note on schedule size
 

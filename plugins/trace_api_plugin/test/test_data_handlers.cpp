@@ -531,4 +531,31 @@ BOOST_AUTO_TEST_SUITE(abi_data_handler_tests)
       BOOST_TEST(streamed_decode_json(handler, present) == R"json({"params":7})json");
    }
 
+   /// Decoding has no deadline here, so an array of elements that decode from no bytes must still be bounded:
+   /// a count far past the bytes left fails the decode instead of looping over it.
+   BOOST_AUTO_TEST_CASE(zero_size_array_count_is_bounded)
+   {
+      auto abi = chain::abi_def( { {"nothing", "int8[0]"} },
+         {
+            { "foo", "", { {"items", "nothing[]"} } }
+         },
+         {
+            { "foo"_n, "foo", ""}
+         },
+         {}, {}, {}
+      );
+      abi.version = "sysio::abi/1.";
+      abi_data_handler handler(exception_handler{}, make_resolver("alice"_n), make_fetcher("alice"_n, pack_abi(abi)));
+
+      const fc::variant small =
+         fc::json::from_string(streamed_decode_json(handler, make_foo_action(fc::raw::pack(fc::unsigned_int(2)), {})));
+      BOOST_TEST(small["params"]["items"].get_array().size() == 2u);
+
+      constexpr uint32_t oversized_count = 200000;
+      const fc::variant oversized = fc::json::from_string(
+         streamed_decode_json(handler, make_foo_action(fc::raw::pack(fc::unsigned_int(oversized_count)), {})));
+      BOOST_TEST(!oversized.get_object().contains("params"));
+      BOOST_TEST(!oversized["decode_error"].as_string().empty());
+   }
+
 BOOST_AUTO_TEST_SUITE_END()

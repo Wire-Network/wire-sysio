@@ -64,17 +64,32 @@ Options:
 */
 
 #include <pwd.h>
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cctype>
+#include <cmath>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <regex>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <locale>
 #include <optional>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <fc/crypto/elliptic_ed.hpp>
+#include <fc/crypto/elliptic_em.hpp>
+#include <fc/crypto/ethereum/ethereum_utils.hpp>
 #include <fc/crypto/hex.hpp>
 #include <fc/crypto/keccak256.hpp>
+#include <fc/crypto/rand.hpp>
+#include <magic_enum/magic_enum.hpp>
+#include <sysio/opp/depot/authex_link.hpp>
+#include <sysio/opp/types/types.pb.h>
 #include <fc/variant.hpp>
 #include <fc/io/datastream.hpp>
 #include <fc/io/json.hpp>
@@ -83,11 +98,13 @@ Options:
 #include <fc/variant_object.hpp>
 #include <fc/io/fstream.hpp>
 #include <fc/io/secure_file.hpp>
+#include <fc/process.hpp>
 
 #include <sysio/chain/name.hpp>
 #include <sysio/chain/config.hpp>
 #include <sysio/chain/trace.hpp>
 #include <sysio/chain_plugin/chain_plugin.hpp>
+#include <sysio/chain_plugin/account_query_db.hpp>
 #include <sysio/chain/contract_types.hpp>
 #include <sysio/version/version.hpp>
 
@@ -99,8 +116,6 @@ Options:
 #include <boost/range/adaptor/transformed.hpp>
 #include <boost/algorithm/string.hpp>
 #include <boost/range/algorithm/copy.hpp>
-#define BOOST_DLL_USE_STD_FS
-#include <boost/dll/runtime_symbol_info.hpp>
 
 #define CLI11_HAS_FILESYSTEM 0
 #include <CLI/CLI.hpp>
@@ -120,6 +135,21 @@ using namespace sysio::client::help;
 using namespace sysio::client::http;
 using namespace sysio::client::localize;
 using namespace sysio::client::config;
+
+namespace {
+/// sysio.system identifiers used by the `system` subcommands.
+namespace sysio_system {
+   constexpr name             action_claimpay     = "claimpay"_n;
+   constexpr name             action_claimnodedis = "claimnodedis"_n;
+   constexpr std::string_view table_producers     = "producers";
+   constexpr std::string_view index_prodrank      = "prodrank";
+} // namespace sysio_system
+
+/// sysio.roa identifiers used by the `system` subcommands.
+namespace sysio_roa {
+   constexpr name action_newuser = "newuser"_n;
+} // namespace sysio_roa
+} // namespace
 
 template <typename... Types>
 bool try_each_type(const std::tuple<Types...>&, auto&& func) {
@@ -326,6 +356,23 @@ vector<chain::permission_level> get_account_permissions(const vector<string>& pe
    }
 }
 
+/// Authorizations for a multisig action signed by `signer`: the `-p` permissions, or `signer@active` when there
+/// are none, behind the `-P` payer. An empty `signer` is set to the first actor that is not the payer marker.
+vector<chain::permission_level> get_signer_permissions(string& signer, std::string_view signer_param) {
+   auto permissions = signer.empty()
+      ? get_account_permissions(tx_permission)
+      : get_account_permissions(tx_permission, {name(signer), sysio::chain::config::active_name});
+   const auto signer_permission = std::ranges::find_if(permissions, [](const chain::permission_level& p) {
+      return p.permission != sysio::chain::config::sysio_payer_name;
+   });
+   SYS_ASSERT(signer_permission != permissions.end(), missing_auth_exception,
+              "Authority is not provided (either by multisig parameter <{}> or -p)", signer_param);
+   if (signer.empty()) {
+      signer = signer_permission->actor.to_string();
+   }
+   return permissions;
+}
+
 template<typename T>
 fc::variant call( const std::string& url,
                   const std::string& path,
@@ -367,6 +414,13 @@ string generate_nonce_string() {
    return std::to_string(fc::time_point::now().time_since_epoch().count());
 }
 
+/// A uniformly random name; every 64-bit value is one.
+name generate_random_name() {
+   std::array<char, sizeof(uint64_t)> random_bytes;
+   fc::rand_bytes(random_bytes.data(), static_cast<int>(random_bytes.size()));
+   return name{std::bit_cast<uint64_t>(random_bytes)};
+}
+
 //resolver for ABI serializer to decode actions in proposed transaction in multisig contract
 auto abi_serializer_resolver = [](const name& account) -> std::optional<abi_serializer> {
    static unordered_map<account_name, std::optional<abi_serializer> > abi_cache;
@@ -394,6 +448,20 @@ auto abi_serializer_resolver = [](const name& account) -> std::optional<abi_seri
 auto abi_serializer_resolver_empty = [](const name& account) -> std::optional<abi_serializer> {
    return std::optional<abi_serializer>();
 };
+
+/// Builds a packed transaction from its JSON form through the constructors, which inflate a zlib-compressed one.
+/// `signatures` and `compression` may be omitted.
+packed_transaction to_packed_transaction(const fc::variant& var) {
+   fc::mutable_variant_object mvo(var);
+   if (!mvo.contains("signatures"))
+      mvo("signatures", fc::variants());
+   if (!mvo.contains("compression"))
+      mvo("compression", packed_transaction::compression_type::none);
+   packed_transaction ptrx;
+   abi_serializer::from_variant(fc::variant(std::move(mvo)), ptrx, abi_serializer_resolver_empty,
+                                abi_serializer::create_yield_function(abi_serializer_max_time));
+   return ptrx;
+}
 
 void prompt_for_wallet_password(string& pw, const string& name) {
    if(pw.size() == 0 && name != "SecureEnclave") {
@@ -640,7 +708,7 @@ fc::variant json_from_file_or_string(const string& file_or_str, fc::json::parse_
    } else if (looks_like_json) {
       try {
          return fc::json::from_string(file_or_str, ptype);
-      } SYS_RETHROW_EXCEPTIONS(json_parse_exception, "Fail to parse JSON from string: {}", ("string", file_or_str));
+      } SYS_RETHROW_EXCEPTIONS(json_parse_exception, "Fail to parse JSON from string: {}", file_or_str);
    } else {
       return file_or_str;
    }
@@ -753,7 +821,10 @@ void print_result( const fc::variant& result ) { try {
 } FC_CAPTURE_AND_RETHROW( "{}", fc::json::to_log_string(result) ) }
 
 using std::cout;
-void send_actions(std::vector<chain::action>&& actions, const std::vector<public_key_type>& signing_keys = std::vector<public_key_type>() ) {
+/// Pushes `actions` in one transaction and prints the result per the standard transaction options. Returns the
+/// node's response, or the unsent transaction under --dont-broadcast.
+fc::variant send_actions(std::vector<chain::action>&& actions,
+                         const std::vector<public_key_type>& signing_keys = std::vector<public_key_type>()) {
    std::ofstream out;
    if (tx_json_save_file.length()) {
       out.open(tx_json_save_file);
@@ -776,6 +847,7 @@ void send_actions(std::vector<chain::action>&& actions, const std::vector<public
    } else {
       print_result( result );
    }
+   return result;
 }
 
 chain::permission_level to_permission_level(const std::string& s) {
@@ -806,17 +878,6 @@ fc::variant regproducer_variant(const account_name& producer, const public_key_t
             ("url", url)
             ("location", location)
             ;
-}
-
-chain::action create_open(const string& contract, const name& owner, symbol sym, const name& ram_payer) {
-   auto open_ = fc::mutable_variant_object
-      ("owner", owner)
-      ("symbol", sym)
-      ("ram_payer", ram_payer);
-    return action {
-      get_account_permissions(tx_permission, {ram_payer, sysio::chain::config::active_name}),
-      name(contract), "open"_n, variant_to_bin( name(contract), "open"_n, open_ )
-   };
 }
 
 chain::action create_transfer(const string& contract, const name& sender, const name& recipient, asset amount, const string& memo ) {
@@ -1176,6 +1237,8 @@ void ensure_kiod_running(CLI::App* app) {
         return;
     if (app->get_subcommand("create")->got_subcommand("key")) // create key does not require wallet
        return;
+    if (!app->get_subcommand("sign")->get_subcommands().empty()) // sign em_digest etc. take their key, not the wallet's
+       return;
     if (app->get_subcommand("multisig")->got_subcommand("review")) // multisig review does not require wallet
        return;
     if (auto* subapp = app->get_subcommand("system")) {
@@ -1199,7 +1262,7 @@ void ensure_kiod_running(CLI::App* app) {
         return;
     }
 
-    auto parent_path = boost::dll::program_location().parent_path();
+    const std::filesystem::path parent_path = fc::program_path().parent_path();
     auto binPath = parent_path / key_store_executable_name;
     if (!std::filesystem::exists(binPath)) {
         binPath = parent_path.parent_path() / "kiod"/ key_store_executable_name;
@@ -1276,19 +1339,17 @@ struct register_producer_subcommand {
    }
 };
 
+/// `create account`: the native `newaccount` action, which only a privileged creator may send.
 struct create_account_subcommand {
    string creator;
    string account_name;
    string owner_key_str;
    string active_key_str;
-   bool simple = false;
 
-   create_account_subcommand(CLI::App* actionRoot, bool s) : simple(s) {
-      auto createAccount = actionRoot->add_subcommand(
-                              (simple ? "account" : "newaccount"),
-                              (simple ? localized("Create a new account on the blockchain (assumes system contract does not restrict RAM usage)")
-                                      : localized("Create a new account on the blockchain with initial resources") )
-      );
+   create_account_subcommand(CLI::App* actionRoot) {
+      auto createAccount = actionRoot->add_subcommand("account",
+         localized("Create a new account with the native newaccount action; the creator must be a privileged account "
+                   "(a tier-1 node owner uses \"system newuser\" instead)"));
       createAccount->add_option("creator", creator, localized("The name of the account creating the new account"))->required();
       createAccount->add_option("name", account_name, localized("The name of the new account"))->required();
       createAccount->add_option("OwnerKey", owner_key_str, localized("The owner public key, permission level, or authority for the new account"))->required();
@@ -1331,7 +1392,7 @@ struct create_account_subcommand {
          auto create = create_newaccount(name(creator), name(account_name), owner, active);
 
          // New logic: Always just send the create action.
-         send_actions({ create });
+         send_actions({ create }, signing_keys_opt.get_keys());
       });
    }
 };
@@ -1355,44 +1416,154 @@ struct unregister_producer_subcommand {
    }
 };
 
+/// `system listproducers`: the sysio.system `producers` table in rank order, read through its `prodrank` index.
 struct list_producers_subcommand {
+   /// Column widths of the text listing; the url is last and unpadded.
+   static constexpr int producer_width = 13;
+   static constexpr int status_width   = 9;
+   static constexpr int location_width = 9;
+   static constexpr int key_width      = 57;
+
+   /// A `producers` row's state: `inactive` when parked or terminated, `demoted` when on standby for unserved rounds.
+   enum class producer_status { active, demoted, inactive };
+
    bool print_json = false;
    uint32_t limit = 50;
    uint32_t time_limit_ms = 0;
    std::string lower;
 
+   static producer_status status_of(const fc::variant& row) {
+      if (!row["is_active"].as_bool())
+         return producer_status::inactive;
+      if (row["is_demoted"].as_bool())
+         return producer_status::demoted;
+      return producer_status::active;
+   }
+
    list_producers_subcommand(CLI::App* actionRoot) {
-      auto list_producers = actionRoot->add_subcommand("listproducers", localized("List producers"));
+      CLI::App* list_producers =
+         actionRoot->add_subcommand("listproducers", localized("List registered producers in rank order"));
       list_producers->add_flag("--json,-j", print_json, localized("Output in JSON format"));
       list_producers->add_option("-l,--limit", limit, localized("The maximum number of rows to return"));
-      list_producers->add_option("-L,--lower", lower, localized("Lower bound value of key, defaults to first"));
+      list_producers->add_option("-L,--lower", lower,
+         localized("Lower bound key printed by the previous page, defaults to the first producer"));
       list_producers->add_option("--time-limit", time_limit_ms, localized("Limit time of execution in milliseconds"));
       list_producers->callback([this] {
          fc::mutable_variant_object mo;
-         mo("json", true)("lower_bound", lower)("limit", limit);
+         mo("json", true)
+           ("code", config::system_account_name)
+           ("table", sysio_system::table_producers)
+           ("index_name", sysio_system::index_prodrank)
+           ("limit", limit)
+           ("values_only", true);
+         if( !lower.empty() ) mo("lower_bound", lower);
          if( time_limit_ms != 0 ) mo("time_limit_ms", time_limit_ms);
-         auto rawResult = call(get_producers_func, mo);
+         const fc::variant raw_result = call(get_table_func, mo);
          if ( print_json ) {
-            std::cout << fc::json::to_pretty_string(rawResult) << std::endl;
+            std::cout << fc::json::to_pretty_string(raw_result) << std::endl;
             return;
          }
-         auto result = rawResult.as<sysio::chain_apis::read_only::get_producers_result>();
-         if ( result.rows.empty() && result.more.empty() ) {
+         const sysio::chain_apis::read_only::get_table_rows_result result =
+            raw_result.as<sysio::chain_apis::read_only::get_table_rows_result>();
+         if ( result.rows.empty() && !result.more ) {
             std::cout << "No producers found" << std::endl;
             return;
          }
-         auto weight = result.total_producer_vote_weight;
-         if ( !weight )
-            weight = 1;
-         printf("%-13s %-57s %-59s %s\n", "Producer", "Producer key", "Url", "Scaled votes");
-         for ( auto& row : result.rows )
-            printf("%-13.13s %-57.57s %-59.59s %1.4f\n",
-                   row["owner"].as_string().c_str(),
-                   row["producer_key"].as_string().c_str(),
-                   clean_output( row["url"].as_string() ).c_str(),
-                   row["total_votes"].as_double() / weight);
-         if ( !result.more.empty() )
-            std::cout << "-L " << clean_output( result.more ) << " for more" << std::endl;
+         std::cout << std::left << std::setw(producer_width) << "Producer" << ' '
+                   << std::setw(status_width) << "Status" << ' '
+                   << std::setw(location_width) << "Location" << ' '
+                   << std::setw(key_width) << "Producer key" << " Url\n";
+         for ( const fc::variant& row : result.rows ) {
+            std::cout << std::left << std::setw(producer_width) << row["owner"].as_string() << ' '
+                      << std::setw(status_width) << magic_enum::enum_name(status_of(row)) << ' '
+                      << std::setw(location_width) << row["location"].as_uint64() << ' '
+                      << std::setw(key_width) << row["producer_key"].as_string() << ' '
+                      << clean_output(row["url"].as_string()) << '\n';
+         }
+         // Single-quoted so it pastes into a shell: the key is a JSON object of number and name strings.
+         if ( result.more )
+            std::cout << "-L '" << clean_output( result.next_key ) << "' for more" << std::endl;
+      });
+   }
+};
+
+/// `system newuser`: a tier-1 node owner creates an account it sponsors through `sysio.roa::newuser`. The contract
+/// names the account `<creator>.<generated>` from the number of the block that executes it and returns the name.
+/// clio prints the name as final only when the trace comes from a block, as it does with --retry-num-blocks; the
+/// name in a speculative trace is printed as provisional, since the block that includes the transaction decides it.
+struct new_user_subcommand {
+   string creator_str;
+   string public_key_str;
+   string nonce_str;
+
+   /// The name `sysio.roa::newuser` returned in a trace, and whether that trace came from a block.
+   struct new_account {
+      std::string name;
+      bool        from_block = false;
+   };
+
+   /// The new account in an executed `result`, if its trace carries the decoded return value.
+   static std::optional<new_account> find_new_account(const fc::variant& result) {
+      if (!result.is_object() || !result.get_object().contains("processed"))
+         return {};
+      const fc::variant&        processed        = result["processed"];
+      const fc::variant_object& processed_object = processed.get_object();
+      if (!processed_object.contains("action_traces"))
+         return {};
+      const bool from_block =
+         processed_object.contains("producer_block_id") && !processed["producer_block_id"].is_null();
+      for (const fc::variant& trace : processed["action_traces"].get_array()) {
+         const fc::variant_object& trace_object = trace.get_object();
+         const fc::variant_object& act          = trace["act"].get_object();
+         if (name(trace["receiver"].as_string()) == config::roa_account_name &&
+             name(act["name"].as_string()) == sysio_roa::action_newuser && trace_object.contains("return_value_data")) {
+            return new_account{trace["return_value_data"].as_string(), from_block};
+         }
+      }
+      return {};
+   }
+
+   new_user_subcommand(CLI::App* actionRoot) {
+      CLI::App* new_user = actionRoot->add_subcommand("newuser",
+         localized("Create an account sponsored by a tier-1 node owner through sysio.roa, "
+                   "named <creator>.<generated>"));
+      new_user->add_option("creator", creator_str,
+                           localized("The tier-1 node owner sponsoring the account"))->required();
+      new_user->add_option("public_key", public_key_str,
+                           localized("The public key for the new account's owner and active permissions"))->required();
+      new_user->add_option("--nonce", nonce_str,
+                           localized("A name the creator has not sponsored with before, defaults to a random one"));
+      add_standard_transaction_options_plus_signing(new_user, "creator@active");
+
+      new_user->callback([this] {
+         public_key_type public_key;
+         try {
+            public_key = public_key_type::from_string(public_key_str);
+         } SYS_RETHROW_EXCEPTIONS(public_key_type_exception, "Invalid public key: {}", public_key_str)
+
+         const name creator(creator_str);
+         const name nonce = nonce_str.empty() ? generate_random_name() : name(nonce_str);
+         const fc::variant act_payload = fc::mutable_variant_object()
+            ("creator", creator)
+            ("nonce", nonce)
+            ("pubkey", public_key);
+         const vector<chain::permission_level> permissions =
+            get_account_permissions(tx_permission, {creator, config::active_name});
+         const fc::variant result =
+            send_actions({create_action(permissions, config::roa_account_name, sysio_roa::action_newuser, act_payload)},
+                         signing_keys_opt.get_keys());
+         if (tx_print_json || return_code != 0)
+            return;
+         const std::optional<new_account> account = find_new_account(result);
+         if (!account)
+            return;
+         if (account->from_block) {
+            std::cout << localized("new account: ${account}", ("account", account->name)) << std::endl;
+         } else {
+            std::cout << localized("provisional account name: ${account} (the block that includes the transaction "
+                                   "decides the name; --retry-num-blocks 1 waits for it)", ("account", account->name))
+                      << std::endl;
+         }
       });
    }
 };
@@ -1497,19 +1668,26 @@ struct get_transaction_id_subcommand {
    }
 };
 
-struct claimrewards_subcommand {
-   string owner;
+/// A `system` subcommand named after a sysio.system claim action whose only argument is the claiming account, which
+/// also authorizes it: `claimpay` and `claimnodedis`.
+struct system_claim_subcommand {
+   string account;
+   name   claim_action;
 
-   claimrewards_subcommand(CLI::App* actionRoot) {
-      auto claim_rewards = actionRoot->add_subcommand("claimrewards", localized("Claim producer rewards"));
-      claim_rewards->add_option("owner", owner, localized("The account to claim rewards for"))->required();
-      add_standard_transaction_options_plus_signing(claim_rewards, "owner@active");
+   system_claim_subcommand(CLI::App* actionRoot, name action_name, std::string_view description)
+      : claim_action(action_name) {
+      CLI::App* claim =
+         actionRoot->add_subcommand(claim_action.to_string(), localized(std::string(description).c_str()));
+      claim->add_option("account", account, localized("The claiming account"))->required();
+      add_standard_transaction_options_plus_signing(claim, "account@active");
 
-      claim_rewards->callback([this] {
-         fc::variant act_payload = fc::mutable_variant_object()
-                  ("owner", owner);
-         auto accountPermissions = get_account_permissions(tx_permission, {name(owner), sysio::chain::config::active_name});
-         send_actions({create_action(accountPermissions, sysio::chain::config::system_account_name, "claimrewards"_n, act_payload)}, signing_keys_opt.get_keys());
+      claim->callback([this] {
+         const fc::variant act_payload = fc::mutable_variant_object()
+                  ("account_name", account);
+         const vector<chain::permission_level> permissions =
+            get_account_permissions(tx_permission, {name(account), config::active_name});
+         send_actions({create_action(permissions, config::system_account_name, claim_action, act_payload)},
+                      signing_keys_opt.get_keys());
       });
    }
 };
@@ -1617,6 +1795,263 @@ struct activate_subcommand {
          auto accountPermissions = get_account_permissions(permissions);
          send_actions({chain::action{accountPermissions, name(account_str), name(action),
                                      variant_to_bin( name(account_str), name(action), action_args_var ) }}, signing_keys_opt.get_keys());
+      });
+   }
+};
+
+// ——— External wallet keys ———
+// An Ethereum (EM) or Solana (ED) key is held by an external wallet. The commands below take the key the way the
+// wallet exports it and sign exactly what that wallet signs, so a script can act for the wallet without a browser.
+
+/// `--private-key` help for a command that takes an EM key.
+constexpr std::string_view em_private_key_help =
+   "PVT_EM_... or a raw 0x Ethereum hex secret. Omit to enter it at the prompt; passing it here exposes the secret in "
+   "ps/shell history";
+/// `--private-key` help for a command that takes an ED key.
+constexpr std::string_view ed_private_key_help =
+   "PVT_ED_... or the base58 Solana secret key. Omit to enter it at the prompt; passing it here exposes the secret in "
+   "ps/shell history";
+/// `--private-key` help for a command that takes an EM or an ED key.
+constexpr std::string_view external_private_key_help =
+   "PVT_EM_..., a raw 0x Ethereum hex secret, or PVT_ED_ followed by the base58 Solana secret key. Omit to enter it "
+   "at the prompt; passing it here exposes the secret in ps/shell history";
+
+/// Number of hex characters in a sha256 digest.
+constexpr std::size_t sha256_hex_length = 2 * sizeof(fc::sha256);
+
+/// `text`, or the private key typed at a hidden prompt when `text` is empty. The prompt goes to stderr, so stdout
+/// carries only the command's output.
+std::string private_key_text_or_prompt(std::string text) {
+   if (text.empty()) {
+      std::cerr << localized("private key: ");
+      fc::set_console_echo(false);
+      std::getline(std::cin, text, '\n');
+      fc::set_console_echo(true);
+      std::cerr << std::endl;
+   }
+   return text;
+}
+
+/// `text` parsed as a private key of `type` (`unknown`: the type its PVT_ prefix names), checked by deriving its public
+/// key: a secret that decodes can still be no key, such as a secp256k1 scalar of zero or one not below the curve order.
+/// Any failure becomes a bare "Invalid private key", as for `wallet import`: fc's decoders can quote their input (the
+/// base58 decoder quotes all of it), and clio prints the exception, so a mistyped secret would otherwise reach the
+/// terminal or a log.
+fc::crypto::private_key parse_private_key(const std::string& text, fc::crypto::private_key::key_type type) {
+   try {
+      auto key = fc::crypto::private_key::from_string(text, type);
+      static_cast<void>(key.get_public_key());
+      return key;
+   } catch (...) {
+      SYS_THROW(private_key_type_exception, "Invalid private key");
+   }
+}
+
+/// Characters JSON allows before a value.
+constexpr std::string_view json_whitespace = " \t\r\n";
+/// First character of a JSON object; every transaction, packed or not, is one.
+constexpr char json_object_open = '{';
+
+/// Whether a `clio sign` argument can be a transaction: JSON object text, or the name of an existing file. Nothing
+/// else is handed to the transaction parser, whose errors quote their input, so a mistyped key is never printed.
+bool looks_like_transaction(const std::string& text) {
+   const auto first = text.find_first_not_of(json_whitespace);
+   std::error_code ec;
+   return (first != std::string::npos && text[first] == json_object_open) || std::filesystem::is_regular_file(text, ec);
+}
+
+/// An external wallet key whose type its text names (PVT_EM_... or PVT_ED_...), or else the raw hex secret of an
+/// Ethereum key. Other Wire key types parse too; a caller that needs an EM or ED key refuses them.
+fc::crypto::private_key parse_external_private_key(const std::string& text) {
+   const std::string_view wire_private_prefix = fc::crypto::constants::private_key_base_prefix;
+   return parse_private_key(text, text.starts_with(wire_private_prefix) ? fc::crypto::private_key::key_type::unknown
+                                                                        : fc::crypto::private_key::key_type::em);
+}
+
+/// Hex characters in a raw Ethereum secret: the 32-byte secp256k1 secret an Ethereum wallet exports.
+constexpr std::size_t ethereum_secret_hex_length = 2 * sizeof(fc::em::private_key_secret);
+
+/// Whether `text` is a raw Ethereum secret as a wallet exports it: 64 hex characters, with or without 0x. No WIF key
+/// matches, since WIF is base58 and at most 52 characters long.
+bool is_raw_ethereum_secret(const std::string& text) {
+   const std::string_view hex = fc::trim_hex_prefix(text);
+   return hex.size() == ethereum_secret_hex_length &&
+          std::ranges::all_of(hex, [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+/// A `wallet import` key: a raw Ethereum secret is an EM key; any other text is the type its PVT_ prefix names, or a
+/// legacy WIF K1 key.
+fc::crypto::private_key parse_wallet_private_key(const std::string& text) {
+   return parse_private_key(text, is_raw_ethereum_secret(text) ? fc::crypto::private_key::key_type::em
+                                                               : fc::crypto::private_key::key_type::unknown);
+}
+
+/// A 32-byte sha256 digest given as 64 hex characters, with an optional 0x prefix.
+fc::sha256 parse_sha256_hex(std::string text) {
+   if (text.rfind("0x", 0) == 0 || text.rfind("0X", 0) == 0)
+      text = text.substr(2);
+   SYSC_ASSERT(text.size() == sha256_hex_length, "ERROR: digest must be a 32-byte sha256 (64 hex chars, 0x optional)");
+   return fc::sha256(text);
+}
+
+/// The head block time of the node, in milliseconds since the Unix epoch.
+uint64_t head_block_time_ms() {
+   return get_info().head_block_time.time_since_epoch().count() / fc::milliseconds(1).count();
+}
+
+/// `sign em_digest`: sign a 32-byte sha256 digest with an EM key the way nodeop checks an EM transaction signature.
+struct sign_em_digest_subcommand {
+   string digest_hex;
+   string private_key_text;
+
+   explicit sign_em_digest_subcommand(CLI::App* sign_cmd) {
+      auto cmd = sign_cmd->add_subcommand(
+         "em_digest",
+         localized("Sign a 32-byte sha256 digest with an EM key (EIP-191 personal_sign), printing SIG_EM_"));
+      cmd->add_option("digest", digest_hex, localized("32-byte sha256 digest, 64 hex chars (0x optional)"))->required();
+      cmd->add_option("--private-key", private_key_text, localized(em_private_key_help.data()))->expected(0, 1);
+      cmd->callback([this] {
+         const auto digest = parse_sha256_hex(digest_hex);
+         const auto key = parse_private_key(private_key_text_or_prompt(private_key_text),
+                                            fc::crypto::private_key::key_type::em);
+         // private_key::sign dispatches to em::sign_sha256, which wraps the digest in the EIP-191 personal_sign
+         // envelope before secp256k1 -- identical to what MetaMask produces and to what nodeop recovers. Emit the
+         // prefixed SIG_EM_ form, which is what `clio push transaction --signature` and send_transaction2 expect.
+         std::cout << localized("Signature: ${sig}", ("sig", key.sign(digest).to_string({}, true))) << std::endl;
+      });
+   }
+};
+
+/// `sign em_digest_recover`: the PUB_EM_ key that made an `em_digest` signature over a digest.
+struct sign_em_digest_recover_subcommand {
+   string signature_text;
+   string digest_hex;
+
+   explicit sign_em_digest_recover_subcommand(CLI::App* sign_cmd) {
+      auto cmd = sign_cmd->add_subcommand(
+         "em_digest_recover", localized("Recover the PUB_EM_ from a SIG_EM_ over a 32-byte sha256 digest (EIP-191)"));
+      cmd->add_option("signature", signature_text, localized("SIG_EM_... signature to recover from"))->required();
+      cmd->add_option("digest", digest_hex, localized("32-byte sha256 digest, 64 hex chars (0x optional)"))->required();
+      cmd->callback([this] {
+         const auto sig = fc::crypto::signature::from_string(signature_text, fc::crypto::signature::sig_type::em);
+         const auto digest = parse_sha256_hex(digest_hex);
+         // public_key::recover dispatches to em::recover, which applies the same EIP-191 envelope before recovery.
+         // Emit the prefixed PUB_EM_ form so it compares directly against a key registered in an account's authority.
+         const auto pub = fc::crypto::public_key::recover(sig, digest);
+         std::cout << localized("Public key: ${key}", ("key", pub.to_string({}, true))) << std::endl;
+      });
+   }
+};
+
+/// How one key type's wallet signs a text message, for its `sign <key type>_message` command.
+struct wallet_message_scheme {
+   fc::crypto::private_key::key_type key_type;         ///< The one key type the command takes.
+   std::string_view                  command;          ///< The `sign` subcommand.
+   std::string_view                  description;      ///< Its help line.
+   std::string_view                  private_key_help; ///< Its `--private-key` help.
+};
+
+/// An Ethereum wallet's message signature: EIP-191 personal_sign over the message bytes (MetaMask personal_sign,
+/// ethers signMessage).
+constexpr wallet_message_scheme em_wallet_message{
+   fc::crypto::private_key::key_type::em, "em_message",
+   "Sign a text message with an EM key as an Ethereum wallet does (EIP-191 personal_sign over the UTF-8 bytes), "
+   "printing JSON",
+   em_private_key_help};
+
+/// A Solana wallet's message signature: ed25519 over the raw message bytes (signMessage).
+constexpr wallet_message_scheme ed_wallet_message{
+   fc::crypto::private_key::key_type::ed, "ed_message",
+   "Sign a text message with an ED key as a Solana wallet does (ed25519 over the UTF-8 bytes, signMessage), "
+   "printing JSON",
+   ed_private_key_help};
+
+/// Sign `message` as `key`'s wallet signs a message: EIP-191 personal_sign over the bytes for an EM key, ed25519
+/// over the raw bytes for an ED key. Nothing is hashed with sha256 first: the wallet signs the message itself.
+///
+/// @throws fc::invalid_arg_exception for any other key type.
+fc::crypto::signature sign_wallet_message(const fc::crypto::private_key& key, std::span<const uint8_t> message) {
+   using key_type = fc::crypto::private_key::key_type;
+   switch (key.type()) {
+      case key_type::em:
+         return fc::crypto::signature(fc::crypto::signature::storage_type(
+            key.get<fc::em::private_key_shim>().sign_keccak256(fc::crypto::ethereum::hash_user_message(message))));
+      case key_type::ed:
+         return fc::crypto::signature(fc::crypto::signature::storage_type(
+            key.get<fc::crypto::ed::private_key_shim>().sign_raw(message.data(), message.size())));
+      default:
+         FC_THROW_EXCEPTION(fc::invalid_arg_exception, "no wallet message signature for a {} key",
+                            std::string{magic_enum::enum_name(key.type())});
+   }
+}
+
+/// `sign em_message` / `sign ed_message`: sign text as one key type's wallet signs a message, for off-chain checks
+/// such as an account API that sponsors an account only for a request the funding wallet signed.
+struct sign_wallet_message_subcommand {
+   string message;
+   string private_key_text;
+
+   sign_wallet_message_subcommand(CLI::App* sign_cmd, const wallet_message_scheme& scheme) {
+      auto cmd = sign_cmd->add_subcommand(std::string{scheme.command}, localized(scheme.description.data()));
+      cmd->add_option("--message", message, localized("The exact text to sign, as UTF-8"))->required();
+      cmd->add_option("--private-key", private_key_text, localized(scheme.private_key_help.data()))->expected(0, 1);
+      cmd->callback([this, key_type = scheme.key_type] {
+         const auto key = parse_private_key(private_key_text_or_prompt(private_key_text), key_type);
+         const std::span<const uint8_t> bytes{reinterpret_cast<const uint8_t*>(message.data()), message.size()};
+         fc::mutable_variant_object out;
+         out("pub_key", key.get_public_key().to_string({}, true))
+            ("sig", sign_wallet_message(key, bytes).to_string({}, true))
+            ("message", message);
+         std::cout << fc::json::to_pretty_string(out) << std::endl;
+      });
+   }
+};
+
+/// sysio.authex identifiers clio sends.
+namespace authex {
+constexpr auto account           = "sysio.authex"_n;
+constexpr auto action_createlink = "createlink"_n;
+} // namespace authex
+
+/// `system createlink`: link an Ethereum or Solana key to an account. createlink accepts a link only with that key's
+/// signature over `<public key>|<account>|<chain kind>|<nonce>|createlink auth`; this signs it the way the key's
+/// wallet would (MetaMask personal_sign for EM, Solana signMessage for ED), through the host helper the contract
+/// tests share, and sends createlink authorized by the account.
+struct createlink_subcommand {
+   string   account_str;
+   string   private_key_text;
+   uint64_t nonce = 0;
+
+   explicit createlink_subcommand(CLI::App* system_cmd) {
+      auto cmd = system_cmd->add_subcommand(
+         "createlink", localized("Link an Ethereum or Solana key to an account: sign the sysio.authex::createlink "
+                                 "proof with the key and send createlink"));
+      cmd->add_option("account", account_str, localized("The account to link the key to"))->required();
+      cmd->add_option("--private-key", private_key_text, localized(external_private_key_help.data()))->expected(0, 1);
+      auto nonce_opt = cmd->add_option(
+         "--nonce", nonce,
+         localized("Milliseconds since the Unix epoch, signed into the proof; createlink accepts it at most 10 minutes "
+                   "before the block that runs it (default: the head block time)"));
+      add_standard_transaction_options_plus_signing(cmd, "account@active");
+      cmd->callback([this, nonce_opt] {
+         namespace authex_link = sysio::opp::depot::authex_link;
+         const name account(account_str);
+         SYSC_ASSERT(account.to_string() == account_str, "ERROR: ${account} is not a valid account name",
+                     ("account", account_str));
+         const auto key = parse_external_private_key(private_key_text_or_prompt(private_key_text));
+         const auto pub = key.get_public_key();
+         // createlink pairs only EM with EVM and ED with SVM: any other key type is refused here, before sending.
+         const auto chain_kind = authex_link::chain_kind_for(pub);
+         const uint64_t proof_nonce = nonce_opt->count() > 0 ? nonce : head_block_time_ms();
+         const auto args = fc::mutable_variant_object()
+            ("chain_kind", sysio::opp::types::ChainKind_Name(chain_kind))
+            ("account", account)
+            ("sig", authex_link::sign(key, account.to_string(), chain_kind, proof_nonce).to_string({}, true))
+            ("pub_key", pub.to_string({}, true))
+            ("nonce", proof_nonce);
+         const auto permissions = get_account_permissions(tx_permission, {account, config::active_name});
+         send_actions({create_action(permissions, authex::account, authex::action_createlink, args)},
+                      signing_keys_opt.get_keys());
       });
    }
 };
@@ -1751,27 +2186,25 @@ void get_account( const string& accountName, const string& coresym, bool json_fo
 
       std::cout << "net bandwidth: " << std::endl;
 
-      auto to_pretty_time = []( int64_t nmicro, uint8_t width_for_units = 5 ) {
-         if(nmicro == -1) {
-             // special case. Treat it as unlimited
-             return std::string("unlimited");
-         }
+      /// A signed duration of `nmicro` microseconds, in the largest unit its magnitude exceeds one of.
+      auto to_pretty_duration = []( int64_t nmicro, uint8_t width_for_units = 5 ) {
          string unit = "us";
          double micro = static_cast<double>(nmicro);
+         const double magnitude = std::abs( micro );
 
-         if( micro > 1000000*60*60ll ) {
+         if( magnitude > 1000000*60*60ll ) {
             micro /= 1000000*60*60ll;
             unit = "hr";
          }
-         else if( micro > 1000000*60 ) {
+         else if( magnitude > 1000000*60 ) {
             micro /= 1000000*60;
             unit = "min";
          }
-         else if( micro > 1000000 ) {
+         else if( magnitude > 1000000 ) {
             micro /= 1000000;
             unit = "sec";
          }
-         else if( micro > 1000 ) {
+         else if( magnitude > 1000 ) {
             micro /= 1000;
             unit = "ms";
          }
@@ -1782,6 +2215,15 @@ void get_account( const string& accountName, const string& coresym, bool json_fo
             ss << std::left << setw( width_for_units );
          ss << unit;
          return ss.str();
+      };
+
+      /// A CPU amount or limit of `nmicro` microseconds, where -1 means unlimited.
+      auto to_pretty_time = [&to_pretty_duration]( int64_t nmicro, uint8_t width_for_units = 5 ) {
+         if(nmicro == -1) {
+            // special case. Treat it as unlimited
+            return std::string("unlimited");
+         }
+         return to_pretty_duration( nmicro, width_for_units );
       };
 
       std::cout << std::fixed << setprecision(3);
@@ -1809,8 +2251,24 @@ void get_account( const string& accountName, const string& coresym, bool json_fo
       std::cout << std::endl;
 
       if( res.subjective_cpu_bill_limit ) {
+         const auto& cpu_bill = *res.subjective_cpu_bill_limit;
          std::cout << "subjective cpu bandwidth:" << std::endl;
-         std::cout << indent << std::left << std::setw(11) << "used:"      << std::right << std::setw(18) << to_pretty_time( (res.subjective_cpu_bill_limit)->used ) << "\n";
+         std::cout << indent << std::left << std::setw(11) << "used:"
+                   << std::right << std::setw(18) << to_pretty_time( cpu_bill.used ) << "\n";
+         // The allowance is a signed adjustment the node adds to an account's objective CPU, so -1 is 1 us less,
+         // not unlimited.
+         std::cout << indent << std::left << std::setw(11) << "allowed:"
+                   << std::right << std::setw(18) << to_pretty_duration( cpu_bill.max ) << "\n";
+         std::cout << std::endl;
+      }
+
+      if( res.subjective_net_bill_limit ) {
+         const auto& net_bill = *res.subjective_net_bill_limit;
+         std::cout << "subjective net bandwidth:" << std::endl;
+         std::cout << indent << std::left << std::setw(11) << "used:"
+                   << std::right << std::setw(18) << to_pretty_net( net_bill.used ) << "\n";
+         std::cout << indent << std::left << std::setw(11) << "allowed:"
+                   << std::right << std::setw(18) << to_pretty_net( net_bill.max ) << "\n";
          std::cout << std::endl;
       }
 
@@ -2005,7 +2463,7 @@ int main( int argc, char** argv ) {
    create_key_cmd->add_flag( "--to-console", print_console, localized("Print private/public keys to console."));
 
    // create account
-   auto createAccount = create_account_subcommand( create_cmd, true /*simple*/ );
+   auto createAccount = create_account_subcommand( create_cmd );
 
    // convert subcommand
    auto convert_cmd = app.add_subcommand("convert", localized("Pack and unpack transactions")); // TODO also add converting action args based on abi from here ?
@@ -2044,7 +2502,7 @@ int main( int argc, char** argv ) {
       fc::variant packed_trx_var = json_from_file_or_string( packed_transaction_json );
       packed_transaction packed_trx;
       try {
-         fc::from_variant<packed_transaction>( packed_trx_var, packed_trx );
+         packed_trx = to_packed_transaction( packed_trx_var );
       } SYS_RETHROW_EXCEPTIONS( transaction_type_exception, "Invalid packed transaction format: '{}'",
                                 fc::json::to_string(packed_trx_var, fc::time_point::maximum()))
       signed_transaction strx = packed_trx.get_signed_transaction();
@@ -2195,32 +2653,12 @@ int main( int argc, char** argv ) {
       std::cout << localized("Public key: ${key}", ("key", pubk.to_string({}, true) ) ) << std::endl;
    });
 
-   // EM (Ethereum-style secp256k1) key utilities. These let an external Ethereum signer (MetaMask personal_sign)
-   // interoperate with Wire offline: import a raw Ethereum secret as a Wire PVT_EM_ key, and sign/recover a Wire
-   // transaction sig_digest exactly as nodeop validates it, using libfc's own em path (the same code the chain runs).
-
-   /// Parse a Wire PVT_EM_ string or a raw 0x-prefixed Ethereum hex secret into a unified em private key.
-   /// One helper, used by every em_* subcommand below.
-   auto parse_em_private_key = [](const std::string& s) -> fc::crypto::private_key {
-      if (s.rfind("PVT_EM_", 0) == 0)
-         return fc::crypto::private_key::from_string(s, fc::crypto::private_key::key_type::em);
-      // Raw Ethereum form (what MetaMask / eth tooling exports): 0x<64hex> or 64hex.
-      auto em_priv = fc::em::private_key::from_native_string(s);
-      return fc::crypto::private_key::regenerate<fc::em::private_key_shim>(em_priv.get_secret());
-   };
-
-   /// Parse a 32-byte sha256 digest given as 64 hex chars (optional 0x prefix).
-   auto parse_sha256_hex = [](std::string s) -> fc::sha256 {
-      if (s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0)
-         s = s.substr(2);
-      SYSC_ASSERT(s.size() == 64, "ERROR: digest must be a 32-byte sha256 (64 hex chars, 0x optional)");
-      return fc::sha256(s);
-   };
-
+   // EM (Ethereum-style secp256k1) key import: a raw Ethereum secret (what MetaMask exports) as a Wire PVT_EM_ key,
+   // through libfc's own em path, the same code the chain runs. Signing with an external wallet's key is under `sign`.
    string em_private_key;
    auto em_private_key_cmd = convert_cmd->add_subcommand("em_private_key", localized("Convert a raw Ethereum secret (or PVT_EM_) to Wire PVT_EM_/PUB_EM_ key forms"));
-   em_private_key_cmd->add_option("--private-key", em_private_key, localized("PVT_EM_... or a raw 0x Ethereum hex secret. Omit to enter it at the prompt; "
-                                                "passing it here exposes the secret in ps/shell history"))->expected(0, 1);
+   em_private_key_cmd->add_option("--private-key", em_private_key, localized(em_private_key_help.data()))
+      ->expected(0, 1);
    em_private_key_cmd->add_option("-f,--file", key_file, localized("Name of file to write private/public key output to. (Must be set, unless \"--to-console\" is passed"));
    em_private_key_cmd->add_flag("--to-console", print_console, localized("Print private/public keys to console."));
    em_private_key_cmd->callback([&] {
@@ -2228,14 +2666,8 @@ int main( int argc, char** argv ) {
          std::cerr << "ERROR: Either indicate a file using \"--file\" or pass \"--to-console\"" << std::endl;
          return;
       }
-      if (em_private_key.empty()) {
-         std::cout << localized("private key: ");
-         fc::set_console_echo(false);
-         std::getline(std::cin, em_private_key, '\n');
-         fc::set_console_echo(true);
-         std::cout << std::endl;
-      }
-      auto privk = parse_em_private_key(em_private_key);
+      const auto privk = parse_private_key(private_key_text_or_prompt(em_private_key),
+                                           fc::crypto::private_key::key_type::em);
       auto pubk  = privk.get_public_key();
       if (print_console) {
          std::cout << localized("Private key: ${key}", ("key", privk.to_string({}, true)) ) << std::endl;
@@ -2245,42 +2677,6 @@ int main( int argc, char** argv ) {
          fc::write_secure_file(key_file, localized("Private key: ${key}", ("key", privk.to_string({}, true))) + "\n" +
                                             localized("Public key: ${key}", ("key", pubk.to_string({}, true))) + "\n");
       }
-   });
-
-   string em_sign_digest;
-   string em_sign_priv;
-   auto em_sign_cmd = convert_cmd->add_subcommand("em_sign", localized("Sign a 32-byte sha256 digest with an EM key (EIP-191 personal_sign), printing SIG_EM_"));
-   em_sign_cmd->add_option("digest", em_sign_digest, localized("32-byte sha256 digest, 64 hex chars (0x optional)"))->required();
-   em_sign_cmd->add_option("--private-key", em_sign_priv, localized("PVT_EM_... or a raw 0x Ethereum hex secret. Omit to enter it at the prompt; "
-                                                "passing it here exposes the secret in ps/shell history"))->expected(0, 1);
-   em_sign_cmd->callback([&] {
-      if (em_sign_priv.empty()) {
-         std::cout << localized("private key: ");
-         fc::set_console_echo(false);
-         std::getline(std::cin, em_sign_priv, '\n');
-         fc::set_console_echo(true);
-         std::cout << std::endl;
-      }
-      auto privk  = parse_em_private_key(em_sign_priv);
-      auto digest = parse_sha256_hex(em_sign_digest);
-      // private_key::sign dispatches to em::sign_sha256, which wraps the digest in the EIP-191 personal_sign
-      // envelope before secp256k1 -- identical to what MetaMask produces and to what nodeop recovers. Emit the
-      // prefixed SIG_EM_ form, which is what `clio push transaction --signature` and send_transaction2 expect.
-      std::cout << localized("Signature: ${sig}", ("sig", privk.sign(digest).to_string({}, true)) ) << std::endl;
-   });
-
-   string em_recover_sig;
-   string em_recover_digest;
-   auto em_recover_cmd = convert_cmd->add_subcommand("em_recover", localized("Recover the PUB_EM_ from a SIG_EM_ over a 32-byte sha256 digest (EIP-191)"));
-   em_recover_cmd->add_option("signature", em_recover_sig, localized("SIG_EM_... signature to recover from"))->required();
-   em_recover_cmd->add_option("digest", em_recover_digest, localized("32-byte sha256 digest, 64 hex chars (0x optional)"))->required();
-   em_recover_cmd->callback([&] {
-      auto sig    = fc::crypto::signature::from_string(em_recover_sig, fc::crypto::signature::sig_type::em);
-      auto digest = parse_sha256_hex(em_recover_digest);
-      // public_key::recover dispatches to em::recover, which applies the same EIP-191 envelope before recovery.
-      // Emit the prefixed PUB_EM_ form so it compares directly against a key registered in an account's authority.
-      auto pubk = fc::crypto::public_key::recover(sig, digest);
-      std::cout << localized("Public key: ${key}", ("key", pubk.to_string({}, true)) ) << std::endl;
    });
 
    // ——— Ethereum keypair -> Wire K1 ———
@@ -2345,7 +2741,8 @@ int main( int argc, char** argv ) {
    auto eth_to_k1_public_cmd = convert_cmd->add_subcommand("eth_to_k1_public",
       localized("Convert an Ethereum uncompressed public key (0x04<128 hex>, or 0x<128 hex> for raw X||Y) to a "
                 "Wire PUB_K1_, plus the matching Ethereum address. Use this to register an account's K1 key "
-                "without handling the private key; signing still requires that private key in a Wire signer."));
+                "without handling the private key; signing needs a Wire signer holding that key, such as a KMS: "
+                "signature provider for a key kept in AWS KMS."));
    eth_to_k1_public_cmd->add_option("public-key", eth_k1_pubhex,
       localized("Ethereum uncompressed public key: 0x04 + 128 hex (65 bytes) or 128 hex (64-byte X||Y)"))->required();
    eth_to_k1_public_cmd->callback([&] {
@@ -2568,10 +2965,13 @@ int main( int argc, char** argv ) {
    get_block_cmd->add_flag("--raw", params.get_braw, localized("Get raw block from the blockchain") );
    get_block_cmd->add_flag("--header", params.get_bheader, localized("Get block header from the blockchain") );
    get_block_cmd->add_flag("--header-with-extensions", params.get_bheader_extensions, localized("Get block header with block exntesions from the blockchain") );
+   get_block_cmd->add_flag("--header-state", params.get_bhs,
+      localized("Get the block number, id and header from the fork database, or the block log once irreversible"));
 
    get_block_cmd->callback([&params] {
       int num_flags = params.get_bhs + params.get_binfo + params.get_braw + params.get_bheader + params.get_bheader_extensions;
-      SYSC_ASSERT( num_flags <= 1, "ERROR: Only one of the following flags can be set: --info, --raw, --header, --header-with-extensions." );
+      SYSC_ASSERT( num_flags <= 1, "ERROR: Only one of the following flags can be set: --info, --raw, --header, "
+                                   "--header-with-extensions, --header-state." );
       if (params.get_binfo) {
          std::optional<int64_t> block_num;
          try {
@@ -2579,13 +2979,16 @@ int main( int argc, char** argv ) {
          } catch (...) {
             // error is handled in assertion below
          }
-         SYSC_ASSERT( block_num.has_value() && (*block_num > 0), "Invalid block num: ${block_num}", ("block_num", params.blockArg) );
+         SYSC_ASSERT( block_num.has_value() && (*block_num > 0) && (*block_num <= std::numeric_limits<uint32_t>::max()),
+                      "Invalid block num: ${block_num}", ("block_num", params.blockArg) );
          const auto arg = fc::variant_object("block_num", static_cast<uint32_t>(*block_num));
          std::cout << fc::json::to_pretty_string(call(get_block_info_func, arg)) << std::endl;
       } else {
          const auto arg = fc::variant_object("block_num_or_id", params.blockArg);
          if (params.get_braw) {
             std::cout << fc::json::to_pretty_string(call(get_raw_block_func, arg)) << std::endl;
+         } else if (params.get_bhs) {
+            std::cout << fc::json::to_pretty_string(call(get_block_header_state_func, arg)) << std::endl;
          } else if (params.get_bheader || params.get_bheader_extensions) {
             std::cout << fc::json::to_pretty_string(
                call(get_block_header_func,
@@ -2606,6 +3009,37 @@ int main( int argc, char** argv ) {
    get_account_cmd->add_option("core-symbol", coresym, localized("The expected core symbol of the chain you are querying"));
    get_account_cmd->add_flag("--json,-j", print_json, localized("Output in JSON format") );
    get_account_cmd->callback([&]() { get_account(accountName, coresym, print_json); });
+
+   // get accounts
+   vector<string> authorizers;
+   CLI::App* get_accounts_cmd = get_cmd->add_subcommand("accounts",
+      localized("Retrieve the account permissions that accounts, account@permission levels and public keys satisfy in "
+                "part or whole; the node must set enable-account-queries = true"));
+   get_accounts_cmd->add_option("authorizers", authorizers,
+      localized("Each an account (any of its permissions), an account@permission or a public key"))->required();
+   get_accounts_cmd->callback([&] {
+      sysio::chain_apis::account_query_db::get_accounts_by_authorizers_params query;
+      for (const string& authorizer : authorizers) {
+         if (authorizer.find('@') != string::npos) {
+            const permission_level level = to_permission_level(authorizer);
+            SYSC_ASSERT(!level.actor.empty(), "ERROR: '${a}' names no account", ("a", authorizer));
+            query.accounts.push_back({level});
+         } else if (!authorizer.empty() && name::is_valid_literal(authorizer)) {
+            query.accounts.push_back({permission_level{name(authorizer), name{}}});
+         } else {
+            try {
+               query.keys.push_back(public_key_type::from_string(authorizer));
+            } SYS_RETHROW_EXCEPTIONS(public_key_type_exception,
+                                     "'{}' is not an account, account@permission or public key", authorizer)
+         }
+      }
+      try {
+         std::cout << fc::json::to_pretty_string(call(get_accounts_by_authorizers_func, query)) << std::endl;
+      } catch (const chain::missing_chain_api_plugin_exception&) {
+         SYSC_ASSERT(false, "ERROR: ${url} does not serve get_accounts_by_authorizers, which needs chain_api_plugin "
+                            "with enable-account-queries = true", ("url", ::default_url));
+      }
+   });
 
    // get code
    string codeFilename;
@@ -2815,7 +3249,124 @@ int main( int argc, char** argv ) {
       std::cout << fc::json::to_pretty_string(call(get_block_trace_func, arg)) << std::endl;
    });
 
-   get_schedule_subcommand{get_cmd};
+   // Block window of a trace API scan. The node caps a scan at its trace-max-block-range, at its last recorded block
+   // and at its per-response action limit, reports the range it scanned, and is resumed at block_num_end + 1. Without
+   // --block-num-start clio scans the most recent window: the default trace-max-block-range of blocks ending at
+   // --block-num-end or the head, whichever is lower, paged by that resume rule until it is covered or nothing more
+   // is recorded, so it reaches the latest recorded block whatever cuts a page short. When the node has recorded
+   // nothing in that window, the window ends at the node's last recorded block instead.
+   static constexpr uint32_t trace_default_max_block_range = 1000; // trace_api_plugin's default trace-max-block-range
+   /// The --block-num-start / --block-num-end of one trace command.
+   struct trace_block_range {
+      uint32_t start = 0;
+      uint32_t end   = std::numeric_limits<uint32_t>::max();
+   };
+   auto add_trace_block_range_options = [](CLI::App* cmd, trace_block_range& range) {
+      cmd->add_option("--block-num-start", range.start,
+                      localized("First block to scan, inclusive; without it the scan covers the most recent "
+                                "${n} blocks up to --block-num-end or the head", ("n", trace_default_max_block_range)));
+      cmd->add_option("--block-num-end", range.end,
+                      localized("Last block to scan, inclusive, defaults to the head; with --block-num-start the "
+                                "node caps the scan at its trace-max-block-range and reports the range it scanned"));
+   };
+   // `items_field` names the response's result array: `actions` or `transfers`.
+   auto send_trace_scan = [](CLI::App* cmd, const trace_block_range& range, const string& path,
+                             const string& items_field, fc::mutable_variant_object request) -> fc::variant {
+      if (cmd->count("--block-num-start") > 0) {
+         request("block_num_start", range.start)("block_num_end", range.end);
+         return call(path, request);
+      }
+      // One request for the blocks [start, end].
+      auto scan = [&](uint32_t start, uint32_t end) {
+         request("block_num_start", start)("block_num_end", end);
+         return call(path, request);
+      };
+      // The window of trace_default_max_block_range blocks ending at `tip`, paged until it is covered or the node
+      // has nothing more recorded.
+      auto scan_window = [&](uint32_t tip) {
+         const uint32_t start       = tip - std::min(tip, trace_default_max_block_range - 1);
+         uint32_t       scanned_end = start == 0 ? 0 : start - 1;
+         fc::variants   items;
+         for (uint32_t next = start;;) {
+            const fc::variant page       = scan(next, tip);
+            const uint32_t    page_start = page["block_num_start"].as<uint32_t>();
+            const uint32_t    page_end   = page["block_num_end"].as<uint32_t>();
+            if (page_end < page_start) // nothing recorded from `next` on
+               break;
+            const fc::variants& page_items = page.get_object()[items_field].get_array();
+            items.insert(items.end(), page_items.begin(), page_items.end());
+            scanned_end = page_end;
+            if (page_end >= tip)
+               break;
+            next = page_end + 1;
+         }
+         return fc::mutable_variant_object()
+            ("block_num_start", start)
+            ("block_num_end", scanned_end)
+            (items_field, std::move(items));
+      };
+
+      const fc::mutable_variant_object window = scan_window(std::min(range.end, get_info().head_block_num));
+      const uint32_t start = window["block_num_start"].as<uint32_t>();
+      if (start == 0 || window["block_num_end"].as<uint32_t>() >= start)
+         return window;
+      // Nothing recorded from `start` on: the node's last recorded block is below it. A one-block scan reports the
+      // block scanned when the node has recorded it and nothing scanned when not, so search for the last one.
+      uint32_t recorded         = 0;
+      uint32_t highest_possible = start - 1;
+      while (recorded < highest_possible) {
+         const uint32_t probe = recorded + (highest_possible - recorded + 1) / 2;
+         if (scan(probe, probe)["block_num_end"].as<uint32_t>() >= probe)
+            recorded = probe;
+         else
+            highest_possible = probe - 1;
+      }
+      return scan_window(recorded);
+   };
+
+   // get actions
+   string            trace_receiver;
+   string            trace_account;
+   string            trace_action;
+   bool              trace_include_notifications = false;
+   trace_block_range actions_range;
+   CLI::App* get_actions_cmd = get_cmd->add_subcommand("actions",
+      localized("Retrieve actions from trace logs in a block range, filtered by receiver, contract account and "
+                "action name"));
+   get_actions_cmd->add_option("--receiver", trace_receiver, localized("Only actions run by this receiver"));
+   get_actions_cmd->add_option("--account", trace_account, localized("Only actions of this contract account"));
+   get_actions_cmd->add_option("--action", trace_action, localized("Only actions with this name"));
+   get_actions_cmd->add_flag("--include-notifications", trace_include_notifications,
+                             localized("Also match notifications when only one of --receiver and --account is given"));
+   add_trace_block_range_options(get_actions_cmd, actions_range);
+   get_actions_cmd->callback([&] {
+      fc::mutable_variant_object arg;
+      arg("include_notifications", trace_include_notifications);
+      if (!trace_receiver.empty()) arg("receiver", name(trace_receiver));
+      if (!trace_account.empty())  arg("account", name(trace_account));
+      if (!trace_action.empty())   arg("action", name(trace_action));
+      std::cout << fc::json::to_pretty_string(
+                      send_trace_scan(get_actions_cmd, actions_range, get_actions_trace_func, "actions", arg))
+                << std::endl;
+   });
+
+   // get token_transfers
+   string            trace_token_contract;
+   trace_block_range token_transfers_range;
+   CLI::App* get_token_transfers_cmd = get_cmd->add_subcommand("token_transfers",
+      localized("Retrieve token transfers from trace logs in a block range, one per transfer"));
+   get_token_transfers_cmd->add_option("--contract,-c", trace_token_contract,
+                                       localized("The token contract, defaults to sysio.token"));
+   add_trace_block_range_options(get_token_transfers_cmd, token_transfers_range);
+   get_token_transfers_cmd->callback([&] {
+      fc::mutable_variant_object arg;
+      if (!trace_token_contract.empty()) arg("token_contract", name(trace_token_contract));
+      std::cout << fc::json::to_pretty_string(send_trace_scan(get_token_transfers_cmd, token_transfers_range,
+                                                              get_token_transfers_trace_func, "transfers", arg))
+                << std::endl;
+   });
+
+   get_schedule_subcommand getSchedule{get_cmd};
    auto getTransactionId = get_transaction_id_subcommand{get_cmd};
 
    // get supported_protocol_features
@@ -2823,6 +3374,30 @@ int main( int argc, char** argv ) {
       protocol_features_t supported_features;
       supported_features = get_supported_protocol_features();
       std::cout << supported_features.names << std::endl;
+   });
+
+   // get activated_protocol_features
+   uint32_t activated_features_lower = 0;
+   uint32_t activated_features_upper = std::numeric_limits<uint32_t>::max();
+   bool     activated_features_by_block_num = false;
+   bool     activated_features_reverse      = false;
+   CLI::App* get_activated_features_cmd = get_cmd->add_subcommand("activated_protocol_features",
+      localized("Get the protocol features activated on the chain, in activation order"));
+   get_activated_features_cmd->add_option("-L,--lower", activated_features_lower,
+      localized("Lowest activation ordinal to return, inclusive, or block number with --search-by-block-num"));
+   get_activated_features_cmd->add_option("-U,--upper", activated_features_upper,
+      localized("Highest activation ordinal to return, inclusive, or block number with --search-by-block-num"));
+   get_activated_features_cmd->add_flag("--search-by-block-num", activated_features_by_block_num,
+      localized("Bound by activation block number instead of activation ordinal"));
+   get_activated_features_cmd->add_flag("-r,--reverse", activated_features_reverse,
+                                        localized("Iterate in reverse order"));
+   get_activated_features_cmd->callback([&] {
+      const fc::variant arg = fc::mutable_variant_object()
+         ("lower_bound", activated_features_lower)
+         ("upper_bound", activated_features_upper)
+         ("search_by_block_num", activated_features_by_block_num)
+         ("reverse", activated_features_reverse);
+      std::cout << fc::json::to_pretty_string(call(get_activated_protocol_features_func, arg)) << std::endl;
    });
 
    // set subcommand
@@ -3036,7 +3611,6 @@ int main( int argc, char** argv ) {
    string recipient;
    string amount;
    string memo;
-   bool pay_ram = false;
 
    auto transfer_cmd = app.add_subcommand("transfer", localized("Transfer tokens from account to account"));
    transfer_cmd->add_option("sender", sender, localized("The account sending tokens"))->required();
@@ -3044,18 +3618,12 @@ int main( int argc, char** argv ) {
    transfer_cmd->add_option("amount", amount, localized("The amount of tokens to send"))->required();
    transfer_cmd->add_option("memo", memo, localized("The memo for the transfer"));
    transfer_cmd->add_option("--contract,-c", con, localized("The contract that controls the token, defaults to sysio.token for asset amounts"));
-   transfer_cmd->add_flag("--pay-ram-to-open", pay_ram, localized("Pay RAM to open recipient's token balance row"));
 
    add_standard_transaction_options_plus_signing(transfer_cmd, "sender@active");
    transfer_cmd->callback([&] {
       auto transfer_amount = to_asset(name(con), amount);
       auto transfer = create_transfer(con, name(sender), name(recipient), transfer_amount, memo);
-      if (!pay_ram) {
-         send_actions( { transfer }, signing_keys_opt.get_keys());
-      } else {
-         auto open_ = create_open(con, name(recipient), transfer_amount.get_symbol(), name(sender));
-         send_actions( { open_, transfer }, signing_keys_opt.get_keys());
-      }
+      send_actions( { transfer }, signing_keys_opt.get_keys());
    });
 
    // Net subcommand
@@ -3176,7 +3744,11 @@ int main( int argc, char** argv ) {
    {
       auto import_wallet_cmd = wallet_cmd->add_subcommand("import", localized("Import private key into wallet"));
       import_wallet_cmd->add_option("-n,--name", wallet_name, localized("The name of the wallet to import key into"));
-      import_wallet_cmd->add_option("--private-key", wallet_key_str, localized("Private key to import (WIF, PVT_K1_/PVT_R1_/PVT_EM_ prefixed, or 0x hex for EM)"))->expected(0, 1);
+      import_wallet_cmd
+         ->add_option("--private-key", wallet_key_str,
+                      localized("Private key to import (WIF, PVT_K1_/PVT_R1_/PVT_EM_/PVT_ED_/PVT_BLS_ prefixed, or a "
+                                "raw Ethereum secret: 64 hex, 0x optional)"))
+         ->expected(0, 1);
       import_wallet_cmd->callback([&wallet_name, &wallet_key_str] {
          if( wallet_key_str.size() == 0 ) {
             std::cout << localized("private key: ");
@@ -3185,12 +3757,7 @@ int main( int argc, char** argv ) {
             fc::set_console_echo(true);
          }
 
-         private_key_type wallet_key;
-         try {
-            wallet_key = private_key_type::from_string( wallet_key_str );
-         } catch (...) {
-            SYS_THROW(private_key_type_exception, "Invalid private key")
-         }
+         const private_key_type wallet_key = parse_wallet_private_key(wallet_key_str);
          public_key_type pubkey = wallet_key.get_public_key();
 
          fc::variants vs = {fc::variant(wallet_name), fc::variant(wallet_key)};
@@ -3346,15 +3913,25 @@ int main( int argc, char** argv ) {
    bool push_trx = false;
 
    auto sign_cmd = app.add_subcommand("sign", localized("Sign a transaction"));
+   // Not required(): the em_* / ed_* subcommands below sign other payloads. CLI11 would demand a required positional
+   // for them too, and would even take a subcommand's name as the transaction.
    sign_cmd->add_option("transaction", trx_json_to_sign,
-                                  localized("The JSON string or filename defining the transaction to sign"))->required()->capture_default_str();
+                                  localized("The JSON string or filename defining the transaction to sign"))->capture_default_str();
    sign_cmd->add_option("-k,--private-key", str_private_key, localized("The private key that will be used to sign the transaction"))->expected(0, 1);
    sign_cmd->add_option("--public-key", str_public_key, localized("Ask ${exec} to sign with the corresponding private key of the given public key", ("exec", key_store_executable_name)));
    sign_cmd->add_option("-c,--chain-id", str_chain_id, localized("The chain id that will be used to sign the transaction"));
    sign_cmd->add_flag("-p,--push-transaction", push_trx, localized("Push transaction after signing"));
 
    sign_cmd->callback([&] {
-
+      // CLI11 runs this callback after a subcommand's own; a subcommand signs something other than a transaction.
+      if (!sign_cmd->get_subcommands().empty())
+         return;
+      // An optional `transaction` lets `-k` take the next argument even when it is the transaction (`sign -k <trx>`,
+      // key typed at the prompt), which CLI11 left to the positional while it was required. Take it back only when it
+      // can be a transaction: anything else may be a mistyped key, which the transaction parser would print.
+      if (trx_json_to_sign.empty() && looks_like_transaction(str_private_key))
+         std::swap(trx_json_to_sign, str_private_key);
+      SYSC_ASSERT( !trx_json_to_sign.empty(), "ERROR: transaction is required" );
       SYSC_ASSERT( str_private_key.empty() || str_public_key.empty(), "ERROR: Either -k/--private-key or --public-key or none of them can be set" );
       fc::variant trx_var = json_from_file_or_string(trx_json_to_sign);
 
@@ -3365,7 +3942,7 @@ int main( int argc, char** argv ) {
          if( vo.contains("packed_trx") ) {
             packed_transaction packed_trx;
             try {
-              fc::from_variant<packed_transaction>( trx_var, packed_trx );
+              packed_trx = to_packed_transaction( trx_var );
             } SYS_RETHROW_EXCEPTIONS( transaction_type_exception, "Invalid packed transaction format: '{}'",
                                       fc::json::to_string(trx_var, fc::time_point::maximum()))
            const signed_transaction& strx = packed_trx.get_signed_transaction();
@@ -3404,11 +3981,7 @@ int main( int argc, char** argv ) {
             std::getline( std::cin, str_private_key, '\n' );
             fc::set_console_echo(true);
          }
-         private_key_type priv_key;
-         try {
-            priv_key = private_key_type::from_string(str_private_key);
-         } SYS_RETHROW_EXCEPTIONS(private_key_type_exception, "Invalid private key")
-         trx.sign(priv_key, *chain_id);
+         trx.sign(parse_private_key(str_private_key, fc::crypto::private_key::key_type::unknown), *chain_id);
       }
 
       if(push_trx) {
@@ -3422,6 +3995,14 @@ int main( int argc, char** argv ) {
          }
       }
    });
+
+   // Signatures by an external wallet's key: `sign <key type>_<payload>`, so each scheme stays unambiguous as more key
+   // types are added.
+   sign_cmd->require_subcommand(0, 1);
+   auto signEmDigest = sign_em_digest_subcommand(sign_cmd);
+   auto signEmDigestRecover = sign_em_digest_recover_subcommand(sign_cmd);
+   auto signEmMessage = sign_wallet_message_subcommand(sign_cmd, em_wallet_message);
+   auto signEdMessage = sign_wallet_message_subcommand(sign_cmd, ed_wallet_message);
 
    // Push subcommand
    auto push_cmd = app.add_subcommand("push", localized("Push arbitrary transactions to the blockchain"));
@@ -3554,17 +4135,7 @@ int main( int argc, char** argv ) {
          trxperm = transaction_perm_var.as<vector<permission_level>>();
       } SYS_RETHROW_EXCEPTIONS(transaction_type_exception, "Wrong transaction permissions format: '{}'", fc::json::to_log_string(transaction_perm_var));
 
-      auto accountPermissions = get_account_permissions(tx_permission);
-      if (accountPermissions.empty()) {
-         if (!proposer.empty()) {
-            accountPermissions = vector<permission_level>{{name(proposer), sysio::chain::config::active_name}};
-         } else {
-            SYS_THROW(missing_auth_exception, "Authority is not provided (either by multisig parameter <proposer> or -p)");
-         }
-      }
-      if (proposer.empty()) {
-         proposer = name(accountPermissions.at(0).actor).to_string();
-      }
+      auto accountPermissions = get_signer_permissions(proposer, "proposer");
 
       transaction trx;
 
@@ -3623,17 +4194,7 @@ int main( int argc, char** argv ) {
          trx_var = trx; // implicit conversion serializes vector<char> action data as hex
       }
 
-      auto account_permissions = get_account_permissions(tx_permission);
-      if (account_permissions.empty()) {
-         if (!proposer.empty()) {
-            account_permissions = vector<permission_level>{{name(proposer), sysio::chain::config::active_name}};
-         } else {
-            SYS_THROW(missing_auth_exception, "Authority is not provided (either by multisig parameter <proposer> or -p)");
-         }
-      }
-      if (proposer.empty()) {
-         proposer = name(account_permissions.at(0).actor).to_string();
-      }
+      auto account_permissions = get_signer_permissions(proposer, "proposer");
 
       auto args = fc::mutable_variant_object()
          ("proposer", proposer )
@@ -3922,7 +4483,7 @@ int main( int argc, char** argv ) {
    approve->add_option("proposer", proposer, localized("The proposer name (string)"))->required();
    approve->add_option("proposal_name", proposal_name, localized("The proposal name (string)"))->required();
    approve->add_option("permissions", perm, localized("The JSON string of filename defining approving permissions"))->required();
-   approve->add_option("proposal_hash", proposal_hash, localized("Hash of proposed transaction (i.e. transaction ID) to optionally enforce as a condition of the approval"));
+   approve->add_option("proposal_hash", proposal_hash, localized("Hash of the proposed transaction being approved (its transaction ID, printed by `multisig review` as transaction_id)"))->required();
    approve->callback([&] { approve_or_unapprove("approve"); });
 
    // multisig unapprove
@@ -3954,17 +4515,7 @@ int main( int argc, char** argv ) {
    cancel->add_option("proposal_name", proposal_name, localized("The proposal name (string)"))->required();
    cancel->add_option("canceler", canceler, localized("The canceler name (string)"));
    cancel->callback([&]() {
-      auto accountPermissions = get_account_permissions(tx_permission);
-      if (accountPermissions.empty()) {
-         if (!canceler.empty()) {
-            accountPermissions = vector<permission_level>{{name(canceler), sysio::chain::config::active_name}};
-         } else {
-            SYS_THROW(missing_auth_exception, "Authority is not provided (either by multisig parameter <canceler> or -p)");
-         }
-      }
-      if (canceler.empty()) {
-         canceler = name(accountPermissions.at(0).actor).to_string();
-      }
+      auto accountPermissions = get_signer_permissions(canceler, "canceler");
       auto args = fc::mutable_variant_object()
          ("proposer", proposer)
          ("proposal_name", proposal_name)
@@ -3982,17 +4533,7 @@ int main( int argc, char** argv ) {
    exec->add_option("proposal_name", proposal_name, localized("The proposal name (string)"))->required();
    exec->add_option("executer", executer, localized("The account paying for execution (string)"));
    exec->callback([&] {
-      auto accountPermissions = get_account_permissions(tx_permission);
-      if (accountPermissions.empty()) {
-         if (!executer.empty()) {
-            accountPermissions = vector<permission_level>{{name(executer), sysio::chain::config::active_name}};
-         } else {
-            SYS_THROW(missing_auth_exception, "Authority is not provided (either by multisig parameter <executer> or -p)");
-         }
-      }
-      if (executer.empty()) {
-         executer = name(accountPermissions.at(0).actor).to_string();
-      }
+      auto accountPermissions = get_signer_permissions(executer, "executer");
 
       auto args = fc::mutable_variant_object()
          ("proposer", proposer )
@@ -4036,15 +4577,20 @@ int main( int argc, char** argv ) {
    auto system = app.add_subcommand("system", localized("Send sysio.system contract action to the blockchain."));
    system->require_subcommand();
 
-   auto createAccountSystem = create_account_subcommand( system, false /*simple*/ );
+   new_user_subcommand newUser{system};
    auto registerProducer = register_producer_subcommand(system);
    auto unregisterProducer = unregister_producer_subcommand(system);
 
    auto listProducers = list_producers_subcommand(system);
 
-   auto claimRewards = claimrewards_subcommand(system);
+   system_claim_subcommand claimPay{system, sysio_system::action_claimpay,
+      "Claim the epoch pay credited to a producer, standby or batch operator"};
+   system_claim_subcommand claimNodeDistribution{system, sysio_system::action_claimnodedis,
+      "Claim the vested node owner distribution"};
 
    auto activate = activate_subcommand(system);
+
+   auto createLink = createlink_subcommand(system);
 
    // System-contract code/abi deployment routed through sysio.roa: the privileged roa contract
    // performs the inline setcode/setabi, makes the target privileged, and gifts the exact RAM out of

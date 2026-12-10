@@ -32,7 +32,6 @@ using namespace fc::network::ethereum;
 
 namespace eth = fc::network::ethereum;
 namespace fs = std::filesystem;
-namespace bfs = boost::filesystem;
 
 /* RLP encoding test data 01 */
 std::pair<std::string, std::string> test_str_01{"test123", "c88774657374313233"};
@@ -73,6 +72,70 @@ std::string test_tx_01_result = "02f84e827a690d8477359400847737208083018c80945fb
                                 "a43fb5c1cb000000000000000000000000000000000000000000000000000000000000003cc0";
 
 constexpr std::string_view test_contract_abi_json_file_01 = "ethereum-abi-complex-types-01.json";
+
+namespace abi_decode_fixture {
+/// Independent ABI bytes, field names and expected values shared by the ABI regressions.
+constexpr size_t word_hex_size = 64;
+constexpr size_t pair_size = 2;
+constexpr size_t hex_chars_per_byte = 2;
+constexpr std::string_view hex_prefix = "0x";
+constexpr std::string_view selector = "12345678";
+constexpr char array_field[] = "values";
+constexpr char string_field[] = "label";
+constexpr char first_tuple_field[] = "first";
+constexpr char second_tuple_field[] = "second";
+constexpr std::string_view first_uint = "1";
+constexpr std::string_view second_uint = "2";
+constexpr std::string_view third_uint = "3";
+constexpr std::string_view fourth_uint = "4";
+constexpr uint64_t first_uint_value = 1;
+constexpr uint64_t second_uint_value = 2;
+constexpr uint64_t third_uint_value = 3;
+constexpr uint64_t fourth_uint_value = 4;
+constexpr std::string_view first_string = "a";
+constexpr std::string_view second_string = "b";
+constexpr std::string_view uint_pair =
+   "0000000000000000000000000000000000000000000000000000000000000001"
+   "0000000000000000000000000000000000000000000000000000000000000002";
+constexpr std::string_view second_uint_pair =
+   "0000000000000000000000000000000000000000000000000000000000000003"
+   "0000000000000000000000000000000000000000000000000000000000000004";
+
+/** Build a static tuple descriptor with distinct uint256 fields for the object decoder. */
+eth::abi::component_type uint_pair_tuple() {
+   return eth::abi::component_type{std::string{}, eth::abi::data_type::tuple,
+                                   {eth::abi::component_type{first_tuple_field, eth::abi::data_type::uint256},
+                                    eth::abi::component_type{second_tuple_field, eth::abi::data_type::uint256}}};
+}
+
+/** Build matching input/output array descriptors without using the ABI encoder. */
+eth::abi::contract array_contract(eth::abi::data_type element_type, size_t size) {
+   eth::abi::component_type component;
+   component.type = element_type;
+   component.list_config = {.is_list = true, .size = size};
+   eth::abi::contract contract{};
+   contract.inputs = {component};
+   contract.outputs = {component};
+   return contract;
+}
+
+/** Check the shape and ordered values returned for a two-element ABI array. */
+void check_pair(const fc::variant& decoded, std::string_view first, std::string_view second) {
+   BOOST_REQUIRE(decoded.is_array());
+   const auto& values = decoded.get_array();
+   BOOST_REQUIRE_EQUAL(values.size(), pair_size);
+   BOOST_CHECK_EQUAL(values[0].as_string(), first);
+   BOOST_CHECK_EQUAL(values[1].as_string(), second);
+}
+
+/** Check the two named fields returned for a static tuple. */
+void check_tuple_pair(const fc::variant& decoded, std::string_view first, std::string_view second) {
+   BOOST_REQUIRE(decoded.is_object());
+   BOOST_REQUIRE_EQUAL(decoded.get_object().size(), pair_size);
+   BOOST_CHECK_EQUAL(decoded[first_tuple_field].as_string(), first);
+   BOOST_CHECK_EQUAL(decoded[second_tuple_field].as_string(), second);
+}
+} // namespace abi_decode_fixture
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(rlp_encoder)
@@ -126,7 +189,7 @@ FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(can_load_abi_json_file) try {
    using namespace fc::network::ethereum;
-   auto abi_filename = fc::test::get_test_fixtures_path() / bfs::path(test_contract_abi_json_file_01);
+   auto abi_filename = fc::test::get_test_fixtures_path() / std::filesystem::path(test_contract_abi_json_file_01);
    auto contract_abis =
       fc::network::ethereum::abi::parse_contracts(std::filesystem::path(abi_filename.generic_string()));
    BOOST_CHECK(contract_abis.size() >= 2);
@@ -135,7 +198,7 @@ FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(validate_contract_function_signature_and_selector) try {
 
-   auto abi_filename = fc::test::get_test_fixtures_path() / bfs::path(test_contract_abi_json_file_01);
+   auto abi_filename = fc::test::get_test_fixtures_path() / std::filesystem::path(test_contract_abi_json_file_01);
    auto contract_abis =
       eth::abi::parse_contracts(fs::path(abi_filename.generic_string())) |
       std::views::filter([&](auto& contract) { return contract.type == eth::abi::invoke_target_type::function; }) |
@@ -173,7 +236,7 @@ FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(validate_contract_invoke_encode_decode) try {
 
-   auto abi_filename = fc::test::get_test_fixtures_path() / bfs::path(test_contract_abi_json_file_01);
+   auto abi_filename = fc::test::get_test_fixtures_path() / std::filesystem::path(test_contract_abi_json_file_01);
    auto contract_abis =
       eth::abi::parse_contracts(fs::path(abi_filename.generic_string())) |
       std::views::filter([&](auto& contract) { return contract.type == eth::abi::invoke_target_type::function; }) |
@@ -349,7 +412,7 @@ FC_LOG_AND_RETHROW();
 // previously wrapped size_t and bypassed the `offset + 32 <= data_size` check, or (c) declares more
 // array elements than the buffer can hold. See the pre-launch audit findings on ethereum_abi.cpp.
 BOOST_AUTO_TEST_CASE(decode_rejects_malicious_offsets_and_lengths) try {
-   auto abi_filename = fc::test::get_test_fixtures_path() / bfs::path(test_contract_abi_json_file_01);
+   auto abi_filename = fc::test::get_test_fixtures_path() / std::filesystem::path(test_contract_abi_json_file_01);
    auto contract_abis =
       eth::abi::parse_contracts(fs::path(abi_filename.generic_string())) |
       std::views::filter([&](auto& contract) { return contract.type == eth::abi::invoke_target_type::function; }) |
@@ -380,6 +443,224 @@ BOOST_AUTO_TEST_CASE(decode_rejects_malicious_offsets_and_lengths) try {
          "0000000000000000000000000000000000000000000000000000000000000040"; // array length = 64
       BOOST_CHECK_THROW(eth::contract_decode_data(orders_abi, encoded, true), fc::exception);
    }
+}
+FC_LOG_AND_RETHROW();
+
+/** A static fixed array is inline, including after an input selector; partial words are rejected. */
+BOOST_AUTO_TEST_CASE(abi_decode_sole_static_array) try {
+   using namespace abi_decode_fixture;
+   const auto contract = array_contract(eth::abi::data_type::uint256, pair_size);
+   BOOST_CHECK(!contract.outputs[0].is_dynamic());
+   const auto encoded = eth::contract_encode_data(
+      contract, fc::variants{fc::variant(fc::variants{first_uint_value, second_uint_value})});
+   BOOST_CHECK_EQUAL(encoded.substr(selector.size()), uint_pair);
+   check_pair(eth::contract_decode_data(contract, encoded, true), first_uint, second_uint);
+   for (const bool inputs : {false, true}) {
+      const auto prefix = std::string(hex_prefix) + (inputs ? std::string(selector) : std::string{});
+      check_pair(eth::contract_decode_data(contract, prefix + std::string(uint_pair), inputs), first_uint, second_uint);
+      for (size_t length = 0; length < uint_pair.size(); length += hex_chars_per_byte) {
+         BOOST_CHECK_THROW(
+            eth::contract_decode_data(contract, prefix + std::string(uint_pair.substr(0, length)), inputs),
+            fc::exception);
+      }
+   }
+}
+FC_LOG_AND_RETHROW();
+
+/** A negative value of a signed type encodes as two's complement; an unsigned type refuses it. */
+BOOST_AUTO_TEST_CASE(abi_encode_negative_integers) try {
+   using namespace abi_decode_fixture;
+   const std::string minus_one(word_hex_size, 'f');
+   const std::string minus_128 = std::string(word_hex_size - hex_chars_per_byte, 'f') + "80";
+   const fc::variants negative_pair{fc::variant(fc::variants{fc::variant(int64_t{-1}), fc::variant(int64_t{-128})})};
+
+   for (const eth::abi::data_type type : {eth::abi::data_type::int8, eth::abi::data_type::int64}) {
+      const auto contract = array_contract(type, pair_size);
+      const auto encoded  = eth::contract_encode_data(contract, negative_pair);
+      BOOST_CHECK_EQUAL(encoded.substr(selector.size()), minus_one + minus_128);
+      check_pair(eth::contract_decode_data(contract, encoded, true), "-1", "-128");
+   }
+   for (const eth::abi::data_type type : {eth::abi::data_type::uint8, eth::abi::data_type::uint64}) {
+      BOOST_CHECK_THROW(eth::contract_encode_data(array_contract(type, pair_size), negative_pair),
+                        fc::parse_error_exception);
+   }
+}
+FC_LOG_AND_RETHROW();
+
+/** A fixed array of static tuples is inline, with each tuple occupying two consecutive words. */
+BOOST_AUTO_TEST_CASE(abi_decode_sole_static_tuple_array) try {
+   using namespace abi_decode_fixture;
+   auto contract = array_contract(eth::abi::data_type::tuple, pair_size);
+   contract.outputs[0].components = uint_pair_tuple().components;
+   contract.inputs = contract.outputs;
+   BOOST_CHECK(!contract.outputs[0].is_dynamic());
+   const auto payload = std::string(uint_pair) + std::string(second_uint_pair);
+   const auto encoded = eth::contract_encode_data(
+      contract, fc::variants{fc::variant(fc::variants{fc::variant(fc::variants{first_uint_value, second_uint_value}),
+                                                    fc::variant(fc::variants{third_uint_value, fourth_uint_value})})});
+   BOOST_CHECK_EQUAL(encoded.substr(selector.size()), payload);
+   for (const bool inputs : {false, true}) {
+      const auto prefix = std::string(hex_prefix) + (inputs ? std::string(selector) : std::string{});
+      const auto decoded = eth::contract_decode_data(contract, prefix + payload, inputs);
+      BOOST_REQUIRE(decoded.is_array());
+      BOOST_REQUIRE_EQUAL(decoded.get_array().size(), pair_size);
+      check_tuple_pair(decoded.get_array()[0], first_uint, second_uint);
+      check_tuple_pair(decoded.get_array()[1], third_uint, fourth_uint);
+   }
+}
+FC_LOG_AND_RETHROW();
+
+/** Static arrays and tuples occupy two head words before a dynamic parameter's offset. */
+BOOST_AUTO_TEST_CASE(abi_decode_static_array_in_multiple_parameters) try {
+   using namespace abi_decode_fixture;
+   constexpr std::string_view string_tail =
+      "0000000000000000000000000000000000000000000000000000000000000060" // string offset
+      "0000000000000000000000000000000000000000000000000000000000000001" // string length
+      "6100000000000000000000000000000000000000000000000000000000000000"; // "a"
+   for (const bool tuple : {false, true})
+      for (const bool named : {false, true}) {
+         auto contract = array_contract(eth::abi::data_type::uint256, pair_size);
+         if (tuple)
+            contract.outputs[0] = uint_pair_tuple();
+         contract.outputs[0].name = named ? array_field : std::string_view{};
+         contract.outputs.emplace_back(named ? std::string(string_field) : std::string{}, eth::abi::data_type::string);
+         contract.inputs = contract.outputs;
+         const auto encoded = eth::contract_encode_data(
+            contract, fc::variants{fc::variant(fc::variants{first_uint_value, second_uint_value}),
+                                   std::string(first_string)});
+         BOOST_CHECK_EQUAL(encoded.substr(selector.size()), std::string(uint_pair) + std::string(string_tail));
+         for (const bool inputs : {false, true}) {
+            const auto prefix = std::string(hex_prefix) + (inputs ? std::string(selector) : std::string{});
+            const auto decoded = eth::contract_decode_data(
+               contract, prefix + std::string(uint_pair) + std::string(string_tail), inputs);
+            if (named) {
+               BOOST_REQUIRE(decoded.is_object());
+               if (tuple)
+                  check_tuple_pair(decoded[array_field], first_uint, second_uint);
+               else
+                  check_pair(decoded[array_field], first_uint, second_uint);
+               BOOST_CHECK_EQUAL(decoded[string_field].as_string(), first_string);
+            } else {
+               BOOST_REQUIRE(decoded.is_array());
+               BOOST_REQUIRE_EQUAL(decoded.get_array().size(), pair_size);
+               if (tuple)
+                  check_tuple_pair(decoded.get_array()[0], first_uint, second_uint);
+               else
+                  check_pair(decoded.get_array()[0], first_uint, second_uint);
+               BOOST_CHECK_EQUAL(decoded.get_array()[1].as_string(), first_string);
+            }
+         }
+      }
+}
+FC_LOG_AND_RETHROW();
+
+/** Fixed arrays of dynamic elements retain outer and element-relative offsets. */
+BOOST_AUTO_TEST_CASE(abi_decode_fixed_array_of_strings) try {
+   using namespace abi_decode_fixture;
+   constexpr std::string_view encoded =
+      "0000000000000000000000000000000000000000000000000000000000000020" // array offset
+      "0000000000000000000000000000000000000000000000000000000000000040" // first string offset
+      "0000000000000000000000000000000000000000000000000000000000000080" // second string offset
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "6100000000000000000000000000000000000000000000000000000000000000" // "a"
+      "0000000000000000000000000000000000000000000000000000000000000001"
+      "6200000000000000000000000000000000000000000000000000000000000000"; // "b"
+   const auto contract = array_contract(eth::abi::data_type::string, pair_size);
+   BOOST_CHECK(contract.outputs[0].is_dynamic());
+   BOOST_CHECK_EQUAL(eth::contract_encode_data(
+                        contract, fc::variants{fc::variant(fc::variants{std::string(first_string),
+                                                                       std::string(second_string)})})
+                        .substr(selector.size()),
+                     encoded);
+   for (const bool inputs : {false, true}) {
+      const auto prefix = std::string(hex_prefix) + (inputs ? std::string(selector) : std::string{});
+      check_pair(eth::contract_decode_data(contract, prefix + std::string(encoded), inputs), first_string,
+                 second_string);
+      BOOST_CHECK_THROW(
+         eth::contract_decode_data(contract, prefix + std::string(encoded.substr(0, word_hex_size)), inputs),
+         fc::exception);
+      auto invalid = std::string(encoded);
+      invalid.replace(word_hex_size, word_hex_size, word_hex_size, 'f'); // out-of-range first element offset
+      BOOST_CHECK_THROW(eth::contract_decode_data(contract, prefix + invalid, inputs), fc::exception);
+   }
+}
+FC_LOG_AND_RETHROW();
+
+/** Dynamic arrays still read the outer offset and length, including an empty array. */
+BOOST_AUTO_TEST_CASE(abi_decode_dynamic_uint_array) try {
+   using namespace abi_decode_fixture;
+   constexpr size_t dynamic_size = 0;
+   constexpr std::string_view head =
+      "0000000000000000000000000000000000000000000000000000000000000020";
+   constexpr std::string_view length =
+      "0000000000000000000000000000000000000000000000000000000000000002";
+   const auto contract = array_contract(eth::abi::data_type::uint256, dynamic_size);
+   BOOST_CHECK(contract.outputs[0].is_dynamic());
+   BOOST_CHECK_EQUAL(eth::contract_encode_data(
+                        contract, fc::variants{fc::variant(fc::variants{first_uint_value, second_uint_value})})
+                        .substr(selector.size()),
+                     std::string(head) + std::string(length) + std::string(uint_pair));
+   for (const bool inputs : {false, true}) {
+      const auto prefix = std::string(hex_prefix) + (inputs ? std::string(selector) : std::string{});
+      const auto encoded = prefix + std::string(head) + std::string(length) + std::string(uint_pair);
+      check_pair(eth::contract_decode_data(contract, encoded, inputs), first_uint, second_uint);
+      const auto empty = eth::contract_decode_data(
+         contract, prefix + std::string(head) + std::string(word_hex_size, '0'), inputs);
+      BOOST_REQUIRE(empty.is_array());
+      BOOST_CHECK(empty.get_array().empty());
+      BOOST_CHECK_THROW(
+         eth::contract_decode_data(contract, encoded.substr(0, encoded.size() - hex_chars_per_byte), inputs),
+         fc::exception);
+      BOOST_CHECK_THROW(eth::contract_decode_data(contract, prefix + std::string(word_hex_size, 'f'), inputs),
+                        fc::exception);
+   }
+}
+FC_LOG_AND_RETHROW();
+
+/** An event decodes what its log's data holds: indexed parameters ride in topics and are left out, and the
+ *  parameters read by name, a lone one included. */
+BOOST_AUTO_TEST_CASE(event_decode_skips_indexed_parameters_and_names_a_lone_one) try {
+   constexpr std::string_view message_event_json =
+      R"({"type":"event","name":"OutboundMessage","inputs":[)"
+      R"({"name":"messageIndex","type":"uint64","indexed":true},)"
+      R"({"name":"chainHash","type":"bytes32","indexed":false},)"
+      R"({"name":"message","type":"bytes","indexed":false}]})";
+   constexpr std::string_view envelope_event_json =
+      R"({"type":"event","name":"OPPEnvelope","inputs":[{"name":"data","type":"bytes","indexed":false}]})";
+   constexpr std::string_view chain_hash = "1111111111111111111111111111111111111111111111111111111111111111";
+   constexpr std::string_view payload    = "abcd";
+   /// The head of a log whose data is (bytes32, bytes): the hash, then the bytes' offset past both head words.
+   constexpr std::string_view message_offset_word =
+      "0000000000000000000000000000000000000000000000000000000000000040";
+   /// The head of a log whose data is a lone bytes: its offset past the one head word.
+   constexpr std::string_view lone_offset_word =
+      "0000000000000000000000000000000000000000000000000000000000000020";
+   constexpr std::string_view payload_tail =
+      "0000000000000000000000000000000000000000000000000000000000000002"
+      "abcd000000000000000000000000000000000000000000000000000000000000";
+
+   const auto message_event = eth::abi::parse_contract(fc::json::from_string(std::string(message_event_json)));
+   BOOST_REQUIRE_EQUAL(message_event.inputs.size(), 3u);
+   BOOST_CHECK(message_event.inputs[0].indexed);
+   BOOST_CHECK(!message_event.inputs[1].indexed);
+   BOOST_CHECK(!message_event.inputs[2].indexed);
+
+   eth::ethereum_event_data message_log;
+   message_log.event_abi = message_event;
+   message_log.data =
+      hex_to_bytes(std::string(chain_hash) + std::string(message_offset_word) + std::string(payload_tail));
+   const auto message = message_log.decode<fc::variant_object>();
+   BOOST_REQUIRE(message.has_value());
+   BOOST_CHECK(!message->contains("messageIndex"));
+   BOOST_CHECK_EQUAL((*message)["chainHash"].as_string(), "0x" + std::string(chain_hash));
+   BOOST_CHECK_EQUAL((*message)["message"].as_string(), "0x" + std::string(payload));
+
+   eth::ethereum_event_data envelope_log;
+   envelope_log.event_abi = eth::abi::parse_contract(fc::json::from_string(std::string(envelope_event_json)));
+   envelope_log.data      = hex_to_bytes(std::string(lone_offset_word) + std::string(payload_tail));
+   const auto envelope    = envelope_log.decode<fc::variant_object>();
+   BOOST_REQUIRE(envelope.has_value());
+   BOOST_CHECK_EQUAL((*envelope)["data"].as_string(), "0x" + std::string(payload));
 }
 FC_LOG_AND_RETHROW();
 

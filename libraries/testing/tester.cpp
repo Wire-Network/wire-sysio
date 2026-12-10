@@ -5,15 +5,19 @@
 #include <sysio/chain/wast_to_wasm.hpp>
 #include <sysio/chain/sysio_contract.hpp>
 #include <sysio/chain/kv_table_objects.hpp>
+#include <sysio/chain/resource_limits.hpp>
 #include <sysio/testing/bls_utils.hpp>
+#include <sysio/testing/kv_map_store.hpp>
 #include <boost/iostreams/filtering_stream.hpp>
 #include <boost/iostreams/copy.hpp>
 #include <boost/iostreams/filter/gzip.hpp>
 
 #include <fstream>
 #include <array>
+#include <cstdlib>
 #include <ranges>
 #include <filesystem>
+#include <string_view>
 
 #include <contracts.hpp>
 
@@ -27,6 +31,23 @@ using bls_private_key = fc::crypto::bls::private_key;
 using bls_public_key = fc::crypto::bls::public_key;
 
 namespace sysio::testing {
+
+namespace {
+   constexpr auto             kv_engine_env_name = "SYSIO_TEST_KV_ENGINE";
+   constexpr std::string_view kv_engine_map      = "map";
+   constexpr auto             state_file_name    = "shared_memory.bin";
+
+   /// RAM NODE_DADDY self-issues at bootstrap. An issuer pays for its policy rows, and a tier-1 owner's personal RAM
+   /// covers 40 of them, fewer than many tests issue with the default account policy.
+   constexpr std::string_view node_daddy_self_funded_ram = "0.1000 SYS";
+   constexpr std::string_view zero_sys                   = "0.0000 SYS";
+
+} // namespace
+
+   kv_engine default_kv_engine() {
+      const char* engine = std::getenv(kv_engine_env_name);
+      return engine && engine == kv_engine_map ? kv_engine::map : kv_engine::chainbase;
+   }
 
    fc::logger test_logger = fc::logger::default_logger();
 
@@ -284,8 +305,9 @@ namespace sysio::testing {
          return true;  // only block number is signaled,
 
       case block_signal::accepted_block_header:
-         // should get accepted_block_header signal only once, and before accepted_block signal;
-         return !present;
+         // should get accepted_block_header signal before accepted_block signal; more than once only when an
+         // interrupted application of the block is retried
+         return !present || itr->second == block_signal::accepted_block_header;
 
       case block_signal::accepted_block:
          // should get accepted_block signal after accepted_block_header signal
@@ -318,7 +340,13 @@ namespace sysio::testing {
          }
       }
 
+      const bool state_exists = std::filesystem::exists(cfg.state_dir / state_file_name);
       control.reset( new controller(cfg, std::move(pfs), *expected_chain_id) );
+      if (_kv_engine == kv_engine::map) {
+         // Heap state outlives close() the way chainbase's file does, and only as long as that file.
+         if (!kv_map_store || !state_exists) kv_map_store = make_map_kv_store();
+         control->testing_set_kv_store(kv_map_store);
+      }
       if (root_matches) {
          control->initialize_root_extensions(std::move(*root_matches));
       }
@@ -637,26 +665,35 @@ namespace sysio::testing {
                                    .active   = active_auth,
                                 });
 
-      include_ram_gift &= has_roa;
-      include_ram_gift &= a.prefix() != sysio::chain::config::system_account_name;
-      if (include_ram_gift) {
-         // if bios contract with setalimits available then provide ram for account which is similar to what sysio.system contract does
+      // A policy comes only with the RAM gift, which gives the account finite limits: sysio.roa refuses a policy for an
+      // unlimited owner.
+      FC_ASSERT(!include_roa_policy || include_ram_gift, "create_account issues a ROA policy only with the RAM gift");
+
+      const bool under_roa = has_roa && !sysio::chain::config::is_system_account(a);
+      bool sysio_sets_limits = false;
+      if (under_roa) {
          const auto* acnt = control->find_account_metadata(sysio::chain::config::system_account_name);
          FC_ASSERT(acnt != nullptr, "system account metadata not found");
-         auto abi = acnt->get_abi();
-         if (std::ranges::any_of(abi.actions, [](const auto& action) { return action.name == "setalimits"_n; })) {
-            trx.actions.emplace_back(get_action(sysio::chain::config::system_account_name, "setalimits"_n,
-                                                vector<permission_level>{{sysio::chain::config::system_account_name, sysio::chain::config::active_name}},
-                                                fc::mutable_variant_object()
-                                                ("account", a)
-                                                ("ram_bytes", newaccount_ram) // matches newaccount_ram of system contract
-                                                ("net_weight", -1)
-                                                ("cpu_weight", -1)));
-         }
+         sysio_sets_limits = std::ranges::any_of(acnt->get_abi().actions,
+                                                 [](const auto& action) { return action.name == "setalimits"_n; });
+      }
+      // Without setalimits on sysio the new account keeps unlimited limits, so it gets neither the gift nor a policy.
+      include_ram_gift &= under_roa && sysio_sets_limits;
+      include_roa_policy &= include_ram_gift;
+
+      if (include_ram_gift) {
+         // provide ram for the account, similar to what the sysio.system contract does; NET and CPU stay unlimited
+         // unless a policy follows
+         const int64_t bandwidth_weight = include_roa_policy ? 0 : -1;
+         trx.actions.emplace_back(get_action(sysio::chain::config::system_account_name, "setalimits"_n,
+                                             vector<permission_level>{{sysio::chain::config::system_account_name, sysio::chain::config::active_name}},
+                                             fc::mutable_variant_object()
+                                             ("account", a)
+                                             ("ram_bytes", newaccount_ram) // matches newaccount_ram of system contract
+                                             ("net_weight", bandwidth_weight)
+                                             ("cpu_weight", bandwidth_weight)));
       }
 
-      include_roa_policy &= has_roa;
-      include_roa_policy &= a.prefix() != sysio::chain::config::system_account_name;
       if( include_roa_policy ) {
          // ramWeight of 4 SYS needed to cover wasmtest contract use
          trx.actions.emplace_back(get_action(config::roa_account_name, "addpolicy"_n,
@@ -699,11 +736,39 @@ namespace sysio::testing {
       return push_transaction(trx);
    }
 
+   std::optional<action> base_tester::finite_limits_action(account_name account) const {
+      if (control->db().find<account_object, by_name>(account) == nullptr)
+         return std::nullopt; // left for the contract to reject
+
+      int64_t ram = 0, net = 0, cpu = 0;
+      control->get_resource_limits_manager().get_account_limits(account, ram, net, cpu);
+      const bool sysio_account = sysio::chain::config::is_system_account(account);
+      if (ram >= 0 && (sysio_account || (net >= 0 && cpu >= 0)))
+         return std::nullopt;
+
+      constexpr int64_t finite_floor = 0;
+      return get_action(sysio::chain::config::system_account_name, "setalimits"_n,
+                        vector<permission_level>{{sysio::chain::config::system_account_name,
+                                                  sysio::chain::config::active_name}},
+                        fc::mutable_variant_object()
+                        ("account", account)
+                        ("ram_bytes", std::max(ram, finite_floor))
+                        ("net_weight", sysio_account ? net : std::max(net, finite_floor))
+                        ("cpu_weight", sysio_account ? cpu : std::max(cpu, finite_floor)));
+   }
+
    transaction_trace_ptr base_tester::add_roa_policy(account_name issuer, account_name owner, string net_weight,
                                                      string cpu_weight, string ram_weight, uint32_t time_block,
                                                      int64_t network_gen) {
       signed_transaction trx;
       set_transaction_headers(trx);
+
+      // The limits change in the same transaction as the grant: an unlimited RAM limit set to 0 on its own would fail
+      // the end-of-transaction RAM check.
+      std::optional<action> finite_limits = finite_limits_action(owner);
+      const bool sets_limits = finite_limits.has_value();
+      if (sets_limits)
+         trx.actions.emplace_back(std::move(*finite_limits));
 
       trx.actions.emplace_back(get_action(config::roa_account_name, "addpolicy"_n,
                                           vector<permission_level>{{issuer, sysio::chain::config::active_name}},
@@ -719,6 +784,8 @@ namespace sysio::testing {
 
       set_transaction_headers(trx);
       trx.sign(get_private_key(issuer, "active"), control->get_chain_id());
+      if (sets_limits && issuer != sysio::chain::config::system_account_name)
+         trx.sign(get_private_key(sysio::chain::config::system_account_name, "active"), control->get_chain_id());
       return push_transaction(trx);
    }
 
@@ -1110,6 +1177,15 @@ namespace sysio::testing {
       delete_authority(account, perm, { permission_level{ account, config::owner_name } }, { get_private_key( account, "owner" ) });
    }
 
+   transaction_trace_ptr base_tester::retire_account( account_name account, account_name authorizer ) {
+      signed_transaction trx;
+      trx.actions.emplace_back( vector<permission_level>{{authorizer, config::active_name}},
+                                retireacct{ .account = account } );
+      set_transaction_headers(trx);
+      trx.sign( get_private_key( authorizer, "active" ), control->get_chain_id() );
+      return push_transaction( trx );
+   }
+
    void base_tester::set_contract( account_name account, const vector<uint8_t>& wasm, const std::string& abi_json ) {
       auto abi = fc::json::from_string(abi_json).template as<abi_def>();
 
@@ -1207,17 +1283,15 @@ namespace sysio::testing {
    asset base_tester::get_currency_balance( const account_name& code,
                                        const symbol&       asset_symbol,
                                        const account_name& account ) const {
-      const auto& db  = control->db();
       share_type result = 0;
 
       // KV storage: key = [scope(account):8B BE][pk(sym_code):8B BE], table_id from "accounts"
       auto key = make_kv_scoped_key(account, asset_symbol.to_symbol_code().value);
       auto table_id = compute_table_id("accounts"_n.to_uint64_t());
 
-      const auto& kv_idx = db.get_index<chain::kv_index, chain::by_code_key>();
-      auto kv_itr = kv_idx.find( boost::make_tuple( code, table_id, key.to_string_view() ) );
-      if ( kv_itr != kv_idx.end() ) {
-         fc::datastream<const char *> ds(kv_itr->value.data(), kv_itr->value.size());
+      const auto row = control->kv().find_row( code, table_id, key.to_string_view() );
+      if ( row ) {
+         fc::datastream<const char *> ds(row->value.data(), row->value.size());
          fc::raw::unpack(ds, result);
       }
 
@@ -1230,18 +1304,14 @@ namespace sysio::testing {
 
    vector<char> base_tester::get_row_by_id( name code, name scope, name table, uint64_t id ) const {
       vector<char> data;
-      const auto& db = control->db();
+      const auto& kv = control->kv();
       auto table_id = compute_table_id(table.to_uint64_t());
-      const auto& kv_idx = db.get_index<chain::kv_index, chain::by_code_key>();
 
       // Try scoped key first: [scope:8B BE][pk:8B BE] (kv_multi_index / scoped_table)
       {
          auto key = make_kv_scoped_key(scope, id);
-         auto kv_itr = kv_idx.find( boost::make_tuple( code, table_id, key.to_string_view() ) );
-         if ( kv_itr != kv_idx.end() ) {
-            data.resize( kv_itr->value.size() );
-            if( !data.empty() )
-               memcpy( data.data(), kv_itr->value.data(), data.size() );
+         if ( const auto row = kv.find_row( code, table_id, key.to_string_view() ) ) {
+            data.assign( row->value.begin(), row->value.end() );
             return data;
          }
       }
@@ -1251,11 +1321,8 @@ namespace sysio::testing {
          char key_buf[kv_pri_key_size];
          kv_encode_be64(key_buf, id);
          std::string_view key_sv(key_buf, kv_pri_key_size);
-         auto kv_itr = kv_idx.find( boost::make_tuple( code, table_id, key_sv ) );
-         if ( kv_itr != kv_idx.end() ) {
-            data.resize( kv_itr->value.size() );
-            if( !data.empty() )
-               memcpy( data.data(), kv_itr->value.data(), data.size() );
+         if ( const auto row = kv.find_row( code, table_id, key_sv ) ) {
+            data.assign( row->value.begin(), row->value.end() );
             return data;
          }
       }
@@ -1346,6 +1413,8 @@ namespace sysio::testing {
       // Setup default node daddy for easier resource allocation during testing
       create_account(NODE_DADDY, sysio::chain::config::system_account_name, false, false, false, false);
       register_node_owner(NODE_DADDY, 1);
+      expand_roa_policy(NODE_DADDY, NODE_DADDY, std::string(zero_sys), std::string(zero_sys),
+                        std::string(node_daddy_self_funded_ram), 0);
       has_roa = true;
    }
 

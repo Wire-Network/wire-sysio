@@ -1,6 +1,8 @@
 #include <chainbase/undo_index.hpp>
 #include <chainbase/chainbase.hpp>
 #include <filesystem>
+#include <utility>
+#include <vector>
 
 #include <boost/multi_index/member.hpp>
 #include <boost/multi_index/ordered_index.hpp>
@@ -103,7 +105,8 @@ struct undo_index_in_segment {
          segment_manager.destroy_ptr(p);
    }
 
-   undo_index_t* const operator->() {
+   /// Access the stored index without applying an ignored qualifier to the returned pointer.
+   undo_index_t* operator->() {
       return p;
    }
 
@@ -609,6 +612,54 @@ EXCEPTION_TEST_CASE(test_modify_modify_squash) {
    fs::remove_all( temp );
 }
 
+EXCEPTION_TEST_CASE(test_for_each_removed_value) {
+   fs::path temp = fs::temp_directory_path() / "pinnable_mapped_file";
+   try {
+      chainbase::pinnable_mapped_file db(temp, true, 1024 * 1024, false, chainbase::pinnable_mapped_file::map_mode::mapped);
+      test_allocator<basic_element_t> alloc(db.get_segment_manager());
+      undo_index_in_segment<test_element_t, test_allocator<test_element_t>,
+                            boost::multi_index::ordered_unique<key<&test_element_t::id>>,
+                            boost::multi_index::ordered_unique<key<&test_element_t::secondary>>> i0(alloc);
+      using removal = std::pair<uint64_t, int>; // revision, secondary
+      const auto removed = [&]() {
+         std::vector<removal> removals;
+         i0->for_each_removed_value([&](uint64_t revision, const test_element_t& elem) {
+            removals.emplace_back(revision, elem.secondary);
+         });
+         return removals;
+      };
+      i0->emplace([](test_element_t& elem) { elem.secondary = 10; });
+      i0->emplace([](test_element_t& elem) { elem.secondary = 11; });
+      i0->emplace([](test_element_t& elem) { elem.secondary = 12; });
+      BOOST_TEST(removed().empty());
+
+      i0->start_undo_session(true).push();
+      i0->remove(*i0->find(0));
+      // A session that removes nothing.
+      i0->start_undo_session(true).push();
+      i0->start_undo_session(true).push();
+      i0->remove(*i0->find(1));
+      i0->remove(*i0->find(2));
+      // Created and removed by the same session, so the undo stack keeps no copy of it.
+      i0->remove(i0->emplace([](test_element_t& elem) { elem.secondary = 13; }));
+      BOOST_TEST(i0->revision() == 3);
+      BOOST_TEST((removed() == std::vector<removal>{{3, 12}, {3, 11}, {1, 10}}));
+
+      // Committing the oldest session drops what it removed.
+      i0->commit(1);
+      BOOST_TEST((removed() == std::vector<removal>{{3, 12}, {3, 11}}));
+
+      // Undoing the newest session puts back what it removed.
+      i0->undo();
+      BOOST_TEST(removed().empty());
+      BOOST_TEST(i0->find(1)->secondary == 11);
+   } catch ( ... ) {
+      fs::remove_all( temp );
+      throw;
+   }
+   fs::remove_all( temp );
+}
+
 EXCEPTION_TEST_CASE(test_modify_remove_undo) {
    fs::path temp = fs::temp_directory_path() / "pinnable_mapped_file";
    try {
@@ -698,7 +749,8 @@ EXCEPTION_TEST_CASE(test_insert_non_unique) {
                             boost::multi_index::ordered_unique<key<&test_element_t::secondary>>> i0(alloc);
       i0->emplace([](test_element_t& elem) { elem.secondary = 42; });
       BOOST_TEST(i0->find(0)->secondary == 42);
-      BOOST_CHECK_THROW(i0->emplace([](test_element_t& elem) { elem.secondary = 42; }),  std::exception);
+      BOOST_CHECK_THROW(i0->emplace([](test_element_t& elem) { elem.secondary = 42; }),
+                        chainbase::uniqueness_violation);
       BOOST_TEST(i0->find(0)->secondary == 42);
    } catch ( ... ) {
       fs::remove_all( temp );
@@ -716,6 +768,40 @@ struct conflict_element_t {
    int x2;
    throwing_copy dummy;
 };
+
+// modify_unindexed stays out of the indices, and undo restores the object as it does after modify.
+EXCEPTION_TEST_CASE(test_modify_unindexed) {
+   fs::path temp = fs::temp_directory_path() / "pinnable_mapped_file";
+   try {
+      chainbase::pinnable_mapped_file db(temp, true, 1024 * 1024, false, chainbase::pinnable_mapped_file::map_mode::mapped);
+      test_allocator<conflict_element_t> alloc(db.get_segment_manager());
+      undo_index_in_segment<conflict_element_t, test_allocator<conflict_element_t>,
+                            boost::multi_index::ordered_unique<key<&conflict_element_t::id>>,
+                            boost::multi_index::ordered_unique<key<&conflict_element_t::x0>>> i0(alloc);
+      i0->emplace([](conflict_element_t& elem) { elem.x0 = 1; elem.x1 = 10; });
+      i0->emplace([](conflict_element_t& elem) { elem.x0 = 2; elem.x1 = 20; });
+      {
+         auto session = i0->start_undo_session(true);
+         i0->modify_unindexed(*i0->find(0), [](conflict_element_t& elem) { elem.x1 = 11; });
+         i0->modify_unindexed(*i0->find(0), [](conflict_element_t& elem) { elem.x1 = 12; });
+         BOOST_TEST(i0->find(0)->x1 == 12);
+         BOOST_TEST(i0->find(1)->x1 == 20);
+      }
+      BOOST_TEST(i0->find(0)->x1 == 10);
+      {
+         auto session = i0->start_undo_session(true);
+         i0->modify_unindexed(*i0->find(1), [](conflict_element_t& elem) { elem.x1 = 21; });
+         session.push();
+      }
+      BOOST_TEST(i0->find(1)->x1 == 21);
+      i0->undo();
+      BOOST_TEST(i0->find(1)->x1 == 20);
+   } catch ( ... ) {
+      fs::remove_all( temp );
+      throw;
+   }
+   fs::remove_all( temp );
+}
 
 EXCEPTION_TEST_CASE(test_modify_conflict) {
    fs::path temp = fs::temp_directory_path() / "pinnable_mapped_file";

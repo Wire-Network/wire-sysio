@@ -59,7 +59,8 @@ independent bounded phases:
 Syndication uses bond's durable `requestkeep` interface. A terminal request cannot be pruned before
 syndication records and acknowledges its outcome, even when all payouts were claimed and seven days
 have passed. There is no polling deadline. Delayed synchronization delays progress, not recoverability.
-An INVALID outcome discovered after DONE rewinds settlement to that envelope.
+A ruling recorded for an envelope the release walk is past, an INVALID one after DONE or either one on a
+held envelope, rewinds `queue_epoch` to that envelope.
 
 The stable request identity is `(issuer, schema, statement)`, resolved through bond's public accessor.
 An inline `syncenv` after creation records the actual numeric ID; syndication never predicts bond's
@@ -73,12 +74,11 @@ In this order: envelope consensus, then held, then its request's turn, then BOND
 then the bucket in item id order, then the fee, then release. Nothing releases from an envelope whose
 request is OPEN, HELD or INVALID.
 
-- **Bucket.** The pair's syndication bucket is ticked lazily against the depot's epoch:
-  `level = min(burst, level + refill * epochs elapsed)`, not counting an epoch during which the
-  `sysio.andon` cord was pulled (see The emergency stop); a new bucket starts full. The tranche is
-  `min(remaining, level)`, so no single release exceeds the burst. An empty bucket stops the pair's
-  syndications until it refills; an item larger than the level releases in tranches over several
-  epochs.
+- **Bucket.** The pair's syndication bucket is ticked lazily against block time:
+  `level = min(burst, level + refill * seconds elapsed)`, including time the `sysio.andon` cord was
+  pulled (see The emergency stop); a new bucket starts full. The tranche is `min(remaining, level)`,
+  so no single release exceeds the burst. An empty bucket stops the pair's syndications until it
+  refills; an item larger than the level releases in tranches over time.
 - **Fee.** `tranche * synd_fee_bps / 10000`, floored, into the fee pot.
 - **Release.** The rest goes to the account the pubkey has AuthX-linked at release time. The WIRE the
   item earned while held is credited to that account's own `sysio.liq` row with `sysio.liq::creditowed`
@@ -97,15 +97,20 @@ envelope whose request is BONDED: an envelope released whole while its request i
 bonded can be challenged, since the bond exists for exactly that case. The challenger pays the
 request's hold bond plus the pair's `challenge_extra`; a charge of zero is refused (`challenge charge is
 zero; configure challenge_extra`). The extra stays in the fee pot, and `sysio.synd` holds the request
-through `sysio.bond::hold` naming the challenger as beneficiary. The envelope is HELD until `sysio`
-rules, and the pair's `queue_epoch` is rewound to it so the ruling is processed. One challenge per
-request; contract accounts may challenge. Any row the challenge creates bills `sysio`.
+through `sysio.bond::hold` naming the challenger as beneficiary. The envelope is HELD until a judge
+rules (the `sysio.bond` judge account or `sysio`). The release walk moves on past it, and recording the
+ruling rewinds the pair's `queue_epoch` to it so the ruling is processed. One challenge per request;
+contract accounts may challenge. The challenge must carry `challenger@active` itself; `owner` or a
+permission beneath `active` is refused. The hold carries the same authority, and its
+hold-bond escrow on `sysio.bond` bills the challenger's RAM, so a challenger without that RAM cannot
+challenge. The fee pot row bills `sysio`.
 
 A request that is not yet fully bonded cannot be challenged (`the envelope's request is not fully
 bonded; it cannot be challenged yet`). Nothing has been released while it is OPEN, and a held request
-takes no more bonds, so holding it would stop every later envelope of the pair until `sysio` rules. An
-unbonded envelope in doubt is ruled INVALID by `sysio` directly (`sysio.bond::rslvinvalid`). A request
-held by a challenge is therefore always fully bonded, and holds back only its own envelope.
+takes no more bonds, so holding it would stop every later envelope of the pair until a judge rules. An
+unbonded envelope in doubt is ruled INVALID directly (`sysio.bond::rslvinvalid`). A request
+held by a challenge is therefore always fully bonded, and holds back only its own envelope, however many
+later envelopes the pair has.
 
 - **VALID:** release resumes. The hold bond goes to the request's bonds, claimed with each underwriter's
   bond from `sysio.bond`; the challenger gets none of it back, and `challenge_extra` stays in the fee pot.
@@ -144,7 +149,8 @@ quantity is refused. It needs no authorization and writes nothing; it does not c
 balances, the Andon cord or bucket capacity. Pass its `fee` as `max_fee` to protect against a governance
 fee increase between quoting and execution.
 
-`desyndicate(holder, quantity, max_fee)`, signed by the holder, sends shadow LIQ back to its outpost.
+`desyndicate(holder, quantity, max_fee)`, signed by `holder@active` (`owner` or a permission beneath
+`active` is refused), sends shadow LIQ back to its outpost.
 
 1. The holder must be AuthX-linked for the token's chain; the outpost pays that pubkey.
 2. The pair must have a `syndconfig` row (`desyndication budget is not configured`). The quantity
@@ -165,7 +171,7 @@ fee increase between quoting and execution.
    nothing would reach the outpost.
 6. The net rest is burned with `sysio.liq::burn` and queued to the outpost as `DESYNDICATE_LIQ`, with
    the next request id from `syndcounters`. `returns` retains the original holder, destination key,
-   outpost, token and exact net amount until its external outcome is established. The attestation
+   outpost, token and exact net amount until the outpost has consumed the envelope that carries it. The attestation
    carries `total_syndicated`, the live outstanding shadow after the burn; no historical total is stored.
    While the outpost already has `sysio.msgch`'s `MAX_QUEUED_ATTESTATIONS` (512) outbound attestations
    waiting, `queueout` refuses it and the whole `desyndicate` reverts, burn included.
@@ -190,26 +196,25 @@ The burn is final. An outpost either pays the release, stores it and pays it lat
   `amount out of range` and `unresolvable recipient` (`SyndicationPool.sol:594-618`), each a
   `DesyndicationDropped(requestId, depotAmount, reason)` event (`:220`).
 
-**Return resolution.** Both actions below require `sysio` and an existing outstanding request:
+**Return lifetime.** A `returns` row lives until the outpost has consumed the envelope that carried it.
+`sysio.msgch::buildenv` stamps the row with that envelope's epoch (`sent_epoch`), and an outpost emits its
+envelope for an epoch only after accepting the depot's, so the row is consumed once `sysio.msgch`'s
+`outpcons` epoch for the outpost reaches `sent_epoch`. Each `desyndicate` erases up to two consumed rows
+of its outpost, oldest first, before writing its own. Nothing else erases them: the rows left when
+desyndication to an outpost stops stay until the next one.
 
-- `finishreturn(request_id)` attests the external obligation was paid/completed and removes it without
-  any depot credit.
-- `refundreturn(request_id)` attests irreversible external rejection/cancellation: nothing was paid and
-  no payable external obligation remains. It restores the exact stored net amount to the original
-  holder, then consumes the obligation atomically. The fee stays charged. A failed mint rolls back the
-  removal. Repeating either action on an already resolved ID fails; IDs are never reused.
+**Repairing a release.** Paying and storing need nothing on the depot. A release the outpost dropped, or
+one an outpost never consumes, is repaired by governance (`sysio`):
 
-These are trusted governance determinations based on external evidence, not on-chain verification of
-external finality. A queued or pending payout, timeout, transient refusal, or duplicate-request response
-never justifies a refund: the external obligation may still pay. Governance must establish irreversible
-rejection/cancellation, including no stored payout and no prior payment. In particular an `already paid`
-or `already pending` response is not rejection of the underlying obligation.
+- `refundreturn(request_id)`, while the row exists: restores the exact stored net amount to the original
+  holder and erases the row in the same action. The fee stays charged, a failed mint rolls back the
+  erase, and a repeat fails.
+- `sysio.liq::recredit(holder, quantity)`, once the row has expired: the holder and net amount come from
+  the request's `desyndicate` trace and the outpost's drop event. It has no request-level deduplication,
+  so never use it for a request that still has a row.
 
-No receipt protocol, automatic timeout refund, or permanent return history is introduced. The original
-holder and destination are retained while needed; governance does not reconstruct them from old traces.
-`sysio.liq::recredit(holder, quantity)` remains its existing exceptional privileged supply-repair facility,
-with unchanged authorization. It is not the normal return recovery interface and has no request-level
-deduplication; operators must use `refundreturn` for these outstanding obligations.
+Either is a trusted governance determination from external evidence. A queued or pending payout, a
+timeout, or an `already paid` / `already pending` response is not a rejection: the release may still pay.
 
 ## The solvency check
 
@@ -306,8 +311,8 @@ Every writer of the depot outstanding is matched by custody, or is a launch or g
 | `mintyield` (pending) | `:138-150` | the yield the outpost claimed into custody before it reported it |
 | `queueyield` | `:205` | moves pending into supply; the outstanding is unchanged |
 | `burn` | `:118` | lowers the outstanding: a desyndication, an INVALID ruling, `dropenv` |
-| `mint` (from `refundreturn`) | governance | restores a tracked return only after irreversible external cancellation; erases the return atomically |
-| `recredit` | privileged repair | exceptional repair only; never recover a tracked return through this action |
+| `mint` (from `refundreturn`) | governance | restores a return that still has its row, only after irreversible external cancellation; erases the row atomically |
+| `recredit` | privileged repair | exceptional repair only; never for a return that still has its row |
 | `regliqpool` | `:355` | launch: the LCO liquidity, "already in outpost custody" (`:353-354`) |
 
 ### What happens on each side
@@ -505,7 +510,7 @@ clear, is [`emergency-stop-playbook.md`](emergency-stop-playbook.md).
 | `setconfig`, `importsynd` | Run. |
 
 Frozen queue steps never spend capacity or release funds. The first tick after clear refills
-for all elapsed depot epochs, including the freeze, capped at the configured burst.
+for all elapsed time, including the freeze, capped at the configured burst.
 Repeated freezes cannot raise capacity beyond that cap.
 
 ## Tables
@@ -515,14 +520,14 @@ Repeated freezes cannot raise capacity beyond that cap.
 | `syndconfig` | outpost, token | the pair's rules (below) |
 | `envelopes` | outpost, token, depot epoch | digest, syndicated and yield totals, item count, state, `sysio.bond` request id, released, burned, the request's recorded outcome, and the forfeit and returned bounty snapshotted on INVALID |
 | `items` | envelope, then id (arrival order) | kind, beneficiary key family and pubkey, amount, remaining, yield position |
-| `parked` | token, key family, pubkey | balance and yield position of an unlinked pubkey |
-| `buckets` | outpost, token, direction | level and the depot epoch last ticked, one per direction (SYNDICATION, DESYNDICATION) |
+| `parked` | token, key family, pubkey | balance, yield position, active principal batch id and unattributed imported principal of an unlinked pubkey |
+| `buckets` | outpost, token, direction | level and the time last ticked, one per direction (SYNDICATION, DESYNDICATION) |
 | `ledger` | outpost, token | release and underwriting cursors; `retained_from_epoch` replay floor |
-| `returns` | request id | original holder, destination family/key, outpost, token and exact net burned amount; erased upon explicit resolution |
+| `returns` | request id | original holder, destination family/key, outpost, token, exact net burned amount and `sent_epoch`; erased by a later `desyndicate` once the outpost has consumed its envelope, or by `refundreturn` |
 | `feepot` | token | collected fees, with a yield position; bounties are paid from it, and its yield goes to `sysio` |
 | `yieldpool` | token | the WIRE `sysio.synd`'s holder row earned, pulled from `sysio.liq` and credited out to held, parked and fee positions |
 | `syndcursors` | outpost | the highest sequence admitted (replay guard) |
-| `syndcounters` | singleton | the next item id and the next desyndication request id |
+| `syndcounters` | singleton | the next item, desyndication request and parked principal batch ids |
 | `syndstate` | singleton | whether the launch import is closed; the pair the next queue step starts at |
 | `mismatch` | outpost, token | latest unresolved shortfall evidence: epoch, sequence, kind, reported custody, expected outstanding, and time |
 
@@ -541,9 +546,9 @@ pair's whole row.
 | `desynd_fee_bps` | 0 | basis-point part of the fee on each desyndication, at most 10000 |
 | `desynd_fee_flat` | 0 | flat part of the fee on each desyndication, in shadow base units, added to the basis-point part. Syndication is kept free by design, so the desyndication fee (flat plus basis points) is sized to recover the external-chain gas the batch operators pay for both legs of the round trip: the syndication drain and the desyndication payout. Below `min_desyndicate`, so a minimum desyndication at 0 bps nets at least one base unit |
 | `custody_shortfall_bps` | 0 | maximum tolerated custody shortfall as a fraction of outstanding liabilities; hard cap 1000 (10%); configure LIQETH at 100 (1%) |
-| `synd_burst`, `synd_refill` | unset: nothing releases | syndication bucket size, and refill per depot epoch, in base units |
+| `synd_burst`, `synd_refill` | unset: nothing releases | syndication bucket size, and refill per second, in base units |
 | `min_desyndicate` | explicit bootstrap value: 1,000,000 | shared gross return floor (0.001 SOL at nine decimals), intentionally arbitrary; at most a nonzero desyndication burst; rejected before moving custody |
-| `desynd_burst`, `desynd_refill` | unset: nothing desyndicates | desyndication bucket size and refill |
+| `desynd_burst`, `desynd_refill` | unset: nothing desyndicates | desyndication bucket size, and refill per second, in base units |
 | `window_sec` | 10800 | challenge window of each request; above 0 |
 | `bounty` | 0 | bounty posted on each request, paid from the fee pot |
 | `challenge_extra` | 0 | charged to a challenger on top of the hold bond and kept in the fee pot whatever the ruling; at 0, an envelope whose hold bond rounds to zero cannot be challenged |
@@ -567,8 +572,8 @@ desyndication. The row must exist, with the buckets set, before the pair carries
 - `desyndicate(holder, quantity, max_fee)` refuses a fee above the cap before anything moves, then
   takes the whole quantity from the holder's balance and releases the quantity less the desyndication
   fee on the outpost. It is refused when the pair's desyndication budget is too low now;
-  it refills every depot epoch. It is also refused while the outpost's outbound queue is full, which
-  drains every depot epoch.
+  it refills every second. It is also refused while the outpost's outbound queue is full, which
+  drains every epoch of that outpost.
 
 ## What an operator sees
 
@@ -638,3 +643,36 @@ Reconciliation still requires full backing, even when the pair permits small sho
 
 Existing deployed tables require a coordinated migration for the changed layouts and renamed return
 table; no automatic migration or recovery from previously discarded data is included.
+
+## Delivery receipts
+
+Authenticated self-inline actions join each accepted source message to its principal movement:
+
+| Receipt | Meaning |
+|---|---|
+| `logintake(receipt)` | Accepted outpost, token, epoch, digest and sequence → item id, beneficiary key and gross principal. Rejected and replayed messages emit none. |
+| `logrelease(receipt)` | Item id → gross, fee, net, remaining and actual account, parked batch id, or `FEE_ONLY`. Each positive tranche emits separately. |
+| `logparked(receipt)` | Principal batch → actual recipient, total principal and unattributed imported principal. WIRE yield is separate. |
+| `logburn(receipt)` | Outpost, token, epoch and digest → terminal invalidation. Emitted after all held items are removed by an INVALID ruling or `dropenv`; earlier releases are not reversed. |
+
+Match the source transaction through the existing outpost/envelope evidence, then follow its
+`logintake` item id through each `logrelease`. A direct release shares its transaction with
+`sysio.liq::settle`. A PARKED release is not wallet delivery: join its batch id to `logparked`.
+Sum the exact net tranches and require zero remaining principal before declaring full delivery.
+A `logburn` closes the unreleased remainder, including when the last release had nonzero
+`remaining`. Previously parked tranches still require their batch payout receipt. A 100% fee is
+`FEE_ONLY`, never a wallet credit.
+
+Each parked row holds one active principal batch. Imports increase `unattributed` without being
+assigned to a live intake. Principal payout resets the batch even if unpaid WIRE yield retains the
+row; later principal gets a fresh id from `syndcounters`. No permanent per-deposit history is stored.
+
+Read only successful irreversible traces with `sysio.synd` as both action account and receiver,
+using the deployed ABI. Failed transactions roll back receipts and movement together. The actions
+require the contract's authority and immediate self-inline sender and notify no external account.
+Correlate identities rather than flat action-array order. Delivery does not establish underwriting
+challenge finality, which remains the envelope's separate lifecycle.
+
+Receipt history requires retained transaction traces; pruned operational rows cannot replace it.
+Missing history leaves correlation unknown. The `parked` and `syndcounters` layouts require a fresh
+deployment or a coordinated state migration.

@@ -244,8 +244,7 @@ namespace sysio { namespace chain {
                                     3040002, "Transaction should have at least one normal action" )
       FC_DECLARE_DERIVED_EXCEPTION( tx_no_auths,                 transaction_exception,
                                     3040003, "Transaction should have at least one required authority" )
-      FC_DECLARE_DERIVED_EXCEPTION( cfa_irrelevant_auth,         transaction_exception,
-                                    3040004, "Context-free action should have no required authority" )
+      // cfa_irrelevant_auth     3040004
       FC_DECLARE_DERIVED_EXCEPTION( expired_tx_exception,        transaction_exception,
                                     3040005, "Expired Transaction" )
       FC_DECLARE_DERIVED_EXCEPTION( tx_exp_too_far_exception,    transaction_exception,
@@ -275,6 +274,10 @@ namespace sysio { namespace chain {
                                     3040019, "Packed transaction contains extra unexpected data" )
       FC_DECLARE_DERIVED_EXCEPTION( tx_compression_not_allowed, transaction_exception,
                                     3040020, "Packed transaction compression not allowed in consensus" )
+      /// An incoming transaction carrying more signatures than the node allows. Never thrown for a transaction
+      /// applied from a block.
+      FC_DECLARE_DERIVED_EXCEPTION( tx_too_many_sigs, transaction_exception,
+                                    3040021, "Transaction has too many signatures" )
 
 
    FC_DECLARE_DERIVED_EXCEPTION( action_validate_exception, chain_exception,
@@ -566,12 +569,16 @@ namespace sysio { namespace chain {
                                     3160019, "Exceeded maximum number of KV iterators" )
       FC_DECLARE_DERIVED_EXCEPTION( kv_invalid_iterator,                 contract_exception,
                                     3160020, "Invalid KV iterator handle" )
-      FC_DECLARE_DERIVED_EXCEPTION( kv_write_denied,                     contract_exception,
-                                    3160021, "KV write operation denied" )
-      FC_DECLARE_DERIVED_EXCEPTION( kv_key_not_found,                    contract_exception,
-                                    3160022, "KV key not found" )
+      FC_DECLARE_DERIVED_EXCEPTION( kv_invalid_table_id,                 contract_exception,
+                                    3160021, "KV table_id is out of range" )
+      FC_DECLARE_DERIVED_EXCEPTION( kv_empty_key,                        contract_exception,
+                                    3160022, "KV key must not be empty" )
       FC_DECLARE_DERIVED_EXCEPTION( kv_secondary_key_too_large,          contract_exception,
                                     3160023, "KV secondary key exceeds maximum allowed size" )
+      FC_DECLARE_DERIVED_EXCEPTION( kv_invalid_mode,                     contract_exception,
+                                    3160024, "Unknown KV write mode" )
+      FC_DECLARE_DERIVED_EXCEPTION( kv_key_outside_prefix,               contract_exception,
+                                    3160025, "KV key does not start with the prefix" )
 
    FC_DECLARE_DERIVED_EXCEPTION( producer_exception,           chain_exception,
                                  3170000, "Producer exception" )

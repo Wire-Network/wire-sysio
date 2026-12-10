@@ -61,7 +61,6 @@ set(CHAIN_WEBASSEMBLY_SOURCES
    webassembly/authorization.cpp
    webassembly/cf_system.cpp
    webassembly/cf_transaction.cpp
-   webassembly/context_free.cpp
    webassembly/console.cpp
    webassembly/crypto.cpp
    webassembly/database.cpp
@@ -108,7 +107,6 @@ add_library( sysio_chain
 
               wast_to_wasm.cpp
               wasm_interface.cpp
-              wasm_sysio_validation.cpp
               wasm_sysio_injection.cpp
               wasm_config.cpp
               apply_context.cpp
@@ -118,6 +116,7 @@ add_library( sysio_chain
               snapshot.cpp
               snapshot_scheduler.cpp
               deep_mind.cpp
+              kv_store.cpp
 
              ${CHAIN_SYSVMOC_SOURCES}
              ${CHAIN_SYSVM_SOURCES}

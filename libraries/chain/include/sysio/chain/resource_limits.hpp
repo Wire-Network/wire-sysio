@@ -77,7 +77,23 @@ namespace sysio { namespace chain {
          void read_from_snapshot( const snapshot_reader_ptr& snapshot, std::atomic_size_t& read_row_count, boost::asio::io_context& ctx );
          void validate_snapshot_state() const;
 
+         /// Creates the resource row of a new account and returns the RAM to bill the account for it.
          int64_t initialize_account( const account_name& account, bool is_trx_transient );
+
+         /// The RAM billed to an account for its resource rows, from initialize_account until remove_account.
+         static int64_t account_resources_billable_size();
+
+         /// Whether `account` has a resource row. Every account has one, except a retired account whose row
+         /// remove_account released.
+         bool has_account_resources( const account_name& account ) const;
+
+         /**
+          * Removes the resource row of an account that no longer uses any RAM, with any limit change waiting for
+          * the end of the block, and takes its committed RAM, NET and CPU out of the chain-wide totals at once.
+          * Reading or writing its limits or usage afterwards throws account_query_exception.
+          */
+         void remove_account( const account_name& account, bool is_trx_transient );
+
          void set_block_parameters( const elastic_limit_parameters& cpu_limit_parameters, const elastic_limit_parameters& net_limit_parameters );
 
          void update_account_usage( const accounts_billing_t& accounts, uint32_t ordinal );
@@ -105,8 +121,15 @@ namespace sysio { namespace chain {
          uint64_t get_block_cpu_limit() const;
          uint64_t get_block_net_limit() const;
 
-         std::pair<int64_t, bool> get_account_cpu_limit( const account_name& name, uint32_t greylist_limit = config::maximum_elastic_resource_multiplier ) const;
-         std::pair<int64_t, bool> get_account_net_limit( const account_name& name, uint32_t greylist_limit = config::maximum_elastic_resource_multiplier ) const;
+         /// Available CPU for `name`. With `current_time`, usage decays to that time first, for an account whose window
+         /// update_account_usage has not brought up to date in this block.
+         std::pair<int64_t, bool> get_account_cpu_limit( const account_name& name, uint32_t greylist_limit = config::maximum_elastic_resource_multiplier,
+                                                         const std::optional<block_timestamp_type>& current_time = {} ) const;
+         /// Available NET for `name`, with `current_time` as for get_account_cpu_limit.
+         std::pair<int64_t, bool>
+         get_account_net_limit( const account_name& name,
+                                uint32_t greylist_limit = config::maximum_elastic_resource_multiplier,
+                                const std::optional<block_timestamp_type>& current_time = {} ) const;
 
          std::pair<account_resource_limit, bool>
          get_account_cpu_limit_ex( const account_name& name, uint32_t greylist_limit = config::maximum_elastic_resource_multiplier, const std::optional<block_timestamp_type>& current_time={} ) const;

@@ -1,5 +1,6 @@
 #include <sysio/chain_plugin/table_read.hpp>
 #include <sysio/chain_plugin/chain_plugin.hpp>
+#include <sysio/chain_plugin/mebibytes.hpp>
 #include <sysio/chain_plugin/trx_retry_db.hpp>
 #include <sysio/chain_plugin/tracked_votes.hpp>
 #include <sysio/chain/block_log.hpp>
@@ -73,14 +74,6 @@ namespace snapshot_attest = sysiosystem::snapshot_attestation;
 /// several channels; medium is process_incoming_block's, so deliveries run between block-apply batches.
 constexpr int block_channel_priority = appbase::priority::medium;
 
-/// Finalized-block grace window past the snapshot height during which a missing snaprecords row keeps
-/// snapshot-attestation verification pending even after this node has caught up to the live chain tip.
-/// A node bootstrapping from a recently-taken snapshot reaches the tip before the providers'
-/// votesnaphash transactions (which must be generated, voted on, and reach quorum) have landed, so a
-/// missing record at the tip is not immediately conclusive. Half of the fixed provider snapshot
-/// interval.
-constexpr uint32_t snapshot_attestation_grace_blocks = snapshot_attest::block_spacing / 2;
-
 /// Fatal diagnostic when an auto-fetched snapshot remains unverifiable after the grace window.
 constexpr auto snapshot_attestation_table_read_failure_log =
    "FATAL: Could not read the on-chain snapshot attestation for block #{} after syncing {} blocks "
@@ -104,12 +97,16 @@ constexpr auto snapshot_attestation_config_failure_message =
    "Auto-fetched snapshot configuration check failed for '{}::{}': {}. Delete chain state in '{}' "
    "before restarting without --snapshot-endpoint";
 
-/// Failure reason when the loaded snapshot's configuration row cannot be read.
-constexpr auto snapshot_attestation_config_read_failure_reason = "table read failed";
-
 /// Failure reason when governance has not enabled snapshot attestation.
 constexpr auto snapshot_attestation_config_unset_reason =
    "min_providers must be configured before bootstrap";
+
+/// Startup diagnostics for the fixed binary snapconfig representation.
+constexpr auto snapshot_attestation_config_size_error = "snapconfig must contain two uint32 values";
+constexpr auto snapshot_attestation_config_spacing_error = "snapconfig block_spacing must be greater than 0";
+/// Startup must not expose a snapshot already rejected by replayed irreversible state.
+constexpr auto snapshot_attestation_startup_verification_error =
+   "Auto-fetched snapshot attestation verification failed during startup";
 
 /// Startup diagnostic when endpoint metadata describes a different snapshot than the downloaded file.
 constexpr auto snapshot_endpoint_block_mismatch_message =
@@ -127,15 +124,13 @@ constexpr auto snapshot_endpoint_requested_block_mismatch_message =
 constexpr auto snapshot_endpoint_invalid_block_request_message =
    "Snapshot endpoint block path '{}' must be a decimal uint32 block number";
 
-/// Log label for the auto-fetch configuration table read.
-constexpr auto snapshot_attestation_config_log_prefix = "snapshot_attest_config";
-
 /// Log label for post-sync attestation record reads.
 constexpr auto snapshot_attestation_record_log_prefix = "snapshot_attest";
 
 /// Startup log for an auto-fetched snapshot entering strict post-sync verification.
 constexpr auto snapshot_auto_fetched_loaded_log =
-   "Auto-fetched snapshot loaded at block #{} with root hash {}; will verify attestation after sync";
+   "Auto-fetched snapshot loaded at block #{} with root hash {} on a {}-block cadence; "
+   "will verify attestation after sync";
 
 /// Startup log for an explicitly trusted manual snapshot.
 constexpr auto snapshot_manual_loaded_log =
@@ -172,18 +167,8 @@ constexpr auto snapshot_endpoint_unscheduled_block_message =
    "Snapshot endpoint returned unscheduled block #{}; auto-fetched snapshots must use exact "
    "{}-block cadence heights";
 
-constexpr uint64_t bytes_per_mebibyte = 1024 * 1024;
-
 /// Off-thread table reads poll this interval so plugin shutdown and request deadlines take effect promptly.
 constexpr std::chrono::milliseconds table_read_wait_poll_interval{200};
-
-/// Convert a positive MiB option value to bytes without overflowing uint64_t.
-uint64_t checked_mebibytes(uint64_t value, std::string_view option_name) {
-   constexpr auto max_mebibytes = std::numeric_limits<uint64_t>::max() / bytes_per_mebibyte;
-   SYS_ASSERT(value > 0 && value <= max_mebibytes, sysio::chain::plugin_config_exception,
-              "{} must be between 1 and {} MiB", option_name, max_mebibytes);
-   return value * bytes_per_mebibyte;
-}
 
 /** Log attended snapshot-bootstrap phase changes, transfer rate, percentage, and ETA. */
 class snapshot_download_progress_logger {
@@ -249,7 +234,7 @@ private:
 
    /** Convert a byte count to MiB for operator-facing logs. */
    static double to_mebibytes(uint64_t bytes) {
-      return static_cast<double>(bytes) / static_cast<double>(bytes_per_mebibyte);
+      return static_cast<double>(bytes) / static_cast<double>(sysio::bytes_per_mebibyte);
    }
 
    /** Calculate whole bytes per second without overflowing intermediate integer arithmetic. */
@@ -435,31 +420,40 @@ bool has_required_snapshot_attestation_schema(const abi_def& abi) {
 
    const auto config = std::ranges::find(abi.structs, snapshot_attest::type_snap_config,
                                          &struct_def::name);
-   return config != abi.structs.end() && config->base.empty() && config->fields.size() == 1
-          && config->fields.front().name == snapshot_attest::field::min_providers
-          && config->fields.front().type == snapshot_attest::abi_type::uint32;
+   const std::vector<field_def> expected_config_fields = {
+      {snapshot_attest::field::min_providers, snapshot_attest::abi_type::uint32},
+      {snapshot_attest::field::block_spacing, snapshot_attest::abi_type::uint32},
+   };
+   return config != abi.structs.end() && config->base.empty()
+          && config->fields == expected_config_fields;
 }
 
-bool snapshot_attestation_config_is_enabled(const fc::variants& rows) {
-   if (rows.size() != 1 || !rows.front().is_object()) {
-      return false;
-   }
+snapshot_attestation_config read_snapshot_attestation_config(const chain::kv_store& store) {
+   const chain::name table_name{snapshot_attest::table_snapconfig};
+   std::array<char, chain::kv_pri_key_size> key;
+   chain::kv_encode_be64(key.data(), table_name.to_uint64_t());
+   const auto row = store.find_row(
+      config::system_account_name, chain::compute_table_id(table_name.to_uint64_t()),
+      std::string_view{key.data(), key.size()});
+   snapshot_attestation_config result;
+   if (!row)
+      return result;
 
-   const auto& config = rows.front().get_object();
-   if (!config.contains(snapshot_attest::field::min_providers)) {
-      return false;
-   }
-
-   try {
-      return config[snapshot_attest::field::min_providers].as_uint64() > 0;
-   } catch (...) {
-      return false;
-   }
+   SYS_ASSERT(row->value.size() == sizeof(result.min_providers) + sizeof(result.block_spacing),
+              plugin_config_exception, snapshot_attestation_config_size_error);
+   fc::datastream<const char*> data(row->value.data(), row->value.size());
+   fc::raw::unpack(data, result.min_providers);
+   fc::raw::unpack(data, result.block_spacing);
+   SYS_ASSERT(snapshot_attest::is_valid_block_spacing(result.block_spacing), plugin_config_exception,
+              snapshot_attestation_config_spacing_error);
+   return result;
 }
 
-bool snapshot_endpoint_block_matches(uint32_t advertised_block_num, uint32_t loaded_block_num) {
+bool snapshot_endpoint_block_matches(uint32_t advertised_block_num,
+                                     uint32_t loaded_block_num,
+                                     uint32_t block_spacing) {
    return advertised_block_num == loaded_block_num
-          && snapshot_attest::is_scheduled_block(loaded_block_num);
+          && snapshot_attest::is_scheduled_block(loaded_block_num, block_spacing);
 }
 
 bool snapshot_endpoint_request_matches(const std::optional<uint32_t>& requested_block_num,
@@ -541,6 +535,8 @@ public:
    block_id_type              snapshot_loaded_block_id;
    /// BLAKE3 root loaded from the auto-fetched snapshot and compared with the attested tuple.
    fc::crypto::blake3         snapshot_loaded_root_hash;
+   /// Fixed startup configuration shared by provider, endpoint verification and snapshot serving.
+   std::optional<snapshot_attestation_config> snapshot_attestation_startup_config;
    /// Whether the configured snapshot path was populated by --snapshot-endpoint.
    bool                       snapshot_auto_fetched = false;
 
@@ -582,12 +578,15 @@ public:
    void enable_accept_transactions();
    void plugin_initialize(const variables_map& options);
    void plugin_startup();
-   /// Require an auto-fetched snapshot to contain enabled, readable attestation state.
-   void require_snapshot_attestation_configuration() const;
+   /// Validate an auto-fetched snapshot's table schemas before replay begins.
+   void require_snapshot_attestation_schema() const;
+   /// Read and validate auto-fetched snapshot configuration, with loaded-state recovery guidance.
+   snapshot_attestation_config require_snapshot_attestation_configuration() const;
    /// Verify the loaded snapshot against its on-chain attestation. Invoked from the
    /// irreversible-block handler with the just-finalized block; retries on later finalized
    /// blocks until the attestation record appears or the node catches up to the chain tip.
-   void verify_snapshot_attestation(const signed_block_ptr& lib_block);
+   /// Return false only when verification rejects the snapshot, not on an unrelated shutdown request.
+   bool verify_snapshot_attestation(const signed_block_ptr& lib_block);
    /// Download and hash-check a bounded snapshot from a remote provider, leaving snapshot_path
    /// pointing at the downloaded file for the normal snapshot-load path to consume.
    void fetch_snapshot_from_endpoint(
@@ -715,8 +714,6 @@ void chain_plugin::set_program_options(options_description& cli, options_descrip
           "In \"light\" mode all incoming blocks headers will be fully validated; transactions in those validated blocks will be trusted \n")
          ("disable-ram-billing-notify-checks", bpo::bool_switch()->default_value(false),
           "Disable the check which subjectively fails a transaction if a contract bills more RAM to another account within the context of a notification handler (i.e. when the receiver is not the code of the action).")
-         ("maximum-variable-signature-length", bpo::value<uint32_t>()->default_value(16384u),
-          "Subjectively limit the maximum length of variable components in a variable legnth signature to this size in bytes")
          ("trusted-producer", bpo::value<vector<string>>()->composing(), "Indicate a producer whose blocks headers signed by it will be fully validated, but transactions in those validated blocks will be trusted.")
          ("database-map-mode", bpo::value<chainbase::pinnable_mapped_file::map_mode>()->default_value(chainbase::pinnable_mapped_file::map_mode::mapped),
           "Database map mode (\"mapped\", \"mapped_private\", \"heap\", or \"locked\").\n"
@@ -1087,7 +1084,7 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
       }
 
       chain_config->sig_cpu_bill_pct = options.at("signature-cpu-billable-pct").as<uint32_t>();
-      SYS_ASSERT( chain_config->sig_cpu_bill_pct >= 0 && chain_config->sig_cpu_bill_pct <= 100, plugin_config_exception,
+      SYS_ASSERT( chain_config->sig_cpu_bill_pct <= 100, plugin_config_exception,
                   "signature-cpu-billable-pct must be 0 - 100, {}", chain_config->sig_cpu_bill_pct );
       chain_config->sig_cpu_bill_pct *= config::percent_1;
 
@@ -1098,8 +1095,6 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
       chain_config->disable_replay_opts = options.at( "disable-replay-opts" ).as<bool>();
       chain_config->contracts_console = options.at( "contracts-console" ).as<bool>();
       chain_config->allow_ram_billing_in_notify = options.at( "disable-ram-billing-notify-checks" ).as<bool>();
-
-      chain_config->maximum_variable_signature_length = options.at( "maximum-variable-signature-length" ).as<uint32_t>();
 
       chain_config->terminate_at_block = options.at( "terminate-at-block" ).as<uint32_t>();
       chain_config->truncate_at_block = options.at( "truncate-at-block" ).as<uint32_t>();
@@ -1647,7 +1642,7 @@ void chain_plugin::plugin_initialize(const variables_map& options) {
    my->plugin_initialize(options);
 }
 
-void chain_plugin_impl::require_snapshot_attestation_configuration() const {
+void chain_plugin_impl::require_snapshot_attestation_schema() const {
    const auto* system_account = chain->find_account_metadata(config::system_account_name);
    SYS_ASSERT(system_account, plugin_config_exception, snapshot_attestation_missing_system_account_message,
               config::system_account_name);
@@ -1656,37 +1651,28 @@ void chain_plugin_impl::require_snapshot_attestation_configuration() const {
    SYS_ASSERT(abi_serializer::to_abi(system_account->abi, system_abi), plugin_config_exception,
               snapshot_attestation_invalid_system_abi_message,
               config::system_account_name);
-
    SYS_ASSERT(has_required_snapshot_attestation_schema(system_abi), plugin_config_exception,
               snapshot_attestation_incompatible_table_message,
               config::system_account_name, snapshot_attest::table_snaprecords,
               snapshot_attest::table_snapconfig);
+}
 
-   chain_apis::read_only::get_table_rows_params params;
-   params.json        = true;
-   params.code        = config::system_account_name;
-   params.table       = snapshot_attest::table_snapconfig;
-   params.limit       = 1;
-   params.values_only = true;
-
-   static const std::atomic<bool> not_shutting_down{false};
-   const auto table_read_timeout =
-      snapshot_attestation_startup_table_read_timeout(abi_serializer_max_time_us);
-   const auto read_result = retry_snapshot_attestation_table_read([&]() {
-      return app().get_plugin<chain_plugin>().read_table_rows_checked(
-         params, table_read_timeout, table_read_timeout,
-         snapshot_attestation_config_log_prefix, not_shutting_down);
-   });
-   SYS_ASSERT(read_result, plugin_config_exception,
-              snapshot_attestation_config_failure_message,
-              config::system_account_name, snapshot_attest::table_snapconfig,
-              snapshot_attestation_config_read_failure_reason,
-              chain_config->state_dir.generic_string());
-   SYS_ASSERT(snapshot_attestation_config_is_enabled(read_result->rows), plugin_config_exception,
+snapshot_attestation_config
+chain_plugin_impl::require_snapshot_attestation_configuration() const {
+   snapshot_attestation_config attestation_config;
+   try {
+      attestation_config = read_snapshot_attestation_config(chain->kv());
+   } catch (const plugin_config_exception& error) {
+      SYS_THROW(plugin_config_exception, snapshot_attestation_config_failure_message,
+                config::system_account_name, snapshot_attest::table_snapconfig,
+                error.to_detail_string(), chain_config->state_dir.generic_string());
+   }
+   SYS_ASSERT(attestation_config.enabled(), plugin_config_exception,
               snapshot_attestation_config_failure_message,
               config::system_account_name, snapshot_attest::table_snapconfig,
               snapshot_attestation_config_unset_reason,
               chain_config->state_dir.generic_string());
+   return attestation_config;
 }
 
 void chain_plugin_impl::plugin_startup()
@@ -1705,16 +1691,24 @@ void chain_plugin_impl::plugin_startup()
                SYS_ASSERT(snapshot_endpoint_block_num, plugin_config_exception,
                           snapshot_endpoint_metadata_missing_message);
                const uint32_t advertised_block_num = *snapshot_endpoint_block_num;
-               SYS_ASSERT(snapshot_endpoint_block_matches(advertised_block_num, loaded_block_num),
+               SYS_ASSERT(advertised_block_num == loaded_block_num,
                           plugin_config_exception,
                           snapshot_endpoint_block_mismatch_message,
                           loaded_block_num, advertised_block_num);
-               require_snapshot_attestation_configuration();
+               require_snapshot_attestation_schema();
+               const auto attestation_config = require_snapshot_attestation_configuration();
+               SYS_ASSERT(snapshot_endpoint_block_matches(
+                             advertised_block_num, loaded_block_num, attestation_config.block_spacing),
+                          plugin_config_exception, snapshot_attestation_config_failure_message,
+                          config::system_account_name, snapshot_attest::table_snapconfig,
+                          fmt::format(snapshot_endpoint_unscheduled_block_message,
+                                      loaded_block_num, attestation_config.block_spacing),
+                          chain_config->state_dir.generic_string());
                snapshot_loaded_block_num = loaded_block_num;
                snapshot_loaded_block_id = chain->head().id();
                snapshot_loaded_root_hash = snapshot_reader->get_root_hash();
-               ilog(snapshot_auto_fetched_loaded_log,
-                    *snapshot_loaded_block_num, snapshot_loaded_root_hash.str());
+               ilog(snapshot_auto_fetched_loaded_log, loaded_block_num, snapshot_loaded_root_hash.str(),
+                    attestation_config.block_spacing);
             } else {
                ilog(snapshot_manual_loaded_log, chain->head().block_num());
             }
@@ -1728,6 +1722,28 @@ void chain_plugin_impl::plugin_startup()
       // make sure to properly close the db
       chain.reset();
       throw;
+   }
+
+   // A requested replay stop or interrupted startup must not initialize dependent plugins.
+   // Preserve normal shutdown rather than reporting a configuration failure.
+   if (app().is_quiting())
+      return;
+   // Replay may apply setsnpcfg, so all native consumers share the resulting startup state.
+   snapshot_attestation_startup_config = snapshot_auto_fetched
+      ? require_snapshot_attestation_configuration() : read_snapshot_attestation_config(chain->kv());
+   if (snapshot_auto_fetched) {
+      SYS_ASSERT(snapshot_loaded_block_num && snapshot_endpoint_block_num, plugin_config_exception,
+                 snapshot_endpoint_metadata_missing_message);
+      const auto loaded_block_num = *snapshot_loaded_block_num;
+
+      // Irreversible callbacks during replay defer verification until this one configuration read.
+      const auto irreversible = chain->fork_db_root();
+      if (irreversible.block() && irreversible.block_num() > loaded_block_num) {
+         SYS_ASSERT(verify_snapshot_attestation(irreversible.block()), plugin_config_exception,
+                    snapshot_attestation_startup_verification_error);
+      }
+      if (app().is_quiting())
+         return;
    }
 
    if(!readonly) {
@@ -1910,6 +1926,10 @@ chain_plugin::read_table_rows_checked(chain_apis::read_only::get_table_rows_para
    return fut.get();
 }
 
+const snapshot_attestation_config& chain_plugin::get_snapshot_attestation_config() const {
+   return my->snapshot_attestation_startup_config.value();
+}
+
 chain_apis::read_only::get_table_rows_result
 chain_plugin::read_table_rows(chain_apis::read_only::get_table_rows_params params,
                               fc::microseconds timeout,
@@ -2028,9 +2048,6 @@ void chain_plugin_impl::fetch_snapshot_from_endpoint(
                  plugin_config_exception, snapshot_endpoint_requested_block_mismatch_message,
                  snap_block_num, *request_block_num);
    }
-   SYS_ASSERT(snapshot_attest::is_scheduled_block(snap_block_num), plugin_config_exception,
-              snapshot_endpoint_unscheduled_block_message, snap_block_num,
-              snapshot_attest::block_spacing);
    const auto snap_root_hash = metadata_response["root_hash"].as<fc::crypto::blake3>();
 
    ilog("Snapshot metadata: block #{}, hash {}", snap_block_num, snap_root_hash.str());
@@ -2078,16 +2095,15 @@ void chain_plugin_impl::fetch_snapshot_from_endpoint(
    snapshot_loaded_root_hash = snap_root_hash;
 }
 
-void chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_block) {
-   if (!snapshot_loaded_block_num) return;
+bool chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_block) {
+   if (!snapshot_loaded_block_num || !snapshot_attestation_startup_config) return true;
 
    const auto snap_block_num = *snapshot_loaded_block_num;
    const auto caught_up_tolerance = fc::seconds(30);
    const bool caught_up =
       fc::time_point::now() - lib_block->timestamp.to_time_point() < caught_up_tolerance;
-   const bool within_grace =
-      static_cast<uint64_t>(lib_block->block_num())
-      < static_cast<uint64_t>(snap_block_num) + snapshot_attestation_grace_blocks;
+   const bool within_grace = snapshot_attestation_within_grace(
+      snap_block_num, lib_block->block_num(), snapshot_attestation_startup_config->block_spacing);
 
    try {
       bool        have_record       = false;
@@ -2117,7 +2133,7 @@ void chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_
                      : snapshot_attestation_table_read_status::failure,
          caught_up, within_grace)) {
          case snapshot_attestation_table_read_action::retry:
-            return;
+            return true;
          case snapshot_attestation_table_read_action::apply_missing_record_policy:
             table_read_failed = true;
             break;
@@ -2128,11 +2144,9 @@ void chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_
       if (read_result) {
          const auto& rows = read_result->rows;
          if (!rows.empty() && rows[0].is_object()
-             && rows[0].get_object()[snapshot_attest::field::block_num].as_uint64() == snap_block_num) {
-            if (rows[0].get_object()[snapshot_attest::field::attested_at_block].as_uint64()
-                > lib_block->block_num()) {
-               return;
-            }
+             && rows[0].get_object()[snapshot_attest::field::block_num].as_uint64() == snap_block_num
+             && rows[0].get_object()[snapshot_attest::field::attested_at_block].as_uint64()
+                   <= lib_block->block_num()) {
             have_record = true;
             record_row  = rows[0];
          }
@@ -2141,20 +2155,22 @@ void chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_
       if (!have_record) {
          // The snaprecords row is created by votesnaphash transactions that only land a few blocks
          // after the snapshot height, so on a fresh bootstrap it may not have synced into state by
-         // the time the first finalized block past the snapshot height arrives. Keep retrying on
-         // later finalized blocks; snapshot_loaded_block_num is left set so the caller retries.
+         // the time the first finalized block past the snapshot height arrives. A record above LIB
+         // is likewise unusable and must share this bounded wait: an untrusted snapshot can forge
+         // an attested_at_block that never becomes irreversible. Leave snapshot_loaded_block_num
+         // set while retrying on later finalized blocks.
          // This is local, non-consensus bookkeeping, so comparing the finalized block time against
          // wall-clock to detect "caught up" is appropriate.
          if (!caught_up)
-            return; // retry on the next finalized block while still catching up
+            return true; // retry on the next finalized block while still catching up
 
          // Even at the live tip a missing record is not yet conclusive -- the providers'
          // votesnaphash transactions (which must be generated, voted on, and reach quorum) may
-         // still be in flight (see snapshot_attestation_grace_blocks). Keep verification pending
+         // still be in flight. Keep verification pending
          // for a deterministic window of finalized blocks past the snapshot height before
          // concluding the height was never attested.
          if (within_grace)
-            return; // retry on the next finalized block while the attestation can still arrive
+            return true; // retry on the next finalized block while the attestation can still arrive
 
          snapshot_loaded_block_num.reset();
          if (table_read_failed) {
@@ -2165,7 +2181,7 @@ void chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_
                  snap_block_num, lib_block->block_num() - snap_block_num);
          }
          app().quit();
-         return;
+         return false;
       }
 
       // The record is present -- this attempt is terminal regardless of the outcome below.
@@ -2184,11 +2200,12 @@ void chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_
               snap_block_num, attested_block_id, attested_snapshot_hash,
               snapshot_loaded_block_id, snapshot_loaded_root_hash.str());
          app().quit();
-         return;
+         return false;
       }
 
       ilog(snapshot_attestation_verified_log,
            snap_block_num, snapshot_loaded_block_id, snapshot_loaded_root_hash.str());
+      return true;
 
    } catch (const fc::exception& e) {
       snapshot_loaded_block_num.reset();
@@ -2201,6 +2218,7 @@ void chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_
            snap_block_num, e.what());
       app().quit();
    }
+   return false;
 }
 
 void chain_plugin_impl::enable_accept_transactions() {
@@ -2606,7 +2624,6 @@ read_only::collect_table_rows_phase1( const read_only::get_table_rows_params& p,
    hp.json       = p.json;
    hp.show_payer = show_payer;
 
-   const auto& d = db.db();
 
    // --- Resolve index_name ---
    // Supports: empty (primary), named secondary ("byowner"), or numeric position ("2" = first secondary)
@@ -2863,8 +2880,7 @@ read_only::collect_table_rows_phase1( const read_only::get_table_rows_params& p,
       SYS_ASSERT(found_idx, chain::contract_table_query_exception,
          "Secondary index '{}' not found in ABI for table '{}'", resolved_index_name, p.table);
 
-      const auto& sec_idx = d.get_index<chain::kv_index_index, chain::by_code_table_id_seckey>();
-      const auto& pri_idx = d.get_index<chain::kv_index, chain::by_code_key>();
+      const auto& store = db.kv();
 
       // For scoped tables (multi_index, kv_multi_index, kv::scoped_table), the
       // contract stores pri_key as the in-scope portion only — the chain's
@@ -2873,45 +2889,45 @@ read_only::collect_table_rows_phase1( const read_only::get_table_rows_params& p,
       // full key in r.key so the downstream ABI decoder (which expects scope +
       // pk fields) can decode it. For unscoped kv::table, scope_prefix_bytes
       // is empty and the pri_key already represents the full primary key.
-      auto fetch_primary = [&](const chain::kv_index_object& sec_obj) -> raw_row {
+      auto fetch_primary = [&](const chain::kv_index_entry& sec_obj) -> raw_row {
          std::vector<char> full_key;
          full_key.reserve(scope_prefix_bytes.size() + sec_obj.pri_key.size());
          full_key.insert(full_key.end(), scope_prefix_bytes.begin(), scope_prefix_bytes.end());
-         full_key.insert(full_key.end(), sec_obj.pri_key.data(),
-                         sec_obj.pri_key.data() + sec_obj.pri_key.size());
+         full_key.insert(full_key.end(), sec_obj.pri_key.begin(), sec_obj.pri_key.end());
          std::string_view full_sv(full_key.data(), full_key.size());
-         auto itr = pri_idx.find(boost::make_tuple(p.code, table_id, full_sv));
+         const auto primary = store.find_row(p.code, table_id, full_sv);
          raw_row r;
          r.key = std::move(full_key);
-         if (itr != pri_idx.end()) {
-            r.value.assign(itr->value.data(), itr->value.data() + itr->value.size());
-            r.payer = itr->payer;
+         if (primary) {
+            r.value.assign(primary->value.begin(), primary->value.end());
+            r.payer = primary->payer;
          }
          return r;
       };
 
-      // Whether a cursor at index row `it` must name its primary key: the row before it in the index shares its
+      // Whether a cursor at index row `at` must name its primary key: the row before it in the index shares its
       // secondary key, so the secondary key alone would put the cursor at the start of their run. A forward page
       // resumed there repeats rows, and can repeat the same page forever; a reverse one skips the rest of the run.
-      const auto shares_secondary_key_with_previous = [&](const auto& it) {
-         if (it == sec_idx.begin())
-            return false;
-         const auto& previous = *std::prev(it);
-         return previous.code == it->code && previous.table_id == it->table_id &&
-                previous.sec_key_view() == it->sec_key_view();
+      const auto shares_secondary_key_with_previous = [&](const chain::kv_index_entry& at,
+                                                          const chain::kv_index_cursor& cursor) {
+         chain::kv_index_entry previous;
+         return cursor.clone()->prev(previous) && previous.code == at.code && previous.table_id == at.table_id &&
+                previous.sec_key == at.sec_key;
       };
 
-      // Format a secondary-index `next_key` value at index row `it`, naming its primary key
+      // Format a secondary-index `next_key` value at the row under `cursor`, naming its primary key
       // when shares_secondary_key_with_previous says the secondary key alone cannot place it.
       // When `p.json` is set, emit a JSON object matching the bound syntax (e.g.
       // `{"byowner":"u4"}`, or `{"byowner":"u3","id":4}` with the primary key) so
       // `upper_bound = next_key` round-trips through the bound parser, which expects
       // JSON when `p.json` is set. A key the codec cannot NAME falls back to a raw
       // cursor, which that parser feeds back verbatim — so next_key is always feedable.
-      auto emit_secondary_next_key = [&](const auto& it) {
-         const std::string_view sk = it->sec_key_view();
+      auto emit_secondary_next_key = [&](const chain::kv_index_cursor& cursor) {
+         chain::kv_index_entry at;
+         cursor.read(at);
+         const std::string_view sk = at.sec_key;
          const std::optional<std::string_view> pk =
-            shares_secondary_key_with_previous(it) ? std::optional{it->pri_key_view()} : std::nullopt;
+            shares_secondary_key_with_previous(at, cursor) ? std::optional{at.pri_key} : std::nullopt;
          if (p.json) {
             try {
                // The shape describes the WITHIN-SCOPE fields, so the decode sees the
@@ -2945,35 +2961,36 @@ read_only::collect_table_rows_phase1( const read_only::get_table_rows_params& p,
 
       // Bounds are positions (secondary key, primary key) in the index's own order. A bound without a primary key has
       // an empty one, which sorts first, so it sits before every row with its secondary key.
-      const auto lower_position = boost::make_tuple(p.code, sec_tid, lb_sv, lb_primary_sv);
-      const auto upper_position = boost::make_tuple(p.code, sec_tid, ub_sv, ub_primary_sv);
-      const auto below_upper = [&](const auto& it) {
-         return std::pair{it->sec_key_view(), it->pri_key_view()} < std::pair{ub_sv, ub_primary_sv};
+      const chain::kv_position lower_position{p.code, sec_tid, lb_sv, lb_primary_sv};
+      const chain::kv_position upper_position{p.code, sec_tid, ub_sv, ub_primary_sv};
+      const auto below_upper = [&](const chain::kv_index_entry& entry) {
+         return std::pair{entry.sec_key, entry.pri_key} < std::pair{ub_sv, ub_primary_sv};
       };
 
+      auto cursor = store.open_index_cursor();
+      chain::kv_index_entry entry;
       if (!reverse) {
-         auto itr = sec_idx.lower_bound(lower_position);
+         bool on_entry = cursor->seek_lower(lower_position, entry);
          // Shared by the loop and the deadline cut, so a cut never reports a next row past the upper bound.
-         const auto in_range = [&](const auto& it) {
-            return it != sec_idx.end() && it->code == p.code && it->table_id == sec_tid &&
-                   (!has_upper || below_upper(it));
+         const auto in_range = [&] {
+            return on_entry && entry.code == p.code && entry.table_id == sec_tid && (!has_upper || below_upper(entry));
          };
          uint32_t count = 0;
          uint64_t bytes = 0;
-         while (in_range(itr)) {
+         while (in_range()) {
             if (count >= limit) {
                hp.more = true;
-               emit_secondary_next_key(itr);
+               emit_secondary_next_key(*cursor);
                break;
             }
-            const auto& row = hp.rows.emplace_back(fetch_primary(*itr));
+            const auto& row = hp.rows.emplace_back(fetch_primary(entry));
             bytes += owned_table_row_bytes(row.key.size(), row.value.size());
             ++count;
-            ++itr;
+            on_entry = cursor->next(entry);
             if (fc::time_point::now() >= params_deadline || bytes >= max_page_bytes) {
-               if (in_range(itr)) {
+               if (in_range()) {
                   hp.more = true;
-                  emit_secondary_next_key(itr);
+                  emit_secondary_next_key(*cursor);
                }
                break;
             }
@@ -2988,46 +3005,53 @@ read_only::collect_table_rows_phase1( const read_only::get_table_rows_params& p,
          // next page yields the first row strictly below the last returned
          // one -- i.e. the first unseen row. Setting `next_key` to the first
          // unseen row's position instead would skip that row at every page boundary.
-         auto begin = sec_idx.lower_bound(lower_position);
-         decltype(sec_idx.end()) itr;
+         chain::kv_index_entry begin;
+         const bool begin_exists = store.open_index_cursor()->seek_lower(lower_position, begin);
+         const auto same_position = [](const chain::kv_index_entry& a, const chain::kv_index_entry& b) {
+            return a.code == b.code && a.table_id == b.table_id && a.sec_key == b.sec_key && a.pri_key == b.pri_key;
+         };
+         const auto at_begin = [&](bool exists, const chain::kv_index_entry& at) {
+            return exists && begin_exists ? same_position(at, begin) : exists == begin_exists;
+         };
+         bool on_entry;
          if (!has_upper) {
-            itr = sec_idx.upper_bound(boost::make_tuple(p.code, sec_tid));
+            on_entry = cursor->seek_past_table(p.code, sec_tid, entry);
          } else if (std::pair{ub_sv, ub_primary_sv} < std::pair{lb_sv, lb_primary_sv}) {
-            // An inverted range is empty. Seeking the upper bound would start `itr` below `begin`, and the walk down
-            // could then step off the front of the index.
-            itr = begin;
+            // An inverted range is empty. Seeking the upper bound would start the cursor below `begin`, and the walk
+            // down could then step off the front of the index.
+            on_entry = cursor->seek_lower(lower_position, entry);
          } else {
-            itr = sec_idx.lower_bound(upper_position);
+            on_entry = cursor->seek_lower(upper_position, entry);
          }
          uint32_t count = 0;
          uint64_t bytes = 0;
-         // The last-returned row, which the cutoff branches below feed to `emit_secondary_next_key`.
-         std::optional<decltype(itr)> last_added;
-         if (itr != begin) {
+         if (!at_begin(on_entry, entry)) {
             do {
-               --itr;
-               if (itr->code != p.code || itr->table_id != sec_tid) break;
-               auto sk = itr->sec_key_view();
-               if (!lb_bytes.empty() && sk < lb_sv) break;
+               on_entry = cursor->prev(entry);
+               if (!on_entry || entry.code != p.code || entry.table_id != sec_tid) break;
+               if (!lb_bytes.empty() && entry.sec_key < lb_sv) break;
                if (count >= limit) {
-                  if (last_added) {
+                  if (count > 0) {
                      hp.more = true;
+                     // `next_key` names the last-returned row, one step above the row this cursor has just reached.
+                     const auto last_added = cursor->clone();
+                     chain::kv_index_entry last_returned;
+                     last_added->next(last_returned);
                      emit_secondary_next_key(*last_added);
                   }
                   break;
                }
-               const auto& row = hp.rows.emplace_back(fetch_primary(*itr));
+               const auto& row = hp.rows.emplace_back(fetch_primary(entry));
                bytes += owned_table_row_bytes(row.key.size(), row.value.size());
-               last_added = itr;
                ++count;
                if (fc::time_point::now() >= params_deadline || bytes >= max_page_bytes) {
-                  if (itr != begin) {
+                  if (!at_begin(on_entry, entry)) {
                      hp.more = true;
-                     emit_secondary_next_key(itr);
+                     emit_secondary_next_key(*cursor);
                   }
                   break;
                }
-            } while (itr != begin);
+            } while (!at_begin(on_entry, entry));
          }
       }
 
@@ -3266,7 +3290,6 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
    fc::time_point params_deadline = p.time_limit_ms ? std::min(fc::time_point::now().safe_add(fc::milliseconds(*p.time_limit_ms)), deadline) : deadline;
 
    read_only::get_table_by_scope_result result;
-   const auto& d = db.db();
 
    // With scoped keys, table name is no longer in the key bytes — it's represented
    // by table_id (uint16_t) in the kv_object.  Keys are [scope:8B BE][pk:8B BE].
@@ -3288,7 +3311,7 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
                try {
                   tid = chain::compute_table_id(name(t.name).to_uint64_t());
                } catch (...) {
-                  tid = chain::compute_table_id(t.name);
+                  tid = chain::compute_string_table_id(t.name);
                }
             }
             tid_to_name[tid] = t.name;
@@ -3332,8 +3355,6 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
    if (deadline != fc::time_point::maximum() && limit > max_return_items)
       limit = max_return_items;
 
-   const auto& kv_idx = d.get_index<chain::kv_index, chain::by_code_key>();
-
    // When p.table is set, compute a single target table_id; otherwise iterate all.
    const uint16_t filter_tid = p.table ? chain::compute_table_id(p.table.to_uint64_t()) : uint16_t(0);
 
@@ -3346,10 +3367,13 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
       return chain::make_kv_scoped_key(scope, std::numeric_limits<uint64_t>::max());
    };
 
-   // Check if an iterator points to a valid 16-byte scoped key for this code
-   auto is_valid = [&](const auto& it) -> bool {
-      return it != kv_idx.end() && it->code == p.code &&
-             it->key.size() == chain::kv_scoped_key_size;
+   auto cursor = db.kv().open_row_cursor();
+   chain::kv_row row;
+   bool on_row = false;
+
+   // Check if the cursor is on a valid 16-byte scoped key for this code
+   auto is_valid = [&]() -> bool {
+      return on_row && row.code == p.code && row.key.size() == chain::kv_scoped_key_size;
    };
 
    // Extract scope from a 16-byte key (first 8 bytes)
@@ -3391,12 +3415,11 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
       }
 
       auto seek = make_seek_key(start_scope);
-      auto itr = kv_idx.lower_bound(
-         boost::make_tuple(p.code, cur_tid, seek.to_string_view()));
+      on_row = cursor->seek_lower({p.code, cur_tid, seek.to_string_view()}, row);
 
       uint32_t count = 0;
-      while (is_valid(itr)) {
-         uint16_t tid = itr->table_id;
+      while (is_valid()) {
+         uint16_t tid = row.table_id;
 
          // Table_id filter
          if (p.table) {
@@ -3406,14 +3429,12 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
             cur_tid = tid;
          }
 
-         auto kv = itr->key_view();
-         uint64_t scope_raw = extract_scope(kv);
+         uint64_t scope_raw = extract_scope(row.key);
 
          // Scope bounds
          if (scope_raw < lower_scope) {
             seek = make_seek_key(lower_scope);
-            itr = kv_idx.lower_bound(
-               boost::make_tuple(p.code, cur_tid, seek.to_string_view()));
+            on_row = cursor->seek_lower({p.code, cur_tid, seek.to_string_view()}, row);
             continue;
          }
          if (scope_raw > upper_scope) {
@@ -3421,8 +3442,7 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
             if (p.table) break;
             if (cur_tid == std::numeric_limits<uint16_t>::max()) break;
             seek = make_seek_key(lower_scope);
-            itr = kv_idx.lower_bound(
-               boost::make_tuple(p.code, static_cast<uint16_t>(cur_tid + 1), seek.to_string_view()));
+            on_row = cursor->seek_lower({p.code, static_cast<uint16_t>(cur_tid + 1), seek.to_string_view()}, row);
             continue;
          }
 
@@ -3438,12 +3458,10 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
          // Seek-skip to next scope: advance scope by 1, overflow to next table_id
          if (scope_raw < std::numeric_limits<uint64_t>::max()) {
             seek = make_seek_key(scope_raw + 1);
-            itr = kv_idx.lower_bound(
-               boost::make_tuple(p.code, cur_tid, seek.to_string_view()));
+            on_row = cursor->seek_lower({p.code, cur_tid, seek.to_string_view()}, row);
          } else if (!p.table && cur_tid < std::numeric_limits<uint16_t>::max()) {
             seek = make_seek_key(lower_scope);
-            itr = kv_idx.lower_bound(
-               boost::make_tuple(p.code, static_cast<uint16_t>(cur_tid + 1), seek.to_string_view()));
+            on_row = cursor->seek_lower({p.code, static_cast<uint16_t>(cur_tid + 1), seek.to_string_view()}, row);
          } else {
             break;
          }
@@ -3458,16 +3476,14 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
       }
 
       auto seek = make_seek_key_max(upper_scope);
-      auto itr = kv_idx.upper_bound(
-         boost::make_tuple(p.code, cur_tid, seek.to_string_view()));
+      on_row = cursor->seek_upper({p.code, cur_tid, seek.to_string_view()}, row);
 
       uint32_t count = 0;
       while (true) {
-         if (itr == kv_idx.begin()) break;
-         --itr;
-         if (!is_valid(itr)) break;
+         on_row = cursor->prev(row);
+         if (!is_valid()) break;
 
-         uint16_t tid = itr->table_id;
+         uint16_t tid = row.table_id;
 
          // Table_id filter
          if (p.table) {
@@ -3476,22 +3492,19 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
             cur_tid = tid;
          }
 
-         auto kv = itr->key_view();
-         uint64_t scope_raw = extract_scope(kv);
+         uint64_t scope_raw = extract_scope(row.key);
 
          // Scope bounds
          if (scope_raw > upper_scope) {
             seek = make_seek_key_max(upper_scope);
-            itr = kv_idx.upper_bound(
-               boost::make_tuple(p.code, cur_tid, seek.to_string_view()));
+            on_row = cursor->seek_upper({p.code, cur_tid, seek.to_string_view()}, row);
             continue;
          }
          if (scope_raw < lower_scope) {
             if (p.table) break;
             if (cur_tid == 0) break;
             seek = make_seek_key_max(upper_scope);
-            itr = kv_idx.upper_bound(
-               boost::make_tuple(p.code, static_cast<uint16_t>(cur_tid - 1), seek.to_string_view()));
+            on_row = cursor->seek_upper({p.code, static_cast<uint16_t>(cur_tid - 1), seek.to_string_view()}, row);
             continue;
          }
 
@@ -3509,14 +3522,12 @@ read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_o
             seek = make_seek_key(scope_raw - 1);
          } else if (!p.table && cur_tid > 0) {
             seek = make_seek_key_max(upper_scope);
-            itr = kv_idx.upper_bound(
-               boost::make_tuple(p.code, static_cast<uint16_t>(cur_tid - 1), seek.to_string_view()));
+            on_row = cursor->seek_upper({p.code, static_cast<uint16_t>(cur_tid - 1), seek.to_string_view()}, row);
             continue;
          } else {
             break;
          }
-         itr = kv_idx.upper_bound(
-            boost::make_tuple(p.code, cur_tid, seek.to_string_view()));
+         on_row = cursor->seek_upper({p.code, cur_tid, seek.to_string_view()}, row);
       }
    }
 
@@ -3528,7 +3539,6 @@ vector<asset> read_only::get_currency_balance( const read_only::get_currency_bal
    (void)get_table_type( abi, "accounts" );
 
    vector<asset> results;
-   const auto& d = db.db();
 
    // KV storage: iterate [scope(account):8B BE][pk:8B BE] under table_id for "accounts"
    const uint16_t accounts_tid = chain::compute_table_id("accounts"_n.to_uint64_t());
@@ -3536,18 +3546,17 @@ vector<asset> read_only::get_currency_balance( const read_only::get_currency_bal
    chain::kv_encode_be64(scope_prefix, p.account.to_uint64_t());
    std::string_view scope_sv(scope_prefix, chain::kv_scope_prefix_size);
 
-   const auto& kv_idx = d.get_index<chain::kv_index, chain::by_code_key>();
-   auto itr = kv_idx.lower_bound(boost::make_tuple(p.code, accounts_tid, scope_sv));
+   auto row_cursor = db.kv().open_row_cursor();
+   chain::kv_row row;
+   for (bool more = row_cursor->seek_lower({p.code, accounts_tid, scope_sv}, row);
+        more && row.code == p.code && row.table_id == accounts_tid; more = row_cursor->next(row)) {
+      if (row.key.size() != chain::kv_scoped_key_size ||
+          memcmp(row.key.data(), scope_prefix, chain::kv_scope_prefix_size) != 0) break;
 
-   while (itr != kv_idx.end() && itr->code == p.code && itr->table_id == accounts_tid) {
-      auto kv = itr->key_view();
-      if (kv.size() != chain::kv_scoped_key_size ||
-          memcmp(kv.data(), scope_prefix, chain::kv_scope_prefix_size) != 0) break;
-
-      SYS_ASSERT(itr->value.size() >= sizeof(asset), chain::asset_type_exception, "Invalid data on table");
+      SYS_ASSERT(row.value.size() >= sizeof(asset), chain::asset_type_exception, "Invalid data on table");
 
       asset cursor;
-      fc::datastream<const char*> ds(itr->value.data(), itr->value.size());
+      fc::datastream<const char*> ds(row.value.data(), row.value.size());
       fc::raw::unpack(ds, cursor);
 
       SYS_ASSERT(cursor.get_symbol().valid(), chain::asset_type_exception, "Invalid asset");
@@ -3557,7 +3566,6 @@ vector<asset> read_only::get_currency_balance( const read_only::get_currency_bal
       }
 
       if (p.symbol && boost::iequals(cursor.symbol_name(), *p.symbol)) break;
-      ++itr;
    }
 
    return results;
@@ -3586,21 +3594,6 @@ fc::variant read_only::get_currency_stats( const read_only::get_currency_stats_p
    });
 
    return results;
-}
-
-fc::variant get_global_row( const database& db, const abi_def& abi, const abi_serializer& abis, const fc::microseconds& abi_serializer_max_time_us, bool shorten_abi_errors ) {
-   // kv::global stores under key = [Name:8B BE] with table_id from Name
-   const uint16_t global_tid = chain::compute_table_id("global"_n.to_uint64_t());
-   char key_buf[chain::kv_pri_key_size];
-   chain::kv_encode_be64(key_buf, "global"_n.to_uint64_t());
-   std::string_view key_sv(key_buf, chain::kv_pri_key_size);
-
-   const auto& kv_idx = db.get_index<chain::kv_index, chain::by_code_key>();
-   auto it = kv_idx.find(boost::make_tuple(config::system_account_name, global_tid, key_sv));
-   SYS_ASSERT(it != kv_idx.end(), chain::contract_table_query_exception, "Missing row in table global");
-
-   vector<char> data(it->value.data(), it->value.data() + it->value.size());
-   return abis.binary_to_variant(abis.get_table_type("global"), data, abi_serializer::create_yield_function( abi_serializer_max_time_us ), shorten_abi_errors );
 }
 
 read_only::get_finalizer_info_result read_only::get_finalizer_info( const read_only::get_finalizer_info_params& p, const fc::time_point& ) const {
@@ -3674,18 +3667,38 @@ read_only::get_producer_schedule_result read_only::get_producer_schedule( const 
    return result;
 }
 
+namespace {
+
+/**
+ * Reads a `block_num_or_id` request string as a decimal block number.
+ *
+ * @return the block number, or std::nullopt when the string is not an unsigned decimal integer and so can only be a
+ *         block id
+ * @throws chain::unknown_block_exception when the integer exceeds uint32_t: no such block number
+ */
+std::optional<uint32_t> parse_block_num(std::string_view block_num_or_id) {
+   uint64_t block_num = 0;
+   try {
+      block_num = fc::to_uint64(block_num_or_id);
+   } catch( const fc::exception& ) {
+      return std::nullopt;
+   }
+   SYS_ASSERT( block_num <= std::numeric_limits<uint32_t>::max(), chain::unknown_block_exception,
+               "Could not find block: {}", block_num_or_id );
+   return static_cast<uint32_t>(block_num);
+}
+
+} // anonymous namespace
+
 chain::signed_block_ptr read_only::get_raw_block(const read_only::get_raw_block_params& params, const fc::time_point&) const {
    signed_block_ptr block;
-   std::optional<uint64_t> block_num;
 
    SYS_ASSERT( !params.block_num_or_id.empty() && params.block_num_or_id.size() <= 64,
                chain::block_id_type_exception,
                "Invalid Block number or ID, must be greater than 0 and less than 65 characters"
    );
 
-   try {
-      block_num = fc::to_uint64(params.block_num_or_id);
-   } catch( ... ) {}
+   const std::optional<uint32_t> block_num = parse_block_num(params.block_num_or_id);
 
    if( block_num ) {
       block = db.fetch_block_by_number( *block_num );
@@ -3708,57 +3721,42 @@ void read_only::get_block_stream_async(get_block_params params,
       // body; pass time_point::maximum so it's a no-op.
       chain::signed_block_ptr block = get_raw_block(params, fc::time_point::maximum());
 
-      // Hop 1:  post the chainbase abi capture onto the read-only queue.  Phase 2
-      // (parse + emit_fn build) returns to the http pool via the http_fwd alternative
-      // of next_function_variant.
+      // Hop 1:  post the ABI capture onto the read-only queue.  Phase 2 (emit_fn build)
+      // returns to the http pool via the deferred alternative of next_function_variant.
       app().executor().post(appbase::priority::medium_low,
                             appbase::exec_queue::read_only,
-         [this, block = std::move(block),
-          max_time = abi_serializer_max_time,
-          next = std::move(next)]() mutable {
+         [this, block = std::move(block), next = std::move(next)]() mutable {
             try {
-               captured_abis abi_bytes = capture_abis(db, block);
-
-               // The deferred call holds the block and the copied ABI bytes alive while it waits
-               // on the http pool queue; report that so the transport can charge it.
-               const size_t retained = block_retained_size(*block) + sysio::queued_payload_size(abi_bytes);
-
-               // Fire next with a deferred_call that builds Phase 2 + the emit_fn on
-               // the http pool.  bind_stream::async sees the deferred alternative
-               // and posts it via post_http_thread_pool().
-               next(chain::deferred_call<get_block_stream_emit_fn>{
-                  [this, block = std::move(block),
-                   abi_bytes = std::move(abi_bytes),
-                   max_time]() mutable
-                  -> chain::t_or_exception<get_block_stream_emit_fn> {
-                     try {
-                        auto resolver = build_resolver_from_captured_abis(std::move(abi_bytes),
-                                                                          max_time);
-                        return get_block_stream_emit_fn{
-                           [this, block = std::move(block),
-                            resolver = std::move(resolver)]
-                           (fc::json_writer& w) mutable {
-                              convert_block_stream(block, resolver, w);
-                           }};
-                     } CATCH_AND_RETURN(chain::t_or_exception<get_block_stream_emit_fn>);
-                  },
-                  retained});
+               next(prepare_block_stream(std::move(block)));
             } CATCH_AND_CALL(next);
          });
    } CATCH_AND_CALL(next);
 }
 
-read_only::get_block_header_result read_only::get_block_header(const read_only::get_block_header_params& params, const fc::time_point& deadline) const{
-   std::optional<uint64_t> block_num;
+chain::deferred_call<read_only::get_block_stream_emit_fn>
+read_only::prepare_block_stream(chain::signed_block_ptr block) const {
+   captured_abis abis = captured_abis::capture(db, *block);
+   // The deferred call holds the block and the ABI copies alive while it waits on the http pool queue;
+   // report that so the transport can charge it.
+   const size_t retained = block_retained_size(*block) + abis.abi_bytes();
+   return {[this, block = std::move(block), abis = std::move(abis)]() mutable
+              -> chain::t_or_exception<get_block_stream_emit_fn> {
+              // Serializers are looked up while the block is emitted, so the decode budget counts from there.
+              return get_block_stream_emit_fn{
+                 [this, block = std::move(block), abis = std::move(abis)](fc::json_writer& w) {
+                    convert_block_stream(block, abis, w);
+                 }};
+           },
+           retained};
+}
 
+read_only::get_block_header_result read_only::get_block_header(const read_only::get_block_header_params& params, const fc::time_point& deadline) const{
    SYS_ASSERT( !params.block_num_or_id.empty() && params.block_num_or_id.size() <= 64,
                chain::block_id_type_exception,
                "Invalid Block number or ID, must be greater than 0 and less than 65 characters"
    );
 
-   try {
-      block_num = fc::to_uint64(params.block_num_or_id);
-   } catch( ... ) {}
+   const std::optional<uint32_t> block_num = parse_block_num(params.block_num_or_id);
 
    if (!params.include_extensions) {
       std::optional<signed_block_header> header;
@@ -3786,14 +3784,12 @@ read_only::get_block_header_result read_only::get_block_header(const read_only::
    }
 }
 
-abi_resolver
-read_only::get_block_serializers( const chain::signed_block_ptr& block, const fc::microseconds& max_time ) const {
-   return get_serializers_cache(db, block, max_time);
-}
-
-fc::variant read_only::convert_block( const chain::signed_block_ptr& block, abi_resolver& resolver ) const {
-   fc::variant pretty_output;
-   abi_serializer::to_variant( *block, pretty_output, resolver, abi_serializer_max_time );
+fc::variant read_only::convert_block( const chain::signed_block_ptr& block, const captured_abis& abis ) const {
+   const fc::time_point     deadline = fc::time_point::now().safe_add(abi_serializer_max_time);
+   captured_abi_serializers serializers(abi_serializer_max_time, deadline);
+   fc::variant              pretty_output;
+   abi_serializer::to_variant( *block, pretty_output, serializers.resolver_for(abis), abi_serializer_max_time,
+                               deadline );
 
    const auto block_id = block->calculate_id();
    uint32_t ref_block_prefix = block_id._hash[1];
@@ -3804,9 +3800,14 @@ fc::variant read_only::convert_block( const chain::signed_block_ptr& block, abi_
          ( "ref_block_prefix", ref_block_prefix );
 }
 
-void read_only::convert_block_stream( const chain::signed_block_ptr& block, abi_resolver& resolver, fc::json_writer& w ) const {
+void read_only::convert_block_stream( const chain::signed_block_ptr& block, const captured_abis& abis,
+                                      fc::json_writer& w ) const {
+   const fc::time_point     deadline = fc::time_point::now().safe_add(abi_serializer_max_time);
+   captured_abi_serializers serializers(abi_serializer_max_time, deadline);
+   const auto               resolver = serializers.resolver_for(abis);
    chain::impl::stream_sink sink(w);
    chain::impl::abi_traverse_context ctx(abi_serializer::create_depth_yield_function(), abi_serializer_max_time);
+   ctx.set_action_data_deadline(deadline);
 
    const auto block_id          = block->calculate_id();
    const uint32_t ref_block_pfx = block_id._hash[1];
@@ -3822,47 +3823,55 @@ void read_only::convert_block_stream( const chain::signed_block_ptr& block, abi_
    sink.end_object();
 }
 
-void read_only::get_block_info_async(get_block_info_params params,
-                                      chain::next_function<get_block_info_results> next) const {
-   try {
-      // Runs on the http thread pool (registered via add_async_api_stream).
-      // fetch_block_header_by_number is thread-safe per controller, so the entire
-      // body stays off the read-only queue.
-      std::optional<signed_block_header> block;
-      try {
-         block = db.fetch_block_header_by_number(params.block_num);
-      } catch (...) {
-         // assert below will handle the invalid block num
+read_only::get_block_info_results read_only::get_block_info(const get_block_info_params& params,
+                                                            const fc::time_point&) const {
+   // Only the header is read unless the transactions are asked for, which needs the whole block. A block that does
+   // not exist reads as empty; a read or decode error propagates rather than reporting an unknown block.
+   std::optional<signed_block_header> header_only;
+   signed_block_ptr block;
+   if (params.include_transactions)
+      block = db.fetch_block_by_number( params.block_num );
+   else
+      header_only = db.fetch_block_header_by_number( params.block_num );
+   const signed_block_header* header = block ? block.get() : header_only ? &*header_only : nullptr;
+
+   SYS_ASSERT( header, unknown_block_exception, "Could not find block: {}", params.block_num);
+
+   const auto id = header->calculate_id();
+   const uint32_t ref_block_prefix = id._hash[1];
+
+   get_block_info_results info{
+      .block_num           = header->block_num(),
+      .ref_block_num       = static_cast<uint16_t>(header->block_num()),
+      .id                  = id,
+      .timestamp           = header->timestamp,
+      .producer            = header->producer,
+      .previous            = header->previous,
+      .transaction_mroot   = header->transaction_mroot,
+      .finality_mroot      = header->finality_mroot,
+      .qc_claim            = header->qc_claim,
+      .producer_signatures = header->producer_signatures,
+      .ref_block_prefix    = ref_block_prefix,
+   };
+
+   if (block) {
+      // Unpacking the block already computed each transaction's id, so listing them costs only response size.
+      std::vector<transaction_id_type> transaction_ids;
+      transaction_ids.reserve(block->transactions.size());
+      uint64_t action_count = 0;
+      for (const auto& receipt : block->transactions) {
+         transaction_ids.push_back(receipt.trx.id());
+         action_count += receipt.trx.get_transaction().actions.size();
       }
-
-      SYS_ASSERT(block, unknown_block_exception, "Could not find block: {}", params.block_num);
-
-      const auto id = block->calculate_id();
-      const uint32_t ref_block_prefix = id._hash[1];
-
-      next(get_block_info_results{
-         .block_num           = block->block_num(),
-         .ref_block_num       = static_cast<uint16_t>(block->block_num()),
-         .id                  = id,
-         .timestamp           = block->timestamp,
-         .producer            = block->producer,
-         .previous            = block->previous,
-         .transaction_mroot   = block->transaction_mroot,
-         .finality_mroot      = block->finality_mroot,
-         .qc_claim            = block->qc_claim,
-         .producer_signatures = block->producer_signatures,
-         .ref_block_prefix    = ref_block_prefix,
-      });
-   } CATCH_AND_CALL(next);
+      info.transaction_ids = std::move(transaction_ids);
+      info.action_count    = action_count;
+   }
+   return info;
 }
 
 fc::variant read_only::get_block_header_state(const get_block_header_state_params& params, const fc::time_point&) const {
    signed_block_ptr sbp;
-   std::optional<uint64_t> block_num;
-
-   try {
-      block_num = fc::to_uint64(params.block_num_or_id);
-   } catch( ... ) {}
+   const std::optional<uint32_t> block_num = parse_block_num(params.block_num_or_id);
 
    if( block_num ) {
       sbp = db.fetch_block_by_number(*block_num);
@@ -3883,81 +3892,115 @@ fc::variant read_only::get_block_header_state(const get_block_header_state_param
    return result;
 }
 
-void read_write::push_transaction(const read_write::push_transaction_params& params, next_function<read_write::push_transaction_results> next) {
+namespace {
+
+/**
+ * Packs the transaction `request` into `ptrx` with the ABIs `db` holds now. Building serializers and converting
+ * action data end by `deadline`, and each action's conversion within `max_action_time`. Running out of either throws
+ * packed_transaction_type_exception rather than a deadline exception, since the transaction was not submitted.
+ */
+void pack_transaction_request(const controller& db, const fc::variant& request, packed_transaction& ptrx,
+                              const fc::microseconds& max_action_time, const fc::time_point& deadline) {
+   auto resolver = caching_resolver(make_resolver(db, max_action_time, throw_on_yield::yes, deadline));
+   try {
+      abi_serializer::from_variant(request, ptrx, resolver, abi_serializer::create_yield_function(deadline),
+                                   max_action_time);
+   } catch (const chain::abi_serialization_deadline_exception& e) {
+      chain::packed_transaction_type_exception not_packed(
+         FC_LOG_MESSAGE(warn, "Transaction not submitted: its action data was not converted within the time limit"));
+      for (const fc::log_message& log : e.get_log())
+         not_packed.append_log(log);
+      throw not_packed;
+   } SYS_RETHROW_EXCEPTIONS(chain::packed_transaction_type_exception, "Invalid packed transaction")
+}
+
+/**
+ * push_transaction's `processed` output for `trace`: its action traces nested under the action that caused them,
+ * action data decoded with `serializers` for the ABIs `abis` captured, each action within `max_action_time` and all
+ * of them by `action_data_deadline`. The plain trace when that fails for any reason.
+ */
+fc::variant push_transaction_output(const transaction_trace_ptr& trace, const captured_abis& abis,
+                                    captured_abi_serializers& serializers, const fc::microseconds& max_action_time,
+                                    const fc::time_point& action_data_deadline) {
+   fc::variant output;
+   try {
+      abi_serializer::to_variant(*trace, output, serializers.resolver_for(abis), max_action_time,
+                                 action_data_deadline);
+
+      // Create map of (closest_unnotified_ancestor_action_ordinal, global_sequence) with action trace
+      std::map< std::pair<uint32_t, uint64_t>, fc::mutable_variant_object > act_traces_map;
+      for( const auto& act_trace : output["action_traces"].get_array() ) {
+         if (act_trace["receipt"].is_null() && act_trace["except"].is_null()) continue;
+         auto closest_unnotified_ancestor_action_ordinal =
+               act_trace["closest_unnotified_ancestor_action_ordinal"].as<fc::unsigned_int>().value;
+         auto global_sequence = act_trace["receipt"].is_null() ?
+                                    std::numeric_limits<uint64_t>::max() :
+                                    act_trace["receipt"]["global_sequence"].as<uint64_t>();
+         act_traces_map.emplace( std::make_pair( closest_unnotified_ancestor_action_ordinal,
+                                                 global_sequence ),
+                                 act_trace.get_object() );
+      }
+
+      std::function<fc::variants(uint32_t)> convert_act_trace_to_tree_struct =
+      [&](uint32_t closest_unnotified_ancestor_action_ordinal) {
+         fc::variants restructured_act_traces;
+         auto it = act_traces_map.lower_bound(
+                     std::make_pair( closest_unnotified_ancestor_action_ordinal, 0)
+         );
+         for( ;
+            it != act_traces_map.end() && it->first.first == closest_unnotified_ancestor_action_ordinal; ++it )
+         {
+            auto& act_trace_mvo = it->second;
+
+            auto action_ordinal = act_trace_mvo["action_ordinal"].as<fc::unsigned_int>().value;
+            act_trace_mvo["inline_traces"] = convert_act_trace_to_tree_struct(action_ordinal);
+            if (act_trace_mvo["receipt"].is_null()) {
+               act_trace_mvo["receipt"] = fc::mutable_variant_object()
+                  ("abi_sequence", 0)
+                  ("act_digest", digest_type::hash(trace->action_traces[action_ordinal-1].act))
+                  ("auth_sequence", flat_map<account_name,uint64_t>())
+                  ("code_sequence", 0)
+                  ("global_sequence", 0)
+                  ("receiver", act_trace_mvo["receiver"])
+                  ("recv_sequence", 0);
+            }
+            restructured_act_traces.push_back( std::move(act_trace_mvo) );
+         }
+         return restructured_act_traces;
+      };
+
+      fc::mutable_variant_object output_mvo(std::move(output.get_object()));
+      output_mvo["action_traces"] = convert_act_trace_to_tree_struct(0);
+
+      output = std::move(output_mvo);
+   } catch (...) {
+      // The transaction was processed, so its trace is reported whatever decoding it ran into.
+      output = *trace;
+   }
+   return output;
+}
+
+} // anonymous namespace
+
+void read_write::push_transaction_trace(const push_transaction_params& params, next_function<pushed_trace> next) {
    try {
       auto ptrx = std::make_shared<packed_transaction>();
-      auto resolver = caching_resolver(make_resolver(db, abi_serializer_max_time, throw_on_yield::yes));
-      try {
-         abi_serializer::from_variant(params, *ptrx, resolver, abi_serializer_max_time);
-      } SYS_RETHROW_EXCEPTIONS(chain::packed_transaction_type_exception, "Invalid packed transaction")
+      pack_transaction_request(db, params, *ptrx, abi_serializer_max_time,
+                               fc::time_point::now().safe_add(http_max_response_time));
       ptrx->decompress();
 
-      static incoming::methods::transaction_async::method_type& on_incoming = app().get_method<incoming::methods::transaction_async>();
+      // Looked up on each call, so that the method is always the current application's.
+      incoming::methods::transaction_async::method_type& on_incoming =
+         app().get_method<incoming::methods::transaction_async>();
       on_incoming(ptrx, true, transaction_metadata::trx_type::input, false,
-            [this, next](const next_function_variant<transaction_trace_ptr>& result) -> void {
+            [&db = db, next](const next_function_variant<transaction_trace_ptr>& result) -> void {
          if (std::holds_alternative<fc::exception_ptr>(result)) {
             next(std::get<fc::exception_ptr>(result));
          } else {
-            auto trx_trace_ptr = std::get<transaction_trace_ptr>(result);
-
             try {
-               fc::variant output;
-               try {
-                  auto resolver = get_serializers_cache(db, trx_trace_ptr, abi_serializer_max_time);
-                  abi_serializer::to_variant(*trx_trace_ptr, output, resolver, abi_serializer_max_time);
-
-                  // Create map of (closest_unnotified_ancestor_action_ordinal, global_sequence) with action trace
-                  std::map< std::pair<uint32_t, uint64_t>, fc::mutable_variant_object > act_traces_map;
-                  for( const auto& act_trace : output["action_traces"].get_array() ) {
-                     if (act_trace["receipt"].is_null() && act_trace["except"].is_null()) continue;
-                     auto closest_unnotified_ancestor_action_ordinal =
-                           act_trace["closest_unnotified_ancestor_action_ordinal"].as<fc::unsigned_int>().value;
-                     auto global_sequence = act_trace["receipt"].is_null() ?
-                                                std::numeric_limits<uint64_t>::max() :
-                                                act_trace["receipt"]["global_sequence"].as<uint64_t>();
-                     act_traces_map.emplace( std::make_pair( closest_unnotified_ancestor_action_ordinal,
-                                                             global_sequence ),
-                                             act_trace.get_object() );
-                  }
-
-                  std::function<fc::variants(uint32_t)> convert_act_trace_to_tree_struct =
-                  [&](uint32_t closest_unnotified_ancestor_action_ordinal) {
-                     fc::variants restructured_act_traces;
-                     auto it = act_traces_map.lower_bound(
-                                 std::make_pair( closest_unnotified_ancestor_action_ordinal, 0)
-                     );
-                     for( ;
-                        it != act_traces_map.end() && it->first.first == closest_unnotified_ancestor_action_ordinal; ++it )
-                     {
-                        auto& act_trace_mvo = it->second;
-
-                        auto action_ordinal = act_trace_mvo["action_ordinal"].as<fc::unsigned_int>().value;
-                        act_trace_mvo["inline_traces"] = convert_act_trace_to_tree_struct(action_ordinal);
-                        if (act_trace_mvo["receipt"].is_null()) {
-                           act_trace_mvo["receipt"] = fc::mutable_variant_object()
-                              ("abi_sequence", 0)
-                              ("act_digest", digest_type::hash(trx_trace_ptr->action_traces[action_ordinal-1].act))
-                              ("auth_sequence", flat_map<account_name,uint64_t>())
-                              ("code_sequence", 0)
-                              ("global_sequence", 0)
-                              ("receiver", act_trace_mvo["receiver"])
-                              ("recv_sequence", 0);
-                        }
-                        restructured_act_traces.push_back( std::move(act_trace_mvo) );
-                     }
-                     return restructured_act_traces;
-                  };
-
-                  fc::mutable_variant_object output_mvo(std::move(output.get_object()));
-                  output_mvo["action_traces"] = convert_act_trace_to_tree_struct(0);
-
-                  output = std::move(output_mvo);
-               } catch( chain::abi_exception& ) {
-                  output = *trx_trace_ptr;
-               }
-
-               const chain::transaction_id_type& id = trx_trace_ptr->id;
-               next(read_write::push_transaction_results{id, output});
+               const transaction_trace_ptr& trace = std::get<transaction_trace_ptr>(result);
+               // The ABIs are copied now, on the main thread: the next transaction may change them.
+               next(pushed_trace{trace, captured_abis::capture(db, *trace)});
             } CATCH_AND_CALL(next);
          }
       });
@@ -3968,42 +4011,94 @@ void read_write::push_transaction(const read_write::push_transaction_params& par
    } CATCH_AND_CALL(next);
 }
 
-static void push_recurse(read_write* rw, int index, const std::shared_ptr<read_write::push_transactions_params>& params, const std::shared_ptr<read_write::push_transactions_results>& results, const next_function<read_write::push_transactions_results>& next) {
-   auto wrapped_next = [=](next_function_variant<read_write::push_transaction_results>&& result) {
-      if (std::holds_alternative<fc::exception_ptr>(result)) {
-         const auto& e = std::get<fc::exception_ptr>(result);
-         results->emplace_back( read_write::push_transaction_results{ transaction_id_type(), fc::mutable_variant_object( "error", e->to_detail_string() ) } );
-      } else if (std::holds_alternative<read_write::push_transaction_results>(result)) {
-         results->emplace_back( std::get<read_write::push_transaction_results>(std::move(result)) );
-      } else {
-         // push_transaction's next_function carries an http_fwd alternative for the streaming
-         // dispatch path; push_transaction itself has not been migrated to emit one, so reaching
-         // this branch indicates a future API change that broke this assumption.  Throw rather
-         // than assert so the failure is visible in NDEBUG builds.
-         SYS_THROW(plugin_exception,
-                   "push_recurse: unsupported next_function_variant alternative (http_fwd). "
-                   "push_transaction must emit either a fc::exception_ptr or push_transaction_results.");
+void read_write::push_transaction(const read_write::push_transaction_params& params,
+                                  next_function<read_write::push_transaction_results> next) {
+   push_transaction_trace(params, [next, max_time = abi_serializer_max_time](
+                                     next_function_variant<pushed_trace>&& result) {
+      if (auto* error = std::get_if<fc::exception_ptr>(&result)) {
+         next(std::move(*error));
+         return;
+      }
+      using return_type = t_or_exception<push_transaction_results>;
+      pushed_trace pushed = std::get<pushed_trace>(std::move(result));
+      // The deferred call holds the trace and the ABI copies alive while it waits on the http pool queue.
+      const size_t retained = trace_retained_size(*pushed.trace) + pushed.abis.abi_bytes();
+      // The function passed to next() runs on the http thread pool. max_time bounds each action's decode and, from
+      // there, building serializers for the trace's ABIs and decoding its action data together.
+      next(chain::deferred_call<push_transaction_results>{
+         [pushed = std::move(pushed), max_time]() -> return_type {
+            try {
+               const fc::time_point     deadline = fc::time_point::now().safe_add(max_time);
+               captured_abi_serializers serializers(max_time, deadline);
+               return return_type(push_transaction_results{
+                  pushed.trace->id,
+                  push_transaction_output(pushed.trace, pushed.abis, serializers, max_time, deadline)});
+            } CATCH_AND_RETURN(return_type);
+         },
+         retained});
+   });
+}
+
+void read_write::push_remaining(size_t index, std::shared_ptr<const push_transactions_params> params,
+                                std::shared_ptr<std::vector<pushed_trace_or_error>> pushed,
+                                next_function<push_transactions_results> next) {
+   push_transaction_trace(params->at(index),
+                          [this, index, params, pushed, next](next_function_variant<pushed_trace>&& result) {
+      if (auto* error = std::get_if<fc::exception_ptr>(&result))
+         pushed->emplace_back(std::move(*error));
+      else
+         pushed->emplace_back(std::get<pushed_trace>(std::move(result)));
+
+      if (index + 1 < params->size()) {
+         push_remaining(index + 1, params, pushed, next);
+         return;
       }
 
-      size_t next_index = index + 1;
-      if (next_index < params->size()) {
-         push_recurse(rw, next_index, params, results, next );
-      } else {
-         next(read_write::push_transactions_results{*results});
+      using return_type = t_or_exception<push_transactions_results>;
+      // The deferred call holds every trace and its ABI copies alive while it waits on the http pool queue.
+      size_t retained = 0;
+      for (const pushed_trace_or_error& outcome : *pushed) {
+         if (const auto* trace = std::get_if<pushed_trace>(&outcome))
+            retained += trace_retained_size(*trace->trace) + trace->abis.abi_bytes();
       }
-   };
-
-   rw->push_transaction(params->at(index), wrapped_next);
+      // The function passed to next() runs on the http thread pool. max_time bounds each action's decode and, from
+      // there, building serializers for the ABIs of all the traces and decoding their action data together.
+      next(chain::deferred_call<push_transactions_results>{[pushed, max_time = abi_serializer_max_time]() -> return_type {
+         try {
+            const fc::time_point     deadline = fc::time_point::now().safe_add(max_time);
+            captured_abi_serializers serializers(max_time, deadline);
+            push_transactions_results results;
+            results.reserve(pushed->size());
+            const auto add_error = [&results](const fc::exception_ptr& e) {
+               results.emplace_back(push_transaction_results{
+                  transaction_id_type(), fc::mutable_variant_object("error", e->to_detail_string())});
+            };
+            for (const pushed_trace_or_error& outcome : *pushed) {
+               if (const auto* error = std::get_if<fc::exception_ptr>(&outcome)) {
+                  add_error(*error);
+                  continue;
+               }
+               try {
+                  const pushed_trace& trace = std::get<pushed_trace>(outcome);
+                  results.emplace_back(push_transaction_results{
+                     trace.trace->id,
+                     push_transaction_output(trace.trace, trace.abis, serializers, max_time, deadline)});
+               } CATCH_AND_CALL(add_error);
+            }
+            return return_type(std::move(results));
+         } CATCH_AND_RETURN(return_type);
+      }, retained});
+   });
 }
 
 void read_write::push_transactions(const read_write::push_transactions_params& params, next_function<read_write::push_transactions_results> next) {
    try {
       SYS_ASSERT( params.size() <= 1000, too_many_tx_at_once, "Attempt to push too many transactions at once" );
-      auto params_copy = std::make_shared<read_write::push_transactions_params>(params.begin(), params.end());
-      auto result = std::make_shared<read_write::push_transactions_results>();
-      result->reserve(params.size());
+      auto params_copy = std::make_shared<const push_transactions_params>(params.begin(), params.end());
+      auto pushed = std::make_shared<std::vector<pushed_trace_or_error>>();
+      pushed->reserve(params.size());
 
-      push_recurse(this, 0, params_copy, result, next);
+      push_remaining(0, std::move(params_copy), std::move(pushed), next);
    } catch ( boost::interprocess::bad_alloc& ) {
       handle_db_exhaustion();
    } catch ( const std::bad_alloc& ) {
@@ -4016,10 +4111,8 @@ template<class API, class Result>
 void api_base::send_transaction_gen(API &api, send_transaction_params_t params, next_function<Result> next) {
    try {
       auto ptrx = std::make_shared<packed_transaction>();
-      auto resolver = caching_resolver(make_resolver(api.db, api.abi_serializer_max_time, throw_on_yield::yes));
-      try {
-         abi_serializer::from_variant(params.transaction, *ptrx, resolver, api.abi_serializer_max_time);
-      } SYS_RETHROW_EXCEPTIONS(packed_transaction_type_exception, "Invalid packed transaction")
+      pack_transaction_request(api.db, params.transaction, *ptrx, api.abi_serializer_max_time,
+                               fc::time_point::now().safe_add(api.http_max_response_time));
       ptrx->decompress();
 
       bool retry = false;
@@ -4035,7 +4128,9 @@ void api_base::send_transaction_gen(API &api, send_transaction_params_t params, 
                      ptrx->expiration(), api.trx_retry->get_max_expiration_time() );
       }
 
-      static incoming::methods::transaction_async::method_type& on_incoming = app().get_method<incoming::methods::transaction_async>();
+      // Looked up on each call, so that the method is always the current application's.
+      incoming::methods::transaction_async::method_type& on_incoming =
+         app().get_method<incoming::methods::transaction_async>();
       on_incoming(ptrx, true, params.trx_type, params.return_failure_trace,
             [&api, ptrx, next, retry, retry_num_blocks](const next_function_variant<transaction_trace_ptr>& result) -> void {
             if( std::holds_alternative<fc::exception_ptr>( result ) ) {
@@ -4064,25 +4159,23 @@ void api_base::send_transaction_gen(API &api, send_transaction_params_t params, 
                      (void)retry_num_blocks; // ref variable to avoid compilation warning
                   }
                   if (!retried) {
-                     // we are still on main thread here. The lambda passed to `next()` below will be executed on the
-                     // http thread pool.  Phase 1 (here, main thread): copy raw ABI bytes for accounts referenced
-                     // in the trace.  Phase 2 (http pool): build the streamed_processed_trace which defers ABI
-                     // parsing + JSON emission to response-emit time.
+                     // We are still on the thread that ran the transaction, so only the ABIs are copied here. The
+                     // deferred call passed to `next()` below runs on the http thread pool and builds the
+                     // streamed_processed_trace, which defers serializer builds + JSON emission to response-emit time.
                      using return_type = t_or_exception<Result>;
-                     auto raw_abis = sysio::capture_abis(api.db, trx_trace_ptr);
-                     // The deferred call holds the trace and the copied ABI bytes alive while it
-                     // waits on the http pool queue; report that so the transport can charge it.
-                     const size_t retained = trace_retained_size(*trx_trace_ptr)
-                                             + sysio::queued_payload_size(raw_abis);
+                     captured_abis abis = captured_abis::capture(api.db, *trx_trace_ptr);
+                     // The deferred call holds the trace and the ABI copies alive while it waits on the http pool
+                     // queue; report that so the transport can charge it.
+                     const size_t retained = trace_retained_size(*trx_trace_ptr) + abis.abi_bytes();
                      next(chain::deferred_call<Result>{
                         [&api,
                          trx_trace_ptr,
-                         raw_abis = std::move(raw_abis)]() mutable {
+                         abis = std::move(abis)]() mutable {
                            try {
                               const transaction_id_type& id = trx_trace_ptr->id;
                               return return_type(Result{id,
                                  chain_apis::streamed_processed_trace{ std::move(trx_trace_ptr),
-                                                                        std::move(raw_abis),
+                                                                        std::move(abis),
                                                                         api.abi_serializer_max_time }});
                            } CATCH_AND_RETURN(return_type);
                         },
@@ -4216,6 +4309,46 @@ read_only::get_raw_abi_results read_only::get_raw_abi( const get_raw_abi_params&
    } SYS_RETHROW_EXCEPTIONS(chain::account_query_exception, "unable to retrieve account abi")
 }
 
+namespace {
+
+/// Field names of `get_account`'s `total_resources`.
+namespace total_resources_field {
+const std::string owner = "owner";
+const std::string net_weight = "net_weight";
+const std::string cpu_weight = "cpu_weight";
+const std::string ram_bytes = "ram_bytes";
+} // namespace total_resources_field
+
+/// A chain resource weight as an asset amount: an unlimited (negative) weight is 0, and the rest is capped at the
+/// asset range.
+int64_t resource_weight_amount(int64_t weight) {
+   constexpr int64_t no_weight = 0;
+   return std::clamp(weight, no_weight, asset::max_amount);
+}
+
+/**
+ * An account's chain resource limits as `get_account`'s `total_resources`.
+ *
+ * The weights are in the chain's core symbol, the unit `sysio.roa` grants them in.
+ *
+ * @return `owner`, `net_weight` and `cpu_weight` as assets, and `ram_bytes`; null when the RAM limit is unlimited
+ */
+fc::variant total_resources_of(const read_only::get_account_results& account) {
+   if (account.ram_quota < 0)
+      return {};
+   const symbol core_symbol;
+   const asset net_weight(resource_weight_amount(account.net_weight), core_symbol);
+   const asset cpu_weight(resource_weight_amount(account.cpu_weight), core_symbol);
+   fc::mutable_variant_object resources;
+   resources(total_resources_field::owner, account.account_name);
+   resources(total_resources_field::net_weight, net_weight);
+   resources(total_resources_field::cpu_weight, cpu_weight);
+   resources(total_resources_field::ram_bytes, static_cast<uint64_t>(account.ram_quota));
+   return fc::variant(std::move(resources));
+}
+
+} // anonymous namespace
+
 read_only::get_account_return_t read_only::get_account( const get_account_params& params, const fc::time_point& ) const {
    try {
    get_account_results result;
@@ -4231,21 +4364,33 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
    SYS_ASSERT(accnt_obj != nullptr, account_query_exception, "Account {} not found", params.account_name);
    const auto* accnt_metadata_obj = db.find_account_metadata(params.account_name);
 
-   // Get baseline resource limits from the resource manager
-   rm.get_account_limits(result.account_name, result.ram_quota, result.net_weight, result.cpu_weight);
-
    result.privileged       = accnt_metadata_obj != nullptr && accnt_metadata_obj->is_privileged();
+   result.retired          =
+      db.get_authorization_manager().find_permission({result.account_name, config::owner_name}) == nullptr;
    result.last_code_update = accnt_metadata_obj != nullptr ? accnt_metadata_obj->last_code_update : fc::time_point{};
 
-   uint32_t greylist_limit = db.is_resource_greylisted(result.account_name) ? 1 : config::maximum_elastic_resource_multiplier;
-   const block_timestamp_type current_usage_time (db.head().block_time());
-   result.net_limit.set( rm.get_account_net_limit_ex( result.account_name, greylist_limit, current_usage_time).first );
-   result.cpu_limit.set( rm.get_account_cpu_limit_ex( result.account_name, greylist_limit, current_usage_time).first );
-   result.ram_usage = rm.get_account_ram_usage( result.account_name );
+   // A retired account whose resources were released has no limits or usage, which read as zero.
+   if( rm.has_account_resources( result.account_name ) ) {
+      rm.get_account_limits(result.account_name, result.ram_quota, result.net_weight, result.cpu_weight);
 
+      uint32_t greylist_limit =
+         db.is_resource_greylisted(result.account_name) ? 1 : config::maximum_elastic_resource_multiplier;
+      const block_timestamp_type current_usage_time (db.head().block_time());
+      result.net_limit.set(rm.get_account_net_limit_ex(result.account_name, greylist_limit, current_usage_time).first);
+      result.cpu_limit.set(rm.get_account_cpu_limit_ex(result.account_name, greylist_limit, current_usage_time).first);
+      result.ram_usage = rm.get_account_ram_usage( result.account_name );
+   }
+
+   const auto& sub_bill = db.get_subjective_billing();
+   const auto  bill     = sub_bill.get_subjective_bill( result.account_name, fc::time_point::now() );
    sysio::chain::resource_limits::account_resource_limit subjective_cpu_bill_limit;
-   subjective_cpu_bill_limit.used = db.get_subjective_billing().get_subjective_bill( result.account_name, fc::time_point::now() ).count();
+   subjective_cpu_bill_limit.used = bill.cpu.count();
+   subjective_cpu_bill_limit.max = sub_bill.get_subjective_account_cpu_allowed().count();
    result.subjective_cpu_bill_limit = subjective_cpu_bill_limit;
+   sysio::chain::resource_limits::account_resource_limit subjective_net_bill_limit;
+   subjective_net_bill_limit.used = bill.net_bytes;
+   subjective_net_bill_limit.max = sub_bill.get_subjective_account_net_allowed();
+   result.subjective_net_bill_limit = subjective_net_bill_limit;
 
    // Gather permission and linked actions info as before
    const auto linked_action_map = ([&](){
@@ -4294,18 +4439,9 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
    // add sysio.any linked authorizations
    result.sysio_any_linked_actions = get_linked_actions(chain::config::sysio_any_name);
 
-   // Load ROA account code/ABI
+   // With ROA deployed, report the core balance and the resource limits ROA manages.
    const auto* code_account = db.find_account_metadata(config::roa_account_name);
-   struct http_params_t {
-      std::optional<vector<char>> total_resources;
-   };
-   http_params_t http_params;
-
-   // Phase 1 gate: ROA contract loaded with at least some abi bytes.  We don't parse the
-   // abi here -- to_abi (deserialize) and abi_serializer construction both move to Phase 2
-   // so the read-only queue isn't blocked on the ROA abi parse.  The content lookups below
-   // (sysio.token balance + reslimit row) only need the raw bytes plus chainbase access.
-   if (code_account != nullptr && code_account->abi.size() > 0) {
+   if( abi_def abi; code_account != nullptr && abi_serializer::to_abi(code_account->abi, abi) ) {
 
       const auto token_code = "sysio.token"_n;
 
@@ -4318,75 +4454,19 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
          auto key = chain::make_kv_scoped_key(params.account_name, core_symbol.to_symbol_code());
          auto key_sv = key.to_string_view();
          const uint16_t accounts_tid = chain::compute_table_id("accounts"_n.to_uint64_t());
-         const auto& kv_idx = d.get_index<chain::kv_index, chain::by_code_key>();
-         auto it = kv_idx.find(boost::make_tuple(token_code, accounts_tid, key_sv));
-         if (it != kv_idx.end() && it->value.size() >= sizeof(asset)) {
+         const auto balance = db.kv().find_row(token_code, accounts_tid, key_sv);
+         if (balance && balance->value.size() >= sizeof(asset)) {
             asset bal;
-            fc::datastream<const char*> ds(it->value.data(), it->value.size());
+            fc::datastream<const char*> ds(balance->value.data(), balance->value.size());
             fc::raw::unpack(ds, bal);
             if (bal.get_symbol().valid() && bal.get_symbol() == core_symbol)
                result.core_liquid_balance = bal;
          }
       }
 
-      // ROA reslimit is a flat kv::table (no scope): reslimit_t reslimit(get_self()).
-      // KV key layout is [pk=owner:8B BE].
-      auto lookup_object = [&](const name& table_name, const name& account_name) -> std::optional<vector<char>> {
-         const uint16_t tid = chain::compute_table_id(table_name.to_uint64_t());
-         char key_buf[chain::kv_pri_key_size];
-         chain::kv_encode_be64(key_buf, account_name.to_uint64_t());
-         std::string_view key_sv(key_buf, chain::kv_pri_key_size);
-         const auto& kv_idx = d.get_index<chain::kv_index, chain::by_code_key>();
-         auto it = kv_idx.find(boost::make_tuple(config::roa_account_name, tid, key_sv));
-         if (it != kv_idx.end()) {
-            return vector<char>(it->value.data(), it->value.data() + it->value.size());
-         }
-         return {};
-      };
-
-      http_params.total_resources = lookup_object("reslimit"_n, params.account_name);
-
-      // Capture raw ABI bytes for Phase 2; both to_abi (deserialize) and abi_serializer
-      // construction will run on the http thread pool.  If parsing fails there, we skip
-      // the reslimit decode and return result with total_resources unset (preserving
-      // pre-refactor behaviour for the corrupt-abi case).
-      vector<char> abi_bytes(code_account->abi.data(),
-                             code_account->abi.data() + code_account->abi.size());
-
-      // Memory the deferred call holds while it waits on the http pool queue: the result with its
-      // permissions and linked actions, the ABI copy and the raw reslimit row.  Every queued read of
-      // the same account holds its own copy, so the result is charged per call.
-      const size_t retained = fc::raw::pack_size(result) + abi_bytes.size()
-                              + (http_params.total_resources ? http_params.total_resources->size() : 0);
-
-      auto phase2 = [http_params = std::move(http_params), result = std::move(result),
-                     abi_bytes = std::move(abi_bytes),
-                     shorten_abi_errors = shorten_abi_errors,
-                     abi_serializer_max_time = abi_serializer_max_time]() mutable
-                 -> chain::t_or_exception<read_only::get_account_results> {
-         try {
-            // Mirror the outer SYS_RETHROW_EXCEPTIONS(account_query_exception, ...) so that a throw
-            // on the http thread is reported to the client with the same exception class clients
-            // were seeing pre-refactor.  Without the inner wrap, CATCH_AND_RETURN would surface
-            // raw abi_exception / abi_serialization_deadline_exception instead.
-            try {
-               abi_def abi;
-               if (abi_serializer::to_abi(abi_bytes, abi)) {
-                  auto yield = [&]() { return abi_serializer::create_yield_function(abi_serializer_max_time); };
-                  abi_serializer abis(std::move(abi), yield());
-                  if (http_params.total_resources) {
-                     result.total_resources = abis.binary_to_variant("reslimit",
-                                                                     *http_params.total_resources,
-                                                                     yield(), shorten_abi_errors);
-                  }
-               }
-               return std::move(result);
-            } SYS_RETHROW_EXCEPTIONS(chain::account_query_exception, "unable to retrieve account info")
-         } CATCH_AND_RETURN(chain::t_or_exception<read_only::get_account_results>);
-      };
-      return {std::move(phase2), retained};
+      result.total_resources = total_resources_of(result);
    }
-   // No contract abi to decode, but the result -- permissions and linked actions -- still waits on the queue.
+   // The result -- permissions and linked actions -- waits on the queue.
    const size_t retained = fc::raw::pack_size(result);
    return {[result = std::move(result)]() mutable -> chain::t_or_exception<read_only::get_account_results> {
               return std::move(result);
@@ -4395,15 +4475,26 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
    } SYS_RETHROW_EXCEPTIONS(chain::account_query_exception, "unable to retrieve account info")
 }
 
-read_only::get_required_keys_result read_only::get_required_keys( const get_required_keys_params& params, const fc::time_point& )const {
+read_only::get_required_keys_result read_only::get_required_keys( const get_required_keys_params& params,
+                                                                  const fc::time_point& deadline )const {
+   const std::function<void()> checktime = [&deadline]() {
+      SYS_ASSERT( fc::time_point::now() < deadline, chain::deadline_exception,
+                  "get_required_keys exceeded its deadline {}", deadline );
+   };
    transaction pretty_input;
-   auto resolver = caching_resolver(make_resolver(db, abi_serializer_max_time, throw_on_yield::yes));
+   // The request deadline bounds packing, building serializers included.
+   auto resolver = caching_resolver(make_resolver(db, abi_serializer_max_time, throw_on_yield::yes, deadline));
    try {
-      abi_serializer::from_variant(params.transaction, pretty_input, resolver, abi_serializer_max_time);
+      abi_serializer::from_variant(params.transaction, pretty_input, resolver,
+                                   abi_serializer::create_yield_function(deadline), abi_serializer_max_time);
+   } catch (chain::abi_serialization_deadline_exception& e) {
+      checktime(); // the request deadline is reported as it is while checking keys
+      FC_RETHROW_EXCEPTION(e, warn, "Invalid transaction");
    } SYS_RETHROW_EXCEPTIONS(chain::transaction_type_exception, "Invalid transaction")
 
    SYS_ASSERT( pretty_input.delay_sec.value == 0, chain::transaction_type_exception, "delay_sec must be 0");
-   auto required_keys_set = db.get_authorization_manager().get_required_keys( pretty_input, params.available_keys );
+   auto required_keys_set =
+      db.get_authorization_manager().get_required_keys( pretty_input, params.available_keys, checktime );
    get_required_keys_result result;
    result.required_keys = required_keys_set;
    return result;
@@ -4440,6 +4531,34 @@ void read_only::send_read_only_transaction(send_read_only_transaction_params par
    } CATCH_AND_CALL(next);
 }
 
+read_only::get_transaction_id_params read_only::to_get_transaction_id_params( fc::variant request ) {
+   SYS_ASSERT( request.is_object(), chain::invalid_http_request, "Transaction object is missing or invalid" );
+   fc::mutable_variant_object trx( request.get_object() );
+   const fc::mutable_variant_object::iterator actions = trx.find( "actions" );
+   SYS_ASSERT( actions != trx.end() && actions->value().is_array(), chain::invalid_http_request,
+               "Transaction actions are missing or invalid" );
+   // Actions are rewritten in place, so the transaction is assembled once whatever the number of actions.
+   for( fc::variant& action : actions->value().get_array() ) {
+      SYS_ASSERT( action.is_object(), chain::invalid_http_request, "Transaction contains invalid or empty action" );
+      const fc::variant_object&        action_vo = action.get_object();
+      const fc::variant_object::iterator data     = action_vo.find( "data" );
+      if( data == action_vo.end() )
+         continue;
+      const fc::variant_object::iterator hex_data = action_vo.find( "hex_data" );
+      if( hex_data == action_vo.end() ) {
+         SYS_ASSERT( data->value().is_string(), chain::invalid_http_request,
+                     "Request supports only un-exploded 'data' (hex form)" );
+         continue;
+      }
+      fc::mutable_variant_object rewritten( action_vo );
+      rewritten["data"] = hex_data->value();
+      action = fc::variant( std::move( rewritten ) );
+   }
+   get_transaction_id_params result = fc::variant( std::move( trx ) ).as<get_transaction_id_params>();
+   SYS_ASSERT( result.id() != transaction().id(), chain::invalid_http_request, "Invalid transaction object" );
+   return result;
+}
+
 read_only::get_transaction_id_result read_only::get_transaction_id( const read_only::get_transaction_id_params& params, const fc::time_point& ) const {
    return params.id();
 }
@@ -4466,16 +4585,14 @@ chain::symbol read_only::extract_core_symbol()const {
    symbol core_symbol(0);
 
    // The following code makes assumptions about the contract deployed on sysio.token account and how it stores its data.
-   const auto& d = db.db();
 
    const uint16_t stat_tid = chain::compute_table_id("stat"_n.to_uint64_t());
 
-   const auto& kv_idx = d.get_index<chain::kv_index, chain::by_code_key>();
-   auto itr = kv_idx.lower_bound(boost::make_tuple("sysio.token"_n, stat_tid, std::string_view()));
-   if (itr != kv_idx.end() && itr->code == "sysio.token"_n && itr->table_id == stat_tid) {
-      auto kv = itr->key_view();
-      if (kv.size() == chain::kv_scoped_key_size) {
-         vector<char> data(itr->value.data(), itr->value.data() + itr->value.size());
+   chain::kv_row row;
+   if (db.kv().open_row_cursor()->seek_lower({"sysio.token"_n, stat_tid}, row) && row.code == "sysio.token"_n &&
+       row.table_id == stat_tid) {
+      if (row.key.size() == chain::kv_scoped_key_size) {
+         vector<char> data(row.value.begin(), row.value.end());
          fc::datastream<const char*> ds(data.data(), data.size());
          read_only::get_currency_stats_result result;
          fc::raw::unpack(ds, result.supply);
@@ -4499,7 +4616,7 @@ read_only::get_consensus_parameters(const get_consensus_parameters_params&, cons
 }
 
 size_t queued_payload_size(const streamed_processed_trace& t) {
-   size_t sz = sysio::queued_payload_size(t.raw_abis);
+   size_t sz = t.abis.abi_bytes();
    if (t.trace)
       sz += trace_retained_size(*t.trace);
    return sz;
@@ -4549,12 +4666,19 @@ void to_json_stream(const sysio::chain_apis::streamed_processed_trace& t, fc::js
    // producing malformed JSON.
    const auto cp = w.checkpoint();
    try {
-      auto resolver = sysio::build_resolver_from_captured_abis(t.raw_abis, t.max_serialization_time);
-      sysio::chain::abi_serializer::to_json_stream(*t.trace, w, resolver, t.max_serialization_time);
-   } catch (sysio::chain::abi_exception&) {
+      // max_serialization_time bounds each action's decode and, from here, building serializers for the trace's ABIs
+      // and decoding its action data together.
+      const fc::time_point deadline = fc::time_point::now().safe_add(t.max_serialization_time);
+      sysio::chain_apis::captured_abi_serializers serializers(t.max_serialization_time, deadline);
+      sysio::chain::abi_serializer::to_json_stream(*t.trace, w, serializers.resolver_for(t.abis),
+                                                   t.max_serialization_time, deadline);
+   } catch (...) {
+      // A response-budget abort ends the response; the writer would refuse the fallback anyway.
+      if (w.guard_abort())
+         throw;
       w.rewind(cp);
-      // Fall back: emit via reflector with no ABI-aware action data decode.  Matches the prior variant path's
-      // `output = *trx_trace_ptr;` fallback.
+      // The transaction was processed, so its trace is reported whatever decoding ran into: emit it via the
+      // reflector with no ABI-aware action data decode.
       to_json_stream(*t.trace, w);
    }
 }

@@ -1,6 +1,5 @@
 #include <sysio/chain/block_header.hpp>
 #include <sysio/chain/config.hpp>
-#include <sysio/chain/thread_utils.hpp>
 #include <sysio/resource_monitor_plugin/resource_monitor_plugin.hpp>
 #include <sysio/state_history/types.hpp>
 #include <sysio/state_history/log.hpp>
@@ -23,6 +22,7 @@
 #include <mutex>
 
 #include <fc/network/listener.hpp>
+#include <fc/thread_utils.hpp>
 
 namespace sysio {
 using namespace chain;
@@ -195,7 +195,7 @@ public:
          fc_ilog(_log, "Placing initial state in block {}", block_num);
 
       chain_state_log->pack_and_write_entry(id, previous_id, [this, fresh](bio::filtering_ostreambuf& buf) {
-         pack_deltas(buf, chain_plug->chain().db(), fresh);
+         pack_deltas(buf, chain_plug->chain().db(), chain_plug->chain().kv(), fresh);
       });
    } // store_chain_state
 

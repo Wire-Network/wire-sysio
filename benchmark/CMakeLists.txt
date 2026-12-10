@@ -4,7 +4,8 @@ add_executable( benchmark ${BENCHMARK} )
 # trace_api_plugin brings the process_block / process_block_to_json implementations
 # used by the trace_api_json benchmark; its include path pulls in the data_log_entry
 # variant type needed by the synthetic trace builder.
-target_link_libraries( benchmark sysio_testing fc Boost::program_options bn256::bn256 trace_api_plugin)
+# sysio_chain_wrap starts the sys-vm-oc compile monitor before main().
+target_link_libraries( benchmark sysio_testing sysio_chain_wrap fc Boost::program_options bn256::bn256 trace_api_plugin)
 target_include_directories( benchmark PUBLIC
                             "${CMAKE_CURRENT_SOURCE_DIR}"
                             "${CMAKE_CURRENT_BINARY_DIR}/../unittests/include"

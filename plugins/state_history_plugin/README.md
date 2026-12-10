@@ -26,7 +26,7 @@ rooted at the state-history directory:
 | Option | Log base name | Content |
 |---|---|---|
 | `--trace-history` | `trace_history` | Per-block transaction traces, packed by the trace converter. |
-| `--chain-state-history` | `chain_state_history` | Per-block chainbase deltas. The first entry written into an empty log is a full state image. |
+| `--chain-state-history` | `chain_state_history` | Per-block chainbase deltas. An `account` row appears only when the account is created or removed or its ABI changes, not when its action sequence counters move. The first entry written into an empty log is a full state image. |
 | `--finality-data-history` | `finality_data_history` | `controller::head_finality_data()` per block. |
 
 If any of those writes throws, the plugin calls `appbase::app().quit()` **and** rethrows
@@ -97,9 +97,9 @@ the server's response carries `Server: state_history/<nodeop version>`.
    `*_begin_block` / `*_end_block` come from each log's block range, and are zero for a log that is not enabled.
 
 **Flow control.** `max_messages_in_flight` on the blocks request is a credit counter. Each block result the
-server sends consumes one credit; `get_blocks_ack_request_v0.num_messages` adds that many back. With zero
-credits the write loop sends nothing and sleeps. Status responses are not credited and are written before the
-block in the same pass.
+server sends consumes one credit. `get_blocks_ack_request_v0.num_messages` adds that many back, up to the
+maximum `uint32_t` balance. With zero credits the write loop pauses block results. Status responses are not
+credited and are written before the block in the same pass.
 
 **Cursor and forks.** The server streams from `start_block_num` towards `end_block_num`, advancing one block per
 result and never past the head block -- or past the last irreversible block when `irreversible_only` is set. The
@@ -107,6 +107,10 @@ client's `have_positions` are consulted once per blocks request: for each positi
 the server's id for that block number, `start_block_num` is pulled back to that block number. While streaming,
 if a block is applied whose number is lower than the current cursor (a fork being applied over already-sent
 blocks), the cursor rewinds to it.
+
+**Resume position limit.** Both blocks request versions accept up to 4,096 `have_positions` entries.
+SHiP rejects a larger list before dispatching the request to the application thread. It closes the session with
+WebSocket code 1008 and reason `state history have_positions limit exceeded`.
 
 **Status request limit.** Pending status requests are counted per session and capped at 1024
 (`max_status_request_queue_depth`). A client that exceeds it has its session failed with

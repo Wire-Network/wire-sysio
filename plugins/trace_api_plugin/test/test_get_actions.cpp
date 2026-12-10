@@ -1,8 +1,10 @@
 #include <boost/test/unit_test.hpp>
 
+#include <array>
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <utility>
 
 #include <fc/filesystem.hpp>
 #include <fc/io/json.hpp>
@@ -1212,6 +1214,92 @@ BOOST_FIXTURE_TEST_CASE(get_actions_empty_exact_json, get_actions_fixture)
    BOOST_TEST(get_actions_json(q) ==
               R"json({"block_num_start":1,"block_num_end":2,"actions":[]})json");
    BOOST_TEST(impl.get_actions_emitter(q).retained_size == 0u);
+}
+
+namespace {
+
+/// Exercise both range handlers with raw data before the cutoff and raw return bytes in the cutoff block.
+void check_action_byte_ceiling(get_actions_fixture& fixture, size_t preceding_data_bytes,
+                               size_t crossing_return_bytes) {
+   constexpr uint32_t preceding_block = 1;
+   constexpr uint32_t cutoff_block = 2;
+   constexpr uint32_t following_block = 3;
+   constexpr uint64_t preceding_sequence = 1;
+   constexpr uint64_t cutoff_first_sequence = 3;
+   constexpr uint64_t cutoff_last_sequence = 4;
+   constexpr uint64_t following_sequence = 5;
+   constexpr auto sequence_field = "global_sequence";
+   constexpr auto filtered_action = "issue";
+
+   auto first_block = cutoff_block;
+   std::vector<uint64_t> expected_sequences;
+   if (preceding_data_bytes) {
+      first_block = preceding_block;
+      expected_sequences.push_back(preceding_sequence);
+      auto block = make_block_with_actions(preceding_block, 2, preceding_sequence);
+      auto& actions = block.transactions.front().actions;
+      actions.front().data.resize(preceding_data_bytes);
+      // The scan must reach the cutoff block even if a filtered action carries a full page of bytes.
+      actions.back().action = chain::name(filtered_action);
+      actions.back().data.resize(max_action_bytes_per_response);
+      fixture.blocks[preceding_block] = std::move(block);
+   }
+
+   fixture.blocks[cutoff_block] = make_block_with_actions(cutoff_block, 2, cutoff_first_sequence);
+   auto& first_match = fixture.blocks[cutoff_block].transactions.front().actions.front();
+   first_match.return_value.resize(crossing_return_bytes);
+   fixture.blocks[following_block] = make_block_with_actions(following_block, 1, following_sequence);
+   expected_sequences.push_back(cutoff_first_sequence);
+   expected_sequences.push_back(cutoff_last_sequence);
+
+   constexpr auto routes = std::array{
+      std::pair{"get_actions", &get_actions_fixture::get_actions},
+      std::pair{"get_token_transfers", &get_actions_fixture::get_token_transfer_actions}
+   };
+   for (const auto& [route, get_page] : routes) {
+      BOOST_TEST_CONTEXT(route) {
+         action_query query;
+         query.receiver = first_match.receiver;
+         query.account = first_match.account;
+         query.action = first_match.action;
+         query.block_num_start = first_block;
+         query.block_num_end = following_block;
+
+         const auto page = (fixture.*get_page)(query);
+         BOOST_REQUIRE_EQUAL(page.last_block_num, cutoff_block);
+         BOOST_REQUIRE_EQUAL(page.actions.size(), expected_sequences.size());
+         for (size_t i = 0; i < expected_sequences.size(); ++i)
+            BOOST_TEST(page.actions[i][sequence_field].as_uint64() == expected_sequences[i]);
+
+         query.block_num_start = page.last_block_num + 1;
+         const auto next = (fixture.*get_page)(query);
+         BOOST_REQUIRE_EQUAL(next.last_block_num, following_block);
+         BOOST_REQUIRE_EQUAL(next.actions.size(), 1u);
+         BOOST_TEST(next.actions.front()[sequence_field].as_uint64() == following_sequence);
+      }
+   }
+}
+
+} // namespace
+
+/// An exact fit stops after all actions from the cutoff block have been returned.
+BOOST_FIXTURE_TEST_CASE(action_byte_ceiling_exact_fit, get_actions_fixture)
+{
+   constexpr size_t preceding_bytes = max_action_bytes_per_response / 4;
+   check_action_byte_ceiling(*this, preceding_bytes, max_action_bytes_per_response - preceding_bytes);
+}
+
+/// Crossing the ceiling by one byte keeps the cutoff block whole and preserves the next cursor.
+BOOST_FIXTURE_TEST_CASE(action_byte_ceiling_one_byte_over, get_actions_fixture)
+{
+   constexpr size_t preceding_bytes = max_action_bytes_per_response / 4;
+   check_action_byte_ceiling(*this, preceding_bytes, max_action_bytes_per_response - preceding_bytes + 1);
+}
+
+/// A block that exceeds the entire byte allowance still returns all of its matching actions.
+BOOST_FIXTURE_TEST_CASE(action_byte_ceiling_oversized_first_block, get_actions_fixture)
+{
+   check_action_byte_ceiling(*this, 0, max_action_bytes_per_response + 1);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

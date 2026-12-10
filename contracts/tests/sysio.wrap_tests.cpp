@@ -86,11 +86,13 @@ public:
       );
    }
 
-   void approve( name proposer, name proposal_name, name approver ) {
+   /// `approver@active` approves the proposal, naming `trx`, the transaction it was proposed with.
+   void approve( name proposer, name proposal_name, name approver, const transaction& trx ) {
       push_action( "sysio.msig"_n, "approve"_n,  vector<permission_level>{{approver, config::active_name}}, mvo()
                      ("proposer",      proposer)
                      ("proposal_name", proposal_name)
                      ("level",         permission_level{approver, config::active_name} )
+                     ("proposal_hash", trx.id())
       );
    }
 
@@ -188,6 +190,53 @@ BOOST_FIXTURE_TEST_CASE( wrap_exec_direct, sysio_wrap_tester ) try {
                          } );
 } FC_LOG_AND_RETHROW()
 
+// exec reads the whole wrapped transaction: bytes after it, transaction extensions, or an encoding other than the
+// canonical one fail the action
+BOOST_FIXTURE_TEST_CASE( wrap_exec_reads_whole_transaction, sysio_wrap_tester ) try {
+   const auto sign = [&]( signed_transaction& trx ) {
+      trx.sign( get_private_key( "alice"_n, "active" ), control->get_chain_id() );
+      for( const auto& actor : {"prod1"_n, "prod2"_n, "prod3"_n, "prod4"_n} ) {
+         trx.sign( get_private_key( actor, "active" ), control->get_chain_id() );
+      }
+   };
+   auto trx = reqauth( "bob"_n, {permission_level{"bob"_n, config::active_name}} );
+
+   signed_transaction with_tail( wrap_exec( "alice"_n, trx ), {}, {} );
+   with_tail.actions[0].data.push_back( 0 );
+   sign( with_tail );
+   BOOST_REQUIRE_EXCEPTION( push_transaction( with_tail ), sysio_assert_message_exception,
+                            sysio_assert_message_is( "action data has bytes left after the arguments" ) );
+
+   auto extended = trx;
+   extended.transaction_extensions.emplace_back( uint16_t{0}, bytes{} );
+   signed_transaction with_extension( wrap_exec( "alice"_n, extended ), {}, {} );
+   sign( with_extension );
+   BOOST_REQUIRE_EXCEPTION(
+      push_transaction( with_extension ), sysio_assert_message_exception,
+      sysio_assert_message_is( "not allowed to `exec` a transaction with transaction extensions" ) );
+
+   // max_net_usage_words is zero and packs as one byte; write the same zero in two bytes
+   constexpr char continuation = '\x80';
+   const size_t max_net_usage_words_pos = fc::raw::pack_size( "alice"_n ) + fc::raw::pack_size( trx.expiration ) +
+                                          fc::raw::pack_size( trx.ref_block_num ) +
+                                          fc::raw::pack_size( trx.ref_block_prefix );
+   signed_transaction two_byte_zero( wrap_exec( "alice"_n, trx ), {}, {} );
+   auto& two_byte_zero_data = two_byte_zero.actions[0].data;
+   BOOST_REQUIRE( two_byte_zero_data.at( max_net_usage_words_pos ) == 0 );
+   two_byte_zero_data[max_net_usage_words_pos] = continuation;
+   two_byte_zero_data.insert( two_byte_zero_data.begin() + max_net_usage_words_pos + 1, 0 );
+   sign( two_byte_zero );
+   BOOST_REQUIRE_EXCEPTION( push_transaction( two_byte_zero ), sysio_assert_message_exception,
+                            sysio_assert_message_is( "transaction is not canonically serialized" ) );
+
+   signed_transaction exact( wrap_exec( "alice"_n, trx ), {}, {} );
+   sign( exact );
+   check_traces( push_transaction( exact ), {
+                           {{"receiver", "sysio.wrap"_n}, {"act_name", "exec"_n}},
+                           {{"receiver", config::system_account_name}, {"act_name", "reqauth"_n}}
+                         } );
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE( wrap_with_msig, sysio_wrap_tester ) try {
    auto trx = reqauth( "bob"_n, {permission_level{"bob"_n, config::active_name}} );
    auto wrap_trx = wrap_exec( "alice"_n, trx );
@@ -197,13 +246,13 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig, sysio_wrap_tester ) try {
               {"prod1"_n, "active"_n}, {"prod2"_n, "active"_n}, {"prod3"_n, "active"_n}, {"prod4"_n, "active"_n}, {"prod5"_n, "active"_n} },
             wrap_trx );
 
-   approve( "carol"_n, "first"_n, "alice"_n ); // alice must approve since she is the executer of the wrap::exec action
+   approve( "carol"_n, "first"_n, "alice"_n, wrap_trx ); // alice must approve since she is the executer of the wrap::exec action
 
    // More than 2/3 of block producers approve
-   approve( "carol"_n, "first"_n, "prod1"_n );
-   approve( "carol"_n, "first"_n, "prod2"_n );
-   approve( "carol"_n, "first"_n, "prod3"_n );
-   approve( "carol"_n, "first"_n, "prod4"_n );
+   approve( "carol"_n, "first"_n, "prod1"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod2"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod3"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod4"_n, wrap_trx );
 
    // Now the proposal should be ready to execute
    transaction_trace_ptr trace = push_action( "sysio.msig"_n, "exec"_n, "alice"_n, mvo()
@@ -229,18 +278,18 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig_unapprove, sysio_wrap_tester ) try {
               {"prod1"_n, "active"_n}, {"prod2"_n, "active"_n}, {"prod3"_n, "active"_n}, {"prod4"_n, "active"_n}, {"prod5"_n, "active"_n} },
             wrap_trx );
 
-   approve( "carol"_n, "first"_n, "alice"_n ); // alice must approve since she is the executer of the wrap::exec action
+   approve( "carol"_n, "first"_n, "alice"_n, wrap_trx ); // alice must approve since she is the executer of the wrap::exec action
 
    // 3 of the 4 needed producers approve
-   approve( "carol"_n, "first"_n, "prod1"_n );
-   approve( "carol"_n, "first"_n, "prod2"_n );
-   approve( "carol"_n, "first"_n, "prod3"_n );
+   approve( "carol"_n, "first"_n, "prod1"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod2"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod3"_n, wrap_trx );
 
    // first producer takes back approval
    unapprove( "carol"_n, "first"_n, "prod1"_n );
 
    // fourth producer approves but the total number of approving producers is still 3 which is less than two-thirds of producers
-   approve( "carol"_n, "first"_n, "prod4"_n );
+   approve( "carol"_n, "first"_n, "prod4"_n, wrap_trx );
 
    produce_block();
 
@@ -266,11 +315,11 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig_producers_change, sysio_wrap_tester ) tr
               {"prod1"_n, "active"_n}, {"prod2"_n, "active"_n}, {"prod3"_n, "active"_n}, {"prod4"_n, "active"_n}, {"prod5"_n, "active"_n} },
             wrap_trx );
 
-   approve( "carol"_n, "first"_n, "alice"_n ); // alice must approve since she is the executer of the wrap::exec action
+   approve( "carol"_n, "first"_n, "alice"_n, wrap_trx ); // alice must approve since she is the executer of the wrap::exec action
 
    // 2 of the 4 needed producers approve
-   approve( "carol"_n, "first"_n, "prod1"_n );
-   approve( "carol"_n, "first"_n, "prod2"_n );
+   approve( "carol"_n, "first"_n, "prod1"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod2"_n, wrap_trx );
 
    produce_block();
 
@@ -281,8 +330,8 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig_producers_change, sysio_wrap_tester ) tr
    }
 
    // Now two more block producers approve which would have been sufficient under the old schedule but not the new one.
-   approve( "carol"_n, "first"_n, "prod3"_n );
-   approve( "carol"_n, "first"_n, "prod4"_n );
+   approve( "carol"_n, "first"_n, "prod3"_n, wrap_trx );
+   approve( "carol"_n, "first"_n, "prod4"_n, wrap_trx );
 
    produce_block();
 
@@ -296,13 +345,13 @@ BOOST_FIXTURE_TEST_CASE( wrap_with_msig_producers_change, sysio_wrap_tester ) tr
    );
 
    // Unfortunately the new producer cannot approve because they were not in the original requested approvals.
-   BOOST_REQUIRE_EXCEPTION( approve( "carol"_n, "first"_n, "newprod1"_n ),
+   BOOST_REQUIRE_EXCEPTION( approve( "carol"_n, "first"_n, "newprod1"_n, wrap_trx ),
                             sysio_assert_message_exception,
                             sysio_assert_message_is("approval is not on the list of requested approvals")
    );
 
    // But prod5 still can provide the fifth approval necessary to satisfy the 2/3+1 threshold of the new producer set
-   approve( "carol"_n, "first"_n, "prod5"_n );
+   approve( "carol"_n, "first"_n, "prod5"_n, wrap_trx );
 
    // Now the proposal should be ready to execute
    transaction_trace_ptr trace = push_action( "sysio.msig"_n, "exec"_n, "alice"_n, mvo()

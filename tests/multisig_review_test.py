@@ -26,6 +26,9 @@
 #      that prove the proposal actually went through the chunked path.
 #   6. Run `clio multisig review --show-approvals` against an unapproved
 #      proposal and verify the approvals section parses cleanly.
+#   7. Verify clio's parser refuses `multisig approve` without a proposal
+#      hash, then approve from both signers with the review's
+#      `transaction_id` and verify both approvals are recorded.
 #
 # If clio's review path were still using get_table_rows, step 5 would return
 # an empty `packed_transaction` (chunked proposals' parent row carries no
@@ -37,6 +40,7 @@ import copy
 import hashlib
 import json
 import shlex
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -195,18 +199,15 @@ try:
     Print(f"Inner trx JSON written to {trx_path} (size={trx_path.stat().st_size} bytes)")
 
     # ----- Propose the chunked transaction via clio.
-    # `-p alice@sysio.payer -p alice@active` — Wire's ROA layer requires the
-    # virtual `sysio.payer` permission whenever a contract bills RAM to the
-    # signer, and propose stores the proposal row + chunk rows on the
-    # proposer's quota. The chain also enforces that the explicit payer
-    # permission must be the FIRST declared authorization on the action, so
-    # `sysio.payer` has to precede `active` in the -p list.
+    # sysio.msig::propose requires `alice@sysio.payer` as the first
+    # authorization, so alice pays its CPU and NET. `-P alice` with the
+    # positional proposer makes clio send `alice@sysio.payer, alice@active`.
     Print("Submit `multisig propose_trx` against the API node")
     propose_cmd = (
         f"multisig propose_trx -j chunkprop "
         f"{shlex.quote(str(perm_path))} "
         f"{shlex.quote(str(trx_path))} "
-        f"alice -p alice@sysio.payer -p alice@active"
+        f"alice -P alice"
     )
     # Submit through the API node so that once we wait for the proposal
     # transaction to land in a block, the proposal row is in the API node's
@@ -298,6 +299,43 @@ try:
         assert ap["status"] == "unapproved", f"unexpected approval status: {ap}"
         assert ap["level"]["permission"] == "active"
         assert ap["level"]["actor"] in ("alice", "bob")
+
+    # ----- Approve names the reviewed contents: the review's `transaction_id`
+    # is the hash `multisig approve` requires, and equals the stored trx_hash.
+    assert review_result["transaction_id"] == review_result["trx_hash"], \
+        "review transaction_id differs from the stored trx_hash"
+    proposal_hash = review_result["transaction_id"]
+    approver_levels = {
+        approver: shlex.quote(json.dumps({"actor": approver, "permission": "active"}))
+        for approver in ("alice", "bob")
+    }
+
+    # clio's parser refuses it before contacting a node. The harness arguments
+    # keep it on the test endpoints with wallet auto-start disabled.
+    Print("`multisig approve` without a proposal hash is refused")
+    hashless = subprocess.run(
+        [Utils.SysClientPath, *shlex.split(apiNode.sysClientArgs()),
+         "multisig", "approve", "alice", "chunkprop",
+         json.dumps({"actor": "alice", "permission": "active"})],
+        capture_output=True, text=True)
+    assert hashless.returncode != 0, f"approve without a proposal hash was accepted: {hashless.stdout}"
+    assert "proposal_hash is required" in hashless.stderr, \
+        f"unexpected diagnostic for approve without a proposal hash: {hashless.stderr}"
+
+    Print("`multisig approve` with the reviewed transaction_id")
+    for approver, level in approver_levels.items():
+        approve_result = apiNode.processClioCmd(
+            f"multisig approve -j alice chunkprop {level} {proposal_hash} -p {approver}@active",
+            f"multisig approve by {approver}", silentErrors=False, exitOnError=True)
+        assert apiNode.waitForTransactionInBlock(approve_result["transaction_id"]), \
+            f"approve by {approver} did not land in a block"
+
+    review_approved = apiNode.processClioCmd(
+        "multisig review --show-approvals alice chunkprop",
+        "multisig review --show-approvals after approving",
+        silentErrors=False, exitOnError=True)
+    for ap in review_approved["approvals"]:
+        assert ap["status"] == "approved", f"unexpected approval status after approving: {ap}"
 
     testSuccessful = True
 

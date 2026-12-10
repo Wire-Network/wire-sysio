@@ -1,6 +1,9 @@
 #include <boost/test/unit_test.hpp>
 #include "startup_rpc_server.hpp"
 
+#include <fc-test/build_info.hpp>
+#include <fc-test/execution_api_strictness.hpp>
+
 #include <gsl-lite/gsl-lite.hpp>
 
 #include <fc/crypto/ethereum/ethereum_utils.hpp>
@@ -36,6 +39,8 @@ namespace {
 
 const std::string fake_rpc_url = startup_test::unused_url();
 constexpr std::string_view contract_address = "5FbDB2315678afecb367f032d93F642f64180aa3";
+/// The OPP ABI the relay binds, as wire-ethereum compiles it: `opp_contract_client` resolves its whole surface.
+constexpr std::string_view opp_abi_fixture_file = "ethereum-abi-opp-current.json";
 /// A hash the recording node reports when told to misreport one.
 constexpr std::string_view transaction_hash =
    "0x1111111111111111111111111111111111111111111111111111111111111111";
@@ -178,8 +183,12 @@ public:
                              ethereum_transaction_policy   policy)
       : ethereum_client(provider, std::string(fake_rpc_url), std::move(policy)) {}
 
-   /** Return deterministic responses for the RPC methods used by transaction construction. */
+   /**
+    * Return deterministic responses for the RPC methods used by transaction construction, after holding
+    * the request to what geth parses so a shape only anvil accepts fails here.
+    */
    fc::variant execute(const std::string& method, const fc::variant& params) override {
+      fc::test::execution_api::require_conformant(method, params);
       methods.emplace_back(method);
       if (method == "eth_maxPriorityFeePerGas") return fc::variant("0xa");
       if (method == "eth_getBlockByNumber") {
@@ -793,10 +802,14 @@ BOOST_AUTO_TEST_CASE(all_typed_write_wrappers_share_the_policy_enforced_path) {
    sysio::opp_contract_client opp{
       client,
       std::string(contract_address),
-      {uint32_argument_function("emitOutboundEnvelope"), no_argument_function("getLatestOutboundEnvelope")},
+      fc::network::ethereum::abi::parse_contracts(fc::test::get_test_fixtures_path() / opp_abi_fixture_file),
    };
-   uint32_t epoch = 1;
-   expect_policy_rejection([&] { opp.emit_outbound_envelope(epoch); });
+   // OPP's journaled write: refused before signing, so nothing is left to journal.
+   uint32_t                   epoch    = 1;
+   fc::variants               messages{fc::variant(std::string("01"))};
+   sysio::ethereum_submission publication;
+   expect_policy_rejection([&] { opp.publish_outbound_envelope(epoch, messages, deadline, publication); });
+   BOOST_CHECK(publication.attempts.empty());
 
    sysio::syndication_pool_contract_client pool{
       client,

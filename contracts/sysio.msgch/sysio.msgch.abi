@@ -103,6 +103,16 @@
             ]
         },
         {
+            "name": "bootchain",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "bootstrap",
             "base": "",
             "fields": []
@@ -120,7 +130,12 @@
         {
             "name": "chkcons",
             "base": "",
-            "fields": []
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                }
+            ]
         },
         {
             "name": "deliver",
@@ -184,6 +199,14 @@
             "fields": [
                 {
                     "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "chain_seq",
                     "type": "uint64"
                 },
                 {
@@ -359,6 +382,14 @@
                 {
                     "name": "message_tip",
                     "type": "checksum256"
+                },
+                {
+                    "name": "previous_epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "previous_winning_checksum",
+                    "type": "checksum256"
                 }
             ]
         },
@@ -369,6 +400,46 @@
                 {
                     "name": "chain_code",
                     "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "queue_report_entry",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "pending_count",
+                    "type": "uint32"
+                },
+                {
+                    "name": "oldest_pending_at",
+                    "type": "time_point"
+                }
+            ]
+        },
+        {
+            "name": "queue_report_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "account",
+                    "type": "name"
                 }
             ]
         },
@@ -387,6 +458,32 @@
                 {
                     "name": "data",
                     "type": "bytes"
+                }
+            ]
+        },
+        {
+            "name": "reportqueue",
+            "base": "",
+            "fields": [
+                {
+                    "name": "batch_op",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "pending_count",
+                    "type": "uint32"
+                },
+                {
+                    "name": "oldest_pending_ms",
+                    "type": "uint64"
                 }
             ]
         },
@@ -421,6 +518,11 @@
     ],
     "actions": [
         {
+            "name": "bootchain",
+            "type": "bootchain",
+            "ricardian_contract": ""
+        },
+        {
             "name": "bootstrap",
             "type": "bootstrap",
             "ricardian_contract": ""
@@ -448,6 +550,11 @@
         {
             "name": "queueout",
             "type": "queueout",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "reportqueue",
+            "type": "reportqueue",
             "ricardian_contract": ""
         },
         {
@@ -501,7 +608,14 @@
             "index_type": "i64",
             "key_names": ["id"],
             "key_types": ["uint64"],
-            "table_id": 31386
+            "table_id": 31386,
+            "secondary_indexes": [
+                {
+                    "name": "bychain",
+                    "key_type": "uint128",
+                    "table_id": 45782
+                }
+            ]
         },
         {
             "name": "messages",
@@ -563,6 +677,14 @@
             "key_names": ["chain_code"],
             "key_types": ["uint64"],
             "table_id": 52512
+        },
+        {
+            "name": "qreports",
+            "type": "queue_report_entry",
+            "index_type": "i64",
+            "key_names": ["chain_code","account"],
+            "key_types": ["uint64","name"],
+            "table_id": 28512
         }
     ],
     "ricardian_clauses": [],

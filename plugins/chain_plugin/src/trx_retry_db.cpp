@@ -31,7 +31,7 @@ struct tracked_transaction {
    const uint16_t                                                              num_blocks = 0; // lib is lib_totem
    uint32_t                                                                    block_num = 0;
    chain::transaction_trace_ptr                                                trace_ptr;
-   sysio::captured_abis                                                        raw_abis;
+   sysio::chain_apis::captured_abis                                            abis;
    fc::time_point                                                              last_try;
    next_function<std::unique_ptr<sysio::chain_apis::streamed_processed_trace>> next;
 
@@ -72,7 +72,7 @@ struct tracked_transaction {
          }
       }
       return ptrx_sz
-             + sysio::estimated_size(raw_abis)
+             + abis.abi_bytes()
              + trace_sz
              + sizeof(*this);
    }
@@ -160,13 +160,12 @@ struct trx_retry_db_impl {
       if( itr != idx.end() ) {
          _tracked_trxs.modify( itr, [&trace, &control=_controller]( tracked_transaction& tt ) {
             tt.block_num = trace->block_num;
-            // Capture the trace and the raw ABI bytes for accounts referenced by it.  ABI parsing + JSON emission are
-            // deferred to response-emit time on the http thread pool (see sysio::chain_apis::streamed_processed_trace
-            // and `fc::to_json_stream(streamed_processed_trace, json_writer&)`).  Capturing the raw bytes here
-            // preserves "ABIs frozen at apply time" semantics -- subsequent on-chain ABI updates won't affect the
-            // captured copy.
+            // Capture the trace and copies of the ABIs of the accounts it names.  Serializer builds + JSON emission
+            // are deferred to response-emit time on the http thread pool (see sysio::chain_apis::streamed_processed_trace
+            // and `fc::to_json_stream(streamed_processed_trace, json_writer&)`).  Copying the ABIs here preserves
+            // "ABIs frozen at apply time" semantics -- subsequent on-chain ABI updates won't affect the copies.
             tt.trace_ptr = trace;
-            tt.raw_abis  = sysio::capture_abis(control, trace);
+            tt.abis      = sysio::chain_apis::captured_abis::capture(control, *trace);
          } );
       }
    }
@@ -212,7 +211,7 @@ private:
             }
             tt.block_num = 0;
             tt.trace_ptr.reset();
-            tt.raw_abis = {};
+            tt.abis = {};
          } );
       }
    }
@@ -253,7 +252,7 @@ private:
          _tracked_trxs.modify( i, [this]( tracked_transaction& tt ) {
             tt.next( std::make_unique<sysio::chain_apis::streamed_processed_trace>(
                   sysio::chain_apis::streamed_processed_trace{ std::move(tt.trace_ptr),
-                                                                std::move(tt.raw_abis),
+                                                                std::move(tt.abis),
                                                                 _abi_serializer_max_time } ) );
          } );
          _tracked_trxs.erase( i );
@@ -273,7 +272,7 @@ private:
          _tracked_trxs.modify( i, [this]( tracked_transaction& tt ) {
             tt.next( std::make_unique<sysio::chain_apis::streamed_processed_trace>(
                   sysio::chain_apis::streamed_processed_trace{ std::move(tt.trace_ptr),
-                                                                std::move(tt.raw_abis),
+                                                                std::move(tt.abis),
                                                                 _abi_serializer_max_time } ) );
          } );
          _tracked_trxs.erase( i );

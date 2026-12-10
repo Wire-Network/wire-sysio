@@ -129,37 +129,52 @@ namespace sysio::testing {
             return public_key_type(webauthn::public_key(priv_key.get_public_key().serialize(), presence, _origin));
          }
 
+         /// Authenticator data without extensions: the RP ID hash, the flags byte and the signature counter.
+         static constexpr size_t min_auth_data_size = 37;
+
          signature sign( const sha256& digest, bool = true) const {
-            auto json = std::string("{\"origin\":\"https://") +
-                        _origin +
-                        "\",\"type\":\"webauthn.get\",\"challenge\":\"" +
-                        fc::base64url_encode(digest.data(), digest.data_size()) +
-                        "\"}";
-            std::vector<uint8_t> auth_data(37);
-            memcpy(auth_data.data(), _origin_hash.data(), sizeof(_origin_hash));
+            return sign(digest, client_json(digest), min_auth_data_size);
+         }
 
-            auto client_data_hash = fc::sha256::hash(json);
-            fc::sha256::encoder e;
-            e.write((char*)auth_data.data(), auth_data.size());
-            e.write(client_data_hash.data(), client_data_hash.data_size());
-            auto sig = priv_key.sign_sha256(e.result());
-
-            char serialized_sig[4096];
-            datastream<char*> sig_ds(serialized_sig, sizeof(serialized_sig));
-            fc::raw::pack(sig_ds, (uint8_t)get_index<signature::storage_type, webauthn::signature>());
-            fc::raw::pack(sig_ds, sig);
-            fc::raw::pack(sig_ds, auth_data);
-            fc::raw::pack(sig_ds, json);
-            sig_ds.seekp(0);
-
-            signature ret;
-            fc::raw::unpack(sig_ds, ret);
-            return ret;
+         /**
+          * Signs like sign(), with the authenticator data zero-padded past min_auth_data_size so that the signature's
+          * `variable_size()` is @p variable_size.
+          */
+         signature sign_with_variable_size( const sha256& digest, size_t variable_size ) const {
+            const std::string json = client_json(digest);
+            const size_t smallest = json.size() + min_auth_data_size;
+            FC_ASSERT(variable_size >= smallest, "variable size {} is below the smallest signature, {}", variable_size,
+                      smallest);
+            return sign(digest, json, variable_size - json.size());
          }
 
          r1::private_key priv_key;
          static const std::string _origin;
          static const fc::sha256 _origin_hash;
+
+      private:
+         /// The client data JSON of an assertion over @p digest.
+         static std::string client_json( const sha256& digest ) {
+            return std::string("{\"origin\":\"https://") +
+                   _origin +
+                   "\",\"type\":\"webauthn.get\",\"challenge\":\"" +
+                   fc::base64url_encode(digest.data(), digest.data_size()) +
+                   "\"}";
+         }
+
+         /// Signs @p digest with client data @p json and @p auth_data_size bytes of authenticator data.
+         signature sign( const sha256& digest, const std::string& json, size_t auth_data_size ) const {
+            std::vector<uint8_t> auth_data(auth_data_size);
+            memcpy(auth_data.data(), _origin_hash.data(), sizeof(_origin_hash));
+
+            const fc::sha256 client_data_hash = fc::sha256::hash(json);
+            fc::sha256::encoder e;
+            e.write(reinterpret_cast<const char*>(auth_data.data()), auth_data.size());
+            e.write(client_data_hash.data(), client_data_hash.data_size());
+
+            return signature(signature::storage_type(
+               webauthn::signature(priv_key.sign_sha256(e.result()), auth_data, json)));
+         }
       };
    }
 
@@ -168,6 +183,13 @@ namespace sysio::testing {
       transaction_trace_ptr              onblock_trace;
       std::vector<transaction_trace_ptr> unapplied_transaction_traces; // only traces of any unapplied transactions
    };
+
+   /// The KV storage engine a tester's chain runs on.
+   enum class kv_engine { chainbase, map };
+
+   /// chainbase, unless the SYSIO_TEST_KV_ENGINE environment variable asks for map. A validating_tester's validator
+   /// stays on chainbase either way, so a block the engines disagree on fails validation.
+   kv_engine default_kv_engine();
 
    /**
     *  @class tester
@@ -187,6 +209,7 @@ namespace sysio::testing {
          static constexpr fc::microseconds default_skip_time = fc::milliseconds(config::block_interval_ms);
 
          static constexpr uint64_t newaccount_ram = 1144; // Should match sysio.system native newaccount_ram
+         static constexpr uint64_t regproducer_ram = 4 * newaccount_ram; // Should match sysio.system regproducer_ram
          static constexpr uint64_t bytes_per_unit = 104;
          static_assert( newaccount_ram % bytes_per_unit == 0, "newaccount_ram must be a multiple of bytes_per_unit");
          static constexpr auto NODE_DADDY = "nodedaddy"_n;
@@ -268,6 +291,7 @@ namespace sysio::testing {
          void  set_transaction_headers( transaction& trx,
                                         uint32_t expiration = DEFAULT_EXPIRATION_DELTA )const;
 
+         /// Create each of `names` with create_account. `include_roa_policy` requires `include_ram_gift`.
          vector<transaction_trace_ptr>  create_accounts( const vector<account_name>& names,
                                                          bool multisig = false,
                                                          bool include_code = true,
@@ -349,6 +373,17 @@ namespace sysio::testing {
          void delete_authority( account_name account, permission_name perm,  const vector<permission_level>& auths, const vector<private_key_type>& keys );
          void delete_authority( account_name account, permission_name perm );
 
+         /// Pushes the native `sysio::retireacct` action for `account`, authorized by `authorizer`'s active permission.
+         transaction_trace_ptr retire_account( account_name account,
+                                               account_name authorizer = sysio::chain::config::system_account_name );
+
+         /**
+          * Create `name`, signed by `creator`. With ROA active and a non-sysio name: `include_ram_gift` gives it
+          * newaccount_ram (NET and CPU 0 when a policy follows, else unlimited) with sysio's `setalimits`, and
+          * `include_roa_policy` has NODE_DADDY issue it a policy in the same transaction. A policy requires the RAM
+          * gift, which makes the account's limits finite (sysio.roa refuses a policy for an unlimited owner): asking
+          * for one without the gift fails. When the code on sysio has no `setalimits`, the account gets neither.
+          */
          transaction_trace_ptr create_account( account_name name,
                                                account_name creator = sysio::chain::config::system_account_name,
                                                bool multisig = false,
@@ -358,6 +393,19 @@ namespace sysio::testing {
                                              );
 
          transaction_trace_ptr register_node_owner( account_name account, uint32_t tier );
+
+         /**
+          * sysio's `setalimits` giving `account` finite limits, each unlimited limit set to 0, or nothing when every
+          * limit is finite or the account does not exist. sysio accounts keep unlimited NET and CPU. Accounts made
+          * under sysio.bios start unlimited, and sysio.roa refuses a policy for an owner with an unlimited limit; in
+          * production sysio.system's newaccount makes every account finite.
+          */
+         std::optional<action> finite_limits_action( account_name account ) const;
+
+         /**
+          * Issue a policy to `owner`, first giving it finite limits (finite_limits_action) in the same transaction.
+          * For an unlimited owner the code on `sysio` must have `setalimits`, signed with sysio's default test key.
+          */
          transaction_trace_ptr add_roa_policy( account_name issuer, account_name owner,
             string net_weight, string cpu_weight, string ram_weight, uint32_t time_block, int64_t network_gen );
          transaction_trace_ptr expand_roa_policy( account_name issuer, account_name owner,
@@ -460,9 +508,8 @@ namespace sysio::testing {
             auto kv_key = chain::make_kv_scoped_key(scope.to_uint64_t(), key);
             auto table_id = chain::compute_table_id(table.to_uint64_t());
 
-            const auto& kv_idx = control->db().get_index<chain::kv_index, chain::by_code_key>();
-            auto it = kv_idx.find(boost::make_tuple(code, table_id, kv_key.to_string_view()));
-            if( it == kv_idx.end() ) {
+            const auto row = control->kv().find_row(code, table_id, kv_key.to_string_view());
+            if( !row ) {
                if( require )
                   BOOST_FAIL("object does not exist for code=\"" + code.to_string()
                               + "\" scope=\"" + scope.to_string()
@@ -472,7 +519,7 @@ namespace sysio::testing {
                return false;
             }
 
-            fc::raw::unpack(it->value.data(), it->value.size(), obj);
+            fc::raw::unpack(row->value.data(), row->value.size(), obj);
             return true;
          }
 
@@ -615,6 +662,8 @@ namespace sysio::testing {
 
          // tempdir field must come before control so that during destruction the tempdir is deleted only after controller finishes
          fc::temp_directory                            tempdir;
+         kv_engine                                     _kv_engine = default_kv_engine(); ///< read when the tester opens
+         std::shared_ptr<chain::kv_store>              kv_map_store; ///< the std::map engine, if _kv_engine picks it
       public:
          unique_ptr<controller>                        control;
          std::map<chain::public_key_type, chain::private_key_type> block_signing_private_keys;

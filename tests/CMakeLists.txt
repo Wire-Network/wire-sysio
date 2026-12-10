@@ -45,6 +45,8 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/metamask/push_metamask_trx.py     ${C
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/metamask/metamask-sign.html       ${CMAKE_CURRENT_BINARY_DIR}/metamask/metamask-sign.html       COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/metamask/README.md                ${CMAKE_CURRENT_BINARY_DIR}/metamask/README.md                COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/clio_em_key_test.py ${CMAKE_CURRENT_BINARY_DIR}/clio_em_key_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/clio_system_createlink_test.py ${CMAKE_CURRENT_BINARY_DIR}/clio_system_createlink_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/clio_sign_message_test.py ${CMAKE_CURRENT_BINARY_DIR}/clio_sign_message_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/solana_idl_stub_consistency_test.py ${CMAKE_CURRENT_BINARY_DIR}/solana_idl_stub_consistency_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sample-cluster-map.json ${CMAKE_CURRENT_BINARY_DIR}/sample-cluster-map.json COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/restart-scenarios-test.py ${CMAKE_CURRENT_BINARY_DIR}/restart-scenarios-test.py COPYONLY)
@@ -121,6 +123,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/production_pause_max_rev_blks_test.py
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/production_pause_max_rev_blks_test_shape.json ${CMAKE_CURRENT_BINARY_DIR}/production_pause_max_rev_blks_test_shape.json COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/production_pause_vote_timeout.py ${CMAKE_CURRENT_BINARY_DIR}/production_pause_vote_timeout.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/production_pause_vote_timeout_test_shape.json ${CMAKE_CURRENT_BINARY_DIR}/production_pause_vote_timeout_test_shape.json COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/production_pause_stale_head_test.py ${CMAKE_CURRENT_BINARY_DIR}/production_pause_stale_head_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/production_restart.py ${CMAKE_CURRENT_BINARY_DIR}/production_restart.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/production_restart_test_shape.json ${CMAKE_CURRENT_BINARY_DIR}/production_restart_test_shape.json COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/pause_at_block_test.py ${CMAKE_CURRENT_BINARY_DIR}/pause_at_block_test.py COPYONLY)
@@ -137,8 +140,10 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/light_validation_sync_test.py ${CMAKE
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/proto_abi_test.py ${CMAKE_CURRENT_BINARY_DIR}/proto_abi_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/nodeownreg_test.py ${CMAKE_CURRENT_BINARY_DIR}/nodeownreg_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/clio_set_syscode_test.py ${CMAKE_CURRENT_BINARY_DIR}/clio_set_syscode_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/clio_chain_commands_test.py ${CMAKE_CURRENT_BINARY_DIR}/clio_chain_commands_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/interrupt_trx_test.py ${CMAKE_CURRENT_BINARY_DIR}/interrupt_trx_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/trace_plugin_test.py ${CMAKE_CURRENT_BINARY_DIR}/trace_plugin_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/account_watch_plugin_test.py ${CMAKE_CURRENT_BINARY_DIR}/account_watch_plugin_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/nested_container_multi_index_test.py ${CMAKE_CURRENT_BINARY_DIR}/nested_container_multi_index_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/auto_bp_peering_test.py ${CMAKE_CURRENT_BINARY_DIR}/auto_bp_peering_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/auto_bp_peering_test_shape.json ${CMAKE_CURRENT_BINARY_DIR}/auto_bp_peering_test_shape.json COPYONLY)
@@ -154,6 +159,12 @@ endif()
 
 #To run plugin_test with all log from blockchain displayed, put --verbose after --, i.e. plugin_test -- --verbose
 add_p_test(NAME plugin_test COMMAND plugin_test --report_level=detailed --color_output)
+# Under this ulimit -s (KiB) a thread created without a stack size gets less than a thread that runs contracts needs.
+set(SMALL_THREAD_STACK_KIB 2048)
+set(READ_ONLY_THREAD_STACK_CASE read_only_trxs/read_only_threads_get_contract_thread_stack)
+set(READ_ONLY_THREAD_STACK_COMMAND "ulimit -s ${SMALL_THREAD_STACK_KIB} && exec \"$<TARGET_FILE:plugin_test>\"")
+string(APPEND READ_ONLY_THREAD_STACK_COMMAND " --run_test=${READ_ONLY_THREAD_STACK_CASE} --report_level=detailed")
+add_p_test(NAME plugin_test_read_only_thread_stack COMMAND sh -c "${READ_ONLY_THREAD_STACK_COMMAND}")
 add_p_test(NAME bootstrap_order_test COMMAND tests/bootstrap_order_test.py)
 add_p_test(NAME genesis_timestamp_test COMMAND tests/genesis_timestamp_test.py)
 add_p_test(NAME nodeop_irreversible_mode_progress_test COMMAND tests/nodeop_irreversible_mode_progress_test.py)
@@ -184,6 +195,7 @@ add_np_test(NAME disaster_recovery_2 COMMAND tests/disaster_recovery_2.py -v)
 add_np_test(NAME disaster_recovery_3 COMMAND tests/disaster_recovery_3.py -v)
 add_np_test(NAME production_pause_max_rev_blks_test COMMAND tests/production_pause_max_rev_blks_test.py -v)
 add_np_test(NAME production_pause_vote_timeout COMMAND tests/production_pause_vote_timeout.py -v)
+add_np_test(NAME production_pause_stale_head_test COMMAND tests/production_pause_stale_head_test.py -v)
 add_np_test(NAME production_restart COMMAND tests/production_restart.py -v)
 
 add_np_test(NAME ship_reqs_across_svnn_test COMMAND tests/ship_reqs_across_svnn_test.py -v)
@@ -227,7 +239,7 @@ set(READ_ONLY_TRX_TESTS
 )
 set_tests_properties(${READ_ONLY_TRX_TESTS} PROPERTIES RESOURCE_LOCK read_only_trx)
 
-add_np_test(NAME subjective_billing_test COMMAND tests/subjective_billing_test.py -v -p 2 -n 4)
+add_np_test(NAME subjective_billing_test COMMAND tests/subjective_billing_test.py -v -p 2 -n 6)
 add_np_test(NAME get_account_test COMMAND tests/get_account_test.py -v -p 2 -n 3)
 add_np_test(NAME multisig_review_test COMMAND tests/multisig_review_test.py -v -p 1 -n 1)
 add_np_test(NAME pause_at_block_test COMMAND tests/pause_at_block_test.py -v)
@@ -312,6 +324,7 @@ add_np_test(NAME producer_rank_test COMMAND tests/producer_rank_test.py -v)
 
 add_p_test(NAME sysio_util_bls_test COMMAND tests/sysio_util_bls_test.py)
 add_p_test(NAME clio_em_key_test COMMAND tests/clio_em_key_test.py)
+add_p_test(NAME clio_sign_message_test COMMAND tests/clio_sign_message_test.py)
 add_p_test(NAME sysio_util_snapshot_info_test COMMAND tests/sysio_util_snapshot_info_test.py)
 
 # Fast, cluster-free check that the hand-maintained Solana OPP outpost IDL stub
@@ -334,6 +347,7 @@ add_np_test(NAME plugin_http_category_api_test COMMAND tests/plugin_http_api_tes
             PLUGIN_HTTP_TEST_CATEGORY=ON)
 
 add_np_test(NAME trace_plugin_test COMMAND tests/trace_plugin_test.py -v TIMEOUT 400)
+add_np_test(NAME account_watch_plugin_test COMMAND tests/account_watch_plugin_test.py -v TIMEOUT 300)
 
 add_lr_test(NAME resource_monitor_plugin_test COMMAND tests/resource_monitor_plugin_test.py -v)
 
@@ -342,7 +356,9 @@ add_lr_test(NAME nodeop_repeat_transaction_lr_test COMMAND tests/nodeop_high_tra
 add_np_test(NAME light_validation_sync_test COMMAND tests/light_validation_sync_test.py -v)
 add_np_test(NAME proto_abi_test COMMAND tests/proto_abi_test.py -v)
 add_np_test(NAME nodeownreg_test COMMAND tests/nodeownreg_test.py -v)
+add_np_test(NAME clio_system_createlink_test COMMAND tests/clio_system_createlink_test.py -v)
 add_np_test(NAME clio_set_syscode_test COMMAND tests/clio_set_syscode_test.py -v)
+add_np_test(NAME clio_chain_commands_test COMMAND tests/clio_chain_commands_test.py -v)
 add_np_test(NAME interrupt_trx_test COMMAND tests/interrupt_trx_test.py -v)
 
 add_lr_test(NAME auto_bp_peering_test COMMAND tests/auto_bp_peering_test.py -v)
@@ -358,7 +374,7 @@ add_lr_test(NAME performance_test_cpu_trx_spec COMMAND tests/PerformanceHarnessS
 add_np_test(NAME performance_test_basic_p2p COMMAND tests/PerformanceHarnessScenarioRunner.py singleTest -v --producer-nodes 1 --validation-nodes 1 --target-tps 20 --tps-limit-per-generator 10 --test-duration-sec 5 --chain-state-db-size-mb 200)
 add_np_test(NAME performance_test_basic_http COMMAND tests/PerformanceHarnessScenarioRunner.py singleTest -v --endpoint-mode http --producer-nodes 1 --validation-nodes 1 --api-nodes 1 --target-tps 10 --tps-limit-per-generator 10 --test-duration-sec 5 --chain-state-db-size-mb 200)
 add_np_test(NAME performance_test_basic_transfer_trx_spec COMMAND tests/PerformanceHarnessScenarioRunner.py singleTest -v --producer-nodes 1 --validation-nodes 1 --target-tps 20 --tps-limit-per-generator 10 --test-duration-sec 5 --chain-state-db-size-mb 200 --user-trx-data-file tests/PerformanceHarness/userTrxDataTransfer.json)
-add_np_test(NAME performance_test_basic_new_acct_trx_spec COMMAND tests/PerformanceHarnessScenarioRunner.py singleTest -v --producer-nodes 1 --validation-nodes 1 --target-tps 20 --tps-limit-per-generator 10 --test-duration-sec 5 --chain-state-db-size-mb 200 --user-trx-data-file tests/PerformanceHarness/userTrxDataNewAccount.json)
+add_np_test(NAME performance_test_basic_new_acct_trx_spec COMMAND tests/PerformanceHarnessScenarioRunner.py singleTest -v --producer-nodes 1 --validation-nodes 1 --target-tps 20 --tps-limit-per-generator 10 --test-duration-sec 5 --chain-state-db-size-mb 200 --account-name "sysio" --abi-file sysio.system.abi --wasm-file sysio.system.wasm --contract-dir contracts/sysio.system --user-trx-data-file tests/PerformanceHarness/userTrxDataNewAccount.json)
 add_np_test(NAME performance_test_basic_cpu_trx_spec COMMAND tests/PerformanceHarnessScenarioRunner.py singleTest -v --producer-nodes 1 --validation-nodes 1 --target-tps 20 --tps-limit-per-generator 10 --test-duration-sec 5 --chain-state-db-size-mb 200 --account-name "c" --abi-file sysmechanics.abi --wasm-file sysmechanics.wasm --contract-dir unittests/system-test-contracts/sysio.mechanics --user-trx-data-file tests/PerformanceHarness/cpuTrxData.json)
 add_np_test(NAME performance_test_basic_ram_trx_spec COMMAND tests/PerformanceHarnessScenarioRunner.py singleTest -v --producer-nodes 1 --validation-nodes 1 --target-tps 20 --tps-limit-per-generator 10 --test-duration-sec 5 --chain-state-db-size-mb 200 --account-name "r" --abi-file sysmechanics.abi --wasm-file sysmechanics.wasm --contract-dir unittests/system-test-contracts/sysio.mechanics --user-trx-data-file tests/PerformanceHarness/ramTrxData.json)
 add_np_test(NAME performance_test_basic_net_trx_spec COMMAND tests/PerformanceHarnessScenarioRunner.py singleTest -v --producer-nodes 1 --validation-nodes 1 --target-tps 20 --tps-limit-per-generator 10 --test-duration-sec 5 --chain-state-db-size-mb 200 --account-name "n" --abi-file sysmechanics.abi --wasm-file sysmechanics.wasm --contract-dir unittests/system-test-contracts/sysio.mechanics --user-trx-data-file tests/PerformanceHarness/netTrxData.json)

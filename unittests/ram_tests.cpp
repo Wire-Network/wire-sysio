@@ -15,8 +15,101 @@
 #include <fc/variant_object.hpp>
 
 #include <contracts.hpp>
+#include <test_contracts.hpp>
 
 #include "sysio_system_tester.hpp"
+
+namespace {
+
+using namespace sysio::chain;
+using namespace sysio::testing;
+using mvo = fc::mutable_variant_object;
+
+/**
+ * Validating tester with an account whose RAM quota can be set to leave an exact number of bytes free, and a
+ * contract (`ram_restrictions_test`) that bills its rows to a named payer. The chain checks native `setcode`, `setabi`
+ * and `updateauth` against the account's quota at the end of the transaction, so each test sizes the quota around the
+ * transaction it pushes. sysio.system checks `setcode` and `setabi` when they run (`sysio_system_ram_quota_tests`).
+ */
+struct native_ram_quota_fixture : validating_tester {
+   static constexpr account_name account     = "alice"_n;
+   static constexpr account_name row_contract = "rambiller"_n;
+   static constexpr permission_name spending  = "spending"_n;
+
+   native_ram_quota_fixture() {
+      create_accounts({account, row_contract});
+      set_contract(row_contract, test_contracts::ram_restrictions_test_wasm(),
+                   test_contracts::ram_restrictions_test_abi());
+      produce_block();
+   }
+
+   int64_t ram_usage() const { return control->get_resource_limits_manager().get_account_ram_usage(account); }
+
+   /// Sets the account's RAM quota to its current usage plus `headroom` bytes; CPU and NET stay unlimited.
+   void set_ram_headroom(int64_t headroom) {
+      push_action(config::system_account_name, "setalimits"_n, config::system_account_name,
+                  mvo()("account", account)("ram_bytes", ram_usage() + headroom)("net_weight", -1)("cpu_weight", -1));
+      produce_block();
+   }
+
+   /// Pushes `actions` as one transaction signed with the account's active key.
+   transaction_trace_ptr push_actions(vector<action> actions) {
+      signed_transaction trx;
+      trx.actions = std::move(actions);
+      set_transaction_headers(trx);
+      trx.sign(get_private_key(account, "active"), control->get_chain_id());
+      return push_transaction(trx);
+   }
+
+   static vector<permission_level> active_auth() { return {{account, config::active_name}}; }
+
+   static action setcode_action(const vector<uint8_t>& wasm) {
+      return action(active_auth(), setcode{.account = account, .code = bytes(wasm.begin(), wasm.end())});
+   }
+
+   static action setabi_action(const bytes& abi) { return action(active_auth(), setabi{.account = account, .abi = abi}); }
+
+   static action updateauth_action(const authority& auth) {
+      return action(active_auth(),
+                    updateauth{.account = account, .permission = spending, .parent = config::active_name, .auth = auth});
+   }
+
+   /// `ram_restrictions_test::setdata`, writing a `row_bytes` row billed to the account.
+   action setdata_action(uint32_t row_bytes) {
+      return get_action(row_contract, "setdata"_n,
+                        {{account, config::sysio_payer_name}, {account, config::active_name}},
+                        mvo()("len1", row_bytes)("len2", 0)("payer", account));
+   }
+
+   /// A valid packed ABI of at least `min_size` bytes: the no-op contract's ABI with a padding clause.
+   static bytes abi_of_size(size_t min_size) {
+      auto abi = fc::json::from_string(test_contracts::noop_abi()).as<abi_def>();
+      abi.ricardian_clauses.push_back(clause_pair{"padding", std::string(min_size, 'x')});
+      return fc::raw::pack(abi);
+   }
+
+   /// A one-of-n authority over `key_count` distinct keys of the account.
+   static authority keys_authority(size_t key_count) {
+      authority auth;
+      auth.threshold = 1;
+      for (size_t i = 0; i < key_count; ++i)
+         auth.keys.push_back(key_weight{get_public_key(account, "key" + std::to_string(i)), 1});
+      auth.sort_fields();
+      return auth;
+   }
+
+   /// RAM a permission over `key_count` K1 keys takes (K1 keys hold no bytes outside their element).
+   static int64_t permission_ram(size_t key_count) {
+      return static_cast<int64_t>(config::billable_size_v<permission_object> +
+                                  key_count * config::billable_size_v<key_weight>);
+   }
+
+   static int64_t code_ram(const vector<uint8_t>& wasm) {
+      return static_cast<int64_t>(wasm.size()) * static_cast<int64_t>(config::setcode_ram_bytes_multiplier);
+   }
+};
+
+} // anonymous namespace
 
 /*
  * register test suite `ram_tests`
@@ -68,27 +161,30 @@ BOOST_FIXTURE_TEST_CASE(new_account_ram_tests, sysio_system::sysio_system_tester
     produce_blocks();
 
     //
-    // user should not have enough RAM to add additional permissions
+    // an additional permission is sponsored by sysio, so it leaves the account's free RAM unchanged
     //
     auto spending_priv_key = get_private_key(name("kevin"), "spending");
     auto spending_pub_key = spending_priv_key.get_public_key();
 
-    BOOST_CHECK_THROW( set_authority(name("kevin"), name("spending"), authority(spending_pub_key), name("active"),
-                                     { permission_level{name("kevin"), name("active")} }, { new_active_priv_key }),
-                       ram_usage_exceeded);
+    resource_manager.get_account_limits("kevin"_n, ram_bytes, net_limit, cpu_limit);
+    const int64_t free_before = ram_bytes - resource_manager.get_account_ram_usage("kevin"_n);
+    set_authority(name("kevin"), name("spending"), authority(spending_pub_key), name("active"),
+                  { permission_level{name("kevin"), name("active")} }, { new_active_priv_key });
+    resource_manager.get_account_limits("kevin"_n, ram_bytes, net_limit, cpu_limit);
+    BOOST_TEST( ram_bytes - resource_manager.get_account_ram_usage("kevin"_n) == free_before );
 
 } FC_LOG_AND_RETHROW() }
 
 // A freshly gifted account with fixed-size keys must be able to scope a permission to a contract,
-// and linkauth is the only way to do that. If the creation gift does not cover one
-// permission_link_object then such an account is born unable to link anything, so guard the
-// affordance against billing drift in either the gift or the link cost.
+// and linkauth is the only way to do that. sysio.system sponsors links, but the creation gift alone
+// must still cover one permission_link_object, so guard that against billing drift in either the
+// gift or the link cost.
 //
 // Scope: this holds for the fixed-size key types (K1, R1, EM, Ed25519), whose bytes live inside
 // the authority element. A WebAuthn authority additionally carries its RPID payload on the heap
 // and leaves less than a link's worth of the gift free at any RPID length -- see
-// webauthn_account_rpid_bounded_by_gift below. Such accounts need a ROA policy to link, like any
-// other account that outgrows the gift.
+// webauthn_account_rpid_bounded_by_gift below. Such accounts rely on sysio's sponsorship, or a ROA
+// policy, to link.
 BOOST_FIXTURE_TEST_CASE(gifted_account_affords_linkauth, sysio_system::sysio_system_tester) { try {
     produce_block();
 
@@ -212,8 +308,8 @@ BOOST_FIXTURE_TEST_CASE(webauthn_account_rpid_bounded_by_gift, sysio_system::sys
     BOOST_CHECK_THROW( create_webauthn_account( "wakeytoolong"_n, (size_t)max_rpid_len + 1 ),
                        ram_usage_exceeded );
 
-    // At every supported length a WebAuthn account has less than a link's worth of gift left, which
-    // is why gifted_account_affords_linkauth is scoped to the fixed-size key types.
+    // At every supported length a WebAuthn account has less than a link's worth of gift left of its
+    // own, which is why gifted_account_affords_linkauth is scoped to the fixed-size key types.
     int64_t ram_bytes, net_limit, cpu_limit;
     resource_manager.get_account_limits( "wakeyshort"_n, ram_bytes, net_limit, cpu_limit );
     BOOST_TEST( ram_bytes - at_len_one < (int64_t)config::billable_size_v<permission_link_object> );
@@ -418,8 +514,8 @@ BOOST_FIXTURE_TEST_CASE(setcode_first_time_ram_billing, validating_tester) { try
     // owner, sha256, block time and block number (sysio.system/account_changes.hpp).
     constexpr int64_t codehash_key_bytes = sizeof(uint64_t);
     constexpr int64_t codehash_row_bytes = sizeof(uint64_t) + sizeof(fc::sha256) + sizeof(int64_t) + sizeof(uint32_t);
-    const int64_t codehash_billable =
-       codehash_key_bytes + codehash_row_bytes + static_cast<int64_t>(config::billable_size_v<kv_object>);
+    constexpr int64_t kv_row_overhead = 112; // a protocol price, so a literal rather than the config constant
+    const int64_t codehash_billable = codehash_key_bytes + codehash_row_bytes + kv_row_overhead;
 
     // First setcode on an account: bill = wasm.size() * multiplier + metadata + the codehash row.
     int64_t expected =
@@ -510,6 +606,145 @@ BOOST_AUTO_TEST_CASE(setabi_update_ram_billing) { try {
     // Metadata already exists from the first setabi, so the update only bills
     // the raw serialized-size delta.
     BOOST_REQUIRE_EQUAL(after_update - before_update, new_abi_size - old_abi_size);
+} FC_LOG_AND_RETHROW() }
+
+// Native setcode, setabi and updateauth check the account's RAM quota at the end of the transaction, like linkauth
+// and contract rows.
+
+// sysio.bios has no setcode or setabi check, so the chain alone checks code and ABIs, at the end of the transaction.
+BOOST_FIXTURE_TEST_CASE(setcode_and_setabi_check_ram_quota_at_transaction_end, native_ram_quota_fixture) { try {
+    const auto& wasm = test_contracts::no_auth_table_wasm();
+    set_ram_headroom(code_ram(wasm) - 1);
+    const auto abi = abi_of_size(static_cast<size_t>(code_ram(wasm)));
+
+    // Code or an ABI that does not fit passes when the next action clears it again.
+    push_actions({setcode_action(wasm), setcode_action({})});
+    produce_block();
+    push_actions({setabi_action(abi), setabi_action({})});
+    produce_block();
+
+    // A transaction that ends over the quota fails with the chain's error.
+    BOOST_REQUIRE_EXCEPTION(push_actions({setcode_action(wasm)}), ram_usage_exceeded,
+                            fc_exception_message_starts_with("account " + account.to_string() + " has insufficient ram"));
+    BOOST_REQUIRE_EXCEPTION(push_actions({setabi_action(abi)}), ram_usage_exceeded,
+                            fc_exception_message_starts_with("account " + account.to_string() + " has insufficient ram"));
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(updateauth_checks_ram_quota_at_transaction_end, native_ram_quota_fixture) { try {
+    constexpr size_t key_count = 64;
+    const auto large = keys_authority(key_count);
+    const auto small = keys_authority(1);
+
+    // A row billed to the account, which a later action can free.
+    const auto row_bytes = static_cast<uint32_t>(2 * permission_ram(key_count));
+    set_ram_headroom(2 * static_cast<int64_t>(row_bytes));
+    push_actions({setdata_action(row_bytes)});
+    produce_block();
+    set_ram_headroom(permission_ram(key_count) / 2);
+
+    // A permission that does not fit when it is created passes when the next action frees more than it takes.
+    push_actions({updateauth_action(large), setdata_action(0)});
+    produce_block();
+
+    // Growing a permission past the quota and back within one transaction passes.
+    push_actions({updateauth_action(small)});
+    produce_block();
+    set_ram_headroom(0);
+    push_actions({updateauth_action(large), updateauth_action(small)});
+    produce_block();
+
+    // A transaction that ends over the quota fails.
+    const auto usage_before = ram_usage();
+    BOOST_REQUIRE_EXCEPTION(push_actions({updateauth_action(large)}), ram_usage_exceeded,
+                            fc_exception_message_contains("insufficient ram"));
+    BOOST_REQUIRE_EQUAL(ram_usage(), usage_before);
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(native_actions_within_ram_quota_succeed, native_ram_quota_fixture) { try {
+    const auto& large_wasm = test_contracts::no_auth_table_wasm();
+    const auto& small_wasm = test_contracts::noop_wasm();
+    BOOST_REQUIRE_GT(large_wasm.size(), small_wasm.size());
+    const auto abi = abi_of_size(1024);
+    // Room for the larger contract, the ABI, the hash rows the system contract records, and a permission.
+    constexpr int64_t slack = 4096;
+    set_ram_headroom(code_ram(large_wasm) + static_cast<int64_t>(abi.size()) + slack);
+
+    // setcode and setabi in one transaction.
+    push_actions({setcode_action(small_wasm), setabi_action(abi)});
+    produce_block();
+
+    // Replacing the code with larger code, then with smaller code.
+    push_actions({setcode_action(large_wasm)});
+    produce_block();
+    push_actions({setcode_action(small_wasm)});
+    produce_block();
+
+    // An authority that fits.
+    push_actions({updateauth_action(keys_authority(4))});
+    produce_block();
+
+    const auto* metadata = control->find_account_metadata(account);
+    BOOST_REQUIRE(metadata != nullptr);
+    BOOST_REQUIRE(metadata->code_hash == fc::sha256::hash(reinterpret_cast<const char*>(small_wasm.data()),
+                                                          static_cast<uint32_t>(small_wasm.size())));
+    BOOST_REQUIRE_EQUAL(metadata->abi.size(), abi.size());
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(native_actions_count_ram_freed_earlier_in_the_transaction, native_ram_quota_fixture) { try {
+    const auto& wasm = test_contracts::no_auth_table_wasm();
+    constexpr int64_t slack = 1024;
+    set_ram_headroom(code_ram(wasm) + slack);
+    push_actions({setcode_action(wasm)});
+    produce_block();
+    set_ram_headroom(0);
+
+    // Clearing the code first frees enough RAM for an ABI half its size in the same transaction.
+    const auto abi = abi_of_size(static_cast<size_t>(code_ram(wasm) / 2));
+    push_actions({setcode_action({}), setabi_action(abi)});
+    produce_block();
+
+    const auto* metadata = control->find_account_metadata(account);
+    BOOST_REQUIRE(metadata != nullptr);
+    BOOST_REQUIRE(metadata->code_hash == digest_type());
+    BOOST_REQUIRE_EQUAL(metadata->abi.size(), abi.size());
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(native_shrink_passes_while_account_is_over_ram_quota, native_ram_quota_fixture) { try {
+    const auto& wasm = test_contracts::no_auth_table_wasm();
+    const auto abi = abi_of_size(1024);
+    constexpr int64_t slack = 4096;
+    set_ram_headroom(code_ram(wasm) + static_cast<int64_t>(abi.size()) + slack);
+    push_actions({setcode_action(wasm), setabi_action(abi), updateauth_action(keys_authority(8))});
+    produce_block();
+    set_ram_headroom(0);
+
+    // A row billed to the account puts it over its quota for the rest of the transaction. Clearing code, clearing
+    // the ABI and shrinking an authority all release RAM, so they pass; the last action frees the row again.
+    constexpr uint32_t row_bytes = 2048;
+    push_actions({setdata_action(row_bytes), setcode_action({}), setabi_action({}),
+                  updateauth_action(keys_authority(1)), setdata_action(0)});
+    produce_block();
+
+    // Growing an authority while over the quota passes when a later action brings the account back within it, and
+    // fails when the transaction ends over it.
+    set_ram_headroom(code_ram(wasm) + slack);
+    push_actions({setcode_action(wasm)});
+    produce_block();
+    set_ram_headroom(0);
+    push_actions({setdata_action(row_bytes), updateauth_action(keys_authority(2)), setcode_action({}),
+                  setdata_action(0)});
+    produce_block();
+    set_ram_headroom(0);
+    BOOST_REQUIRE_EXCEPTION(push_actions({setdata_action(row_bytes), updateauth_action(keys_authority(3))}),
+                            ram_usage_exceeded, fc_exception_message_contains("insufficient ram"));
+} FC_LOG_AND_RETHROW() }
+
+// create_account issues a ROA policy only with the RAM gift, which gives the account finite limits; asking for a policy
+// without it creates nothing.
+BOOST_FIXTURE_TEST_CASE(account_policy_requires_ram_gift, validating_tester) { try {
+    BOOST_REQUIRE_EXCEPTION(create_account("nogift"_n, config::system_account_name, false, true, true, false),
+                            fc::assert_exception, fc_exception_message_contains("only with the RAM gift"));
+    BOOST_REQUIRE((control->db().find<account_object, by_name>("nogift"_n) == nullptr));
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()

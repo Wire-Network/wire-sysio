@@ -1,11 +1,14 @@
 #include <sysio/state_history/serialization.hpp>
 #include <sysio/chain/authorization_manager.hpp>
+#include <boost/mpl/list.hpp>
 #include <boost/test/unit_test.hpp>
 #include <contracts.hpp>
 #include <test_contracts.hpp>
 #include <sysio/state_history/abi.hpp>
 #include <sysio/state_history/create_deltas.hpp>
 #include <sysio/state_history/log_catalog.hpp>
+#include <sysio/state_history/request_validation.hpp>
+#include <sysio/state_history/send_credits.hpp>
 #include <sysio/state_history/status_request_queue.hpp>
 #include <sysio/state_history/trace_converter.hpp>
 #include <sysio/testing/tester.hpp>
@@ -15,14 +18,20 @@
 #include <sysio/chain/block_state.hpp>
 #include <sysio/chain/resource_limits.hpp>
 
+#include "kv_write_driver.hpp"
 #include "test_cfd_transaction.hpp"
 
 #include <boost/iostreams/device/back_inserter.hpp>
 #include <boost/iostreams/copy.hpp>
 
+#include <limits>
+#include <map>
+
 using namespace sysio::chain;
 using namespace sysio::testing;
 using namespace std::literals;
+
+extern const char* const state_history_plugin_abi; // the whole ship ABI, which ship_abi_without_tables cuts down
 
 static const abi_serializer::yield_function_t null_yield_function{};
 
@@ -50,21 +59,63 @@ datastream<ST>& operator>>(datastream<ST>& ds, sysio::state_history::big_vector_
    return ds;
 }
 
-std::vector<table_delta> create_deltas(const chainbase::database& db, bool full_snapshot) {
+/// Packs and unpacks the deltas of the last block, or of the whole state for `full_snapshot`. Requires the unpack to
+/// consume every byte, so the table count at the front matches the tables that follow.
+std::vector<table_delta> create_deltas(const chain::controller& control, bool full_snapshot) {
    namespace bio = boost::iostreams;
    std::vector<char> buf;
    bio::filtering_ostreambuf obuf;
    obuf.push(bio::back_inserter(buf));
-   pack_deltas(obuf, db, full_snapshot);
+   pack_deltas(obuf, control.db(), control.kv(), full_snapshot);
 
    fc::datastream<const char*> is{buf.data(), buf.size()};
    std::vector<table_delta> result;
    fc::raw::unpack(is, result);
+   BOOST_REQUIRE_EQUAL(is.remaining(), 0u);
    return result;
 }
 }
 
 BOOST_AUTO_TEST_SUITE(test_state_history)
+
+using blocks_request_versions =
+      boost::mpl::list<sysio::state_history::get_blocks_request_v0, sysio::state_history::get_blocks_request_v1>;
+
+/// Verifies both blocks request versions accept the limit and reject one extra position.
+BOOST_AUTO_TEST_CASE_TEMPLATE(block_request_have_positions_limit, Request, blocks_request_versions)
+{
+   using namespace sysio::state_history;
+   constexpr std::size_t expected_max_have_positions = 4096;
+   state_request request{std::in_place_type<Request>};
+   auto& positions = std::get<Request>(request).have_positions;
+
+   BOOST_CHECK(have_positions_within_limit(request));
+   positions.emplace_back();
+   BOOST_CHECK(have_positions_within_limit(request));
+
+   positions.resize(expected_max_have_positions);
+   BOOST_CHECK(have_positions_within_limit(request));
+   positions.emplace_back();
+   BOOST_CHECK(!have_positions_within_limit(request));
+}
+
+/// Verifies that SHiP acknowledgment grants add credits and saturate at the counter limit.
+BOOST_AUTO_TEST_CASE(send_credits_saturate_on_overflow)
+{
+   using sysio::state_history::add_send_credits;
+   constexpr uint32_t no_grant = 0;
+   constexpr uint32_t balance = 10;
+   constexpr uint32_t grant = 3;
+   constexpr uint32_t extra_credit = 1;
+   constexpr auto max_credits = std::numeric_limits<uint32_t>::max();
+   constexpr auto near_limit = max_credits - grant;
+
+   BOOST_CHECK_EQUAL(add_send_credits(balance, no_grant), balance);
+   BOOST_CHECK_EQUAL(add_send_credits(balance, grant), balance + grant);
+   BOOST_CHECK_EQUAL(add_send_credits(near_limit, grant), max_credits);
+   BOOST_CHECK_EQUAL(add_send_credits(near_limit, grant + extra_credit), max_credits);
+   BOOST_CHECK_EQUAL(add_send_credits(max_credits, grant), max_credits);
+}
 
 /// Verifies SHiP status requests are bounded, drained by version count, and reusable after drain.
 BOOST_AUTO_TEST_CASE(status_request_queue_is_bounded)
@@ -104,7 +155,7 @@ public:
    using deltas_vector = vector<sysio::state_history::table_delta>;
 
    pair<bool, deltas_vector::iterator> find_table_delta(const std::string &name, bool full_snapshot = false) {
-      v = sysio::state_history::create_deltas(control->db(), full_snapshot);;
+      v = sysio::state_history::create_deltas(*control, full_snapshot);;
 
       auto find_by_name = [&name](const auto& x) {
          return x.name == name;
@@ -136,37 +187,169 @@ using testers = boost::mpl::list<savanna_tester>;
 BOOST_AUTO_TEST_CASE(test_deltas_not_empty) {
    table_deltas_tester chain;
 
-   auto deltas = sysio::state_history::create_deltas(chain.control->db(), false);
+   auto deltas = sysio::state_history::create_deltas(*chain.control, false);
 
    for(const auto &delta: deltas) {
       BOOST_REQUIRE(!delta.rows.obj.empty());
    }
 }
 
+/// The ABI bytes an `account` row carries for an ABI given as JSON, packed as the tester's set_abi packs it.
+static bytes packed_abi(const std::string& abi_json) {
+   return fc::raw::pack(fc::json::from_string(abi_json).as<abi_def>());
+}
+
+/// Requires the last block's `account` delta to be one present row for `account` carrying `abi`.
+static void require_one_account_row(table_deltas_tester& chain, account_name account, const bytes& abi) {
+   auto [found, it] = chain.find_table_delta("account");
+   BOOST_REQUIRE(found);
+   BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
+   BOOST_REQUIRE(it->rows.obj[0].first);
+   const variants accounts = chain.deserialize_data(it, "account_v0", "account");
+   BOOST_CHECK_EQUAL(accounts[0]["name"].get_string(), account.to_string());
+   BOOST_CHECK_EQUAL(accounts[0]["abi"].get_string(), fc::to_hex(abi.data(), abi.size()));
+}
+
+/// An idle block's only action, onblock, moves the system account's recv_sequence, which no `account` row carries.
+BOOST_AUTO_TEST_CASE(test_deltas_idle_block_has_no_account_row) {
+   table_deltas_tester chain;
+   chain.produce_block();
+
+   const auto account_changes = chain.control->db().get_index<account_index>().last_undo_session();
+   BOOST_REQUIRE(std::any_of(account_changes.old_values.begin(), account_changes.old_values.end(),
+                             [](const account_object& old) { return old.name == config::system_account_name; }));
+
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+}
+
+/// newaccount makes one `account` row, for the new account and with no ABI.
 BOOST_AUTO_TEST_CASE(test_deltas_account_creation) {
    table_deltas_tester chain;
    chain.produce_block();
 
-   // verify only onblock recv_sequence in delta
-   auto result = chain.find_table_delta("account");
-   BOOST_REQUIRE(result.first);
-   auto& it_account = result.second;
-   BOOST_REQUIRE_EQUAL(it_account->rows.obj.size(), 1u);
-   auto accounts = chain.deserialize_data(it_account, "account_v0", "account");
-   BOOST_REQUIRE_EQUAL(accounts[0]["name"].get_string(), config::system_account_name.to_string());
-
-   // Create new account
    chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
 
-   // Verify that a new record for the new account in the state delta of the block
-   result = chain.find_table_delta("account");
-   BOOST_REQUIRE(result.first);
-   auto& it_account2 = result.second;
-   BOOST_REQUIRE_EQUAL(it_account2->rows.obj.size(), 2u);
+   require_one_account_row(chain, "newacc"_n, bytes{});
+}
 
-   accounts = chain.deserialize_data(it_account, "account_v0", "account");
-   BOOST_REQUIRE_EQUAL(accounts[0]["name"].get_string(), "sysio"); // onblock
-   BOOST_REQUIRE_EQUAL(accounts[1]["name"].get_string(), "newacc");
+/// Each setabi that changes an account's ABI makes one `account` row carrying the new ABI, and one that does not
+/// change it makes none.
+BOOST_AUTO_TEST_CASE(test_deltas_account_abi_change) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.produce_block();
+
+   // The first ABI also creates the account's metadata.
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+   require_one_account_row(chain, "newacc"_n, packed_abi(test_contracts::get_table_test_abi()));
+   chain.produce_block();
+
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+   chain.produce_block();
+
+   chain.set_abi("newacc"_n, test_contracts::payloadless_abi());
+   require_one_account_row(chain, "newacc"_n, packed_abi(test_contracts::payloadless_abi()));
+   chain.produce_block();
+
+   chain.push_action(config::system_account_name, "setabi"_n, "newacc"_n,
+                     mutable_variant_object()("account", "newacc")("abi", bytes{}));
+   require_one_account_row(chain, "newacc"_n, bytes{});
+}
+
+/// An ABI changed and changed back within one block makes no `account` row.
+BOOST_AUTO_TEST_CASE(test_deltas_account_abi_restored_in_block) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+   chain.produce_block();
+
+   chain.set_abi("newacc"_n, test_contracts::payloadless_abi());
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+}
+
+/// A block that creates one account and changes an older account's ABI has a row for each, the ABI change first, and
+/// each row carries its own account's ABI.
+BOOST_AUTO_TEST_CASE(test_deltas_account_created_beside_abi_change) {
+   table_deltas_tester chain;
+   chain.create_account("oldacc"_n, config::system_account_name, false, false, false, false);
+   chain.produce_block();
+
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.set_abi("oldacc"_n, test_contracts::get_table_test_abi());
+   chain.set_abi("newacc"_n, test_contracts::payloadless_abi());
+
+   auto [found, it] = chain.find_table_delta("account");
+   BOOST_REQUIRE(found);
+   BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+   BOOST_REQUIRE(it->rows.obj[0].first && it->rows.obj[1].first);
+   const variants accounts = chain.deserialize_data(it, "account_v0", "account");
+   const bytes    old_abi  = packed_abi(test_contracts::get_table_test_abi());
+   const bytes    new_abi  = packed_abi(test_contracts::payloadless_abi());
+   BOOST_CHECK_EQUAL(accounts[0]["name"].get_string(), "oldacc");
+   BOOST_CHECK_EQUAL(accounts[0]["abi"].get_string(), fc::to_hex(old_abi.data(), old_abi.size()));
+   BOOST_CHECK_EQUAL(accounts[1]["name"].get_string(), "newacc");
+   BOOST_CHECK_EQUAL(accounts[1]["abi"].get_string(), fc::to_hex(new_abi.data(), new_abi.size()));
+}
+
+/// An account created and given an ABI in one block has one `account` row, carrying the ABI.
+BOOST_AUTO_TEST_CASE(test_deltas_account_created_with_abi) {
+   table_deltas_tester chain;
+   chain.produce_block();
+
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.set_abi("newacc"_n, test_contracts::get_table_test_abi());
+
+   require_one_account_row(chain, "newacc"_n, packed_abi(test_contracts::get_table_test_abi()));
+}
+
+/// setcode changes an account's metadata but not its ABI, so it makes an `account_metadata` row and no `account` row,
+/// both when it creates the metadata and when it replaces the code of an account that has no ABI.
+BOOST_AUTO_TEST_CASE(test_deltas_setcode_has_no_account_row) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.produce_block();
+
+   chain.set_code("newacc"_n, test_contracts::get_table_test_wasm());
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+   BOOST_CHECK(chain.find_table_delta("account_metadata").first);
+   chain.produce_block();
+
+   chain.set_code("newacc"_n, test_contracts::payloadless_wasm());
+   BOOST_CHECK(!chain.find_table_delta("account").first);
+   BOOST_CHECK(chain.find_table_delta("account_metadata").first);
+}
+
+/// A resource_object backs two tables, and a change to it makes a row only in the table that exports the changed
+/// field.
+BOOST_AUTO_TEST_CASE(test_deltas_resource_rows_follow_their_fields) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   chain.produce_block();
+
+   auto& db = const_cast<chainbase::database&>(chain.control->db());
+   const auto& resource = db.get<resource_limits::resource_object, resource_limits::by_owner>("newacc"_n);
+
+   const auto require_one_row = [&](const std::string& table, const std::string& row_type) {
+      auto [found, it] = chain.find_table_delta(table);
+      BOOST_REQUIRE(found);
+      BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
+      BOOST_CHECK_EQUAL(chain.deserialize_data(it, row_type, table)[0]["owner"].get_string(), "newacc");
+   };
+
+   {
+      auto session = db.start_undo_session(true);
+      db.modify(resource, [](resource_limits::resource_object& r) { r.ram_usage += 1; });
+      require_one_row("resource_usage", "resource_usage_v0");
+      BOOST_CHECK(!chain.find_table_delta("resource_limits").first);
+   }
+   {
+      auto session = db.start_undo_session(true);
+      db.modify(resource, [](resource_limits::resource_object& r) { r.net_weight += 1; });
+      require_one_row("resource_limits", "resource_limits_v0");
+      BOOST_CHECK(!chain.find_table_delta("resource_usage").first);
+   }
 }
 
 BOOST_AUTO_TEST_CASE(test_deltas_account_metadata) {
@@ -253,6 +436,39 @@ BOOST_AUTO_TEST_CASE(test_deltas_account_permission_creation_and_deletion) {
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["owner"].get_string(), "newacc");
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["name"].get_string(), "mypermission");
    BOOST_REQUIRE_EQUAL(accounts_permissions[0]["parent"].get_string(), "active");
+}
+
+/// retireacct removes `active` and its parent `owner` in one block, and each removed row still names its parent. The
+/// account's resource row goes too.
+BOOST_AUTO_TEST_CASE(test_deltas_retired_account) {
+   table_deltas_tester chain;
+   chain.create_account("newacc"_n, config::system_account_name, false, false, false, false);
+   // The system contract refuses the actions it does not declare, which includes retireacct.
+   chain.set_code(config::system_account_name, std::vector<uint8_t>{});
+   chain.produce_block();
+
+   chain.retire_account("newacc"_n);
+
+   auto [found, it] = chain.find_table_delta("permission");
+   BOOST_REQUIRE(found);
+   BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+   const variants permissions = chain.deserialize_data(it, "permission_v0", "permission");
+   std::map<std::string, std::string> parents;
+   for (size_t i = 0; i < permissions.size(); ++i) {
+      BOOST_REQUIRE(!it->rows.obj[i].first);
+      BOOST_REQUIRE_EQUAL(permissions[i]["owner"].get_string(), "newacc");
+      parents.emplace(std::string(permissions[i]["name"].get_string()),
+                      std::string(permissions[i]["parent"].get_string()));
+   }
+   BOOST_REQUIRE_EQUAL(parents.at("owner"), "");
+   BOOST_REQUIRE_EQUAL(parents.at("active"), "owner");
+
+   auto [found_limits, limits_it] = chain.find_table_delta("resource_limits");
+   BOOST_REQUIRE(found_limits);
+   BOOST_REQUIRE_EQUAL(limits_it->rows.obj.size(), 1u);
+   BOOST_REQUIRE(!limits_it->rows.obj[0].first);
+   const variants limits = chain.deserialize_data(limits_it, "resource_limits_v0", "resource_limits");
+   BOOST_REQUIRE_EQUAL(limits[0]["owner"].get_string(), "newacc");
 }
 
 
@@ -415,12 +631,329 @@ BOOST_AUTO_TEST_CASE(test_deltas_contract) {
    BOOST_REQUIRE_GT(tester_idx_count, 0);
 }
 
-// Verify all KV rows (including format=1) appear in "contract_row_kv"
-BOOST_AUTO_TEST_CASE(test_deltas_contract_row_format1_only) {
+namespace {
+
+/// A KV row or index entry in a block's deltas. `first` is the row's key or the entry's secondary key, and `second` is
+/// the row's value or the entry's primary key.
+struct kv_delta {
+   bool         present = false;
+   account_name payer;
+   uint16_t     table_id = 0;
+   std::string  first;
+   std::string  second;
+
+   bool operator==(const kv_delta&) const = default;
+
+   friend std::ostream& operator<<(std::ostream& os, const kv_delta& d) {
+      return os << (d.present ? "present " : "removed ") << d.payer << ' ' << d.table_id << ' ' << d.first << ' '
+                << d.second;
+   }
+};
+using kv_deltas = std::vector<kv_delta>;
+
+std::string as_text(const fc::variant& field) {
+   const auto data = field.as<bytes>();
+   return {data.begin(), data.end()};
+}
+
+/// The deltas the pending block holds so far for `code` in one SHiP table.
+kv_deltas pending_kv_deltas(table_deltas_tester& chain, const std::string& table, const std::string& row_type,
+                            const std::string& first_field, const std::string& second_field, account_name code,
+                            bool full_snapshot = false) {
+   kv_deltas result;
+   auto [found, it] = chain.find_table_delta(table, full_snapshot);
+   if (!found) return result;
+   const auto rows = chain.deserialize_data(it, row_type, table);
+   for (size_t i = 0; i < rows.size(); ++i) {
+      if (rows[i]["code"].as<account_name>() != code) continue;
+      result.push_back({it->rows.obj[i].first, rows[i]["payer"].as<account_name>(),
+                        rows[i]["table_id"].as<uint16_t>(), as_text(rows[i][first_field.c_str()]),
+                        as_text(rows[i][second_field.c_str()])});
+   }
+   return result;
+}
+
+kv_deltas pending_row_deltas(table_deltas_tester& chain, account_name code) {
+   return pending_kv_deltas(chain, "contract_row_kv", "contract_row_kv_v0", "key", "value", code);
+}
+
+kv_deltas pending_index_deltas(table_deltas_tester& chain, account_name code, bool full_snapshot = false) {
+   return pending_kv_deltas(chain, "contract_index_kv", "contract_index_kv_v0", "sec_key", "pri_key", code,
+                            full_snapshot);
+}
+
+constexpr uint16_t kv_delta_table_id = 7;
+constexpr account_name kv_delta_writer  = "kvwriter"_n;
+constexpr account_name kv_delta_payer   = "alice"_n;
+
+/// A chain with the KV write driver deployed, in a fresh block.
+void deploy_kv_writer(table_deltas_tester& chain) {
+   chain.produce_block();
+   chain.create_account(kv_delta_writer, config::system_account_name, false, false, false, false);
+   chain.create_account(kv_delta_payer, config::system_account_name, false, false, false, false);
+   chain.set_code(kv_delta_writer, kv_write_driver::kv_write_wast);
+   chain.produce_block();
+}
+
+} // namespace
+
+// A row's store, update and erase each give one delta. An update gives the row as it now is. An erase gives the row it
+// removed, with present false.
+BOOST_AUTO_TEST_CASE(test_deltas_contract_row_kv_values) {
+   using namespace kv_write_driver;
+   table_deltas_tester chain;
+   deploy_kv_writer(chain);
+   const auto writer = kv_delta_writer;
+   const auto payer  = kv_delta_payer;
+   const auto table  = kv_delta_table_id;
+
+   push_kv_writes(chain, writer, {set_row(table, writer, "key", "one", kv_set_mode::insert)});
+   BOOST_TEST(pending_row_deltas(chain, writer) == (kv_deltas{{true, writer, table, "key", "one"}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+
+   push_kv_writes(chain, writer, {set_row(table, writer, "key", "two", kv_set_mode::update)});
+   BOOST_TEST(pending_row_deltas(chain, writer) == (kv_deltas{{true, writer, table, "key", "two"}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+
+   push_kv_writes(chain, writer, {set_row(table, payer, "key", "two", kv_set_mode::update)});
+   BOOST_TEST(pending_row_deltas(chain, writer) == (kv_deltas{{true, payer, table, "key", "two"}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+
+   push_kv_writes(chain, writer, {erase_row(table, "key")});
+   BOOST_TEST(pending_row_deltas(chain, writer) == (kv_deltas{{false, payer, table, "key", "two"}}),
+              boost::test_tools::per_element());
+}
+
+// The same for an index entry. An entry's identity is its (sec_key, pri_key) pair, so a key change is a removal of the
+// old pair and a new entry at the new one, and a payer change keeps the pair and gives one present delta.
+BOOST_AUTO_TEST_CASE(test_deltas_contract_index_kv_values) {
+   using namespace kv_write_driver;
+   table_deltas_tester chain;
+   deploy_kv_writer(chain);
+   const auto writer = kv_delta_writer;
+   const auto payer  = kv_delta_payer;
+   const auto table  = kv_delta_table_id;
+
+   push_kv_writes(chain, writer, {store_entry(table, writer, "pk", "sec1")});
+   BOOST_TEST(pending_index_deltas(chain, writer) == (kv_deltas{{true, writer, table, "sec1", "pk"}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+
+   push_kv_writes(chain, writer, {update_entry(table, writer, "pk", "sec1", "sec2")});
+   BOOST_TEST(pending_index_deltas(chain, writer) ==
+                 (kv_deltas{{false, writer, table, "sec1", "pk"}, {true, writer, table, "sec2", "pk"}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+
+   push_kv_writes(chain, writer, {update_entry(table, payer, "pk", "sec2", "sec2")});
+   BOOST_TEST(pending_index_deltas(chain, writer) == (kv_deltas{{true, payer, table, "sec2", "pk"}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+
+   push_kv_writes(chain, writer, {erase_entry(table, "pk", "sec2")});
+   BOOST_TEST(pending_index_deltas(chain, writer) == (kv_deltas{{false, payer, table, "sec2", "pk"}}),
+              boost::test_tools::per_element());
+}
+
+// Deltas are net of the block, not one per write: a block sees each row's state against the block before.
+BOOST_AUTO_TEST_CASE(test_deltas_kv_are_net_of_the_block) {
+   using namespace kv_write_driver;
+   table_deltas_tester chain;
+   deploy_kv_writer(chain);
+   const auto writer = kv_delta_writer;
+   const auto table  = kv_delta_table_id;
+
+   // Created and erased in one block: nothing to report.
+   push_kv_writes(chain, writer, {set_row(table, writer, "gone", "x", kv_set_mode::insert), erase_row(table, "gone"),
+                                  store_entry(table, writer, "pk", "gone"), erase_entry(table, "pk", "gone")});
+   BOOST_TEST(pending_row_deltas(chain, writer).empty());
+   BOOST_TEST(pending_index_deltas(chain, writer).empty());
+   chain.produce_block();
+
+   // Created and changed in one block: one delta, with the final bytes.
+   push_kv_writes(chain, writer, {set_row(table, writer, "key", "one", kv_set_mode::insert),
+                                  set_row(table, writer, "key", "two", kv_set_mode::update),
+                                  store_entry(table, writer, "pk", "sec1"),
+                                  update_entry(table, writer, "pk", "sec1", "sec2")});
+   BOOST_TEST(pending_row_deltas(chain, writer) == (kv_deltas{{true, writer, table, "key", "two"}}),
+              boost::test_tools::per_element());
+   BOOST_TEST(pending_index_deltas(chain, writer) == (kv_deltas{{true, writer, table, "sec2", "pk"}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+
+   // Rewritten with the same bytes and payer: nothing to report, as a row ending the block as it began has no delta.
+   push_kv_writes(chain, writer, {set_row(table, writer, "key", "two", kv_set_mode::update),
+                                  update_entry(table, writer, "pk", "sec2", "sec2")});
+   BOOST_TEST(pending_row_deltas(chain, writer).empty());
+   BOOST_TEST(pending_index_deltas(chain, writer).empty());
+   chain.produce_block();
+
+   // Erased and stored again with the same bytes: the same, since a delta is per key.
+   push_kv_writes(chain, writer, {erase_row(table, "key"), set_row(table, writer, "key", "two", kv_set_mode::insert),
+                                  erase_entry(table, "pk", "sec2"), store_entry(table, writer, "pk", "sec2")});
+   BOOST_TEST(pending_row_deltas(chain, writer).empty());
+   BOOST_TEST(pending_index_deltas(chain, writer).empty());
+   chain.produce_block();
+
+   // Erased and stored again with new bytes: one present delta, not a removal and a new row.
+   push_kv_writes(chain, writer, {erase_row(table, "key"), set_row(table, writer, "key", "new", kv_set_mode::insert)});
+   BOOST_TEST(pending_row_deltas(chain, writer) == (kv_deltas{{true, writer, table, "key", "new"}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+   push_kv_writes(chain, writer, {set_row(table, writer, "key", "two", kv_set_mode::update)});
+   chain.produce_block();
+
+   // Changed and erased in one block: a removal carrying the bytes the block started with, not the bytes last written.
+   push_kv_writes(chain, writer, {set_row(table, writer, "key", "three", kv_set_mode::update), erase_row(table, "key"),
+                                  update_entry(table, writer, "pk", "sec2", "sec3"), erase_entry(table, "pk", "sec3")});
+   BOOST_TEST(pending_row_deltas(chain, writer) == (kv_deltas{{false, writer, table, "key", "two"}}),
+              boost::test_tools::per_element());
+   BOOST_TEST(pending_index_deltas(chain, writer) == (kv_deltas{{false, writer, table, "sec2", "pk"}}),
+              boost::test_tools::per_element());
+}
+
+// One block's deltas for a table list its removals first and then its present rows, each in key order, whatever order
+// the writes ran in. Removals first means a client mirroring an index never holds an entry at two positions.
+BOOST_AUTO_TEST_CASE(test_deltas_kv_removals_come_first_in_key_order) {
+   using namespace kv_write_driver;
+   table_deltas_tester chain;
+   deploy_kv_writer(chain);
+   const auto writer = kv_delta_writer;
+   const auto table  = kv_delta_table_id;
+
+   push_kv_writes(chain, writer, {set_row(table, writer, "b", "1", kv_set_mode::insert),
+                                  set_row(table, writer, "c", "1", kv_set_mode::insert),
+                                  set_row(table, writer, "d", "1", kv_set_mode::insert),
+                                  set_row(table, writer, "f", "1", kv_set_mode::insert),
+                                  store_entry(table, writer, "p", "b"), store_entry(table, writer, "q", "c"),
+                                  store_entry(table, writer, "r", "d")});
+   chain.produce_block();
+
+   // Keys are written out of order, so that only sorting could give this result.
+   push_kv_writes(chain, writer, {set_row(table, writer, "g", "2", kv_set_mode::insert), erase_row(table, "f"),
+                                  set_row(table, writer, "c", "2", kv_set_mode::update), erase_row(table, "b"),
+                                  set_row(table, writer, "a", "2", kv_set_mode::insert),
+                                  // Moved to a position ahead of its old one, and one behind.
+                                  update_entry(table, writer, "r", "d", "a"), update_entry(table, writer, "p", "b", "e"),
+                                  store_entry(table, writer, "s", "f"), erase_entry(table, "q", "c")});
+   BOOST_TEST(pending_row_deltas(chain, writer) ==
+                 (kv_deltas{{false, writer, table, "b", "1"}, {false, writer, table, "f", "1"},
+                            {true, writer, table, "a", "2"},  {true, writer, table, "c", "2"},
+                            {true, writer, table, "g", "2"}}),
+              boost::test_tools::per_element());
+   BOOST_TEST(pending_index_deltas(chain, writer) ==
+                 (kv_deltas{{false, writer, table, "b", "p"}, {false, writer, table, "c", "q"},
+                            {false, writer, table, "d", "r"}, {true, writer, table, "a", "r"},
+                            {true, writer, table, "e", "p"},  {true, writer, table, "f", "s"}}),
+              boost::test_tools::per_element());
+}
+
+// The bytes of a contract_index_kv row taken apart by hand, so nothing here depends on the ABI agreeing with the writer.
+// The keys hold a zero byte and high bytes, at the start and the end.
+BOOST_AUTO_TEST_CASE(test_deltas_contract_index_kv_format) {
+   using namespace kv_write_driver;
+   table_deltas_tester chain;
+   deploy_kv_writer(chain);
+   const auto writer = kv_delta_writer;
+   const auto table  = kv_delta_table_id;
+   const std::string sec_key("\x00\xff\x80\x01", 4);
+   const std::string pri_key("\xfe\x00", 2);
+
+   push_kv_writes(chain, writer, {store_entry(table, writer, pri_key, sec_key)});
+
+   auto [found, it] = chain.find_table_delta("contract_index_kv");
+   BOOST_REQUIRE(found);
+   BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
+   BOOST_CHECK_EQUAL(it->rows.obj[0].first, 1); // present
+   const auto& packed = it->rows.obj[0].second;
+
+   fc::datastream<const char*> ds(packed.data(), packed.size());
+   fc::unsigned_int struct_version;
+   uint64_t code = 0, payer = 0;
+   uint16_t table_id = 0;
+   std::vector<char> sec, pri;
+   fc::raw::unpack(ds, struct_version);
+   fc::raw::unpack(ds, code);
+   fc::raw::unpack(ds, payer);
+   fc::raw::unpack(ds, table_id);
+   fc::raw::unpack(ds, sec);
+   fc::raw::unpack(ds, pri);
+
+   BOOST_CHECK_EQUAL(struct_version.value, 0u);
+   BOOST_CHECK_EQUAL(code, writer.to_uint64_t());
+   BOOST_CHECK_EQUAL(payer, writer.to_uint64_t());
+   BOOST_CHECK_EQUAL(table_id, table);
+   BOOST_TEST(std::string(sec.begin(), sec.end()) == sec_key);
+   BOOST_TEST(std::string(pri.begin(), pri.end()) == pri_key);
+   BOOST_CHECK_EQUAL(ds.remaining(), 0u);
+}
+
+// A value's length prefix and bytes, at the two ends: nothing at all, and the cap.
+BOOST_AUTO_TEST_CASE(test_deltas_contract_row_kv_value_sizes) {
+   using namespace kv_write_driver;
+   table_deltas_tester chain;
+   deploy_kv_writer(chain);
+   const auto writer = kv_delta_writer;
+   const auto table  = kv_delta_table_id;
+
+   push_kv_writes(chain, writer, {set_row(table, writer, std::string("\x00\xff", 2), "")});
+   BOOST_TEST(pending_row_deltas(chain, writer) == (kv_deltas{{true, writer, table, std::string("\x00\xff", 2), ""}}),
+              boost::test_tools::per_element());
+   chain.produce_block();
+
+   // Action data cannot carry 1 MiB, so this row comes from a contract. limrow writes in the probe's tid_limits.
+   constexpr uint16_t limits_table = 583;
+   const account_name big = "kvbigvalue"_n;
+   const uint32_t     size = config::max_kv_value_size_limit;
+   auto params = chain.control->get_global_properties().configuration;
+   params.max_kv_value_size = size;
+   chain.push_action(config::system_account_name, "setparams"_n, config::system_account_name,
+                     mutable_variant_object()("params", params));
+   chain.create_accounts({big}, false, true, false);
+   chain.add_roa_policy(chain.NODE_DADDY, big, "0.0010 SYS", "0.0010 SYS", "2.0000 SYS", 0, 0);
+   chain.set_code(big, test_contracts::kv_intrinsic_probe_wasm());
+   chain.set_abi(big, test_contracts::kv_intrinsic_probe_abi().c_str());
+   chain.produce_block();
+
+   chain.push_action(big, "limrow"_n, big, mutable_variant_object()("key_size", 1)("value_size", size));
+   const auto deltas = pending_row_deltas(chain, big);
+   BOOST_REQUIRE_EQUAL(deltas.size(), 1u);
+   BOOST_CHECK(deltas[0].present);
+   BOOST_CHECK_EQUAL(deltas[0].table_id, limits_table);
+   BOOST_CHECK_EQUAL(deltas[0].first, "k");
+   BOOST_CHECK(deltas[0].second == std::string(size, 'v'));
+}
+
+// A full-snapshot delta reports every entry a contract holds, whatever the last block did.
+BOOST_AUTO_TEST_CASE(test_deltas_contract_index_kv_full_snapshot) {
+   using namespace kv_write_driver;
+   table_deltas_tester chain;
+   deploy_kv_writer(chain);
+   const auto writer = kv_delta_writer;
+   const auto payer  = kv_delta_payer;
+   const auto table  = kv_delta_table_id;
+
+   push_kv_writes(chain, writer, {store_entry(table, writer, "p1", "s1"), store_entry(table, payer, "p2", "s2"),
+                                  store_entry(table, writer, "p3", "gone")});
+   chain.produce_block();
+   push_kv_writes(chain, writer, {erase_entry(table, "p3", "gone")});
+   chain.produce_block();
+
+   BOOST_TEST(pending_index_deltas(chain, writer).empty());
+   BOOST_TEST(pending_index_deltas(chain, writer, true) == (kv_deltas{{true, writer, table, "s1", "p1"},
+                                                                      {true, payer, table, "s2", "p2"}}),
+              boost::test_tools::per_element());
+}
+
+// Verify all KV rows appear in "contract_row_kv"
+BOOST_AUTO_TEST_CASE(test_deltas_contract_row_multi_index) {
    table_deltas_tester chain;
    chain.produce_block();
 
-   // get_table_test uses multi_index → format=1 keys
+   // get_table_test uses multi_index
    chain.create_account("tester"_n, config::system_account_name, false, false, false, false);
    chain.set_code("tester"_n, test_contracts::get_table_test_wasm());
    chain.set_abi("tester"_n, test_contracts::get_table_test_abi());
@@ -435,7 +968,7 @@ BOOST_AUTO_TEST_CASE(test_deltas_contract_row_format1_only) {
 }
 
 // Verify KV rows appear in "contract_row_kv" delta
-BOOST_AUTO_TEST_CASE(test_deltas_contract_row_kv_format0) {
+BOOST_AUTO_TEST_CASE(test_deltas_contract_row_kv_raw) {
    table_deltas_tester chain;
    chain.produce_block();
 
@@ -445,21 +978,17 @@ BOOST_AUTO_TEST_CASE(test_deltas_contract_row_kv_format0) {
    chain.set_abi("kvtest"_n, test_contracts::test_kv_api_abi());
    chain.produce_block();
 
-   // testkvstord uses kv_set with table_id=0
+   // testkvstord uses kv_set with table_id 42
    chain.push_action("kvtest"_n, "testkvstord"_n, "kvtest"_n, mutable_variant_object());
 
    // KV rows should appear in "contract_row_kv"
    auto kv_result = chain.find_table_delta("contract_row_kv");
    BOOST_REQUIRE(kv_result.first);
    BOOST_REQUIRE_GT(kv_result.second->rows.obj.size(), 0u);
-
-   // KV rows should NOT appear in legacy "contract_row"
-   auto legacy_result = chain.find_table_delta("contract_row");
-   BOOST_CHECK(!legacy_result.first);
 }
 
 // Verify kv_map entries appear in contract_row_kv delta
-BOOST_AUTO_TEST_CASE(test_deltas_kv_map_format0) {
+BOOST_AUTO_TEST_CASE(test_deltas_kv_map) {
    table_deltas_tester chain;
    chain.produce_block();
 
@@ -478,6 +1007,101 @@ BOOST_AUTO_TEST_CASE(test_deltas_kv_map_format0) {
 }
 
 // Verify decoded fields for contract_row_kv delta
+// What one block's contract_index_kv delta says about an entry that moved or changed payer. The test contract stores
+// a secondary key of 's' bytes, so its length tells two positions apart.
+BOOST_AUTO_TEST_CASE(test_deltas_contract_index_kv_exact) {
+   using mvo = fc::mutable_variant_object;
+   table_deltas_tester chain;
+   const name probe     = "kvprobe"_n;
+   const name new_payer = "kvpayer"_n;
+   chain.create_accounts({probe, new_payer});
+   chain.set_code(probe, test_contracts::kv_intrinsic_probe_wasm());
+   chain.set_abi(probe, test_contracts::kv_intrinsic_probe_abi());
+   chain.produce_block();
+
+   constexpr uint32_t pri_size = 8;
+   const std::string  pri_key  = fc::to_hex(std::string(pri_size, 'p'));
+   const auto sec_key = [](uint32_t size) { return fc::to_hex(std::string(size, 's')); };
+
+   const auto store = [&](uint32_t sec_size) {
+      chain.push_action(probe, "sizedidx"_n, probe, mvo()("sec_size", sec_size)("pri_size", pri_size));
+      chain.produce_block();
+   };
+   const auto move = [&](uint32_t sec_size, uint32_t new_sec_size) {
+      chain.push_action(probe, "sizedidxup"_n, probe,
+                        mvo()("sec_size", sec_size)("pri_size", pri_size)("new_sec_size", new_sec_size));
+   };
+   // (present, sec_key, payer) for each row of the delta, in the order a client receives them.
+   using row_t = std::tuple<bool, std::string, std::string>;
+   const auto delta_rows = [&] {
+      std::vector<row_t> rows;
+      auto [found, it] = chain.find_table_delta("contract_index_kv");
+      if (!found)
+         return rows;
+      const variants entries = chain.deserialize_data(it, "contract_index_kv_v0", "contract_index_kv");
+      for (size_t i = 0; i < entries.size(); ++i) {
+         BOOST_CHECK_EQUAL(entries[i]["pri_key"].as_string(), pri_key);
+         rows.emplace_back(it->rows.obj[i].first, entries[i]["sec_key"].as_string(), entries[i]["payer"].as_string());
+      }
+      return rows;
+   };
+   const auto expect_rows = [&](const std::vector<row_t>& expected) {
+      const auto rows = delta_rows();
+      BOOST_REQUIRE_EQUAL(rows.size(), expected.size());
+      for (size_t i = 0; i < rows.size(); ++i) {
+         BOOST_TEST_CONTEXT("delta row " << i) {
+            BOOST_CHECK_EQUAL(std::get<0>(rows[i]), std::get<0>(expected[i]));
+            BOOST_CHECK_EQUAL(std::get<1>(rows[i]), std::get<1>(expected[i]));
+            BOOST_CHECK_EQUAL(std::get<2>(rows[i]), std::get<2>(expected[i]));
+         }
+      }
+   };
+
+   // A move reports the old position gone, ahead of the new row, whichever sorts first.
+   constexpr uint32_t short_sec = 2;
+   constexpr uint32_t mid_sec   = 3;
+   constexpr uint32_t long_sec  = 5;
+   store(mid_sec);
+   move(mid_sec, long_sec);
+   expect_rows({{false, sec_key(mid_sec), probe.to_string()}, {true, sec_key(long_sec), probe.to_string()}});
+   chain.produce_block();
+   move(long_sec, short_sec);
+   expect_rows({{false, sec_key(long_sec), probe.to_string()}, {true, sec_key(short_sec), probe.to_string()}});
+   chain.produce_block();
+
+   // A move undone in the same block leaves no delta.
+   move(short_sec, long_sec);
+   move(long_sec, short_sec);
+   expect_rows({});
+   chain.produce_block();
+
+   // A payer change keeps the position, so it is one present row with the new payer.
+   const auto pay = [&] {
+      chain.push_action(probe, "sizedidxpay"_n,
+                        vector<permission_level>{{new_payer, config::sysio_payer_name}, {new_payer, config::active_name}},
+                        mvo()("sec_size", short_sec)("pri_size", pri_size)("payer", new_payer));
+   };
+   pay();
+   expect_rows({{true, sec_key(short_sec), new_payer.to_string()}});
+   chain.produce_block();
+
+   // An update that changes nothing leaves no delta.
+   pay();
+   expect_rows({});
+}
+
+// A client builds a row's identity from key_names, so they must be a real key of each KV table.
+BOOST_AUTO_TEST_CASE(test_kv_table_key_names) {
+   const auto abi = fc::json::from_string(state_history_plugin_abi).as<abi_def>();
+   const auto key_names = [&](const std::string& table) {
+      const auto it = std::find_if(abi.tables.begin(), abi.tables.end(),
+                                   [&](const table_def& def) { return def.name == table; });
+      return it == abi.tables.end() ? std::vector<field_name>{} : it->key_names;
+   };
+   BOOST_CHECK(key_names("contract_row_kv") == (std::vector<field_name>{"code", "table_id", "key"}));
+   BOOST_CHECK(key_names("contract_index_kv") == (std::vector<field_name>{"code", "table_id", "sec_key", "pri_key"}));
+}
+
 BOOST_AUTO_TEST_CASE(test_deltas_contract_row_fields) {
    table_deltas_tester chain;
    chain.produce_block();
@@ -509,7 +1133,7 @@ BOOST_AUTO_TEST_CASE(test_deltas_contract_row_fields) {
       table_deltas_tester main;
       main.produce_block();
 
-      auto v = sysio::state_history::create_deltas(main.control->db(), false);
+      auto v = sysio::state_history::create_deltas(*main.control, false);
 
       std::string name="permission";
       auto find_by_name = [&name](const auto& x) {
@@ -519,38 +1143,55 @@ BOOST_AUTO_TEST_CASE(test_deltas_contract_row_fields) {
       auto it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it==v.end());
 
+      // onblock in start_block moves the system account's usage, not its limits
       name="resource_limits";
       it = std::find_if(v.begin(), v.end(), find_by_name);
-      BOOST_REQUIRE(it!=v.end()); // updated by onblock in start_block
+      BOOST_REQUIRE(it==v.end());
+
+      name="resource_usage";
+      it = std::find_if(v.begin(), v.end(), find_by_name);
+      BOOST_REQUIRE(it!=v.end());
       BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
-      auto resources = main.deserialize_data(it, "resource_limits_v0", "resource_limits");
+      auto resources = main.deserialize_data(it, "resource_usage_v0", "resource_usage");
       BOOST_REQUIRE_EQUAL(resources[0]["owner"].get_string(), config::system_account_name.to_string());
 
       main.create_account("newacc"_n, config::system_account_name, false, false, false, false);
 
-      v = sysio::state_history::create_deltas(main.control->db(), false);
+      v = sysio::state_history::create_deltas(*main.control, false);
 
       name="permission";
       it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it!=v.end());
 
+      // the new account's resource row is new to both tables, and the system account's limits did not change
       name="resource_limits";
       it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it!=v.end());
-      BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+      BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 1u);
       resources = main.deserialize_data(it, "resource_limits_v0", "resource_limits");
+      BOOST_REQUIRE_EQUAL(resources[0]["owner"].get_string(), "newacc");
+
+      name="resource_usage";
+      it = std::find_if(v.begin(), v.end(), find_by_name);
+      BOOST_REQUIRE(it!=v.end());
+      BOOST_REQUIRE_EQUAL(it->rows.obj.size(), 2u);
+      resources = main.deserialize_data(it, "resource_usage_v0", "resource_usage");
       BOOST_REQUIRE_EQUAL(resources[0]["owner"].get_string(), config::system_account_name.to_string());
       BOOST_REQUIRE_EQUAL(resources[1]["owner"].get_string(), "newacc");
 
       main.produce_block();
 
-      v = sysio::state_history::create_deltas(main.control->db(), false);
+      v = sysio::state_history::create_deltas(*main.control, false);
 
       name="permission";
       it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it==v.end());
 
       name="resource_limits";
+      it = std::find_if(v.begin(), v.end(), find_by_name);
+      BOOST_REQUIRE(it==v.end());
+
+      name="resource_usage";
       it = std::find_if(v.begin(), v.end(), find_by_name);
       BOOST_REQUIRE(it!=v.end()); // updated by onblock in start_block
    }
@@ -690,7 +1331,7 @@ struct state_history_tester : state_history_tester_logs, T {
          });
 
          chain_state_log.pack_and_write_entry(id, block->previous, [&control](auto&& buf) {
-            sysio::state_history::pack_deltas(buf, control.db(), true);
+            sysio::state_history::pack_deltas(buf, control.db(), control.kv(), true);
          });
       });
       control.block_start().connect([this](uint32_t block_num) {
@@ -739,7 +1380,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(test_splitted_log, T, state_history_testers) {
    chain.produce_blocks(49, true);
 
    deploy_test_api(chain);
-   auto cfd_trace = push_test_cfd_transaction(chain);
+   push_test_dummy_transaction(chain);
 
    chain.produce_block();
    chain.produce_blocks(99, true);
@@ -1199,7 +1840,6 @@ BOOST_AUTO_TEST_CASE(test_trace_abi_roundtrip) {
          BOOST_CHECK_EQUAL(at["action_ordinal"].as_uint64(), (uint64_t)cpp_at.action_ordinal);
          BOOST_CHECK_EQUAL(at["creator_action_ordinal"].as_uint64(), (uint64_t)cpp_at.creator_action_ordinal);
          BOOST_CHECK_EQUAL(at["receiver"].as_string(), cpp_at.receiver.to_string());
-         BOOST_CHECK_EQUAL(at["context_free"].as_bool(), cpp_at.context_free);
          BOOST_CHECK_EQUAL(at["elapsed"].as_int64(), 0); // 0 in non-debug mode
 
          // action fields
@@ -1426,36 +2066,6 @@ BOOST_AUTO_TEST_CASE(test_delta_abi_roundtrip) {
          BOOST_CHECK_EQUAL(l["ram_bytes"].as_int64(), ram);
          BOOST_CHECK_EQUAL(l["net_weight"].as_int64(), net);
          BOOST_CHECK_EQUAL(l["cpu_weight"].as_int64(), cpu);
-      }
-   }
-
-   // --- contract_index64_v0: verify secondary index fields ---
-   {
-      auto [found, it] = chain.find_table_delta("contract_index64");
-      if (found) {
-         auto indices = chain.deserialize_data(it, "contract_index64_v0", "contract_index64");
-         for (auto& idx : indices) {
-            BOOST_CHECK_EQUAL(idx["code"].as_string(), "newacc");
-            BOOST_CHECK(!idx["table"].as_string().empty());
-            BOOST_CHECK(idx.get_object().contains("primary_key"));
-            BOOST_CHECK(idx.get_object().contains("secondary_key"));
-            BOOST_CHECK_EQUAL(idx["payer"].as_string(), "newacc");
-         }
-      }
-   }
-
-   // --- contract_index256_v0: verify secondary index fields ---
-   {
-      auto [found, it] = chain.find_table_delta("contract_index256");
-      if (found) {
-         auto indices = chain.deserialize_data(it, "contract_index256_v0", "contract_index256");
-         for (auto& idx : indices) {
-            BOOST_CHECK_EQUAL(idx["code"].as_string(), "newacc");
-            BOOST_CHECK(!idx["table"].as_string().empty());
-            BOOST_CHECK(idx.get_object().contains("primary_key"));
-            BOOST_CHECK(idx.get_object().contains("secondary_key"));
-            BOOST_CHECK_EQUAL(idx["payer"].as_string(), "newacc");
-         }
       }
    }
 }

@@ -17,14 +17,14 @@ The collection of system contracts consists of the following individual contract
    + Allocation of CPU/NET resources based on core tokens in which the core tokens are either staked for an indefinite allocation of some fraction of available CPU/NET resources, or they are paid as a fee in exchange for a time-limited allocation of CPU/NET resources via ROA.
    + An automated market maker enabling a market for RAM resources which allows users to buy or sell available RAM allocations.
    + An auction for bidding for premium account names.
-* [multisig contract](contracts/sysio.msig/include/sysio.msig/sysio.msig.hpp): A contract that enables proposing transactions on the blockchain, collecting authorization approvals for many accounts, and then executing the actions within the transaction after authorization requirements of the transaction have been reached. (Note: this contract must be deployed to a privileged account.)
+* [multisig contract](contracts/sysio.msig/include/sysio.msig/sysio.msig.hpp): A contract that enables proposing transactions on the blockchain, collecting authorization approvals for many accounts, and then executing the actions within the transaction after authorization requirements of the transaction have been reached. `propose` must carry `{proposer, sysio.payer}` as its first authorization, so the proposer pays its CPU and NET. (Note: this contract must be deployed to a privileged account.)
 * [wrap contract](contracts/sysio.wrap/include/sysio.wrap/sysio.wrap.hpp): A contract that wraps around any transaction and allows for executing its actions without needing to satisfy the authorization requirements of the transaction. If used, the permissions of the account hosting this contract should be configured to only allow highly trusted parties (e.g. the operators of the blockchain) to have the ability to execute its actions. (Note: this contract must be deployed to a privileged account.)
 
 ## Depot flow tests
 
-See [Depot flow coverage](tests/DEPOT_FLOW_TESTING.md) for the native mirrors of
-all enabled cluster flows, the generic external-chain simulator, deterministic
-action sequences, and focused/full validation commands.
+See [Depot flow tests](tests/DEPOT_FLOW_TESTING.md) for the native contract test
+layers, the generic external-chain simulator, deterministic action sequences,
+and governance settlement parity.
 
 ## Branches
 

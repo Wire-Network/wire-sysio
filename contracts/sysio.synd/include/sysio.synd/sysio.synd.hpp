@@ -21,7 +21,8 @@
  *   1. `sync(limit)` advances a persistent envelope cursor, including DONE envelopes awaiting finality.
  *      `syncenv` targets one envelope. Terminal outcomes and settlement snapshots are recorded before
  *      acknowledging bond. This phase moves no funds and operates while the cord is pulled.
- *   2. FIFO release advances from `queue_epoch`. BONDED makes an envelope RELEASABLE; HELD pauses it.
+ *   2. FIFO release advances from `queue_epoch`. BONDED makes an envelope RELEASABLE; HELD pauses it, and
+ *      the walk moves on past a fully bonded hold.
  *      Syndications pass through the bucket and fee into linked accounts or parked balances. Yield
  *      reports use mintyield. INVALID burns from the snapshotted settlement, which does not run while
  *      frozen. Empty item sets become DONE.
@@ -30,15 +31,19 @@
  *      requestkeep retains outcomes until acknowledged. A queued syncenv records the real assigned ID.
  * Each of phases 2 and 3 has its own `limit` work budget and `4 * limit` examination cap, with separate
  * pair cursors. Outcome consumption therefore does not require a large release budget or a polling
- * deadline. Late settlement discovered after DONE rewinds the release cursor to that envelope.
+ * deadline. A ruling recorded for an envelope the release walk is past, DONE or held, rewinds the release
+ * cursor to that envelope. `limit`
+ * is clamped to MAX_CRANK_LIMIT, so a caller cannot choose the CPU this contract pays.
  *
  * Challenge. Any account may `challenge` an envelope that is REQUESTED, RELEASABLE or DONE while its
  * request is BONDED: it pays the request's hold bond plus the pair's `challenge_extra` in the
  * envelope's token (a charge of zero is refused), the extra stays in `feepot`, and this contract, the
- * issuer, holds the request through `sysio.bond::hold` naming the challenger as the beneficiary. The
- * envelope is HELD and releases nothing more until `sysio` rules, and the pair's queue is rewound to
- * it. One challenge per request. An OPEN request cannot be challenged: nothing has released, and a held
- * request takes no more bonds, so it would stop the pair until `sysio` rules. A VALID ruling pays the
+ * issuer, holds the request through `sysio.bond::hold` naming the challenger as the beneficiary, with
+ * the challenger's authority, so the hold-bond escrow bills the challenger's RAM. The envelope is HELD
+ * and releases nothing more until a judge rules; later envelopes of the pair keep releasing, and the pair's
+ * queue is rewound to it when the ruling is recorded. One challenge
+ * per request. An OPEN request cannot be challenged: nothing has released, and a held
+ * request takes no more bonds, so it would stop the pair until a judge rules. A VALID ruling pays the
  * hold bond to the request's bonds; an INVALID one pays it and the bounty to the challenger.
  *
  * An envelope ruled INVALID. The step that first sees the ruling snapshots the forfeit (the bonded
@@ -67,7 +72,13 @@
  * The fee, `quantity * desynd_fee_bps / 10000` floored plus `desynd_fee_flat`, stays in `feepot`; the
  * flat part covers the external-chain gas the batch operators pay for the round trip. The rest is burned with
  * `sysio.liq::burn`, queued as DESYNDICATE_LIQ to the token's outpost with the next request id, and
- * retained in `returns` until governance establishes its external outcome. The bucket drops by the whole quantity.
+ * retained in `returns` until the outpost consumes its envelope. The bucket drops by the whole quantity.
+ * `sysio.msgch::buildenv` reports through `retsent` which outbound envelope carried each DESYNDICATE_LIQ,
+ * and the row records that envelope's depot epoch in `sent_epoch`. It stays 0 while the attestation waits
+ * in the outbound queue, which can hold it past several envelopes. The outpost has consumed the row's envelope
+ * once `sysio.msgch`'s `outpcons` epoch for the outpost reaches the row's `sent_epoch`: an outpost emits its
+ * envelope for an epoch only after accepting the depot's. Each `desyndicate` then erases up to
+ * `MAX_RETURNS_EXPIRED_PER_DESYNDICATE` such rows of its outpost, oldest first.
  * The attestation carries `total_syndicated`, the depot's outstanding shadow of the symbol
  * after the burn (`liq::outstanding_of`), for the outpost's custody check.
  *
@@ -99,17 +110,17 @@
  * cord clears does that work. `linkswept` keeps the parked
  * balance and returns (the user's link stands; `sweep` delivers after the clear); `sweep`, `desyndicate`,
  * `dropenv` and `sweepyield` are refused. Intake, `challenge` and `setconfig` run. A bucket never refills
- * beyond its burst cap; elapsed frozen epochs refill normally after clear. Challenge windows run on.
+ * beyond its burst cap; time spent frozen refills normally after clear. Challenge windows run on.
  *
- * Launch. `importsynd` replays pre-launch positions inside the epoch-0 bootstrap window, minting
+ * Launch. `importsynd` replays pre-launch positions inside the bootstrap window (before the network genesis), minting
  * straight to a linked account or into `parked`; `importdone` closes the import for good.
  *
- * Never-throw: `onsynd`, `onyield` and `closeenv` run inside `sysio.msgch`'s consensus transaction.
- * They `check` nothing on their input; a message that fails a rule is dropped with a `DROP`
- * diagnostic on the console and consumes no sequence. The one inline action they send, the
- * `sysio.liq::mint` of a held syndication, is sent only after every condition that `mint` checks has
- * been verified here; the queue step `closeenv` runs keeps the same discipline for every action it
- * sends.
+ * Never-throw: `onsynd`, `onyield` and `closeenv` run inside `sysio.msgch`'s consensus transaction, and
+ * `retsent` inside `sysio.epoch::advance`. They `check` nothing on their input; a message that fails a
+ * rule is dropped with a `DROP` diagnostic on the console and consumes no sequence. The inline
+ * `sysio.liq::mint` of a held syndication is sent only after every condition that `mint` checks has been
+ * verified here. Receipt actions accept only self-inline calls; the queue step `closeenv` runs keeps the
+ * same discipline for every action it sends.
  *
  * Privileged (roa::setsyscode): every row bills the `sysio` RAM pool -- there is no signer to bill on
  * the envelope path -- and inline actions carry this contract's own authority without a
@@ -125,6 +136,7 @@
 #include <sysio/slug_name.hpp>
 #include <sysio/time.hpp>
 #include <sysio/opp/types/types.pb.hpp>
+#include <sysio.opp.common/opp_keys.hpp>
 #include <sysio.opp.common/shadow_custody_types.hpp>
 #include <sysio.liq/sysio.liq.hpp>
 
@@ -158,6 +170,13 @@ namespace sysio {
       /// Units of work of the queue step `closeenv` runs inline: small and fixed, so intake stays cheap;
       /// `crank` does the rest.
       static constexpr uint32_t CLOSEENV_QUEUE_LIMIT = 16;
+      /// Largest `limit` `crank` and `sync` act on; a larger one is clamped, never refused. Anyone may
+      /// call them and this contract pays the CPU, so the caller must not choose the cost. Four times
+      /// the batch operator's per-pass crank of 16.
+      static constexpr uint32_t MAX_CRANK_LIMIT = 64;
+      /// Most consumed `returns` rows one `desyndicate` erases. Above the one row it writes, so the table
+      /// shrinks while desyndications continue.
+      static constexpr uint32_t MAX_RETURNS_EXPIRED_PER_DESYNDICATE = 2;
 
       /// Lifecycle of one `(outpost, token, epoch)` envelope row.
       enum class envelope_state : uint8_t {
@@ -165,7 +184,7 @@ namespace sysio {
          WAITING,      ///< closed by `closeenv`; waiting for its underwriting request
          REQUESTED,    ///< its `sysio.bond` request is issued and not yet bonded or ruled
          RELEASABLE,   ///< the request is BONDED, APPROVED or VALID: items may be released
-         HELD,         ///< the request is held; nothing releases until `sysio` rules
+         HELD,         ///< the request is held; nothing releases until a judge rules
          INVALID,      ///< the request was ruled INVALID: the envelope is burned and its forfeit pulled
          DONE          ///< every item is released
       };
@@ -176,14 +195,81 @@ namespace sysio {
          YIELD          ///< a LIQ_YIELD amount: a number only, minted nowhere until released
       };
 
+      /// Where a released principal tranche went; WIRE yield is separate.
+      enum class release_destination : uint8_t {
+         ACCOUNT, ///< credited directly to the linked Wire account
+         PARKED,  ///< held for the pubkey until a later batch payout
+         FEE_ONLY ///< the entire gross tranche was charged as a fee
+      };
+
+      /// Accepted source message joined to its operational item.
+      struct intake_receipt {
+         uint64_t item_id;                 ///< allocated item identity
+         sysio::slug_name chain_code;      ///< source outpost
+         sysio::slug_name token_code;      ///< shadow token
+         uint32_t epoch_index;             ///< depot envelope epoch
+         checksum256 digest;               ///< accepted envelope digest
+         uint64_t sequence;                ///< source message sequence
+         opp::types::ChainKind chain_kind; ///< beneficiary key family
+         std::vector<char> pubkey;         ///< beneficiary native public key
+         uint64_t amount;                  ///< admitted gross principal in shadow base units
+         SYSLIB_SERIALIZE(intake_receipt,
+                          (item_id)(chain_code)(token_code)(epoch_index)(digest)(sequence)(chain_kind)(pubkey)(amount))
+      };
+      /// One positive gross tranche; delivery does not establish challenge finality.
+      struct release_receipt {
+         uint64_t item_id;                ///< intake item identity
+         sysio::slug_name chain_code;     ///< source outpost
+         sysio::slug_name token_code;     ///< shadow token
+         uint32_t epoch_index;            ///< depot envelope epoch
+         uint64_t gross;                  ///< principal removed from the item
+         uint64_t fee;                    ///< principal charged to the fee pot
+         uint64_t net;                    ///< gross less fee
+         uint64_t remaining;              ///< item's unreleased principal after this tranche
+         release_destination destination; ///< destination of the net principal
+         name recipient;                  ///< actual account, empty unless destination is ACCOUNT
+         uint64_t parked_batch_id;        ///< payout batch, zero unless destination is PARKED
+         SYSLIB_SERIALIZE(release_receipt,
+                          (item_id)(chain_code)(token_code)(epoch_index)(gross)(fee)(net)(remaining)
+                          (destination)(recipient)(parked_batch_id))
+      };
+      /// A whole parked-principal payout; imported principal has no live intake identity.
+      struct parked_receipt {
+         uint64_t batch_id;                ///< principal batch shared by its parked releases
+         sysio::slug_name token_code;      ///< shadow token
+         opp::types::ChainKind chain_kind; ///< beneficiary key family
+         std::vector<char> pubkey;         ///< beneficiary native public key
+         name recipient;                   ///< account credited by this payout
+         uint64_t amount;                  ///< total principal paid, excluding WIRE yield
+         uint64_t unattributed;            ///< imported principal included in amount
+         SYSLIB_SERIALIZE(parked_receipt, (batch_id)(token_code)(chain_kind)(pubkey)(recipient)(amount)(unattributed))
+      };
+      /// Terminal invalidation after every held item is removed; earlier releases remain valid movements.
+      struct burn_receipt {
+         sysio::slug_name chain_code; ///< source outpost
+         sysio::slug_name token_code; ///< shadow token
+         uint32_t epoch_index;        ///< depot envelope epoch
+         checksum256 digest;          ///< accepted envelope digest
+         SYSLIB_SERIALIZE(burn_receipt, (chain_code)(token_code)(epoch_index)(digest))
+      };
+
+      /// Record accepted intake; self-inline only, with no notifications or state mutation.
+      [[sysio::action]] void logintake(intake_receipt receipt);
+      /// Record a released tranche; self-inline only, with no notifications or state mutation.
+      [[sysio::action]] void logrelease(release_receipt receipt);
+      /// Record a parked payout; self-inline only, with no notifications or state mutation.
+      [[sysio::action]] void logparked(parked_receipt receipt);
+      /// Close a burned envelope; self-inline only, with no notifications or state mutation.
+      [[sysio::action]] void logburn(burn_receipt receipt);
+
       /// The terminal outcome of an envelope's `sysio.bond` request, recorded on the envelope row the first
       /// time the queue sees it. Once recorded the request row is never read again: `sysio.bond` may prune
       /// it once its ruling is PRUNE_RETENTION_SEC old and nothing is owed on it.
       enum class request_outcome : uint8_t {
          PENDING,    ///< not seen terminal yet: the request row is read on every step
          APPROVED,   ///< the challenge window passed with no hold
-         VALID,      ///< `sysio` ruled the statement true
-         INVALID     ///< `sysio` ruled the statement false
+         VALID,      ///< a judge ruled the statement true
+         INVALID     ///< a judge ruled the statement false
       };
 
       /// Which flow a leaky bucket limits.
@@ -238,7 +324,7 @@ namespace sysio {
       // -----------------------------------------------------------------------
 
       /// Set the rules of outpost `chain_code` and its liq token `token_code`: the syndication and
-      /// desyndication fees in basis points (at most `bond::BPS_DENOMINATOR`), the size and per-epoch
+      /// desyndication fees in basis points (at most `bond::BPS_DENOMINATOR`), the size and per-second
       /// refill of each direction's bucket in base units, the challenge window of each request in seconds
       /// (above 0), the bounty posted on each request from collected fees, and what a challenger pays on
       /// top of the hold bond. A pair with no row issues requests with DEFAULT_WINDOW_SEC and no bounty,
@@ -264,32 +350,31 @@ namespace sysio {
 
       /// Run bounded outcome synchronization, FIFO release, and underwriting, in that order. Sync
       /// visits at most `limit` envelopes; underwriting and release each have `limit` work units and
-      /// `4 * limit` examinations, with independent cursors. Permissionless. Blocked work waits; while
-      /// frozen only synchronization and request issuance run. Durable outcomes have no polling deadline.
+      /// `4 * limit` examinations, with independent cursors. `limit` is clamped to MAX_CRANK_LIMIT.
+      /// Permissionless. Blocked work waits; while frozen only synchronization and request issuance run.
+      /// Durable outcomes have no polling deadline.
       [[sysio::action]] void crank(uint32_t limit);
 
       /// Synchronize one issued envelope's request identity and terminal outcome without releasing,
-      /// burning or claiming funds. Permissionless; safe while frozen and independent of FIFO release.
+      /// burning or claiming funds. Writes the envelope only when that records something.
+      /// Permissionless; safe while frozen and independent of FIFO release.
       [[sysio::action]] void syncenv(sysio::slug_name chain_code, sysio::slug_name token_code,
                                    uint32_t epoch_index);
 
-      /// Synchronize at most `limit` envelopes from a persistent cursor, including DONE envelopes
-      /// still awaiting a ruling. Permissionless; no recipient code or funds movement.
+      /// Synchronize at most `limit` envelopes, clamped to MAX_CRANK_LIMIT, from a persistent cursor,
+      /// including DONE envelopes still awaiting a ruling. Permissionless; no recipient code or funds
+      /// movement.
       [[sysio::action]] void sync(uint32_t limit);
 
       /// Erase at most `limit` settled prefix envelopes, retaining a replay floor. Stops at the first
-      /// unfinished row; DONE before finality, unacknowledged outcomes and items stay.
-      /// Permissionless, counts every examined envelope, and never moves funds.
+      /// unfinished row; DONE before finality, unacknowledged outcomes and items stay. Writes nothing
+      /// when nothing is erased. Permissionless, counts every examined envelope, and never moves funds.
       [[sysio::action]] void pruneenv(sysio::slug_name chain_code, sysio::slug_name token_code, uint32_t limit);
 
       /// Governance attests that custody is reconciled at `reported` base units, which must cover
       /// current outstanding supply. Erases this pair's incident, leaving the global Andon cord alone.
       /// This is a trusted governance statement, not an on-chain measurement of external custody.
       [[sysio::action]] void reconcile(sysio::slug_name chain_code, sysio::slug_name token_code, uint64_t reported);
-
-      /// Governance confirms an outstanding return was externally paid/completed. Erases the pending
-      /// obligation without depot credit. External finality is established off-chain; auth=sysio.
-      [[sysio::action]] void finishreturn(uint64_t request_id);
 
       /// Governance attests irreversible external rejection/cancellation: nothing was paid and no
       /// payable external obligation remains. Restore exactly the net burned amount to the original
@@ -310,18 +395,21 @@ namespace sysio {
       /// bond (`sysio.bond::hold_bond_of` at `sysio.bond`'s `hold_bps`) plus the pair's `challenge_extra` in
       /// the envelope's token; the extra goes to `feepot`, and `sysio.bond::hold` holds the request,
       /// pulling the hold bond back out of this contract and naming `challenger` as the beneficiary of an
-      /// INVALID ruling. The envelope becomes HELD, and the pair's `queue_epoch` is rewound to it so the
-      /// queue processes the ruling even for an envelope it had finished. A charge of zero (a hold bond
+      /// INVALID ruling. The envelope becomes HELD and holds back only itself: the release walk moves on past
+      /// it, and recording the ruling rewinds the pair's `queue_epoch` to it. A charge of zero (a hold bond
       /// that rounds to zero and no `challenge_extra`) is refused, and so is a request not yet fully
       /// bonded. One challenge per request. `challenger` may not be this contract or `sysio.bond`.
-      /// Challenger's authority; any row the challenge creates bills the `sysio` RAM pool.
+      /// `challenger@active`, which the `hold` carries too: the hold-bond escrow it creates on
+      /// `sysio.bond` bills the challenger's RAM. The token's fee pot row, shared by every pair of the
+      /// token, bills the `sysio` RAM pool.
       [[sysio::action]] void challenge(name challenger, sysio::slug_name chain_code, sysio::slug_name token_code,
                                        uint32_t epoch_index);
 
       /// Pull the WIRE `sysio.liq` owes this contract's holder row of the shadow `token_code` into the
       /// token's `yieldpool`, so held and parked positions can be paid out of it, and pay `sysio` what the
       /// token's fee pot earned, as far as the pool covers it: the pot is protocol revenue, and so is its
-      /// yield. Refused while the `sysio.andon` cord is pulled. Permissionless.
+      /// yield. Writes only the rows that change. Refused while the `sysio.andon` cord is pulled.
+      /// Permissionless.
       [[sysio::action]] void sweepyield(sysio::slug_name token_code);
 
       // -----------------------------------------------------------------------
@@ -356,10 +444,16 @@ namespace sysio {
       /// the whole quantity or more is refused. The request takes the next id from `syndcounters`. The attestation
       /// carries `total_syndicated`, the depot's outstanding shadow of the symbol after
       /// this burn (`liq::outstanding_of`: supply plus parked yield, net of the burned amount). The burn is
-      /// final: an outpost refusal is reconciled by governance through request-keyed `refundreturn`. Refused while
-      /// the `sysio.andon` cord is pulled. Holder's authority.
+      /// final. Before writing its row the call erases up to `MAX_RETURNS_EXPIRED_PER_DESYNDICATE` rows of
+      /// the outpost whose envelope the outpost has consumed. Governance repairs a release the outpost
+      /// dropped with `refundreturn` while its row exists and with `sysio.liq::recredit` after. Refused while
+      /// the `sysio.andon` cord is pulled. Auth=`holder@active`.
       /// `max_fee` caps the fee in shadow base units before any bucket tick or movement.
       [[sysio::action]] void desyndicate(name holder, asset quantity, uint64_t max_fee);
+
+      /// Self-inline continuation after the recorded return's transfer and burn. Reads live outstanding
+      /// shadow and queues its attestation without an intervening callback. Direct calls are refused.
+      [[sysio::action]] void emitdesynd(uint64_t request_id);
 
       /// Current desyndication fee and amount released, both in shadow base units.
       struct desynd_quote {
@@ -373,8 +467,17 @@ namespace sysio {
       [[sysio::action, sysio::read_only]]
       desynd_quote quotedesynd(slug_name chain_code, slug_name token_code, uint64_t quantity);
 
+      /// The outbound envelope of outpost `chain_code` built for depot epoch `epoch_index` carried the
+      /// DESYNDICATE_LIQ attestations of `request_ids`. Each listed `returns` row of that outpost records
+      /// `epoch_index` as its `sent_epoch`, once: a row already stamped keeps its epoch. An id with no row (governance
+      /// has refunded it) or whose row belongs to another outpost is dropped with a diagnostic. Sent by
+      /// `sysio.msgch::buildenv` inside `sysio.epoch::advance`, only when the envelope carried a
+      /// DESYNDICATE_LIQ; never throws. Auth=sysio.msgch.
+      [[sysio::action]] void retsent(sysio::slug_name chain_code, uint32_t epoch_index,
+                                        std::vector<uint64_t> request_ids);
+
       // -----------------------------------------------------------------------
-      //  Launch ingestion (privileged caller, epoch-0 bootstrap window)
+      //  Launch ingestion (privileged caller, bootstrap window)
       // -----------------------------------------------------------------------
 
       /// One pre-launch position: the holder's native pubkey (32-byte Ed25519 on SVM, 33-byte
@@ -486,8 +589,8 @@ namespace sysio {
       struct [[sysio::table("ledger")]] ledger_row {
          sysio::slug_name chain_code;            ///< the outpost
          sysio::slug_name token_code;            ///< the liq token
-         /// The queue's cursor: no envelope of an earlier epoch is left to refresh or release, so the
-         /// queue step starts here.
+         /// The queue's cursor: every envelope of an earlier epoch is finished or is a fully bonded hold
+         /// awaiting its ruling, so the queue step starts here.
          uint32_t         queue_epoch      = 0;
          uint32_t         underwriting_epoch = 0; ///< oldest envelope still gating issuance, independent of release
          uint64_t retained_from_epoch = 0; ///< epochs below this floor were compacted and cannot reopen
@@ -518,7 +621,8 @@ namespace sysio {
       struct [[sysio::table("syndcounters")]] synd_counters {
          uint64_t next_item_id    = 1;   ///< id the next `items` row takes
          uint64_t next_request_id = 1;   ///< DESYNDICATE_LIQ request id; the outpost reads 0 as "no id"
-         SYSLIB_SERIALIZE(synd_counters, (next_item_id)(next_request_id))
+         uint64_t next_batch_id   = 1;   ///< id allocated when a parked principal batch starts
+         SYSLIB_SERIALIZE(synd_counters, (next_item_id)(next_request_id)(next_batch_id))
       };
 
       /// The counters singleton.
@@ -557,7 +661,9 @@ namespace sysio {
          std::vector<char>              pubkey;                                               ///< native pubkey
          uint64_t                       balance    = 0;   ///< shadow base units held for the pubkey
          opp::shadow::custody::position position;         ///< the shadow yield of `balance`
-         SYSLIB_SERIALIZE(parked_row, (token_code)(chain_kind)(pubkey)(balance)(position))
+         uint64_t                       batch_id     = 0;   ///< active principal batch, zero while only unpaid WIRE yield remains
+         uint64_t                       unattributed = 0;   ///< imported principal in this batch, not joined to a live intake
+         SYSLIB_SERIALIZE(parked_row, (token_code)(chain_kind)(pubkey)(balance)(position)(batch_id)(unattributed))
       };
 
       /// Parked rows by token, chain family and pubkey.
@@ -569,8 +675,8 @@ namespace sysio {
          SYSLIB_SERIALIZE(return_key, (request_id))
       };
 
-      /// A burned return awaiting an externally established outcome. Contains only what governance
-      /// needs to identify the obligation and restore its original holder if it is definitively rejected.
+      /// A burned return the outpost is not yet known to have consumed. Holds what `refundreturn` needs to
+      /// restore the original holder.
       struct [[sysio::table("returns")]] return_row {
          uint64_t request_id = 0; ///< DESYNDICATE_LIQ identity
          name holder; ///< original depot holder; later wallet linking cannot redirect a refund
@@ -579,10 +685,21 @@ namespace sysio {
          opp::types::ChainKind chain_kind; ///< destination key family
          std::vector<char> pubkey; ///< destination captured when queued
          uint64_t amount = 0; ///< exact net burned amount; the fee is not refundable here
-         SYSLIB_SERIALIZE(return_row, (request_id)(holder)(chain_code)(token_code)(chain_kind)(pubkey)(amount))
+         /// Depot epoch of the outbound envelope that carried the DESYNDICATE_LIQ, from `retsent`; 0 until
+         /// that envelope is built. No envelope is built for epoch 0.
+         uint32_t sent_epoch = 0;
+
+         /// An outpost's rows in the order their envelopes were built; rows not yet sent (epoch 0) sort first.
+         uint128_t by_outpost_sent() const { return opp::outpost_epoch_key(chain_code.value, sent_epoch); }
+
+         SYSLIB_SERIALIZE(return_row,
+                          (request_id)(holder)(chain_code)(token_code)(chain_kind)(pubkey)(amount)(sent_epoch))
       };
-      /// Outstanding returns only; completed/refunded rows are erased atomically.
-      using returns_t = kv::table<"returns"_n, return_key, return_row>;
+      /// Returns in transit. A row goes when `refundreturn` restores it or, once the outpost has consumed its
+      /// envelope, when a later `desyndicate` to that outpost expires it.
+      using returns_t = kv::table<
+         "returns"_n, return_key, return_row,
+         kv::index<"bysentepoch"_n, sysio::const_mem_fun<return_row, uint128_t, &return_row::by_outpost_sent>>>;
 
       /// Contract-wide state.
       struct [[sysio::table("syndstate")]] synd_state {
@@ -613,9 +730,9 @@ namespace sysio {
          uint32_t         synd_fee_bps     = 0;   ///< fee on a released syndication, in basis points
          uint32_t         desynd_fee_bps   = 0;   ///< fee on a desyndication, in basis points
          uint64_t         synd_burst       = 0;   ///< size of the syndication bucket, in base units
-         uint64_t         synd_refill      = 0;   ///< syndication bucket refill per depot epoch
+         uint64_t         synd_refill      = 0;   ///< syndication bucket refill per second, in base units
          uint64_t         desynd_burst     = 0;   ///< size of the desyndication bucket, in base units
-         uint64_t         desynd_refill    = 0;   ///< desyndication bucket refill per depot epoch
+         uint64_t         desynd_refill    = 0;   ///< desyndication bucket refill per second, in base units
          uint32_t         window_sec       = DEFAULT_WINDOW_SEC;   ///< challenge window of each request
          uint64_t         bounty           = 0;   ///< bounty posted on each request, paid from `feepot`
          uint64_t         challenge_extra  = 0;   ///< charged to a challenger on top of the hold bond
@@ -641,14 +758,14 @@ namespace sysio {
       };
 
       /// A leaky bucket: `level` base units may pass now, and it refills lazily by the configured
-      /// refill per depot epoch, including frozen epochs, up to the burst.
+      /// refill per second, including time spent frozen, up to the burst.
       struct [[sysio::table("buckets")]] bucket_row {
          sysio::slug_name chain_code;                                    ///< the outpost
          sysio::slug_name token_code;                                    ///< the liq token
          bucket_direction direction  = bucket_direction::SYNDICATION;    ///< the flow it limits
          uint64_t         level      = 0;   ///< base units that may pass now; never above the burst
-         uint32_t         last_epoch = 0;   ///< the depot epoch it was last ticked at
-         SYSLIB_SERIALIZE(bucket_row, (chain_code)(token_code)(direction)(level)(last_epoch))
+         sysio::time_point_sec last_refill{};   ///< when it was last ticked
+         SYSLIB_SERIALIZE(bucket_row, (chain_code)(token_code)(direction)(level)(last_refill))
       };
 
       /// Buckets by outpost, token and direction.

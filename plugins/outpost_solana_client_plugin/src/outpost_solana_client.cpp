@@ -12,11 +12,14 @@
 #include <string>
 #include <string_view>
 
+#include <fc/crypto/base58.hpp>
 #include <fc/crypto/base64.hpp>
 #include <fc/crypto/keccak256.hpp>
 #include <fc/crypto/sha256.hpp>
 #include <fc/exception/exception.hpp>
+#include <fc/io/json.hpp>
 #include <fc/log/logger.hpp>
+#include <fc/network/solana/solana_borsh.hpp>
 #include <fc/task/deadline.hpp>
 #include <fc/variant_object.hpp>
 
@@ -32,6 +35,8 @@ namespace {
 
 // ── Op labels used for deadline-exceeded error messages ──────────────────
 constexpr std::string_view OP_EPOCH_IN    = "deliver_outbound_envelope:epoch_in";
+/// The data dependency must be visible at terminal preflight's commitment.
+constexpr std::string_view OP_CONFIRM_ENVELOPE_CHUNKS = "deliver_outbound_envelope:confirm_chunks";
 constexpr std::string_view OP_REPORT_LIQ_YIELD = "crank_outpost:report_liq_yield";
 /// liqsol-core's permissionless yield-report instruction; only the integrated
 /// program declares it.
@@ -40,14 +45,12 @@ constexpr std::string_view OP_DISPATCH_ATTESTATIONS =
    "deliver_outbound_envelope:dispatch_attestations";
 constexpr std::string_view OP_READ_LATEST = "read_inbound_envelope:get_account_info";
 constexpr std::string_view OP_READ_EMITTED_DIGEST = "read_emitted_envelope_digest:get_account_info";
+constexpr std::string_view OP_READ_OUTBOUND_BACKLOG = "read_outbound_backlog:get_multiple_accounts";
 
-/// Anchor seed literals for the outpost program's per-epoch PDAs. Byte-exact
-/// mirrors of the program's `EPOCH_DELIVERIES_SEED` / `ENVELOPE_CHUNKS_SEED`
-/// constants (wire-solana `opp_states.rs`) -- these derivations MUST agree
-/// with the program's `#[account(seeds = ...)]` declarations or every
-/// seeds-validated call fails.
-constexpr std::string_view EPOCH_DELIVERIES_SEED = "epoch_deliveries";
-constexpr std::string_view ENVELOPE_CHUNKS_SEED  = "envelope_chunks";
+using outpost_solana_client_detail::derive_epoch_deliveries_pda;
+using outpost_solana_client_detail::derive_envelope_chunks_pda;
+using outpost_solana_client_detail::CLEANUP_ENVELOPE_CHUNKS_INSTRUCTION;
+using outpost_solana_client_detail::CLEANUP_EPOCH_DELIVERIES_INSTRUCTION;
 
 /// The liqSOL pool's seeds (wire-solana `liqsol-core`: `inbound.rs` and the
 /// `report_liq_yield` / `synd` account declarations), same lock-step caveat.
@@ -57,48 +60,13 @@ constexpr std::string_view LIQSOL_POOL_SEED               = "liqsol_pool";
 constexpr std::string_view LIQSOL_BUCKET_SEED             = "liqsol_bucket";
 constexpr std::string_view LIQSOL_USER_RECORD_SEED        = "user_record";
 
-/// The 4-byte little-endian seed encoding of a WIRE epoch index -- the exact
-/// bytes the program's `epoch_index.to_le_bytes()` seed component uses.
-std::vector<uint8_t> epoch_index_le_seed(uint32_t epoch_index) {
-   return {static_cast<uint8_t>(epoch_index & 0xFF),
-           static_cast<uint8_t>((epoch_index >> 8) & 0xFF),
-           static_cast<uint8_t>((epoch_index >> 16) & 0xFF),
-           static_cast<uint8_t>((epoch_index >> 24) & 0xFF)};
-}
-
-/// Derive the per-epoch `EpochDeliveries` PDA:
-/// seeds `[EPOCH_DELIVERIES_SEED, epoch_index.to_le_bytes()]`.
-fc::network::solana::solana_public_key
-derive_epoch_deliveries_pda(const fc::network::solana::solana_public_key& program_id,
-                            uint32_t                                      epoch_index) {
-   return fc::network::solana::system::find_program_address(
-             {std::vector<uint8_t>(EPOCH_DELIVERIES_SEED.begin(), EPOCH_DELIVERIES_SEED.end()),
-              epoch_index_le_seed(epoch_index)},
-             program_id)
-      .first;
-}
-
-/// Derive the per-(epoch, uploader) envelope chunk-buffer PDA:
-/// seeds `[ENVELOPE_CHUNKS_SEED, epoch_index.to_le_bytes(), uploader]`. The
-/// uploader's pubkey is the third seed so multiple operators in the same
-/// group stage their own buffers without contention.
-fc::network::solana::solana_public_key
-derive_envelope_chunks_pda(const fc::network::solana::solana_public_key& program_id,
-                           uint32_t                                      epoch_index,
-                           const fc::network::solana::solana_public_key& uploader) {
-   const auto uploader_bytes = uploader.serialize();
-   return fc::network::solana::system::find_program_address(
-             {std::vector<uint8_t>(ENVELOPE_CHUNKS_SEED.begin(), ENVELOPE_CHUNKS_SEED.end()),
-              epoch_index_le_seed(epoch_index),
-              std::vector<uint8_t>(uploader_bytes.begin(), uploader_bytes.end())},
-             program_id)
-      .first;
-}
-
 /// Byte width the on-chain `LatestOutboundEnvelope.checksum` field decodes
 /// to: `keccak256(encoded_envelope)`, written identically by both program
 /// versions (standalone `opp_outpost` and integrated `liqsol_core`).
 constexpr size_t LATEST_ENVELOPE_CHECKSUM_BYTES = fc::crypto::keccak256::byte_size;
+
+/// Anchor discriminators precede all account headers used here.
+constexpr size_t ANCHOR_DISCRIMINATOR_BYTES = 8;
 
 /// Identifiers of the `LatestOutboundEnvelope` account + the fields the
 /// inbound reader consumes. The two program versions declare the struct's
@@ -112,11 +80,15 @@ constexpr size_t LATEST_ENVELOPE_CHECKSUM_BYTES = fc::crypto::keccak256::byte_si
 /// decoding the INTEGRATED account produced the epoch=511 RCA - the
 /// integrated layout puts `bump`=0xFF at byte 8 and `epoch_index`=1 at byte
 /// 9, so a u32 read at byte 8 yields 0xFF | (1<<8) = 511.
+/// The inbound read still decodes through the IDL; the reap gate reads the
+/// integrated offset below, checked at boot (no standalone program on `next`).
 namespace latest_envelope {
    constexpr auto account_name   = "LatestOutboundEnvelope";
    constexpr auto field_epoch    = "epoch_index";
    constexpr auto field_data     = "data";
    constexpr auto field_checksum = "checksum";
+   /// Integrated layout: Anchor discriminator, then bump u8.
+   constexpr size_t epoch_offset = ANCHOR_DISCRIMINATOR_BYTES + sizeof(uint8_t);
 } // namespace latest_envelope
 
 /// Identifiers of the outbound `EnvelopeLog` account: one record of each envelope the program emitted, kept for
@@ -140,7 +112,7 @@ namespace envelope_chunks {
    constexpr std::array<const char*, 5> fields_read = {field_epoch_index, field_total_bytes, field_total_chunks,
                                                       field_received_chunks, field_operator};
    /// Anchor's account discriminator, which precedes the header.
-   constexpr size_t discriminator_bytes = 8;
+   constexpr size_t discriminator_bytes = ANCHOR_DISCRIMINATOR_BYTES;
    /// The bytemuck `repr(C)` header: epoch_index u32, total_bytes u32, total_chunks u16, received_chunks u16, bump u8,
    /// _padding [u8; 3], operator pubkey.
    constexpr size_t header_bytes = 4 + 4 + 2 + 2 + 1 + 3 + 32;
@@ -148,7 +120,71 @@ namespace envelope_chunks {
    /// only ever grows it, which bounds `received_chunks` without the IDL.
    constexpr size_t data_offset = discriminator_bytes + header_bytes;
    static_assert(data_offset == 56, "must equal the program's EnvelopeChunks::DATA_OFFSET");
+   /// Byte offset of the epoch used by the boot round-trip.
+   constexpr size_t epoch_offset = discriminator_bytes;
+   /// Byte offset of `operator` in the account (discriminator, then epoch_index u32, total_bytes u32, total_chunks
+   /// u16, received_chunks u16, bump u8, _padding [u8; 3]). The reaper's discovery read filters on it, so it is
+   /// the one header offset the relay depends on outside the IDL decode.
+   constexpr size_t operator_offset = discriminator_bytes + 4 + 4 + 2 + 2 + 1 + 3;
+   static_assert(operator_offset + 32 == data_offset, "`operator` is the header's last field");
 } // namespace envelope_chunks
+
+/// `OutpostConfig` -- the singleton whose `next_epoch_index` gates the chunk reaper.
+namespace outpost_config {
+   constexpr auto account_name           = "OutpostConfig";
+   constexpr auto field_next_epoch_index = "next_epoch_index";
+   /// Integrated layout: discriminator, bump u8, config_version u8, chain_code u64.
+   constexpr size_t epoch_offset = ANCHOR_DISCRIMINATOR_BYTES + 2 * sizeof(uint8_t) + sizeof(uint64_t);
+} // namespace outpost_config
+
+/// Reconcile failed closes at processed even though successful closes wait for confirmed status.
+/// A transport timeout before the sweep deadline may follow execution in the processed bank.
+/// Absence avoids false failure back-off;
+/// a dropped fork only delays recovery until a later confirmed discovery sweep, with no rent attributed here.
+constexpr auto ENVELOPE_CHUNK_ABSENCE_COMMITMENT = fc::network::solana::commitment_t::processed;
+
+/// Number of accounts requested together for the cleanup eligibility cursors.
+constexpr size_t REAP_GATE_ACCOUNT_COUNT = 2;
+/// Keep both discriminators and both complete u32 cursors, without the envelope payload.
+constexpr size_t REAP_GATE_HEADER_BYTES =
+   std::max(outpost_config::epoch_offset, latest_envelope::epoch_offset) + sizeof(uint32_t);
+
+/// `OutboundMessageBuffer` -- the zero-copy `repr(C)` queue of attestations awaiting the next outbound emit. The
+/// backlog read takes its `attestation_count` from a fixed offset, checked against the loaded IDL at boot
+/// (`assert_outbound_backlog_shape`).
+namespace outbound_message_buffer {
+   constexpr auto account_name            = "OutboundMessageBuffer";
+   constexpr auto field_attestation_count = "attestation_count";
+   /// `attestation_count` u16, after the discriminator, a reserved u64 placeholder (`_reserved_swap_id`) and
+   /// `used_data_bytes` u32.
+   constexpr size_t attestation_count_offset = ANCHOR_DISCRIMINATOR_BYTES + sizeof(uint64_t) + sizeof(uint32_t);
+   static_assert(attestation_count_offset == 20, "must equal the program's OutboundMessageBuffer layout");
+   /// Bytes of the boot probe: past the program's whole account (9,752 bytes), so the IDL decode reaches every field
+   /// over a zero tail.
+   constexpr size_t probe_account_bytes = 16 * 1024;
+} // namespace outbound_message_buffer
+
+/// Number of accounts requested together for the outbound backlog: the buffer, then the latest outbound envelope.
+constexpr size_t OUTBOUND_BACKLOG_ACCOUNT_COUNT = 2;
+/// Keep both discriminators, the buffer's count and the latest outbound epoch, without either payload.
+constexpr size_t OUTBOUND_BACKLOG_HEADER_BYTES =
+   std::max(outbound_message_buffer::attestation_count_offset + sizeof(uint16_t),
+            latest_envelope::epoch_offset + sizeof(uint32_t));
+
+/// Field names of one `getProgramAccounts` result entry, as the Solana JSON-RPC returns it.
+namespace program_account_entry {
+   constexpr auto field_pubkey   = "pubkey";
+   constexpr auto field_account  = "account";
+   constexpr auto field_data     = "data";
+   constexpr auto field_lamports = "lamports";
+} // namespace program_account_entry
+
+/// The JSON-RPC `memcmp` filter object's keys.
+namespace memcmp_filter {
+   constexpr auto key    = "memcmp";
+   constexpr auto offset = "offset";
+   constexpr auto bytes  = "bytes";
+} // namespace memcmp_filter
 
 /// Identifiers of the per-epoch `EpochDeliveries` account + the two fields the
 /// dispatch cursor read consumes. Both are validated at boot for the
@@ -159,6 +195,21 @@ namespace epoch_deliveries {
    constexpr auto account_name            = "EpochDeliveries";
    constexpr auto field_consensus_reached = "consensus_reached";
    constexpr auto field_dispatched_count  = "dispatched_count";
+   constexpr auto field_epoch_index       = "epoch_index";
+   constexpr auto field_payer             = "payer";
+   /// The recorded deliveries, each an `OperatorDelivery` record carrying the deliverer's `operator` key.
+   constexpr auto field_deliveries        = "deliveries";
+   constexpr auto field_operator          = "operator";
+   /// Byte offset of `epoch_index`: discriminator, then bump u8.
+   constexpr size_t epoch_offset = ANCHOR_DISCRIMINATOR_BYTES + sizeof(uint8_t);
+   /// Byte offset of `payer`: discriminator, bump u8, epoch_index u32. The program keeps `payer` ahead of the
+   /// variable-length deliveries so the tally sweep can filter on it; `assert_epoch_deliveries_payer_shape` checks it
+   /// against the loaded IDL at boot.
+   constexpr size_t payer_offset = epoch_offset + sizeof(uint32_t);
+   static_assert(payer_offset == 13, "must equal the program's EpochDeliveries payer offset");
+   /// `EpochDeliveries::SIZE`: header, payer, a 4-byte deliveries length plus 16 64-byte slots, consensus_reached,
+   /// consensus_hash, dispatched_count. Sizes the boot probe so the whole IDL decode reaches every field.
+   constexpr size_t account_bytes = payer_offset + 32 + (4 + 16 * 64) + 1 + 32 + 4;
 } // namespace epoch_deliveries
 
 /// `DistributionState` -- the liqSOL pool singleton `handle_desyndicate_liq`
@@ -274,6 +325,128 @@ void assert_latest_envelope_shape(const fc::network::solana::idl::program& progr
    FC_ASSERT(has_data, "LatestOutboundEnvelope IDL missing '{}' field", latest_envelope::field_data);
 }
 
+void assert_envelope_chunks_shape(opp_solana_outpost_client& program_client) {
+   constexpr uint32_t probe_epoch = 0x12345678;
+   constexpr uint8_t probe_key_byte = 0xAB;
+   const auto* program = program_client.get_program();
+   FC_ASSERT(program != nullptr, "no IDL program loaded");
+   const auto* account = program->find_account(envelope_chunks::account_name);
+   FC_ASSERT(account != nullptr, "outpost program IDL declares no EnvelopeChunks");
+   std::vector<uint8_t> header(envelope_chunks::data_offset);
+   std::copy(account->discriminator.begin(), account->discriminator.end(), header.begin());
+   const auto epoch = epoch_index_le_seed(probe_epoch);
+   std::copy(epoch.begin(), epoch.end(), header.begin() + envelope_chunks::epoch_offset);
+   std::fill(header.begin() + envelope_chunks::operator_offset, header.end(), probe_key_byte);
+   fc::variant decoded;
+   try {
+      decoded = program_client.decode_account_info_data(envelope_chunks::account_name, header);
+   } catch (fc::exception& e) {
+      FC_RETHROW_EXCEPTION(e, warn, "{} IDL probe cannot be decoded for chunk discovery filter",
+                           envelope_chunks::account_name);
+   }
+   const auto& fields = decoded.get_object();
+   FC_ASSERT(fields.contains(envelope_chunks::field_epoch_index) && fields.contains(envelope_chunks::field_operator),
+             "EnvelopeChunks IDL missing epoch_index/operator fields for chunk discovery");
+   const auto key = fc::network::solana::solana_public_key::from_base58_string(
+      fields[envelope_chunks::field_operator].as_string()).serialize();
+   const bool operator_matches =
+      std::all_of(key.begin(), key.end(), [](uint8_t byte) { return byte == probe_key_byte; });
+   FC_ASSERT(fields[envelope_chunks::field_epoch_index].as_uint64() == probe_epoch && operator_matches,
+             "EnvelopeChunks IDL epoch/operator offsets disagree with chunk discovery");
+}
+
+void assert_envelope_chunk_gate_shapes(opp_solana_outpost_client& program_client) {
+   constexpr uint32_t probe_epoch = 0x12345678;
+   // Zero vector lengths and a generous zero tail allow the full IDL decode to reach both cursors.
+   constexpr size_t probe_account_bytes = 1024;
+   const auto probe = [&](const char* name, const char* field, size_t offset) {
+      const auto* account = program_client.get_program()->find_account(name);
+      FC_ASSERT(account != nullptr, "outpost program IDL declares no {}", name);
+      std::vector<uint8_t> bytes(probe_account_bytes);
+      std::copy(account->discriminator.begin(), account->discriminator.end(), bytes.begin());
+      const auto epoch = epoch_index_le_seed(probe_epoch);
+      std::copy(epoch.begin(), epoch.end(), bytes.begin() + offset);
+      fc::variant decoded;
+      try {
+         decoded = program_client.decode_account_info_data(name, bytes);
+      } catch (fc::exception& e) {
+         FC_RETHROW_EXCEPTION(e, warn, "{} IDL probe cannot be decoded for chunk reap gates", name);
+      }
+      const auto& fields = decoded.get_object();
+      FC_ASSERT(fields.contains(field), "{} IDL missing '{}' for chunk reap gates", name, field);
+      FC_ASSERT(fields[field].as_uint64() == probe_epoch,
+                "{} IDL cursor offset disagrees with chunk reap gates", name);
+   };
+   FC_ASSERT(program_client.get_program() != nullptr, "no IDL program loaded");
+   probe(outpost_config::account_name, outpost_config::field_next_epoch_index, outpost_config::epoch_offset);
+   probe(latest_envelope::account_name, latest_envelope::field_epoch, latest_envelope::epoch_offset);
+}
+
+void assert_outbound_backlog_shape(opp_solana_outpost_client& program_client) {
+   constexpr uint16_t probe_count = 0x1234;
+   // A sentinel in the byte after the count, so a count declared wider than u16 decodes to another value.
+   constexpr uint8_t  probe_sentinel = 0xAB;
+   const auto* program = program_client.get_program();
+   FC_ASSERT(program != nullptr, "no IDL program loaded");
+   const auto* account = program->find_account(outbound_message_buffer::account_name);
+   FC_ASSERT(account != nullptr, "outpost program IDL declares no {}; the backlog read takes its count",
+             outbound_message_buffer::account_name);
+   fc::network::solana::borsh::encoder count;
+   count.write_u16(probe_count);
+   count.write_u8(probe_sentinel);
+   std::vector<uint8_t> bytes(outbound_message_buffer::probe_account_bytes);
+   std::copy(account->discriminator.begin(), account->discriminator.end(), bytes.begin());
+   std::ranges::copy(count.data(), bytes.begin() + outbound_message_buffer::attestation_count_offset);
+   fc::variant decoded;
+   try {
+      decoded = program_client.decode_account_info_data(outbound_message_buffer::account_name, bytes);
+   } catch (fc::exception& e) {
+      FC_RETHROW_EXCEPTION(e, warn, "{} IDL probe cannot be decoded for the outbound backlog read",
+                           outbound_message_buffer::account_name);
+   }
+   const auto& fields = decoded.get_object();
+   FC_ASSERT(fields.contains(outbound_message_buffer::field_attestation_count),
+             "{} IDL missing '{}' for the outbound backlog read", outbound_message_buffer::account_name,
+             outbound_message_buffer::field_attestation_count);
+   FC_ASSERT(fields[outbound_message_buffer::field_attestation_count].as_uint64() == probe_count,
+             "{} IDL '{}' is not a u16 at byte {}, where the outbound backlog read takes it",
+             outbound_message_buffer::account_name, outbound_message_buffer::field_attestation_count,
+             outbound_message_buffer::attestation_count_offset);
+}
+
+void assert_epoch_deliveries_payer_shape(opp_solana_outpost_client& program_client) {
+   constexpr uint32_t probe_epoch    = 0x12345678;
+   constexpr uint8_t  probe_key_byte = 0xAB;
+   const auto* program = program_client.get_program();
+   FC_ASSERT(program != nullptr, "no IDL program loaded");
+   const auto* account = program->find_account(epoch_deliveries::account_name);
+   FC_ASSERT(account != nullptr, "outpost program IDL declares no {}; the tally sweep reads it",
+             epoch_deliveries::account_name);
+   // Zero everywhere else, so the deliveries vector decodes empty and the whole IDL decode reaches every field.
+   std::vector<uint8_t> bytes(epoch_deliveries::account_bytes);
+   std::copy(account->discriminator.begin(), account->discriminator.end(), bytes.begin());
+   const auto epoch = epoch_index_le_seed(probe_epoch);
+   std::copy(epoch.begin(), epoch.end(), bytes.begin() + epoch_deliveries::epoch_offset);
+   std::fill_n(bytes.begin() + epoch_deliveries::payer_offset, 32, probe_key_byte);
+   fc::variant decoded;
+   try {
+      decoded = program_client.decode_account_info_data(epoch_deliveries::account_name, bytes);
+   } catch (fc::exception& e) {
+      FC_RETHROW_EXCEPTION(e, warn, "{} IDL probe cannot be decoded for tally discovery",
+                           epoch_deliveries::account_name);
+   }
+   const auto& fields = decoded.get_object();
+   FC_ASSERT(fields.contains(epoch_deliveries::field_epoch_index) && fields.contains(epoch_deliveries::field_payer),
+             "EpochDeliveries IDL missing '{}' / '{}' fields for tally discovery", epoch_deliveries::field_epoch_index,
+             epoch_deliveries::field_payer);
+   const auto key = fc::network::solana::solana_public_key::from_base58_string(
+      fields[epoch_deliveries::field_payer].as_string()).serialize();
+   const bool payer_matches = std::ranges::all_of(key, [](uint8_t byte) { return byte == probe_key_byte; });
+   FC_ASSERT(fields[epoch_deliveries::field_epoch_index].as_uint64() == probe_epoch && payer_matches,
+             "EpochDeliveries IDL epoch_index/payer offsets disagree with tally discovery (payer expected at byte {})",
+             epoch_deliveries::payer_offset);
+}
+
 /// Assert the loaded IDL declares `EpochDeliveries` with the two cursor fields
 /// `read_epoch_dispatch_progress` decodes. Full contract on the header
 /// declaration.
@@ -309,6 +482,24 @@ void assert_epoch_deliveries_shape(const fc::network::solana::idl::program& prog
              "EpochDeliveries IDL missing '{}' field; the dispatch crank would resume from 0 on "
              "every tick and re-send settled windows forever",
              epoch_deliveries::field_dispatched_count);
+
+   // The outbound delivery looks itself up among the recorded deliverers.
+   const auto deliveries =
+      std::ranges::find(fields, std::string_view{epoch_deliveries::field_deliveries}, &idl::field::name);
+   FC_ASSERT(deliveries != fields.end(), "EpochDeliveries IDL missing '{}' field", epoch_deliveries::field_deliveries);
+   FC_ASSERT(deliveries->type.is_vec() && deliveries->type.vec_element && deliveries->type.vec_element->is_defined() &&
+                deliveries->type.vec_element->defined_name,
+             "EpochDeliveries '{}' must be declared a Vec of a defined record type, got '{}'",
+             epoch_deliveries::field_deliveries, describe_idl_type(deliveries->type));
+   const std::string&   record_name = *deliveries->type.vec_element->defined_name;
+   const idl::type_def* record      = program.find_type(record_name);
+   FC_ASSERT(record && record->is_struct() && record->struct_fields, "IDL '{}' has no struct field definition",
+             record_name);
+   const auto deliverer =
+      std::ranges::find(*record->struct_fields, std::string_view{epoch_deliveries::field_operator}, &idl::field::name);
+   FC_ASSERT(deliverer != record->struct_fields->end() && deliverer->type.is_primitive() &&
+                deliverer->type.primitive == idl::primitive_type::pubkey,
+             "{} '{}' must be declared pubkey", record_name, epoch_deliveries::field_operator);
 }
 
 /// Assert the loaded IDL declares the outbound `EnvelopeLog` the way the digest reader decodes it. Full contract on
@@ -785,6 +976,28 @@ uint16_t le_u16(const unsigned char* p) {
 uint32_t le_u32(const unsigned char* p) {
    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8)
         | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+/// `info`'s data once it is shown to be `account_name`'s whole header: present and not empty, owned by
+/// `program_client.program_id`, at least `header_bytes` long and opening with the loaded IDL's discriminator for the
+/// account.
+/// @throws fc::exception naming the account otherwise.
+const std::vector<uint8_t>& checked_account_header(
+   opp_solana_outpost_client& program_client, const std::optional<fc::network::solana::account_info>& info,
+   std::string_view account_name, size_t header_bytes) {
+   FC_ASSERT(info.has_value() && !info.value().data.empty(), "{} is absent or empty", account_name);
+   const auto& account = info.value();
+   FC_ASSERT(account.owner == program_client.program_id, "{} is owned by {} instead of program {}", account_name,
+             account.owner.to_string(fc::yield_function_t{}),
+             program_client.program_id.to_string(fc::yield_function_t{}));
+   const auto* declaration = program_client.get_program()->find_account(std::string{account_name});
+   FC_ASSERT(declaration != nullptr, "outpost program IDL declares no {}", account_name);
+   FC_ASSERT(account.data.size() >= header_bytes, "{} header is truncated", account_name);
+   FC_ASSERT(declaration->discriminator.size() <= account.data.size() &&
+                std::equal(declaration->discriminator.begin(), declaration->discriminator.end(),
+                           account.data.begin()),
+             "{} discriminator disagrees with the loaded IDL", account_name);
+   return account.data;
 }
 
 } // anonymous namespace
@@ -1294,6 +1507,513 @@ std::string drive_dispatch_rounds(
    return last_sig;
 }
 
+envelope_chunk_reap_gates decode_envelope_chunk_reap_gates(
+   opp_solana_outpost_client& program_client,
+   const std::vector<std::optional<fc::network::solana::account_info>>& infos) {
+   FC_ASSERT(program_client.get_program() != nullptr, "no IDL program loaded");
+   FC_ASSERT(infos.size() == REAP_GATE_ACCOUNT_COUNT, "getMultipleAccounts returned {} accounts for {} addresses",
+             infos.size(), REAP_GATE_ACCOUNT_COUNT);
+   const auto read_field = [&](const std::optional<fc::network::solana::account_info>& info,
+                               std::string_view account_name, size_t offset) -> uint32_t {
+      return le_u32(
+         checked_account_header(program_client, info, account_name, offset + sizeof(uint32_t)).data() + offset);
+   };
+   return {
+      .next_epoch_index =
+         read_field(infos[0], outpost_config::account_name, outpost_config::epoch_offset),
+      .latest_outbound_epoch = read_field(infos[1], latest_envelope::account_name, latest_envelope::epoch_offset),
+   };
+}
+
+outbound_backlog decode_outbound_backlog(
+   opp_solana_outpost_client&                                           program_client,
+   const std::vector<std::optional<fc::network::solana::account_info>>& infos) {
+   FC_ASSERT(program_client.get_program() != nullptr, "no IDL program loaded");
+   FC_ASSERT(infos.size() == OUTBOUND_BACKLOG_ACCOUNT_COUNT,
+             "getMultipleAccounts returned {} accounts for {} addresses", infos.size(), OUTBOUND_BACKLOG_ACCOUNT_COUNT);
+   const std::vector<uint8_t>& buffer =
+      checked_account_header(program_client, infos[0], outbound_message_buffer::account_name,
+                             outbound_message_buffer::attestation_count_offset + sizeof(uint16_t));
+   const std::vector<uint8_t>& latest = checked_account_header(program_client, infos[1], latest_envelope::account_name,
+                                                               latest_envelope::epoch_offset + sizeof(uint32_t));
+
+   // The buffer does not date its backlog: the age stays zero, which the depot counts as the report's time.
+   return outbound_backlog{
+      .outbound_epoch = le_u32(latest.data() + latest_envelope::epoch_offset),
+      .pending_count  = le_u16(buffer.data() + outbound_message_buffer::attestation_count_offset),
+   };
+}
+
+epoch_dispatch_progress decode_epoch_dispatch_progress(const fc::variant_object&                      row,
+                                                       const fc::network::solana::solana_public_key& self) {
+   // Every field is boot-validated for this role (`assert_epoch_deliveries_shape`), so an absent one means the
+   // loaded IDL changed under a running relay. Assert rather than default: a defaulted `consensus_reached` reads as
+   // "not reached" and would no-op the crank on every tick with only a dlog, which is exactly the silent epoch stall
+   // the boot check exists to prevent; a defaulted delivery list would re-send a recorded delivery every tick.
+   FC_ASSERT(row.contains(epoch_deliveries::field_consensus_reached) &&
+                row.contains(epoch_deliveries::field_dispatched_count) &&
+                row.contains(epoch_deliveries::field_deliveries),
+             "EpochDeliveries decoded without '{}' / '{}' / '{}'; the loaded IDL disagrees with the deployed program "
+             "and the epoch's progress cannot be read",
+             epoch_deliveries::field_consensus_reached, epoch_deliveries::field_dispatched_count,
+             epoch_deliveries::field_deliveries);
+   epoch_dispatch_progress progress;
+   progress.consensus_reached = row[epoch_deliveries::field_consensus_reached].as_bool();
+   progress.dispatched_count  = static_cast<uint32_t>(row[epoch_deliveries::field_dispatched_count].as_uint64());
+   progress.delivered_by_self =
+      std::ranges::any_of(row[epoch_deliveries::field_deliveries].get_array(), [&](const fc::variant& delivery) {
+         return fc::network::solana::solana_public_key::from_base58_string(
+                   delivery.get_object()[epoch_deliveries::field_operator].as_string()) == self;
+      });
+   return progress;
+}
+
+bool sends_delivery(uint32_t epoch_index, const epoch_dispatch_progress& progress, fc::time_point now,
+                    fc::time_point last_resend) {
+   if (!progress.delivered_by_self) return true;
+   return epoch_index == RESEEDABLE_EPOCH && !progress.consensus_reached &&
+          now >= last_resend + RESEEDABLE_RESEND_INTERVAL;
+}
+
+bool epoch_reapable(const envelope_chunk_reap_gates& gates, uint32_t epoch_index) {
+   return gates.next_epoch_index > epoch_index && gates.latest_outbound_epoch >= epoch_index;
+}
+
+bool outpost_epoch_settled(const envelope_chunk_reap_gates& gates, uint32_t epoch_index) {
+   return gates.next_epoch_index > epoch_index;
+}
+
+bool envelope_chunk_sweep_schedule::backing_off(fc::time_point now) const {
+   return now < _retry_after;
+}
+
+bool envelope_chunk_sweep_schedule::due(uint32_t next_epoch_index, fc::time_point now) const {
+   return !backing_off(now) && _swept_through != next_epoch_index;
+}
+
+bool envelope_chunk_sweep_schedule::record(uint32_t                          next_epoch_index,
+                                           const envelope_chunk_reap_result& result,
+                                           fc::time_point                    now) {
+   _cut_off_close = result.cut_off_close;
+   if (result.deadline_reached && result.reaped == 0 && result.already_closed == 0 && result.failed == 0) {
+      return record_deadline_stop(now);
+   }
+   reset_deadline_stops();
+   if (result.failed > 0) {
+      record_failure(now);
+      return false;
+   }
+   // Partial walks stay due without back-off.
+   if (!result.complete()) return false;
+   _swept_through = next_epoch_index;
+   return false;
+}
+
+uint32_t envelope_chunk_sweep_schedule::reconcile_cut_off_close(
+   const std::vector<reapable_account>& buffers) {
+   if (!_cut_off_close) return 0;
+   const bool missing = std::none_of(buffers.begin(), buffers.end(), [&](const auto& buffer) {
+      return buffer.address == *_cut_off_close;
+   });
+   _cut_off_close.reset();
+   return missing ? 1 : 0;
+}
+
+bool envelope_chunk_sweep_schedule::record_deadline_stop(fc::time_point now) {
+   if (++_deadline_stops >= ENVELOPE_CHUNK_SWEEP_DEADLINE_STOP_LIMIT) {
+      _deadline_stops = 0;
+      _retry_after = now + ENVELOPE_CHUNK_SWEEP_RETRY_BACKOFF;
+      return true;
+   }
+   return false;
+}
+
+void envelope_chunk_sweep_schedule::reset_deadline_stops() {
+   _deadline_stops = 0;
+}
+
+void envelope_chunk_sweep_schedule::record_failure(fc::time_point now) {
+   reset_deadline_stops();
+   _retry_after = now + ENVELOPE_CHUNK_SWEEP_RETRY_BACKOFF;
+}
+
+namespace {
+
+/// One `getProgramAccounts` `memcmp` filter: `base58_bytes` at byte `offset` of the account data.
+fc::variant memcmp_filter_at(size_t offset, std::string base58_bytes) {
+   return fc::variant(fc::mutable_variant_object()(
+      memcmp_filter::key,
+      fc::mutable_variant_object()(memcmp_filter::offset, offset)(memcmp_filter::bytes, std::move(base58_bytes))));
+}
+
+/// The discriminator filter both discovery reads open with.
+fc::variant discriminator_filter(const std::array<uint8_t, 8>& discriminator) {
+   return memcmp_filter_at(0, fc::to_base58(reinterpret_cast<const char*>(discriminator.data()), discriminator.size(),
+                                            fc::yield_function_t{}));
+}
+
+/// One entry of a raw `getProgramAccounts` result: the account address, its lamports, and its data decoded from the
+/// `[<base64>, "base64"]` encoding the discovery reads request.
+struct program_account_view {
+   fc::network::solana::solana_public_key address;
+   uint64_t                               lamports = 0;
+   std::vector<uint8_t>                   data;
+};
+
+/// Parse one `{pubkey, account}` entry of a `getProgramAccounts` result.
+program_account_view parse_program_account(const fc::variant& entry_v) {
+   const auto& entry   = entry_v.get_object();
+   const auto& account = entry[program_account_entry::field_account].get_object();
+   const auto  decoded_b64 =
+      fc::base64_decode(account[program_account_entry::field_data].get_array().at(0).as_string());
+   return {fc::network::solana::solana_public_key::from_base58_string(
+              entry[program_account_entry::field_pubkey].as_string()),
+           account[program_account_entry::field_lamports].as_uint64(),
+           std::vector<uint8_t>(decoded_b64.begin(), decoded_b64.end())};
+}
+
+} // anonymous namespace
+
+std::vector<fc::variant> envelope_chunk_buffer_filters(const std::array<uint8_t, 8>&                 discriminator,
+                                                       const fc::network::solana::solana_public_key& uploader) {
+   return {
+      discriminator_filter(discriminator),
+      memcmp_filter_at(envelope_chunks::operator_offset, uploader.to_string(fc::yield_function_t{})),
+   };
+}
+
+fc::network::solana::data_slice envelope_chunk_buffer_header_slice() {
+   return {.offset = 0, .length = envelope_chunks::data_offset};
+}
+
+std::vector<reapable_account> decode_envelope_chunk_buffers(
+   opp_solana_outpost_client& program_client, const fc::variant& program_accounts,
+   const fc::network::solana::solana_public_key& uploader) {
+   const auto* program = program_client.get_program();
+   FC_ASSERT(program != nullptr && program->find_account(envelope_chunks::account_name) != nullptr,
+             "outpost program IDL declares no {}; this relay cannot find its chunk buffers",
+             envelope_chunks::account_name);
+   FC_ASSERT(program_accounts.is_array(), "getProgramAccounts did not return an array: {}",
+             fc::json::to_string(program_accounts, fc::json::yield_function_t{}));
+
+   std::vector<reapable_account> buffers;
+   for (const fc::variant& entry_v : program_accounts.get_array()) {
+      const auto entry = parse_program_account(entry_v);
+      const fc::variant decoded =
+         program_client.decode_account_info_data(envelope_chunks::account_name, entry.data);
+      const fc::variant_object& fields  = decoded.get_object();
+      FC_ASSERT(fields.contains(envelope_chunks::field_epoch_index) && fields.contains(envelope_chunks::field_operator),
+                "EnvelopeChunks decoded without '{}' / '{}'; the loaded IDL disagrees with the deployed program",
+                envelope_chunks::field_epoch_index, envelope_chunks::field_operator);
+      const uint64_t epoch_index = fields[envelope_chunks::field_epoch_index].as_uint64();
+      const auto decoded_operator = fc::network::solana::solana_public_key::from_base58_string(
+         fields[envelope_chunks::field_operator].as_string());
+
+      // The memcmp filter already selected `operator == uploader`, so a buffer that decodes to another operator, an
+      // out-of-range epoch, or an address its own (epoch, uploader) seeds do not derive can only be a decode that
+      // disagrees with the program. A close built from it would fail its seeds check -- skip it, loudly.
+      if (decoded_operator != uploader || epoch_index > std::numeric_limits<uint32_t>::max() ||
+          derive_envelope_chunks_pda(program_client.program_id, static_cast<uint32_t>(epoch_index), uploader) !=
+             entry.address) {
+         wlog("outpost_solana_client: EnvelopeChunks {} decoded as epoch={} operator={}, which does not derive that "
+              "address for uploader {}; the loaded IDL disagrees with the program, leaving the buffer in place",
+              entry.address.to_string(fc::yield_function_t{}), epoch_index,
+              decoded_operator.to_string(fc::yield_function_t{}), uploader.to_string(fc::yield_function_t{}));
+         continue;
+      }
+      buffers.push_back(reapable_account{entry.address, static_cast<uint32_t>(epoch_index), entry.lamports});
+   }
+   std::ranges::sort(buffers, {}, &reapable_account::epoch_index);
+   return buffers;
+}
+
+std::vector<fc::variant> epoch_deliveries_filters(const std::array<uint8_t, 8>&                 discriminator,
+                                                  const fc::network::solana::solana_public_key& payer) {
+   return {
+      discriminator_filter(discriminator),
+      memcmp_filter_at(epoch_deliveries::payer_offset, payer.to_string(fc::yield_function_t{})),
+   };
+}
+
+std::vector<reapable_account> decode_epoch_deliveries(
+   opp_solana_outpost_client& program_client, const fc::variant& program_accounts,
+   const fc::network::solana::solana_public_key& payer) {
+   const auto* program = program_client.get_program();
+   FC_ASSERT(program != nullptr && program->find_account(epoch_deliveries::account_name) != nullptr,
+             "outpost program IDL declares no {}; this relay cannot find its tallies", epoch_deliveries::account_name);
+   FC_ASSERT(program_accounts.is_array(), "getProgramAccounts did not return an array: {}",
+             fc::json::to_string(program_accounts, fc::json::yield_function_t{}));
+
+   std::vector<reapable_account> tallies;
+   for (const fc::variant& entry_v : program_accounts.get_array()) {
+      const auto entry = parse_program_account(entry_v);
+      const fc::variant decoded =
+         program_client.decode_account_info_data(epoch_deliveries::account_name, entry.data);
+      const fc::variant_object& fields = decoded.get_object();
+      FC_ASSERT(fields.contains(epoch_deliveries::field_epoch_index) && fields.contains(epoch_deliveries::field_payer),
+                "EpochDeliveries decoded without '{}' / '{}'; the loaded IDL disagrees with the deployed program",
+                epoch_deliveries::field_epoch_index, epoch_deliveries::field_payer);
+      const uint64_t epoch_index   = fields[epoch_deliveries::field_epoch_index].as_uint64();
+      const auto     decoded_payer = fc::network::solana::solana_public_key::from_base58_string(
+         fields[epoch_deliveries::field_payer].as_string());
+
+      // The memcmp filter already selected tallies recording `payer`, so one that decodes to another payer, an
+      // out-of-range epoch, or an address its epoch's seeds do not derive can only be a decode that disagrees with
+      // the program. A close built from it would be refused -- skip it, loudly.
+      if (decoded_payer != payer || epoch_index > std::numeric_limits<uint32_t>::max() ||
+          derive_epoch_deliveries_pda(program_client.program_id, static_cast<uint32_t>(epoch_index)) !=
+             entry.address) {
+         wlog("outpost_solana_client: EpochDeliveries {} decoded as epoch={} payer={}, which does not derive that "
+              "address for payer {}; the loaded IDL disagrees with the program, leaving the tally in place",
+              entry.address.to_string(fc::yield_function_t{}), epoch_index,
+              decoded_payer.to_string(fc::yield_function_t{}), payer.to_string(fc::yield_function_t{}));
+         continue;
+      }
+      tallies.push_back(reapable_account{entry.address, static_cast<uint32_t>(epoch_index), entry.lamports});
+   }
+   std::ranges::sort(tallies, {}, &reapable_account::epoch_index);
+   return tallies;
+}
+
+void envelope_chunk_reap_result::append(const envelope_chunk_reap_result& later) {
+   reaped           += later.reaped;
+   already_closed   += later.already_closed;
+   not_yet_eligible += later.not_yet_eligible;
+   deferred         += later.deferred;
+   failed           += later.failed;
+   lamports_reaped  += later.lamports_reaped;
+   deadline_reached = deadline_reached || later.deadline_reached;
+   if (later.cut_off_close) cut_off_close = later.cut_off_close;
+}
+
+envelope_chunk_reap_result drive_reap(
+   const envelope_chunk_reap_gates&                    gates,
+   std::vector<reapable_account>                       buffers,
+   const std::function<bool()>&                        deadline_passed,
+   const std::function<std::string(uint32_t)>&         send_cleanup,
+   const std::string&                                  log_label,
+   const std::function<bool(const reapable_account&)>& account_absent,
+   std::string_view                                    cleanup_instruction) {
+   envelope_chunk_reap_result result;
+   for (const auto& buffer : buffers) {
+      // One confirmed snapshot observes drain and emit atomically; rejected epochs have not drained yet.
+      if (!epoch_reapable(gates, buffer.epoch_index)) {
+         ++result.not_yet_eligible;
+         continue;
+      }
+      if (result.deadline_reached ||
+          result.reaped + result.already_closed + result.failed >= MAX_ENVELOPE_CHUNK_REAPS_PER_SWEEP) {
+         ++result.deferred;
+         continue;
+      }
+      if (deadline_passed()) {
+         result.deadline_reached = true;
+         ++result.deferred;
+         continue;
+      }
+      // A close that throws after the deadline passed was cut short by it -- its confirmation polling and the RPC
+      // transport both stop at the scoped deadline -- so it is left for the next sweep rather than counted as a failed
+      // close. It may even have landed; the next discovery read no longer lists the buffer if it did.
+      const auto close_threw = [&](const std::string& error) {
+         // A generic Anchor AccountNotInitialized can refer to config or the latest envelope as well.
+         // Verify this exact buffer instead of parsing error strings. nullopt represents absence, but libfc also
+         // returns it for a malformed reply. That can delay recovery until a later discovery; no rent is claimed.
+         // Empty data is still present, and thrown read errors preserve failure. The callback shares the deadline.
+         if (!deadline_passed() && account_absent) {
+            try {
+               if (account_absent(buffer)) {
+                  ++result.already_closed;
+                  ilog("outpost_solana_client[{}]: {} account={} epoch={} already closed; rent not attributed",
+                       log_label, cleanup_instruction, buffer.address.to_string(fc::yield_function_t{}),
+                       buffer.epoch_index);
+                  return;
+               }
+            } catch (const fc::exception& e) {
+               dlog("outpost_solana_client[{}]: {} absence check failed account={}: {}",
+                    log_label, cleanup_instruction, buffer.address.to_string(fc::yield_function_t{}),
+                    e.to_detail_string());
+            } catch (const std::exception& e) {
+               dlog("outpost_solana_client[{}]: {} absence check failed account={}: {}",
+                    log_label, cleanup_instruction, buffer.address.to_string(fc::yield_function_t{}), e.what());
+            }
+         }
+         if (deadline_passed()) {
+            result.deadline_reached = true;
+            result.cut_off_close = buffer.address;
+            ++result.deferred;
+            ilog("outpost_solana_client[{}]: {} for epoch={} account={} ran into the sweep "
+                 "deadline: {}; the next sweep retries it if it did not land",
+                 log_label, cleanup_instruction, buffer.epoch_index, buffer.address.to_string(fc::yield_function_t{}),
+                 error);
+            return;
+         }
+         ++result.failed;
+         wlog("outpost_solana_client[{}]: {} failed for epoch={} account={}: {}; the next sweep "
+              "retries it",
+              log_label, cleanup_instruction, buffer.epoch_index, buffer.address.to_string(fc::yield_function_t{}),
+              error);
+      };
+      try {
+         const auto sig = send_cleanup(buffer.epoch_index);
+         ++result.reaped;
+         result.lamports_reaped += buffer.lamports;
+         ilog("outpost_solana_client[{}]: {} closed epoch={} account={} returning {} lamports "
+              "sig={}",
+              log_label, cleanup_instruction, buffer.epoch_index, buffer.address.to_string(fc::yield_function_t{}),
+              buffer.lamports, sig);
+      } catch (const fc::exception& e) {
+         close_threw(e.to_detail_string());
+      } catch (const std::exception& e) {
+         close_threw(e.what());
+      }
+   }
+   return result;
+}
+
+envelope_chunk_sweep_outcome sweep_envelope_chunks(envelope_chunk_sweep_schedule&                  schedule,
+                                                   fc::time_point                                  sweep_start,
+                                                   fc::time_point                                  deadline_abs,
+                                                   const std::optional<envelope_chunk_reap_gates>& gates,
+                                                   const envelope_chunk_sweep_touchpoints&         touchpoints,
+                                                   const std::string&                              log_label) {
+   // Both checks precede every RPC: a backing-off schedule and a spent deadline each cost nothing.
+   if (schedule.backing_off(touchpoints.now())) return envelope_chunk_sweep_outcome::backing_off;
+   if (touchpoints.now() >= deadline_abs) {
+      dlog("outpost_solana_client[{}]: no deadline left for the chunk-buffer sweep; the next call runs it", log_label);
+      return envelope_chunk_sweep_outcome::deadline_spent;
+   }
+   bool discovery_complete = false;
+   const auto deadline_passed = [&] { return touchpoints.now() >= deadline_abs; };
+   /// Attribute the back-off warning to this client for both thrown reads and returned walks.
+   const auto warn_deadline_backoff = [&] {
+      wlog("outpost_solana_client[{}]: chunk-buffer sweep reached {} consecutive deadline stops without progress; "
+           "sweeps retry after {} s",
+           log_label, ENVELOPE_CHUNK_SWEEP_DEADLINE_STOP_LIMIT,
+           ENVELOPE_CHUNK_SWEEP_RETRY_BACKOFF.to_seconds());
+   };
+
+   /// Only attribute read exhaustion to the endpoint when it had the full sweep budget.
+   const auto warn_discovery_exhausted = [&] {
+      if (deadline_abs - sweep_start >= ENVELOPE_CHUNK_SWEEP_BUDGET) {
+         wlog("outpost_solana_client[{}]: chunk-buffer gate/discovery reads exhausted the sweep budget "
+              "({} s) before any close attempt; the reads alone used the full budget",
+              log_label, ENVELOPE_CHUNK_SWEEP_BUDGET.to_seconds());
+      } else {
+         ilog("outpost_solana_client[{}]: chunk-buffer gate/discovery reads reached the deadline; "
+              "the caller or outer scope left less than the full {} s sweep budget",
+              log_label, ENVELOPE_CHUNK_SWEEP_BUDGET.to_seconds());
+      }
+   };
+
+   // A throw is a failed sweep -- one that backs off -- only while the deadline still had time on it. A read the
+   // deadline cut short (the RPC transport and the confirmation polling both stop at the scoped deadline and throw)
+   // counts toward a consecutive-stop limit, so one tight tick does not stand every later sweep down.
+   // Repeated slow reads stand down every sweep; all paths share the same short budget.
+   // The test is the clock, not the exception type: an RPC's own connect or read timeout also throws
+   // `fc::timeout_exception`, and a dead endpoint must back off.
+   const auto sweep_threw = [&](const std::string& error) {
+      if (deadline_passed()) {
+         if (!discovery_complete) warn_discovery_exhausted();
+         ilog("outpost_solana_client[{}]: chunk-buffer sweep stopped at its deadline: {}",
+              log_label, error);
+         if (schedule.record_deadline_stop(touchpoints.now())) warn_deadline_backoff();
+         return envelope_chunk_sweep_outcome::cut_short;
+      }
+      schedule.record_failure(touchpoints.now());
+      wlog("outpost_solana_client[{}]: chunk-buffer sweep failed: {}; the buffers stay on chain and the sweep "
+           "retries them after {} s",
+           log_label, error, ENVELOPE_CHUNK_SWEEP_RETRY_BACKOFF.to_seconds());
+      return envelope_chunk_sweep_outcome::failed;
+   };
+   try {
+      const auto cursors = gates.has_value() ? *gates : touchpoints.read_gates();
+      if (deadline_passed()) {
+         warn_discovery_exhausted();
+         if (schedule.record_deadline_stop(touchpoints.now())) warn_deadline_backoff();
+         return envelope_chunk_sweep_outcome::cut_short;
+      }
+      // Not due: no epoch has settled since the last complete sweep, so nothing new can be reapable.
+      if (!schedule.due(cursors.next_epoch_index, touchpoints.now())) {
+         schedule.reset_deadline_stops();
+         return envelope_chunk_sweep_outcome::not_due;
+      }
+
+      const auto buffers = touchpoints.read_buffers();
+      // Tallies are reaped only where the program declares their closer; both discoveries run before any close so
+      // one deadline and one cut-off reconciliation cover the two kinds.
+      const bool reap_tallies = touchpoints.read_epoch_deliveries && touchpoints.send_epoch_deliveries_cleanup;
+      const auto tallies = reap_tallies ? touchpoints.read_epoch_deliveries() : std::vector<reapable_account>{};
+      discovery_complete = true;
+      if (deadline_passed()) warn_discovery_exhausted();
+      std::vector<reapable_account> discovered = buffers;
+      discovered.insert(discovered.end(), tallies.begin(), tallies.end());
+      const auto already_closed = schedule.reconcile_cut_off_close(discovered);
+      auto result = drive_reap(cursors, buffers, deadline_passed, touchpoints.send_cleanup, log_label,
+                               touchpoints.account_absent, CLEANUP_ENVELOPE_CHUNKS_INSTRUCTION);
+      const auto tally_result =
+         drive_reap(cursors, tallies, deadline_passed, touchpoints.send_epoch_deliveries_cleanup, log_label,
+                    touchpoints.account_absent, CLEANUP_EPOCH_DELIVERIES_INSTRUCTION);
+      const auto log_walk = [&](std::string_view walk, const envelope_chunk_reap_result& walked) {
+         if (walked.reaped + walked.already_closed + walked.failed + walked.deferred == 0) return;
+         ilog("outpost_solana_client[{}]: {} sweep at next_epoch={} closed {} ({} lamports), failed {}, "
+              "already closed {} (rent not attributed), deferred {}{}, {} not yet settled",
+              log_label, walk, cursors.next_epoch_index, walked.reaped, walked.lamports_reaped, walked.failed,
+              walked.already_closed, walked.deferred, walked.deadline_reached ? " (stopped at the deadline)" : "",
+              walked.not_yet_eligible);
+      };
+      log_walk("chunk-buffer", result);
+      log_walk("delivery-tally", tally_result);
+      result.append(tally_result);
+      // The last sweep's cut-off close (of either kind) that discovery no longer lists landed after all.
+      if (already_closed > 0) {
+         ilog("outpost_solana_client[{}]: the close the last sweep's deadline cut off had landed; rent not attributed",
+              log_label);
+      }
+      result.already_closed += already_closed;
+      if (schedule.record(cursors.next_epoch_index, result, touchpoints.now())) warn_deadline_backoff();
+      return envelope_chunk_sweep_outcome::swept;
+   } catch (const fc::exception& e) {
+      return sweep_threw(e.to_detail_string());
+   } catch (const std::exception& e) {
+      return sweep_threw(e.what());
+   }
+}
+
+bool skip_settled_epoch_delivery(uint32_t                                                     epoch_index,
+                                 const std::function<envelope_chunk_reap_gates()>&            read_gates,
+                                 const std::function<void(const envelope_chunk_reap_gates&)>& sweep,
+                                 const std::string&                                           log_label) {
+   // Never let the settled check block delivery: an unread cursor means "not known settled", so upload as usual.
+   const auto check_failed = [&](const std::string& error) {
+      wlog("outpost_solana_client[{}]: settled-epoch check for epoch={} failed: {}; delivering normally", log_label,
+           epoch_index, error);
+   };
+   std::optional<envelope_chunk_reap_gates> gates;
+   try {
+      gates = read_gates();
+   } catch (const fc::exception& e) {
+      check_failed(e.to_detail_string());
+      return false;
+   } catch (const std::exception& e) {
+      check_failed(e.what());
+      return false;
+   }
+   if (!outpost_epoch_settled(*gates, epoch_index)) return false;
+
+   ilog("outpost_solana_client[{}]: epoch_in epoch={} skipped; the outpost already settled it (next_epoch={})",
+        log_label, epoch_index, gates->next_epoch_index);
+   sweep(*gates);
+   return true;
+}
+
+std::vector<char> read_envelope_then_sweep_when_idle(const std::function<std::vector<char>()>& read_envelope,
+                                                     const std::function<void(fc::time_point)>& sweep,
+                                                     fc::time_point                            deadline_abs) {
+   auto envelope = read_envelope();
+   if (envelope.empty()) sweep(deadline_abs);
+   return envelope;
+}
+
 std::optional<fc::sha256> decode_envelope_log_digest(opp_solana_outpost_client&  program_client,
                                                      const std::vector<uint8_t>& account_data,
                                                      uint32_t                    epoch_index) {
@@ -1317,16 +2037,20 @@ std::optional<fc::sha256> decode_envelope_log_digest(opp_solana_outpost_client& 
    return std::nullopt;
 }
 
-uint16_t decode_first_unstaged_chunk(opp_solana_outpost_client&                              program_client,
+namespace {
+
+/// Decode a buffer belonging to this upload; both resume and terminal admission validate the same identity/shape.
+std::optional<fc::variant_object> decode_matching_envelope_chunks(
+                                     opp_solana_outpost_client&                              program_client,
                                      const std::optional<fc::network::solana::account_info>& buffer,
                                      uint32_t                                                epoch_index,
                                      uint16_t                                                total_chunks,
                                      uint32_t                                                total_bytes,
                                      const fc::network::solana::solana_public_key&           uploader) {
    // Absent, or still system-owned before its first chunk created it: nothing staged.
-   if (!buffer.has_value() || buffer->data.empty() || buffer->owner != program_client.program_id) return 0;
+   if (!buffer.has_value() || buffer->data.empty() || buffer->owner != program_client.program_id) return std::nullopt;
    const auto* program = program_client.get_program();
-   if (program == nullptr || program->find_account(envelope_chunks::account_name) == nullptr) return 0;
+   if (program == nullptr || program->find_account(envelope_chunks::account_name) == nullptr) return std::nullopt;
 
    // The account is bytemuck `repr(C)` with explicit padding, so its header decodes byte-for-byte as the Borsh
    // fields the IDL declares; the staged payload tail past the header is simply not read.
@@ -1350,21 +2074,35 @@ uint16_t decode_first_unstaged_chunk(opp_solana_outpost_client&                 
            "seeded by epoch={} uploader={}; the loaded IDL disagrees with the program, uploading from chunk 0",
            epoch_index, decoded_epoch, decoded_operator.to_string(fc::yield_function_t{}), epoch_index,
            uploader.to_string(fc::yield_function_t{}));
-      return 0;
+      return std::nullopt;
    }
    // A different `total_chunks` / `total_bytes` is a real shape change, which the program itself reports as
    // `ChunkBufferShapeMismatch` on chunk 0.
    if (header[envelope_chunks::field_total_chunks].as_uint64() != total_chunks ||
        header[envelope_chunks::field_total_bytes].as_uint64() != total_bytes) {
-      return 0;
+      return std::nullopt;
    }
+   return header;
+}
+
+} // namespace
+
+uint16_t decode_first_unstaged_chunk(opp_solana_outpost_client&                              program_client,
+                                     const std::optional<fc::network::solana::account_info>& buffer,
+                                     uint32_t                                                epoch_index,
+                                     uint16_t                                                total_chunks,
+                                     uint32_t                                                total_bytes,
+                                     const fc::network::solana::solana_public_key&           uploader) {
+   const auto header = decode_matching_envelope_chunks(program_client, buffer, epoch_index, total_chunks,
+                                                       total_bytes, uploader);
+   if (!header) return 0;
    // Never resume past what the account's length can hold. A misread `received_chunks` (an IDL whose field order
    // drifted from the program) would otherwise start every tick at a chunk the program rejects as out of order.
    const size_t   staged_bytes   = buffer->data.size() > envelope_chunks::data_offset
                                       ? buffer->data.size() - envelope_chunks::data_offset
                                       : 0;
    const uint64_t chunks_by_size = (staged_bytes + SOLANA_MAX_CHUNK_BYTES - 1) / SOLANA_MAX_CHUNK_BYTES;
-   const uint64_t received       = header[envelope_chunks::field_received_chunks].as_uint64();
+   const uint64_t received       = (*header)[envelope_chunks::field_received_chunks].as_uint64();
    if (received > chunks_by_size) {
       // The program sizes the account to exactly the bytes received, so this too means the decode disagrees with it.
       wlog("outpost_solana_client: EnvelopeChunks for epoch={} claims received_chunks={} but holds only {} staged "
@@ -1432,6 +2170,27 @@ outpost_solana_client::outpost_solana_client(
       // a dlog -- the outpost would stop settling with no error anywhere.
       // Fail at boot instead, where the IDL is still fixable.
       outpost_solana_client_detail::assert_epoch_deliveries_shape(*_program_client->get_program());
+      // Every delivery stages an `EnvelopeChunks` buffer the relay pays rent for, and only the reaper returns it.
+      // Require cleanup declarations and validate the header offsets used by discovery before the first sweep.
+      FC_ASSERT(_program_client->has_idl(CLEANUP_ENVELOPE_CHUNKS_INSTRUCTION),
+                "outpost program IDL lacks `{}`; this relay could never return its chunk-buffer rent",
+                CLEANUP_ENVELOPE_CHUNKS_INSTRUCTION);
+      for (const auto* account_name : {envelope_chunks::account_name, outpost_config::account_name}) {
+         FC_ASSERT(_program_client->get_program()->find_account(account_name),
+                   "outpost program IDL declares no {}; the chunk-buffer reaper reads it", account_name);
+      }
+      outpost_solana_client_detail::assert_envelope_chunks_shape(*_program_client);
+      outpost_solana_client_detail::assert_envelope_chunk_gate_shapes(*_program_client);
+      // The relay reads the outpost's outbound backlog count from a fixed offset.
+      outpost_solana_client_detail::assert_outbound_backlog_shape(*_program_client);
+      // The tally closer is newer than the chunk closer, so a program without it is accepted and its tallies are
+      // left alone. Where it is declared, the sweep filters tallies on `payer` at a fixed offset; check it here.
+      if (_program_client->has_idl(CLEANUP_EPOCH_DELIVERIES_INSTRUCTION)) {
+         outpost_solana_client_detail::assert_epoch_deliveries_payer_shape(*_program_client);
+      } else {
+         ilog("outpost_solana_client[{}]: IDL declares no `{}`; this relay leaves its EpochDeliveries rent on chain",
+              to_string(), CLEANUP_EPOCH_DELIVERIES_INSTRUCTION);
+      }
       // `DistributionState` is read only for DESYNDICATE_LIQ manifests, and only
       // the integrated liqsol-core program declares it -- a standalone outpost
       // IDL has no syndicated pool to release from, and its DistributionState
@@ -1490,23 +2249,10 @@ outpost_solana_client::read_epoch_dispatch_progress(uint32_t epoch_index) {
       return progress;
    }
 
-   const auto decoded =
+   const fc::variant decoded =
       _program_client->decode_account_info_data(epoch_deliveries::account_name, account_info->data);
-   const auto& row = decoded.get_object();
-   // Both fields are boot-validated for this role (`assert_epoch_deliveries_shape`),
-   // so their absence here means the loaded IDL changed under a running relay.
-   // Assert rather than default: a defaulted `consensus_reached` reads as "not
-   // reached" and would no-op the crank on every tick with only a dlog, which
-   // is exactly the silent epoch stall the boot check exists to prevent.
-   FC_ASSERT(row.contains(epoch_deliveries::field_consensus_reached) &&
-                row.contains(epoch_deliveries::field_dispatched_count),
-             "EpochDeliveries decoded without '{}' / '{}'; the loaded IDL disagrees with the "
-             "deployed program and the dispatch cursor cannot be read",
-             epoch_deliveries::field_consensus_reached, epoch_deliveries::field_dispatched_count);
-   progress.consensus_reached = row[epoch_deliveries::field_consensus_reached].as_bool();
-   progress.dispatched_count =
-      static_cast<uint32_t>(row[epoch_deliveries::field_dispatched_count].as_uint64());
-   return progress;
+   return outpost_solana_client_detail::decode_epoch_dispatch_progress(decoded.get_object(),
+                                                                      _entry->client->get_pubkey());
 }
 
 uint16_t outpost_solana_client::read_first_unstaged_chunk(uint32_t epoch_index, uint16_t total_chunks,
@@ -1531,6 +2277,44 @@ uint16_t outpost_solana_client::read_first_unstaged_chunk(uint32_t epoch_index, 
       return upload_from_zero(e.to_detail_string());
    } catch (const std::exception& e) {
       return upload_from_zero(e.what());
+   }
+}
+
+bool outpost_solana_client::wait_for_confirmed_envelope_chunks(uint32_t epoch_index, uint16_t total_chunks,
+                                                               uint32_t total_bytes, fc::time_point deadline_abs) {
+   const auto uploader = _entry->client->get_pubkey();
+   const auto buffer_pda = derive_envelope_chunks_pda(_program_id, epoch_index, uploader);
+   const fc::task::retry_options retry{.total_timeout = deadline_abs - fc::time_point::now()};
+   try {
+      return fc::task::retry_until<bool>(OP_CONFIRM_ENVELOPE_CHUNKS, retry, [&]() -> std::optional<bool> {
+         const auto buffer = read_envelope_chunk_buffer(buffer_pda, fc::network::solana::commitment_t::confirmed);
+         const auto header = outpost_solana_client_detail::decode_matching_envelope_chunks(
+            *_program_client, buffer, epoch_index, total_chunks, total_bytes, uploader);
+         // Resume deliberately clamps suspicious counts. Terminal admission must instead prove the exact
+         // count and complete payload: a short last chunk can have the same rounded-up chunk count.
+         if (header && (*header)[envelope_chunks::field_received_chunks].as_uint64() == total_chunks &&
+             buffer->data.size() == envelope_chunks::data_offset + total_bytes) {
+            return true;
+         }
+         // Another operator may settle the epoch and its owner may reap the buffer while we wait. Confirmed
+         // settlement makes this delivery a late no-op; do not require a buffer that no longer needs to exist.
+         const auto gates = read_envelope_chunk_reap_gates();
+         if (outpost_solana_client_detail::outpost_epoch_settled(gates, epoch_index)) {
+            ilog("outpost_solana_client[{}]: epoch_in epoch={} settled while waiting for confirmed chunks",
+                 to_string(), epoch_index);
+            reap_settled_envelope_chunks(deadline_abs, gates);
+            return false;
+         }
+         return std::nullopt;
+      });
+   } catch (const fc::exception& e) {
+      SYS_THROW(chain::outpost_delivery_incomplete_exception,
+                "outpost_solana_client[{}]: epoch={} chunk buffer is not confirmed complete; "
+                "the next tick retries delivery ({})", to_string(), epoch_index, e.top_message());
+   } catch (const std::exception& e) {
+      SYS_THROW(chain::outpost_delivery_incomplete_exception,
+                "outpost_solana_client[{}]: epoch={} chunk buffer is not confirmed complete; "
+                "the next tick retries delivery ({})", to_string(), epoch_index, e.what());
    }
 }
 
@@ -1569,6 +2353,96 @@ std::string outpost_solana_client::send_dispatch_attestations(
    accounts.insert(accounts.end(), extra_remaining_accounts.begin(),
                    extra_remaining_accounts.end());
    return _program_client->execute_tx_and_confirm(instr, accounts, params, pre_ixs);
+}
+
+std::vector<std::optional<fc::network::solana::account_info>> outpost_solana_client::read_multiple_accounts(
+   const std::vector<fc::network::solana::solana_public_key>& accounts, fc::network::solana::commitment_t commitment,
+   const std::optional<fc::network::solana::data_slice>& slice) {
+   return _entry->client->get_multiple_accounts(accounts, commitment, slice);
+}
+
+fc::variant outpost_solana_client::read_program_accounts(
+   const fc::network::solana::solana_public_key& program_id, const std::vector<fc::variant>& filters,
+   fc::network::solana::commitment_t commitment, const std::optional<fc::network::solana::data_slice>& slice) {
+   return _entry->client->get_program_accounts(program_id, filters, commitment, slice);
+}
+
+outpost_solana_client_detail::envelope_chunk_reap_gates outpost_solana_client::read_envelope_chunk_reap_gates() {
+   // One confirmed bank observes the atomic drain and riding emit together.
+   const auto infos = read_multiple_accounts(
+      {_program_client->config_pda, _program_client->latest_outbound_envelope_pda},
+      fc::network::solana::commitment_t::confirmed,
+      fc::network::solana::data_slice{.offset = 0, .length = REAP_GATE_HEADER_BYTES});
+   return outpost_solana_client_detail::decode_envelope_chunk_reap_gates(*_program_client, infos);
+}
+
+std::vector<outpost_solana_client_detail::reapable_account>
+outpost_solana_client::read_own_envelope_chunk_buffers() {
+   const auto* program = _program_client->get_program();
+   FC_ASSERT(program != nullptr, "no IDL program loaded");
+   const auto* chunks_account = program->find_account(envelope_chunks::account_name);
+   FC_ASSERT(chunks_account != nullptr, "outpost program IDL declares no {}", envelope_chunks::account_name);
+
+   const auto uploader = _entry->client->get_pubkey();
+   const auto result   = read_program_accounts(
+      _program_id, outpost_solana_client_detail::envelope_chunk_buffer_filters(chunks_account->discriminator, uploader),
+      fc::network::solana::commitment_t::confirmed, outpost_solana_client_detail::envelope_chunk_buffer_header_slice());
+   return outpost_solana_client_detail::decode_envelope_chunk_buffers(*_program_client, result, uploader);
+}
+
+std::vector<outpost_solana_client_detail::reapable_account> outpost_solana_client::read_own_epoch_deliveries() {
+   const auto* program = _program_client->get_program();
+   FC_ASSERT(program != nullptr, "no IDL program loaded");
+   const auto* tally_account = program->find_account(epoch_deliveries::account_name);
+   FC_ASSERT(tally_account != nullptr, "outpost program IDL declares no {}", epoch_deliveries::account_name);
+
+   const auto payer = _entry->client->get_pubkey();
+   // Whole accounts, not a header slice: `payer` is the only field the filter needs at a fixed offset, and the IDL
+   // decode of the full tally is what checks the rest. The filter returns only this relay's own tallies.
+   const auto result = read_program_accounts(
+      _program_id, outpost_solana_client_detail::epoch_deliveries_filters(tally_account->discriminator, payer),
+      fc::network::solana::commitment_t::confirmed, std::nullopt);
+   return outpost_solana_client_detail::decode_epoch_deliveries(*_program_client, result, payer);
+}
+
+std::optional<fc::network::solana::account_info> outpost_solana_client::read_envelope_chunk_buffer(
+   const fc::network::solana::solana_public_key& address, fc::network::solana::commitment_t commitment) {
+   return _entry->client->get_account_info(address, commitment);
+}
+
+void outpost_solana_client::reap_settled_envelope_chunks(
+   fc::time_point                                                               deadline_abs,
+   const std::optional<outpost_solana_client_detail::envelope_chunk_reap_gates>& gates) {
+   const auto sweep_start = fc::time_point::now();
+   deadline_abs = fc::task::clamp_to_current_deadline(
+      std::min(deadline_abs, sweep_start + outpost_solana_client_detail::ENVELOPE_CHUNK_SWEEP_BUDGET));
+   // Every RPC the sweep makes -- the gate read, the discovery read, each close and its confirmation polling -- runs
+   // under this scope, so none outlives `deadline_abs` (a nested scope only ever shortens the caller's).
+   fc::task::deadline_scope rpc_deadline(deadline_abs);
+   const bool reap_epoch_deliveries = _program_client->has_idl(CLEANUP_EPOCH_DELIVERIES_INSTRUCTION);
+   outpost_solana_client_detail::sweep_envelope_chunks(
+      _chunk_sweep_schedule, sweep_start, deadline_abs, gates,
+      {
+         .now          = &fc::time_point::now,
+         .read_gates   = [this] { return read_envelope_chunk_reap_gates(); },
+         .read_buffers = [this] { return read_own_envelope_chunk_buffers(); },
+         .send_cleanup = [this](uint32_t epoch_index) { return _program_client->cleanup_envelope_chunks(epoch_index); },
+         .account_absent = [this](const outpost_solana_client_detail::reapable_account& buffer) {
+            return !read_envelope_chunk_buffer(buffer.address, ENVELOPE_CHUNK_ABSENCE_COMMITMENT).has_value();
+         },
+         // Bound only where the program declares the tally closer (checked at boot); otherwise the sweep reaps
+         // chunk buffers alone.
+         .read_epoch_deliveries = reap_epoch_deliveries
+                                     ? std::function<std::vector<outpost_solana_client_detail::reapable_account>()>(
+                                          [this] { return read_own_epoch_deliveries(); })
+                                     : nullptr,
+         .send_epoch_deliveries_cleanup =
+            reap_epoch_deliveries ? std::function<std::string(uint32_t)>([this](uint32_t epoch_index) {
+                                       return _program_client->cleanup_epoch_deliveries(epoch_index);
+                                    })
+                                  : nullptr,
+      },
+      to_string());
 }
 
 std::string outpost_solana_client::drain_dispatch(
@@ -1816,10 +2690,82 @@ std::string outpost_solana_client::deliver_outbound_envelope(
    const uint16_t total_chunks = static_cast<uint16_t>(
       (total + SOLANA_MAX_CHUNK_BYTES - 1) / SOLANA_MAX_CHUNK_BYTES);
 
+   // An epoch the outpost has already settled has nothing left to deliver: the program answers every `epoch_in` for
+   // it with a late no-op. This check has to come before the staged-chunk read, because the sweep closes a settled
+   // epoch's buffer -- a later delivery retry for that epoch would then find no buffer, read 0 chunks staged, and
+   // re-send every chunk plus the terminal call as paid no-ops, overrunning the delivery deadline on a large envelope
+   // every tick. An empty tx id reports settled state; the job still waits for inbound depot delivery.
+   //
+   // The gates are read at `confirmed`, the commitment the sweep reads them at. A buffer is reaped only after a
+   // `confirmed` read showed its epoch settled, and a later `confirmed` read from the same node normally still shows it
+   // settled, so a retry for a reaped epoch takes this branch and never reaches the re-upload below. That assumes one
+   // RPC node, or nodes that agree: `confirmed` can still revert, and a load-balanced endpoint can answer from a node
+   // that is behind. When such a read shows a reaped epoch open, the retry re-sends its chunks and terminal call
+   // as paid late no-ops; a later retry reads the cursor past the epoch again and takes this branch.
+   if (outpost_solana_client_detail::skip_settled_epoch_delivery(
+          epoch_index, [this] {
+             // This optional read must leave time for upload even when the endpoint stalls.
+             fc::task::deadline_scope check_deadline(
+                fc::time_point::now() + outpost_solana_client_detail::ENVELOPE_CHUNK_SETTLED_CHECK_BUDGET);
+             return read_envelope_chunk_reap_gates();
+          },
+          [&](const outpost_solana_client_detail::envelope_chunk_reap_gates& gates) {
+             reap_settled_envelope_chunks(deadline_abs, gates);
+          },
+          to_string())) {
+      return {};
+   }
+
+   // A delivery the outpost already recorded under this relay is not sent again (`sends_delivery`): it awaits the
+   // rest of the group, and the job calls every tick until the depot records this operator's inbound reply. A failed
+   // or timed-out read is not known recorded, and the delivery goes out as usual.
+   std::optional<outpost_solana_client_detail::epoch_dispatch_progress> progress;
+   try {
+      // Like the settled check, this optional read must leave time for the upload even when the endpoint stalls.
+      fc::task::deadline_scope check_deadline(fc::time_point::now() +
+                                              outpost_solana_client_detail::ENVELOPE_CHUNK_SETTLED_CHECK_BUDGET);
+      progress = read_epoch_dispatch_progress(epoch_index);
+   } catch (const fc::exception& e) {
+      wlog("outpost_solana_client[{}]: delivery record read for epoch={} failed: {}; delivering normally", to_string(),
+           epoch_index, e.to_detail_string());
+   } catch (const std::exception& e) {
+      wlog("outpost_solana_client[{}]: delivery record read for epoch={} failed: {}; delivering normally", to_string(),
+           epoch_index, e.what());
+   }
+   const fc::time_point now = fc::time_point::now();
+   if (progress &&
+       !outpost_solana_client_detail::sends_delivery(epoch_index, *progress, now, _last_reseedable_resend)) {
+      // Kept so the inbound read drains the epoch once it tips, after a restart too.
+      _delivered_envelope = std::make_pair(epoch_index, envelope_bytes);
+      dlog("outpost_solana_client[{}]: epoch={} delivery already recorded (consensus_reached={}); nothing to send",
+           to_string(), epoch_index, progress->consensus_reached);
+      if (progress->consensus_reached) {
+         try {
+            drain_dispatch(epoch_index, envelope_bytes, deadline_abs - fc::time_point::now());
+         } catch (const fc::exception& e) {
+            wlog("outpost_solana_client[{}]: dispatch drain of recorded epoch={} failed: {}; a later drain resumes "
+                 "from the on-chain cursor",
+                 to_string(), epoch_index, e.to_detail_string());
+         } catch (const std::exception& e) {
+            wlog("outpost_solana_client[{}]: dispatch drain of recorded epoch={} failed: {}; a later drain resumes "
+                 "from the on-chain cursor",
+                 to_string(), epoch_index, e.what());
+         }
+      }
+      return {};
+   }
+   if (progress && progress->delivered_by_self) {
+      _last_reseedable_resend = now;
+      ilog("outpost_solana_client[{}]: epoch={} delivery recorded and not tipped; re-sending the terminal call so the "
+           "outpost re-runs its tally over the epoch's current group",
+           to_string(), epoch_index);
+   }
+
    // Stream the envelope into the per-(epoch, signer) chunk buffer. Each call
    // goes through `solana_program_client::execute_tx_and_confirm`, which
-   // serialises submission + waits for `processed`-commitment confirmation
-   // before returning. Chunks are submitted sequentially -- the **batch
+   // serialises submission + waits for `processed` on data chunks and `confirmed`
+   // on the terminal delivery. A confirmed buffer read below bridges those two
+   // commitments for fresh uploads and terminal-only resumes. Chunks are submitted sequentially -- the **batch
    // operator's delivery instruction family is `epoch_in`**: all non-empty
    // data chunks stage bytes, then the terminal call triggers the program's
    // `finalize_envelope`. Settlement follows through `dispatch_attestations`.
@@ -1860,7 +2806,13 @@ std::string outpost_solana_client::deliver_outbound_envelope(
               to_string(), epoch_index, next_chunk, total_chunks, len, last_sig);
       }
 
-      // Memoize once the buffer is fully staged: the program refuses to crank a
+      // A processed data success (including a complete resume read) does not establish that terminal preflight
+      // can see this buffer. Wait for the exact buffer at confirmed, under this same delivery deadline.
+      if (!wait_for_confirmed_envelope_chunks(epoch_index, total_chunks, static_cast<uint32_t>(total), deadline_abs))
+         return {};
+      throw_if_past_deadline(deadline_abs, OP_EPOCH_IN);
+
+      // Memoize once the buffer is confirmed fully staged: the program refuses to crank a
       // partial buffer (TerminalChunkBeforeDataComplete), so the crank-once-consensus-
       // tips path is only reachable from a COMPLETE staged buffer. A partial upload
       // leaves this unset and the next run_outbound tick resumes from the buffer's
@@ -1919,6 +2871,11 @@ std::string outpost_solana_client::deliver_outbound_envelope(
            "cursor",
            to_string(), epoch_index, e.what());
    }
+   // Return the rent of buffers this relay staged for OLDER epochs that have since settled. The epoch just delivered
+   // is rarely among them: the drain above confirms at `processed`, while the sweep reads its gates at `confirmed`,
+   // which normally still shows this epoch open -- a later sweep reaps its buffer. Best-effort and non-throwing, like
+   // the drain: the delivery has already landed.
+   reap_settled_envelope_chunks(deadline_abs);
    return last_sig;
 }
 
@@ -1938,6 +2895,22 @@ std::optional<fc::sha256> outpost_solana_client::read_emitted_envelope_digest(ui
    return outpost_solana_client_detail::decode_envelope_log_digest(*_program_client, info->data, epoch_index);
 }
 
+outbound_backlog outpost_solana_client::read_outbound_backlog(fc::microseconds deadline) {
+   const fc::time_point     deadline_abs = fc::time_point::now() + deadline;
+   fc::task::deadline_scope rpc_deadline(deadline_abs);
+   throw_if_past_deadline(deadline_abs, OP_READ_OUTBOUND_BACKLOG);
+
+   // One `confirmed` bank, the reap gates' commitment: the count and the latest emitted epoch agree.
+   const std::vector<std::optional<fc::network::solana::account_info>> infos = read_multiple_accounts(
+      {_program_client->outbound_message_buffer_pda, _program_client->latest_outbound_envelope_pda},
+      fc::network::solana::commitment_t::confirmed,
+      fc::network::solana::data_slice{.offset = 0, .length = OUTBOUND_BACKLOG_HEADER_BYTES});
+   const outbound_backlog backlog = outpost_solana_client_detail::decode_outbound_backlog(*_program_client, infos);
+   dlog("outpost_solana_client[{}]: outbound backlog outbound_epoch={} pending={} oldest_ms={}", to_string(),
+        backlog.outbound_epoch, backlog.pending_count, backlog.oldest_pending_ms);
+   return backlog;
+}
+
 std::vector<char> outpost_solana_client::read_inbound_envelope(
    uint32_t         epoch_index,
    fc::microseconds deadline) {
@@ -1950,8 +2923,8 @@ std::vector<char> outpost_solana_client::read_inbound_envelope(
    // once the epoch's inbound dispatch cursor drains, and this method is the
    // call the relay makes every tick for exactly as long as that envelope is
    // missing -- so it doubles as the standing recovery driver for a stuck
-   // cursor (any elected operator's tick can unstick it; the epoch-overdue
-   // window stays open). Best-effort: a drain failure is logged with the
+   // cursor (any elected operator's tick can unstick it, however long the
+   // epoch runs). Best-effort: a drain failure is logged with the
    // chain-side reason and the read proceeds -- an undrained epoch simply
    // reads back empty via the stale-epoch check below, and the next tick
    // resumes from the on-chain cursor. Consensus-not-reached is a cheap
@@ -1971,6 +2944,20 @@ std::vector<char> outpost_solana_client::read_inbound_envelope(
               to_string(), epoch_index, e.what());
       }
    }
+
+   // A found envelope goes straight back: the caller delivers it to the depot only after this returns, so a sweep here
+   // would sit in front of that delivery. An empty read is an idle tick, and only that tick sweeps the chunk buffers,
+   // within `ENVELOPE_CHUNK_SWEEP_BUDGET` -- the tick that finds the confirmed cursor moved often reads the
+   // finalized envelope still empty, and the caller holds its job lock across this call.
+   return outpost_solana_client_detail::read_envelope_then_sweep_when_idle(
+      [&] { return read_latest_outbound_envelope(epoch_index, deadline_abs); },
+      [this](fc::time_point sweep_deadline_abs) { reap_settled_envelope_chunks(sweep_deadline_abs); },
+      deadline_abs);
+}
+
+std::vector<char> outpost_solana_client::read_latest_outbound_envelope(uint32_t       epoch_index,
+                                                                       fc::time_point deadline_abs) {
+   throw_if_past_deadline(deadline_abs, OP_READ_LATEST);
 
    // Single RPC: fetch the `latest_outbound_envelope` PDA. The Solana
    // program overwrites this account with the most recent emitted

@@ -16,8 +16,8 @@ expected_results = [
         "file": "unittests/snapshots/snap_v1.bin.gz",
         "result": {
             "version": 1,
-            "chain_id": "087244f65e31c0106a58554b8f855e30ae657efb98c6c40348bb14db8bdb3f8e",
-            "head_block_id": "0000001d04f1dfed1c0a1617379f4a2aeeaa8f1fae50423fd29b8479f523ebaf",
+            "chain_id": "ee2335a729e7d39bc8d43581a10311f9311a2c4f02461c131c67cd18034004bf",
+            "head_block_id": "0000001d7e96930329a8ecde195b1d67c18d2a7d18ade297d13c65b507fa2d8b",
             "head_block_num": 29,
             "head_block_time": "2025-01-01T00:00:14.000"
         }

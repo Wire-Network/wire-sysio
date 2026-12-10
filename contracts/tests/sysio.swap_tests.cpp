@@ -110,8 +110,11 @@ public:
         set_abi( "anothertoken"_n, contracts::token_abi().data() );
         set_privileged( "anothertoken"_n );
 
+        // Privileged like the deployment makes it (sysio.roa::setsyscode): its
+        // pair-token balance rows are billed to sysio.
         set_code( "sysio.swap"_n, contracts::swap_wasm() );
         set_abi( "sysio.swap"_n, contracts::swap_abi().data() );
+        set_privileged( "sysio.swap"_n );
 
         set_code( "carol"_n, contracts::token_wasm() );
         set_abi( "carol"_n, contracts::token_abi().data() );
@@ -225,20 +228,6 @@ public:
             ( "memo", memo)
         );
     }
-    action_result open( name owner, symbol sym, name ram_payer ) {
-        return push_action( "sysio.swap"_n, owner, "open"_n, mvo()
-            ( "owner", owner)
-            ( "symbol", sym)
-            ( "ram_payer", ram_payer)
-        );
-    }
-    action_result openext( name user, name payer, extended_symbol ext_symbol ) {
-        return push_action( "sysio.swap"_n, payer, "openext"_n, mvo()
-            ( "user", user)
-            ( "payer", payer)
-            ( "ext_symbol", ext_symbol)
-        );
-    }
     action_result closeext ( const name user, const name to, const extended_symbol ext_symbol ){ 
         return push_action( "sysio.swap"_n, user, "closeext"_n, mvo()
             ( "user", user )
@@ -267,10 +256,10 @@ public:
     action_result inittoken( name user, symbol new_symbol, extended_asset initial_pool1,
       extended_asset initial_pool2, int initial_fee, name fee_authority, asset locked_shares,
       std::optional<extended_symbol> yield_leg = std::nullopt ){
-        // inittoken bills the new rows to `user`, so the action must carry the
-        // user's sysio.payer permission in addition to the two active authorities.
+        // inittoken needs the user's and the contract's authority; the pair's rows
+        // are billed to sysio.
         return push_swap_action( "inittoken"_n,
-          { {user, config::sysio_payer_name}, {user, config::active_name}, {"sysio.swap"_n, config::active_name} },
+          { {user, config::active_name}, {"sysio.swap"_n, config::active_name} },
           mvo()
           ( "user", user)
           ("new_symbol", new_symbol)
@@ -306,10 +295,9 @@ public:
     vector<char> pending_payout( name contract ) {
         return get_kv_row( "sysio.swap"_n, "yieldpayouts"_n, { contract.to_uint64_t() } );
     }
-    // fundyield is the funder's own call; the fixture adds its payer permission,
-    // which the row is billed to.
+    // fundyield is the funder's own call; its row is billed to sysio.
     action_result fundyield( name from, symbol_code pair_token, asset quantity ) {
-        return push_action( "sysio.swap"_n, from, "fundyield"_n, mvo()
+        return push_swap_action( "fundyield"_n, { {from, config::active_name} }, mvo()
           ( "from", from )( "pair_token", pair_token )( "quantity", quantity )
         );
     }
@@ -319,6 +307,18 @@ public:
     action_result cancelyield( name from ) { return cancelyield( from, from ); }
     int64_t ram_usage( name account ) const {
         return control->get_resource_limits_manager().get_account_ram_usage( account );
+    }
+    // The account billed for `user`'s pair-token balance row of `pair_token`.
+    name balance_payer( name user, symbol_code pair_token ) const {
+        return row_payer( "accounts"_n, { user.to_uint64_t(), pair_token.value } );
+    }
+    // The account billed for `user`'s deposit row of `ext`.
+    name deposit_payer( name user, const extended_symbol& ext ) const {
+        return row_payer( "evodexacnts"_n, { user.to_uint64_t(), ext.contract.to_uint64_t(), ext.sym.value() } );
+    }
+    action_result send_pair_token( name from, name to, asset quantity ) {
+        return push_action( "sysio.swap"_n, from, "transfer"_n, mvo()
+          ( "from", from )( "to", to )( "quantity", quantity )( "memo", "" ) );
     }
     // The pending funding announced by `funder`, as a variant; null when none.
     fc::variant pending_funding( name funder ) {
@@ -346,9 +346,9 @@ public:
         action announce;
         announce.account = "sysio.swap"_n;
         announce.name    = "fundyield"_n;
-        // The announcement's row is billed to the funder, so it carries the payer
-        // permission as well as the active one.
-        announce.authorization = { {from, config::sysio_payer_name}, {from, config::active_name} };
+        // The announcement's row is billed to sysio, so it carries only the funder's
+        // active permission.
+        announce.authorization = { {from, config::active_name} };
         announce.data = abi_ser.variant_to_binary( "fundyield",
             mvo()( "from", from )( "pair_token", pair )( "quantity", quantity ),
             fixture_abi_yield_function() );
@@ -462,6 +462,35 @@ public:
         push_transaction( trx );
         produce_block();
     }
+    // A sandwiched tick, atomic as an attacker would send it: `user` exchanges
+    // `front_run` for `front_for`, ticks `pair`, and exchanges `back_run` for
+    // `back_for`, all in ONE transaction, with no minimum on either exchange.
+    void sandwich_tick_in_one_transaction( name user, symbol_code pair, extended_asset front_run, symbol front_for,
+                                           extended_asset back_run, symbol back_for ) {
+        const auto exchange_action = [&]( const extended_asset& in, symbol out_symbol ) {
+            action act;
+            act.account = "sysio.swap"_n;
+            act.name    = "exchange"_n;
+            act.authorization = { {user, config::sysio_payer_name}, {user, config::active_name} };
+            act.data = abi_ser.variant_to_binary( "exchange", mvo()
+                ( "user", user )( "pair_token", pair )( "ext_asset_in", in )( "min_expected", asset(0, out_symbol) ),
+                fixture_abi_yield_function() );
+            return act;
+        };
+        action tick;
+        tick.account = "sysio.swap"_n;
+        tick.name    = "tickyield"_n;
+        tick.authorization = { {user, config::active_name} };
+        tick.data = abi_ser.variant_to_binary( "tickyield", mvo()( "pair_token", pair ), fixture_abi_yield_function() );
+        signed_transaction trx;
+        trx.actions.emplace_back( exchange_action( front_run, front_for ) );
+        trx.actions.emplace_back( std::move(tick) );
+        trx.actions.emplace_back( exchange_action( back_run, back_for ) );
+        set_transaction_headers( trx );
+        trx.sign( get_private_key( user, "active" ), control->get_chain_id() );
+        push_transaction( trx );
+        produce_block();
+    }
     // The pair's tick clock, in microseconds since the epoch.
     int64_t last_tick_us( symbol_code pair ) {
         return fc::time_point::from_iso_string( pair_row( pair )["last_tick"].as_string() ).time_since_epoch().count();
@@ -469,6 +498,14 @@ public:
     // The shadow side the pair recorded at its last setyield or selling tick.
     int64_t last_tick_depth( symbol_code pair ) {
         return pair_row( pair )["last_tick_depth"].as_int64();
+    }
+    // Rewrite the depth cap in the pair's row directly, to hold a cap no action
+    // would accept.
+    void store_depth_cap( symbol_code pair, uint32_t cap_bps ) {
+        auto row = mvo( pair_row( pair ).get_object() );
+        row( "depth_cap_bps", cap_bps );
+        sysio_system::test_support::write_kv_row( *this, "sysio.swap"_n, "stat"_n, pair.value,
+            abi_ser.variant_to_binary( "currency_stats", row, fixture_abi_yield_function() ) );
     }
     // `holder`'s row for `sym` on the shadow token (scope = holder, key = symbol code).
     shadow_account_row shadow_account( name holder, symbol_code sym ) {
@@ -481,8 +518,13 @@ public:
         const auto data = get_kv_row( "sysio.liq"_n, "yieldidx"_n, { sym.value } );
         return data.empty() ? shadow_index_row{ 0, 0, 0 } : fc::raw::unpack<shadow_index_row>( data );
     }
-    // A user's deposit of any extended symbol, resolved without `extend`.
+    // A user's deposit of any extended symbol, resolved without `extend`; 0 without a row.
     int64_t deposit_of( name user, const extended_symbol& ext );
+    // Whether `user` has a deposit row for `ext`.
+    bool has_deposit( name user, const extended_symbol& ext ) {
+        return !get_kv_row( "sysio.swap"_n, "evodexacnts"_n,
+                            { user.to_uint64_t(), ext.contract.to_uint64_t(), ext.sym.value() } ).empty();
+    }
     action_result addliquidity(name user, asset to_buy, asset max_asset1, asset max_asset2) {
         return push_action( "sysio.swap"_n, user, "addliquidity"_n, mvo()
           ( "user", user )
@@ -564,15 +606,23 @@ public:
 
     // Raw KV read of a composite-keyed row: every key word big-endian, in order
     // (for a scoped table the scope is the first word). Empty when absent.
-    vector<char> get_kv_row( name code, name table, std::initializer_list<uint64_t> key_words ) {
+    static std::string kv_key( std::initializer_list<uint64_t> key_words ) {
         std::string key;
         for (uint64_t word : key_words)
             for (int shift = 56; shift >= 0; shift -= 8) key.push_back( char((word >> shift) & 0xff) );
-        const auto& kv_idx = control->db().get_index<chain::kv_index, chain::by_code_key>();
-        const auto itr = kv_idx.find( boost::make_tuple( code, chain::compute_table_id(table.to_uint64_t()),
-                                                         std::string_view(key) ) );
-        if (itr == kv_idx.end()) return {};
-        return vector<char>( itr->value.data(), itr->value.data() + itr->value.size() );
+        return key;
+    }
+    vector<char> get_kv_row( name code, name table, std::initializer_list<uint64_t> key_words ) {
+        const auto row = control->kv().find_row( code, chain::compute_table_id(table.to_uint64_t()), kv_key( key_words ) );
+        if (!row) return {};
+        return vector<char>( row->value.begin(), row->value.end() );
+    }
+    // The account billed for a sysio.swap row, keyed as get_kv_row keys it; the test fails without the row.
+    name row_payer( name table, std::initializer_list<uint64_t> key_words ) const {
+        const auto row = control->kv().find_row( "sysio.swap"_n, chain::compute_table_id(table.to_uint64_t()),
+                                                 kv_key( key_words ) );
+        BOOST_REQUIRE_MESSAGE( row.has_value(), "no " << table << " row" );
+        return row->payer;
     }
     // A user's deposit of `sym`, with the token contract resolved as `extend` does:
     // the evodexacnts row keyed by the extended symbol, scoped by the user.
@@ -619,14 +669,6 @@ public:
         BOOST_REQUIRE_EQUAL( success(), issue( system_token.contract, "alice"_n, "alice"_n, asset( SystemTokenIssuance, system_token.sym ), "") );
         BOOST_REQUIRE_EQUAL( success(), issue( "anothertoken"_n, "bob"_n, "bob"_n, asset::from_string("461168601842738.7903 VOICE"), "") );
         BOOST_REQUIRE_EQUAL( success(), issue( "sysio.token"_n, "alice"_n, "alice"_n, asset::from_string("46116860184273879.03 TUSD"), "") );
-    }
-    void many_openext() {
-        BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, system_token ) );
-        BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, extended_symbol{symbol::from_string("4,VOICE"), "anothertoken"_n}) );
-        BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, extended_symbol{symbol::from_string("2,TUSD"), "sysio.token"_n}) );
-        BOOST_REQUIRE_EQUAL( success(), openext( "bob"_n, "alice"_n, system_token ) );
-        BOOST_REQUIRE_EQUAL( success(), openext( "bob"_n, "alice"_n, extended_symbol{symbol::from_string("4,VOICE"), "anothertoken"_n}) );
-        BOOST_REQUIRE_EQUAL( success(), openext( "bob"_n, "alice"_n, extended_symbol{symbol::from_string("2,TUSD"), "sysio.token"_n}) );
     }
     // The deposits the pools are seeded from. The system token is always
     // accepted; VOICE and TUSD have no pair yet, so their deposits carry the
@@ -793,6 +835,29 @@ namespace yield_reference {
       const wide clip    = std::min( { by_time, cap, wide(queued) } );
       return clip < std::min( wide(clip_floor), wide(queued) ) ? 0 : int64_t( clip );
    }
+
+   // A sandwiched tick in the contract's integer math: sell `front_run` shadow,
+   // let a cap-sized clip sell, then spend the front-run's WIRE buying shadow
+   // back. The shadow the attacker ends up with beyond `front_run`, against a
+   // pool of `pool_shadow`/`pool_wire` whose depth record is `pool_shadow`.
+   int64_t sandwich_gain( int64_t pool_shadow, int64_t pool_wire, int fee, uint32_t cap_bps, int64_t front_run ) {
+      const int64_t front_proceeds = reference::receive( front_run, pool_shadow, pool_wire, fee );
+      const int64_t shadow_after_front = pool_shadow + front_run;
+      const int64_t wire_after_front   = pool_wire - front_proceeds;
+      const int64_t clip = int64_t( wide( std::min( shadow_after_front, pool_shadow ) ) * cap_bps / BpsTotal );
+      const int64_t clip_proceeds = reference::receive( clip, shadow_after_front, wire_after_front, fee );
+      const int64_t bought_back = reference::receive( front_proceeds, wire_after_front - clip_proceeds,
+                                                      shadow_after_front + clip, fee );
+      return bought_back - front_run;
+   }
+   // The best `sandwich_gain` over front-runs from one unit to ten times the
+   // shadow side, each about 5% above the last.
+   int64_t best_sandwich_gain( int64_t pool_shadow, int64_t pool_wire, int fee, uint32_t cap_bps ) {
+      int64_t best = std::numeric_limits<int64_t>::min();
+      for (int64_t front_run = 1; front_run <= 10 * pool_shadow; front_run = front_run * 21 / 20 + 1)
+         best = std::max( best, sandwich_gain( pool_shadow, pool_wire, fee, cap_bps, front_run ) );
+      return best;
+   }
 }
 
 vector<int64_t> sysio_swap_tester::total() {
@@ -809,7 +874,7 @@ vector<int64_t> sysio_swap_tester::total() {
 int64_t sysio_swap_tester::deposit_of( name user, const extended_symbol& ext ) {
     const auto data = get_kv_row( "sysio.swap"_n, "evodexacnts"_n,
                                   { user.to_uint64_t(), ext.contract.to_uint64_t(), ext.sym.value() } );
-    BOOST_REQUIRE_MESSAGE( !data.empty(), "no deposit row for " << user << " " << ext.sym );
+    if (data.empty()) return 0;
     const auto row = abi_ser.binary_to_variant( "evodex_account", data,
                                                 fixture_abi_yield_function() );
     return to_int( fc::json::to_string( row["balance"]["quantity"],
@@ -835,11 +900,9 @@ struct sysio_swap_yield_tester : public sysio_swap_tester {
     void setup_yield_pool() {
         create_tokens_and_issue();
         abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-        many_openext();
         many_transfer();
         BOOST_REQUIRE_EQUAL( success(), shadow_mint( "alice"_n, asset( ShadowIssuance, SHD4 ) ) );
         BOOST_REQUIRE_EQUAL( success(), transfer( "sysio.token"_n, "alice"_n, "bob"_n, asset( BobDonationBudget, WIRE9 ), "" ) );
-        BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, SHADOW ) );
         BOOST_REQUIRE_EQUAL( success(), seed_transfer( "sysio.liq"_n, "alice"_n, asset( YieldPoolShadow, SHD4 ), "" ) );
         BOOST_REQUIRE_EQUAL( success(), inittoken( "alice"_n, SHEO6, shd( YieldPoolShadow ),
             extend( asset( YieldPoolWire, WIRE9 ) ), 10, name{}, 0, SHADOW ) );
@@ -854,6 +917,52 @@ struct sysio_swap_yield_tester : public sysio_swap_tester {
         BOOST_REQUIRE_EQUAL( 0u, held.index_checkpoint );
         BOOST_REQUIRE_EQUAL( 0u, held.owed_wire );
     }
+
+    static constexpr uint32_t QueueHorizonSec = 3600;
+    static constexpr int64_t  QueueClipFloor  = 1000;
+    static constexpr int64_t  QueuedYield     = 1'0000'0000;
+
+    // Fund the reservoir and wait two horizons, so the cap sizes the clip rather
+    // than the time share.
+    void queue_yield_and_wait() {
+        fund_yield_in_one_transaction( "alice"_n, SHEO, asset( QueuedYield, SHD4 ) );
+        produce_block();
+        produce_block( fc::hours(2) );
+    }
+
+    // bob sandwiches a tick in one transaction, front-running with 1% of the shadow
+    // side, a size at which a cap one basis point above the fee would pay him
+    // (yield_tick_sandwich_pays_only_above_the_fee).
+    void assert_sandwich_does_not_pay() {
+        const int fee = pool_fee( SHEO );
+        const auto shadow_pool_of = [&]( const vector<int64_t>& pool ) { return pool.at(0); };
+        const auto wire_pool_of   = [&]( const vector<int64_t>& pool ) { return pool.at(1); };
+
+        const int64_t front_run = YieldPoolShadow / 100;
+        BOOST_REQUIRE_LT( 0, yield_reference::sandwich_gain( YieldPoolShadow, YieldPoolWire, fee, uint32_t(fee + 1),
+                                                             front_run ) );
+        BOOST_REQUIRE_EQUAL( success(), shadow_transfer( "alice"_n, "bob"_n, asset( front_run, SHD4 ), "" ) );
+        BOOST_REQUIRE_EQUAL( success(), shadow_transfer( "bob"_n, "sysio.swap"_n, asset( front_run, SHD4 ), "" ) );
+        // Settle what the pool is owed first, so the front-run is priced against
+        // exactly the pool read here.
+        BOOST_REQUIRE_EQUAL( success(), accrueyield( SHEO ) );
+
+        const auto before = system_balance( SHEO.value );
+        BOOST_REQUIRE_EQUAL( YieldPoolShadow, last_tick_depth( SHEO ) );
+        const int64_t shadow_before  = deposit_of( "bob"_n, SHADOW );
+        const int64_t wire_before    = deposit_of( "bob"_n, system_token );
+        const int64_t front_proceeds = reference::receive( front_run, shadow_pool_of(before), wire_pool_of(before), fee );
+        sandwich_tick_in_one_transaction( "bob"_n, SHEO, shd( front_run ), WIRE9,
+                                          extend( asset( front_proceeds, WIRE9 ) ), SHD4 );
+
+        // The tick sold the fee's share of the side between the two exchanges...
+        const int64_t clip = YieldPoolShadow * fee / yield_reference::BpsTotal;
+        BOOST_CHECK_EQUAL( QueuedYield - clip, reservoir_of( SHEO ) );
+        // ...and bob, having spent exactly what the front-run paid him, holds less
+        // shadow than he started with.
+        BOOST_REQUIRE_EQUAL( wire_before, deposit_of( "bob"_n, system_token ) );
+        BOOST_REQUIRE_LT( deposit_of( "bob"_n, SHADOW ), shadow_before );
+    }
 };
 
 int64_t sysio_swap_tester::settle_swap( name user, symbol_code pair, asset in, symbol out_symbol, int out_leg ) {
@@ -866,7 +975,6 @@ int64_t sysio_swap_tester::settle_swap( name user, symbol_code pair, asset in, s
 void sysio_swap_tester::setup_pools() {
     create_tokens_and_issue();
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-    many_openext();
     many_transfer();
     BOOST_REQUIRE_EQUAL( success(), transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n,
                                               asset::from_string("168601842738.7903 EOS"), "") );
@@ -892,9 +1000,6 @@ BOOST_FIXTURE_TEST_CASE( add_rem_liquidity, sysio_swap_tester ) try {
     transfer( "anothertoken"_n, "bob"_n, "alice"_n, asset::from_string("500000000.0000 VOICE"), "");
 
     abi_ser.set_abi(abi_evo, fixture_abi_yield_function());
-
-    many_openext();
-
     transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n, asset::from_string("10000000.0000 EOS"), "");
     seed_transfer( "anothertoken"_n, "alice"_n, asset::from_string("200000000.0000 VOICE"), "");
 
@@ -993,7 +1098,6 @@ BOOST_FIXTURE_TEST_CASE( exchange_action, sysio_swap_tester ) try {
     create_tokens_and_issue();
     transfer( "anothertoken"_n, "bob"_n, "alice"_n, asset::from_string("500000000.0000 VOICE"), "");
     abi_ser.set_abi(abi_evo, fixture_abi_yield_function());
-    many_openext();
     transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n, asset::from_string("10000000.0000 EOS"), "");
     seed_transfer( "anothertoken"_n, "alice"_n, asset::from_string("200000000.0000 VOICE"), "");
     inittoken( "alice"_n, EVO4,
@@ -1082,7 +1186,6 @@ BOOST_FIXTURE_TEST_CASE( increasing_poolvalue, sysio_swap_tester) try {
 
     create_tokens_and_issue();
     abi_ser.set_abi(abi_evo, fixture_abi_yield_function());
-    many_openext(); 
     many_transfer();
     transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n, 
     asset::from_string("168601842738.7903 EOS"), "");
@@ -1193,8 +1296,6 @@ BOOST_FIXTURE_TEST_CASE( memoexchange_test, sysio_swap_tester ) try {
     transfer( "anothertoken"_n, "bob"_n, "alice"_n, asset::from_string("0.0001 VOICE"), "");
 
     abi_ser.set_abi(abi_evo, fixture_abi_yield_function());
-
-    many_openext();
     many_transfer();
 
     BOOST_REQUIRE_EQUAL( success(),
@@ -1300,28 +1401,6 @@ BOOST_FIXTURE_TEST_CASE( the_other_actions, sysio_swap_tester ) try {
     BOOST_REQUIRE_EQUAL(abi_serializer::to_abi(accnt2->abi, abi_evo), true);
     abi_ser.set_abi(abi_evo, fixture_abi_yield_function());
 
-    // add_signed_ext_balance
-    BOOST_REQUIRE_EQUAL( wasm_assert_msg("extended_symbol not registered for this user,\
- please run openext action or write exchange details in the memo of your transfer"),
-      transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n, asset::from_string("0.1000 EOS"), "") );
-
-    // OPENEXT
-    BOOST_REQUIRE_EQUAL( error("missing authority of natalia"), 
-      push_action( "sysio.swap"_n, "bob"_n, "openext"_n, mvo()
-        ( "user", "bob"_n)( "payer", "natalia"_n )
-        ( "ext_symbol", extended_symbol{VOICE4, "anothertoken"_n} ))
-    );
-    BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, 
-      extended_symbol{EOS4, "sysio.token"_n}) );
-    BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, 
-      extended_symbol{VOICE4, "anothertoken"_n}) );
-    BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, 
-      extended_symbol{VOICE4, "anothertoken"_n}) );
-    BOOST_REQUIRE_EQUAL( wasm_assert_msg( "user account does not exist"), 
-      openext( "cat"_n, "alice"_n, extended_symbol{VOICE4, "anothertoken"_n}) );
-    BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, 
-      extended_symbol{VOICE4, "anothertoken"_n}) );
-
     // ONTRANSFER
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("This transfer is not for sysio.swap"), 
       transfer( "badtoken"_n, "alice"_n, "bob"_n, asset::from_string("1000.0000 EOS"), ""));
@@ -1329,8 +1408,14 @@ BOOST_FIXTURE_TEST_CASE( the_other_actions, sysio_swap_tester ) try {
       transfer( "badtoken"_n, "alice"_n, "sysio.swap"_n, asset::from_string("-1000.0000 EOS"), ""));
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("Donation not accepted"), transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n, 
       asset::from_string("1000.0000 EOS"), "deposit to: sysio.swap") );
+    // The first credit creates the deposit row; a deposit for an account that does not
+    // exist is refused.
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("user account does not exist"), transfer( "sysio.token"_n, "alice"_n,
+      "sysio.swap"_n, asset::from_string("1000.0000 EOS"), "deposit to: cat") );
+    BOOST_REQUIRE( !has_deposit( "alice"_n, extended_symbol{EOS4, "sysio.token"_n} ) );
     BOOST_REQUIRE_EQUAL( success(), transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n,
       asset::from_string("1000.0000 EOS"), "") );
+    BOOST_REQUIRE_EQUAL( 1000'0000, deposit_of( "alice"_n, extended_symbol{EOS4, "sysio.token"_n} ) );
     // Only the system token and the first legs of existing pairs are accepted;
     // a first leg's seed gets in ahead of its pair only with the contract's authority.
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("token is not a leg of any pair"), transfer( "anothertoken"_n, "alice"_n, "sysio.swap"_n,
@@ -1351,6 +1436,10 @@ BOOST_FIXTURE_TEST_CASE( the_other_actions, sysio_swap_tester ) try {
       extend(asset::from_string("-0.0001 EOS")) ));
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("insufficient funds"), withdraw( "alice"_n, "bob"_n,
       extend(asset::from_string("0.0003 EOS")) ));
+    // A debit with no deposit row has nothing to draw on.
+    BOOST_REQUIRE( !has_deposit( "bob"_n, extended_symbol{EOS4, "sysio.token"_n} ) );
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("insufficient funds"), withdraw( "bob"_n, "alice"_n,
+      extend(asset::from_string("0.0001 EOS")) ));
 
     // INITTOKEN
     BOOST_REQUIRE_EQUAL( error("missing authority of sysio.swap"), 
@@ -1457,7 +1546,6 @@ struct sysio_swap_unconfigured_tester : public sysio_swap_tester {
 BOOST_FIXTURE_TEST_CASE( nothing_works_before_setconfig, sysio_swap_unconfigured_tester ) try {
     create_tokens_and_issue();
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-    many_openext();
     // Without a system token nothing can be deposited, with or without the
     // contract's authority, and no pair can be created, whoever its authority is.
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("swap not configured"),
@@ -1491,7 +1579,6 @@ BOOST_FIXTURE_TEST_CASE( nothing_works_before_setconfig, sysio_swap_unconfigured
 BOOST_FIXTURE_TEST_CASE( seed_locks_shares, sysio_swap_tester ) try {
     create_tokens_and_issue();
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-    many_openext();
     many_transfer();
     const int64_t minted = 100'000'000'000;   // sqrt(1e10 * 1e12)
     const int64_t locked = 5'000'000;
@@ -1544,7 +1631,6 @@ BOOST_FIXTURE_TEST_CASE( seed_locks_shares, sysio_swap_tester ) try {
 BOOST_FIXTURE_TEST_CASE( yield_leg_rules, sysio_swap_tester ) try {
     create_tokens_and_issue();
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-    many_openext();
     many_transfer();
     const extended_symbol voice{ VOICE4, "anothertoken"_n };
     const extended_symbol tusd{ TUSD2, "sysio.token"_n };
@@ -1580,11 +1666,11 @@ BOOST_FIXTURE_TEST_CASE( yield_leg_rules, sysio_swap_tester ) try {
         symbol::from_string("4,BVO"), extend(asset::from_string("1.0000 VOICE")), extend(asset::from_string("1.0000 EOS")),
         10, name{} ) );
 
-    // setyield: fee authority only, yield pools only, cap within basis points,
-    // clip floor within an asset.
+    // setyield: fee authority only, yield pools only, cap within the pair's fee
+    // (10 here), clip floor within an asset.
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("pair has no yield leg"), setyield( ETUSD, 86400, 3, 1000 ) );
     BOOST_REQUIRE_EQUAL( error("missing authority of sysio"), setyield( EVO, 86400, 3, 1000, "alice"_n ) );
-    BOOST_REQUIRE_EQUAL( wasm_assert_msg("depth_cap_bps out of range"), setyield( EVO, 86400, 10001, 1000 ) );
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("depth_cap_bps cannot exceed the pair's fee"), setyield( EVO, 86400, 11, 1000 ) );
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("clip_floor out of range"), setyield( EVO, 86400, 3, -1 ) );
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("pair token does not exist"), setyield( EOS, 86400, 3, 1000 ) );
     BOOST_REQUIRE_EQUAL( success(), setyield( EVO, 86400, 3, 1000 ) );
@@ -1841,13 +1927,10 @@ BOOST_FIXTURE_TEST_CASE( yield_accrues_before_a_swap_is_priced, sysio_swap_yield
 BOOST_FIXTURE_TEST_CASE( yield_payout_route_is_exact, sysio_swap_yield_tester ) try {
     setup_yield_pool();
     // A transfer from a shadow contract with no claim outstanding is an ordinary
-    // deposit, and needs the ordinary deposit row: the payout route only exists
-    // while a receipt does.
+    // deposit, which creates its deposit row: the payout route only exists while a
+    // receipt does.
     BOOST_REQUIRE_EQUAL( success(), shadow_mint( "sysio.liq"_n, asset( 1'0000, SHD4 ) ) );
-    BOOST_REQUIRE_EQUAL( wasm_assert_msg("extended_symbol not registered for this user,"
-                                         " please run openext action or write exchange details in the memo of your transfer"),
-        shadow_transfer( "sysio.liq"_n, "sysio.swap"_n, asset( 1'0000, SHD4 ), "" ) );
-    BOOST_REQUIRE_EQUAL( success(), openext( "sysio.liq"_n, "alice"_n, SHADOW ) );
+    BOOST_REQUIRE( !has_deposit( "sysio.liq"_n, SHADOW ) );
     BOOST_REQUIRE_EQUAL( success(), shadow_transfer( "sysio.liq"_n, "sysio.swap"_n, asset( 1'0000, SHD4 ), "" ) );
     BOOST_REQUIRE_EQUAL( 1'0000, deposit_of( "sysio.liq"_n, SHADOW ) );
     BOOST_REQUIRE_EQUAL( YieldPoolWire, system_balance( SHEO.value ).at(1) );
@@ -1889,7 +1972,11 @@ BOOST_FIXTURE_TEST_CASE( yield_funding_fills_the_reservoir, sysio_swap_yield_tes
     // untouched, and the delivery goes to the reservoir.
     const int64_t first = 100'0000;
     const int64_t alice_deposit = deposit_of( "alice"_n, SHADOW );
+    const int64_t alice_ram = ram_usage( "alice"_n );
     BOOST_REQUIRE_EQUAL( success(), fundyield( "alice"_n, SHEO, asset( first, SHD4 ) ) );
+    // The announcement is billed to sysio, not to the funder.
+    BOOST_REQUIRE_EQUAL( config::system_account_name, row_payer( "yieldfunds"_n, { "alice"_n.to_uint64_t() } ) );
+    BOOST_REQUIRE_EQUAL( alice_ram, ram_usage( "alice"_n ) );
     auto pending = pending_funding( "alice"_n );
     BOOST_REQUIRE_EQUAL( SHEO6.name(), pending["pair"].as_string() );
     BOOST_REQUIRE_EQUAL( asset( first, SHD4 ).to_string(), pending["quantity"]["quantity"].as_string() );
@@ -1923,14 +2010,15 @@ BOOST_FIXTURE_TEST_CASE( yield_funding_fills_the_reservoir, sysio_swap_yield_tes
     BOOST_REQUIRE_EQUAL( first + second + third, reservoir_of( SHEO ) );
     BOOST_REQUIRE( pending_funding( "alice"_n ).is_null() );
 
-    // The announcement's row is the funder's, not the contract's, and cancelling
-    // gives it back. Otherwise one abandoned announcement per account that ever
-    // called fundyield would sit on the contract's RAM with no way to reclaim it.
+    // The announcement's row is billed to sysio, not to the funder or the contract,
+    // and cancelling frees it.
     {
-        const int64_t swap_ram = ram_usage( "sysio.swap"_n );
-        const int64_t bob_ram  = ram_usage( "bob"_n );
+        const int64_t sysio_ram = ram_usage( config::system_account_name );
+        const int64_t swap_ram  = ram_usage( "sysio.swap"_n );
+        const int64_t bob_ram   = ram_usage( "bob"_n );
         BOOST_REQUIRE_EQUAL( success(), fundyield( "bob"_n, SHEO, asset( 5'0000, SHD4 ) ) );
-        BOOST_REQUIRE_LT( bob_ram, ram_usage( "bob"_n ) );
+        BOOST_REQUIRE_LT( sysio_ram, ram_usage( config::system_account_name ) );
+        BOOST_REQUIRE_EQUAL( bob_ram, ram_usage( "bob"_n ) );
         BOOST_REQUIRE_EQUAL( swap_ram, ram_usage( "sysio.swap"_n ) );
         // While it is pending bob cannot deposit anything else...
         BOOST_REQUIRE_EQUAL( wasm_assert_msg("yield funding does not match the pending fundyield"),
@@ -1939,6 +2027,7 @@ BOOST_FIXTURE_TEST_CASE( yield_funding_fills_the_reservoir, sysio_swap_yield_tes
         BOOST_REQUIRE_EQUAL( error("missing authority of bob"), cancelyield( "bob"_n, "alice"_n ) );
         BOOST_REQUIRE_EQUAL( success(), cancelyield( "bob"_n ) );
         BOOST_REQUIRE( pending_funding( "bob"_n ).is_null() );
+        BOOST_REQUIRE_EQUAL( sysio_ram, ram_usage( config::system_account_name ) );
         BOOST_REQUIRE_EQUAL( bob_ram, ram_usage( "bob"_n ) );
         BOOST_REQUIRE_EQUAL( wasm_assert_msg("no pending fundyield"), cancelyield( "bob"_n ) );
         // Ordinary deposits work again.
@@ -1985,7 +2074,7 @@ BOOST_FIXTURE_TEST_CASE( yield_tick_sells_the_reservoir_over_the_horizon, sysio_
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("yield tick parameters not set"), tickyield( SHEO ) );
     BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, cap_bps, clip_floor ) );
     const int64_t set_at = last_tick_us( SHEO );
-    BOOST_REQUIRE_EQUAL( control->head_block_time().time_since_epoch().count(), set_at );   // setyield starts the clock
+    BOOST_REQUIRE_EQUAL( control->head().block_time().time_since_epoch().count(), set_at );   // setyield starts the clock
 
     // An empty reservoir: the tick is a no-op and the clock is untouched.
     auto before = system_balance( SHEO.value );
@@ -2068,13 +2157,15 @@ BOOST_FIXTURE_TEST_CASE( yield_tick_sells_the_reservoir_over_the_horizon, sysio_
     BOOST_REQUIRE_EQUAL( queued_before_gap - clip, reservoir_of( SHEO ) );
     BOOST_REQUIRE_EQUAL( shadow_pool_of(before) + clip, shadow_pool_of( system_balance( SHEO.value ) ) );
 
-    // With the cap lifted, the same gap drains the queue in one clip, and the
-    // tick after that is a no-op again.
-    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, uint32_t(yield_reference::BpsTotal), clip_floor ) );
+    // With the cap widened to the fee, the widest setyield accepts, the same gap
+    // drains the queue in one clip, and the tick after that is a no-op again.
+    const uint32_t widest_cap_bps = uint32_t(fee);
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, widest_cap_bps, clip_floor ) );
     produce_block();
     produce_block( fc::hours(2) );
     before = system_balance( SHEO.value );
     const int64_t remaining = reservoir_of( SHEO );
+    BOOST_REQUIRE_LE( remaining, shadow_pool_of(before) * widest_cap_bps / yield_reference::BpsTotal );
     BOOST_REQUIRE_EQUAL( success(), tickyield( SHEO ) );
     BOOST_REQUIRE_EQUAL( 0, reservoir_of( SHEO ) );
     BOOST_REQUIRE_EQUAL( shadow_pool_of(before) + remaining, shadow_pool_of( system_balance( SHEO.value ) ) );
@@ -2098,7 +2189,7 @@ BOOST_FIXTURE_TEST_CASE( yield_tick_sells_the_reservoir_over_the_horizon, sysio_
     before = system_balance( SHEO.value );
     BOOST_REQUIRE_EQUAL( success(), tickyield( SHEO ) );
     clip = yield_reference::clip_size( queued, last_tick_us( SHEO ) - refunded_at, horizon_sec,
-                                       shadow_pool_of(before), uint32_t(yield_reference::BpsTotal), clip_floor );
+                                       shadow_pool_of(before), widest_cap_bps, clip_floor );
     proceeds = reference::receive( clip, shadow_pool_of(before), wire_pool_of(before) + owed, fee );
     after = system_balance( SHEO.value );
     BOOST_REQUIRE_EQUAL( shadow_pool_of(before) + clip,          shadow_pool_of(after) );
@@ -2192,8 +2283,11 @@ BOOST_FIXTURE_TEST_CASE( yield_tick_never_sells_below_the_clip_floor, sysio_swap
 
     // A remainder smaller than the floor is not stranded: the floor gives way to
     // what is queued, so it leaves as one sale once the time share reaches the
-    // whole queue, which takes exactly one horizon.
-    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, uint32_t(yield_reference::BpsTotal), high_floor ) );
+    // whole queue, which takes exactly one horizon. (The cap widens to the fee,
+    // the widest setyield accepts, which covers what is left of the queue.)
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, uint32_t(fee), high_floor ) );
+    BOOST_REQUIRE_LE( reservoir_of( SHEO ),
+                      shadow_pool_of( system_balance( SHEO.value ) ) * fee / yield_reference::BpsTotal );
     produce_block();
     produce_block( fc::hours(2) );
     BOOST_REQUIRE_EQUAL( success(), tickyield( SHEO ) );   // drain whatever is left
@@ -2238,7 +2332,6 @@ BOOST_FIXTURE_TEST_CASE( yield_tick_never_sells_below_the_clip_floor, sysio_swap
 BOOST_FIXTURE_TEST_CASE( yield_tick_never_sells_below_a_fee_bearing_output, sysio_swap_yield_tester ) try {
     setup_yield_pool();
     const uint32_t horizon_sec = 3600;
-    const uint32_t cap_bps     = uint32_t(yield_reference::BpsTotal);   // the cap is not what binds here
     const int64_t  clip_floor  = 1000;
     const auto shadow_pool_of  = [&]( const vector<int64_t>& pool ) { return pool.at(0); };
     const auto wire_pool_of    = [&]( const vector<int64_t>& pool ) { return pool.at(1); };
@@ -2249,6 +2342,9 @@ BOOST_FIXTURE_TEST_CASE( yield_tick_never_sells_below_a_fee_bearing_output, sysi
     // on is the OUTPUT. A floor sized for one fee is wrong for another, and
     // changefee can move the fee under a floor that setyield already set.
     const int fee = 1;
+    // The widest cap that fee admits, 1e6 against the 1e10 shadow side: far
+    // above every clip below, so the cap is not what binds here.
+    const uint32_t cap_bps = uint32_t(fee);
     BOOST_REQUIRE_EQUAL( success(), changefee( SHEO, fee ) );
     BOOST_REQUIRE_EQUAL( fee, pool_fee( SHEO ) );
     const int64_t fee_bearing = reference::min_fee_bearing_output( fee );
@@ -2300,6 +2396,115 @@ BOOST_FIXTURE_TEST_CASE( yield_tick_never_sells_below_a_fee_bearing_output, sysi
     // fee-bearing output, and it still leaves.)
 } FC_LOG_AND_RETHROW()
 
+BOOST_FIXTURE_TEST_CASE( yield_depth_cap_stays_within_the_fee, sysio_swap_yield_tester ) try {
+    setup_yield_pool();
+    BOOST_REQUIRE_EQUAL( success(), inittoken( "alice"_n, ETUSD5,
+        extend(asset::from_string("1.00 TUSD")), extend( asset( 1'0000, WIRE9 ) ), 10, name{}) );
+    const uint32_t horizon_sec = 3600;
+    const int64_t  clip_floor  = 1000;
+    const int      fee         = pool_fee( SHEO );
+    const uint32_t widest_cap  = uint32_t(fee);
+    const auto cap_of = [&]() { return uint32_t( pair_row( SHEO )["depth_cap_bps"].as_uint64() ); };
+
+    // setyield refuses a cap above the fee, by one basis point or by the whole
+    // side; the fee itself is the widest cap it takes.
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("depth_cap_bps cannot exceed the pair's fee"),
+                         setyield( SHEO, horizon_sec, widest_cap + 1, clip_floor ) );
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("depth_cap_bps cannot exceed the pair's fee"),
+                         setyield( SHEO, horizon_sec, uint32_t(yield_reference::BpsTotal), clip_floor ) );
+    BOOST_REQUIRE_EQUAL( 0u, cap_of() );
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, widest_cap, clip_floor ) );
+    BOOST_REQUIRE_EQUAL( widest_cap, cap_of() );
+
+    // changefee will not take the fee below the cap, zero included. Raising it
+    // is always allowed, and the cap can follow it up.
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("fee cannot go below the pair's depth_cap_bps"), changefee( SHEO, fee - 1 ) );
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("fee cannot go below the pair's depth_cap_bps"), changefee( SHEO, 0 ) );
+    BOOST_REQUIRE_EQUAL( fee, pool_fee( SHEO ) );
+    BOOST_REQUIRE_EQUAL( success(), changefee( SHEO, 2 * fee ) );
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, uint32_t(2 * fee), clip_floor ) );
+    // Lowering both goes cap first, then fee.
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("fee cannot go below the pair's depth_cap_bps"), changefee( SHEO, fee ) );
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, widest_cap, clip_floor ) );
+    BOOST_REQUIRE_EQUAL( success(), changefee( SHEO, fee ) );
+    BOOST_REQUIRE_EQUAL( fee, pool_fee( SHEO ) );
+
+    // A zero fee admits no cap: with the cap cleared the fee can reach zero,
+    // after which setyield refuses any cap and the pair cannot tick.
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, horizon_sec, 0, clip_floor ) );
+    BOOST_REQUIRE_EQUAL( success(), changefee( SHEO, 0 ) );
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("depth_cap_bps cannot exceed the pair's fee"),
+                         setyield( SHEO, horizon_sec, 1, clip_floor ) );
+    BOOST_REQUIRE_EQUAL( wasm_assert_msg("yield tick parameters not set"), tickyield( SHEO ) );
+
+    // A plain pool carries no cap, so nothing bounds its fee from below.
+    BOOST_REQUIRE_EQUAL( success(), changefee( ETUSD, 0 ) );
+    BOOST_REQUIRE_EQUAL( 0, pool_fee( ETUSD ) );
+} FC_LOG_AND_RETHROW()
+
+// The reason for that bound, in the contract's integer math on the yield
+// fixture's pool: a sandwich around one tick pays nothing beyond a unit of
+// rounding while the cap is within the fee, and pays as soon as the cap is a
+// basis point above it.
+BOOST_AUTO_TEST_CASE( yield_tick_sandwich_pays_only_above_the_fee ) try {
+    // The unit a floored fee can round in the attacker's favour on their buy-back.
+    const int64_t rounding = 1;
+    for (const int fee : { 10, 30 }) {
+        for (const uint32_t cap_bps : { 1u, uint32_t(fee / 2), uint32_t(fee) }) {
+            BOOST_TEST_CONTEXT( "fee " << fee << ", cap " << cap_bps ) {
+                BOOST_CHECK_LE( yield_reference::best_sandwich_gain( YieldPoolShadow, YieldPoolWire, fee, cap_bps ),
+                                rounding );
+            }
+        }
+        BOOST_TEST_CONTEXT( "fee " << fee << ", cap " << fee + 1 ) {
+            BOOST_CHECK_GT( yield_reference::best_sandwich_gain( YieldPoolShadow, YieldPoolWire, fee, uint32_t(fee + 1) ),
+                            1000 );
+        }
+    }
+    // The cluster tool's mock pools used to set a 3000 bps cap at a 30 bps fee:
+    // a sandwich there takes over a tenth of the pool's shadow side.
+    BOOST_CHECK_GT( yield_reference::best_sandwich_gain( YieldPoolShadow, YieldPoolWire, 30, 3000 ),
+                    YieldPoolShadow / 10 );
+} FC_LOG_AND_RETHROW()
+
+// The same sandwich, sent to the contract: front-run, tick and buy-back in one
+// transaction at the widest cap the fee admits.
+BOOST_FIXTURE_TEST_CASE( yield_tick_sandwich_does_not_pay, sysio_swap_yield_tester ) try {
+    setup_yield_pool();
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, QueueHorizonSec, uint32_t( pool_fee( SHEO ) ), QueueClipFloor ) );
+    queue_yield_and_wait();
+    assert_sandwich_does_not_pay();
+} FC_LOG_AND_RETHROW()
+
+// The tick holds the cap to the fee itself, so the sandwich fails the same way
+// against a row carrying ten times the fee, which setyield would refuse.
+BOOST_FIXTURE_TEST_CASE( yield_tick_sandwich_does_not_pay_over_a_stored_cap, sysio_swap_yield_tester ) try {
+    setup_yield_pool();
+    const uint32_t fee = uint32_t( pool_fee( SHEO ) );
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, QueueHorizonSec, fee, QueueClipFloor ) );
+    queue_yield_and_wait();
+    store_depth_cap( SHEO, 10 * fee );
+    BOOST_REQUIRE_EQUAL( 10 * fee, pair_row( SHEO )["depth_cap_bps"].as_uint64() );
+    assert_sandwich_does_not_pay();
+} FC_LOG_AND_RETHROW()
+
+// A zero fee leaves a stored cap nothing to allow: the tick declines as it does
+// below the floor, without failing, and the pair's clock does not move.
+BOOST_FIXTURE_TEST_CASE( yield_tick_at_a_zero_fee_sells_nothing, sysio_swap_yield_tester ) try {
+    setup_yield_pool();
+    BOOST_REQUIRE_EQUAL( success(), setyield( SHEO, QueueHorizonSec, 0, QueueClipFloor ) );
+    BOOST_REQUIRE_EQUAL( success(), changefee( SHEO, 0 ) );
+    queue_yield_and_wait();
+    store_depth_cap( SHEO, 100 );
+
+    const auto    pool_before = system_balance( SHEO.value );
+    const int64_t clock       = last_tick_us( SHEO );
+    BOOST_REQUIRE_EQUAL( success(), tickyield( SHEO ) );
+    BOOST_REQUIRE_EQUAL( QueuedYield, reservoir_of( SHEO ) );
+    BOOST_REQUIRE_EQUAL( clock, last_tick_us( SHEO ) );
+    BOOST_REQUIRE_EQUAL( pool_before.at(0), system_balance( SHEO.value ).at(0) );
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE( fee_authority_configuration, sysio_swap_tester ) try {
     create_tokens_and_issue();
     // A third token, for a third pair against the system token.
@@ -2307,9 +2512,7 @@ BOOST_FIXTURE_TEST_CASE( fee_authority_configuration, sysio_swap_tester ) try {
     BOOST_REQUIRE_EQUAL( success(), create( "sysio.token"_n, "alice"_n, asset::from_string("1000.0000 CVO") ) );
     BOOST_REQUIRE_EQUAL( success(), issue( "sysio.token"_n, "alice"_n, "alice"_n, asset::from_string("1000.0000 CVO"), "" ) );
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-    many_openext();
     many_transfer();
-    BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, extended_symbol{ CVO4, "sysio.token"_n } ) );
     BOOST_REQUIRE_EQUAL( success(), seed_transfer( "sysio.token"_n, "alice"_n, asset::from_string("1000.0000 CVO"), "" ) );
 
     // EVO adopts the configured authority (sysio); ETUSD names alice as its own.
@@ -2348,7 +2551,6 @@ BOOST_FIXTURE_TEST_CASE( indextable, sysio_swap_tester ) try {
     abi_def abi_evo;
     BOOST_REQUIRE_EQUAL(abi_serializer::to_abi(accnt2->abi, abi_evo), true);
     abi_ser.set_abi(abi_evo, fixture_abi_yield_function());
-    many_openext();
     transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n, asset::from_string("10000000.0000 EOS"), "");
     seed_transfer( "anothertoken"_n, "alice"_n, asset::from_string("200000000.0000 VOICE"), "");
 
@@ -2380,11 +2582,10 @@ BOOST_FIXTURE_TEST_CASE( indextable, sysio_swap_tester ) try {
     BOOST_REQUIRE( get_kv_row( "sysio.swap"_n, "evoindex"_n,
         { "sysio.token"_n.to_uint64_t(), EOS4.value(), "anothertoken"_n.to_uint64_t(), VOICE4.value() } ).empty() );
 
-    // A first leg with a different precision is a different token: it has no
-    // deposit row. A second leg that is not exactly the system token, by
+    // A first leg with a different precision is a different token: alice has none
+    // of it on deposit. A second leg that is not exactly the system token, by
     // precision or by contract, is not a pair.
-    BOOST_REQUIRE_EQUAL(wasm_assert_msg("extended_symbol not registered for this user,\
- please run openext action or write exchange details in the memo of your transfer"),
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("insufficient funds"),
         inittoken( "alice"_n, EOS4,
         extend(asset::from_string("1.00000 VOICE")),
         extend(asset::from_string("1.0000 EOS")), 10, name{}) );
@@ -2677,7 +2878,6 @@ BOOST_FIXTURE_TEST_CASE( precision_extremes, sysio_swap_tester ) try {
     // trades can be pushed to the int64 asset ceiling with no external limit.
     create_tokens_and_issue();
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-    many_openext();
     const asset all_eos   = asset::from_string("461168601842738.7903 EOS");
     const asset all_voice = asset::from_string("461168601842738.7903 VOICE");
     const asset all_tusd  = asset::from_string("46116860184273879.03 TUSD");
@@ -2779,7 +2979,6 @@ BOOST_FIXTURE_TEST_CASE( minimum_fee_closes_the_free_window, sysio_swap_tester )
     // 1000.0000 EOS against 1000.0000 VOICE, 10 bps.
     create_tokens_and_issue();
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-    many_openext();
     BOOST_REQUIRE_EQUAL( success(), transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n, asset::from_string("2000.0000 EOS"), "") );
     BOOST_REQUIRE_EQUAL( success(), seed_transfer( "anothertoken"_n, "bob"_n, asset::from_string("2000.0000 VOICE"), "deposit to: alice") );
     BOOST_REQUIRE_EQUAL( success(), inittoken( "alice"_n, EVO4,
@@ -2833,8 +3032,6 @@ BOOST_FIXTURE_TEST_CASE( guard_semantics_on_the_memo_path, sysio_swap_tester ) t
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
     // badtoken's EOS is a different token from the system token's EOS: it is the
     // pair's first leg, seeded with the contract's authority.
-    BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, extended_symbol{EOS4, "badtoken"_n}) );
-    BOOST_REQUIRE_EQUAL( success(), openext( "alice"_n, "alice"_n, SYSTEM_TOKEN) );
     BOOST_REQUIRE_EQUAL( wasm_assert_msg("token is not a leg of any pair"),
         transfer( "badtoken"_n, "alice"_n, "sysio.swap"_n, asset::from_string("2000.0000 EOS"), "") );
     BOOST_REQUIRE_EQUAL( success(), seed_transfer( "badtoken"_n, "alice"_n, asset::from_string("2000.0000 EOS"), "") );
@@ -2970,7 +3167,6 @@ BOOST_FIXTURE_TEST_CASE( price_accumulators_span_extreme_prices, sysio_swap_test
     // needs the high limb and the average still recovers the price exactly.
     create_tokens_and_issue();
     abi_ser.set_abi( swap_abi_def(), fixture_abi_yield_function() );
-    many_openext();
     BOOST_REQUIRE_EQUAL( success(), transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n, asset::from_string("461168601842738.7903 EOS"), "") );
     BOOST_REQUIRE_EQUAL( success(), seed_transfer( "anothertoken"_n, "bob"_n, asset::from_string("461168601842738.7903 VOICE"), "deposit to: alice") );
     const int64_t init_max = 1'000'000'000'000'000 - 1;
@@ -3011,7 +3207,7 @@ BOOST_FIXTURE_TEST_CASE( abi_surface_is_pinned, sysio_swap_tester ) try {
     for (const auto& a : abi.actions) actions.insert(a.name.to_string());
     const std::set<std::string> expected_actions{
         "accrueyield", "addliquidity", "cancelyield", "changefee", "close", "closeext", "exchange", "fundyield",
-        "inittoken", "open", "openext", "remliquidity", "setconfig", "setyield", "sync", "tickyield", "transfer",
+        "inittoken", "remliquidity", "setconfig", "setyield", "sync", "tickyield", "transfer",
         "withdraw" };
     BOOST_REQUIRE( actions == expected_actions );
 
@@ -3117,7 +3313,6 @@ BOOST_FIXTURE_TEST_CASE( a_freeze_refuses_every_token_move, sysio_swap_tester ) 
     create_tokens_and_issue();
     transfer( "anothertoken"_n, "bob"_n, "alice"_n, asset::from_string("500000000.0000 VOICE"), "");
     abi_ser.set_abi(swap_abi, fixture_abi_yield_function());
-    many_openext();
     BOOST_REQUIRE_EQUAL( success(), transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n,
                                               asset::from_string("10000000.0000 EOS"), "") );
     BOOST_REQUIRE_EQUAL( success(), seed_transfer( "anothertoken"_n, "alice"_n,
@@ -3148,7 +3343,6 @@ BOOST_FIXTURE_TEST_CASE( a_freeze_refuses_every_token_move, sysio_swap_tester ) 
     // What moves nothing runs.
     BOOST_REQUIRE_EQUAL( success(), sync( EVO ) );
     BOOST_REQUIRE_EQUAL( success(), changefee( EVO, 20 ) );
-    BOOST_REQUIRE_EQUAL( success(), openext( "carol"_n, "alice"_n, system_token ) );
 
     BOOST_REQUIRE_EQUAL( success(), andon::clear(*this, andon_abi_ser) );
     BOOST_REQUIRE_EQUAL( success(), exchange( "alice"_n, EVO, extend(asset::from_string("1.0000 EOS")),
@@ -3191,6 +3385,77 @@ BOOST_FIXTURE_TEST_CASE( a_freeze_refuses_inittoken_accrual_and_a_selling_tick, 
     BOOST_REQUIRE_LT( reservoir_of( SHEO ), 1000'0000 );
     BOOST_REQUIRE_EQUAL( success(), inittoken( "alice"_n, ETUSD5,
         extend(asset::from_string("1.00 TUSD")), extend( asset( 1'0000, WIRE9 ) ), 10, name{}) );
+} FC_LOG_AND_RETHROW()
+
+
+// Pair-token balance rows are billed to sysio: minting, sending, receiving and closing leave the
+// holders' RAM unchanged.
+BOOST_FIXTURE_TEST_CASE( pair_token_balances_are_billed_to_sysio, sysio_swap_tester ) try {
+    const name sysio_account = config::system_account_name;
+    setup_pools();
+    BOOST_REQUIRE_EQUAL( sysio_account, balance_payer( "alice"_n, EVO ) );
+
+    // A send into a new row bills neither party.
+    int64_t alice_ram = ram_usage( "alice"_n );
+    int64_t bob_ram   = ram_usage( "bob"_n );
+    BOOST_REQUIRE_EQUAL( success(), send_pair_token( "alice"_n, "bob"_n, asset::from_string("100.0000 EVO") ) );
+    BOOST_REQUIRE_EQUAL( alice_ram, ram_usage( "alice"_n ) );
+    BOOST_REQUIRE_EQUAL( bob_ram, ram_usage( "bob"_n ) );
+    BOOST_REQUIRE_EQUAL( sysio_account, balance_payer( "bob"_n, EVO ) );
+
+    // The sender of a row it did not create keeps its RAM, and so does the recipient.
+    BOOST_REQUIRE_EQUAL( success(), send_pair_token( "bob"_n, "alice"_n, asset::from_string("40.0000 EVO") ) );
+    BOOST_REQUIRE_EQUAL( bob_ram, ram_usage( "bob"_n ) );
+    BOOST_REQUIRE_EQUAL( alice_ram, ram_usage( "alice"_n ) );
+    BOOST_REQUIRE_EQUAL( sysio_account, balance_payer( "bob"_n, EVO ) );
+    BOOST_REQUIRE_EQUAL( sysio_account, balance_payer( "alice"_n, EVO ) );
+
+    // Shares minted by addliquidity are billed to sysio too.
+    BOOST_REQUIRE_EQUAL( success(), addliquidity( "alice"_n, asset::from_string("50.0000 EVO"),
+                                                  asset::from_string("1000000.0000 VOICE"),
+                                                  asset::from_string("1000000.0000 EOS") ) );
+    BOOST_REQUIRE_EQUAL( alice_ram, ram_usage( "alice"_n ) );
+    BOOST_REQUIRE_EQUAL( sysio_account, balance_payer( "alice"_n, EVO ) );
+
+    // Emptying and closing a row leaves the holder's RAM unchanged.
+    BOOST_REQUIRE_EQUAL( success(), send_pair_token( "bob"_n, "alice"_n, asset::from_string("60.0000 EVO") ) );
+    BOOST_REQUIRE_EQUAL( success(), push_action( "sysio.swap"_n, "bob"_n, "close"_n, mvo()
+        ( "owner", "bob"_n )( "symbol", EVO4 ) ) );
+    BOOST_REQUIRE_EQUAL( 0, lp_balance( "bob"_n, EVO ) );
+    BOOST_REQUIRE_EQUAL( bob_ram, ram_usage( "bob"_n ) );
+} FC_LOG_AND_RETHROW()
+
+// The configuration, the rows inittoken writes and the deposit rows are billed to
+// sysio. The first credit creates a deposit row; depositing, withdrawing and closing
+// leave the holders' RAM unchanged.
+BOOST_FIXTURE_TEST_CASE( swap_rows_are_billed_to_sysio, sysio_swap_tester ) try {
+    const name sysio_account = config::system_account_name;
+    BOOST_REQUIRE_EQUAL( sysio_account, row_payer( "swapconfig"_n, { "swapconfig"_n.to_uint64_t() } ) );
+    setup_pools();
+    BOOST_REQUIRE_EQUAL( sysio_account, row_payer( "stat"_n, { EVO.value } ) );
+    BOOST_REQUIRE_EQUAL( sysio_account, row_payer( "priceaccum"_n, { EVO.value } ) );
+    BOOST_REQUIRE_EQUAL( sysio_account, row_payer( "evoindex"_n,
+        { "anothertoken"_n.to_uint64_t(), VOICE4.value(), "sysio.token"_n.to_uint64_t(), EOS4.value() } ) );
+    BOOST_REQUIRE_EQUAL( sysio_account, deposit_payer( "alice"_n, SYSTEM_TOKEN ) );
+
+    // A deposit for another account creates that account's row; neither is billed.
+    // setup_pools deposited all of alice's EOS, so she withdraws some to send.
+    BOOST_REQUIRE_EQUAL( success(), withdraw( "alice"_n, "alice"_n, extend( asset::from_string("1.0000 EOS") ) ) );
+    BOOST_REQUIRE( !has_deposit( "carol"_n, SYSTEM_TOKEN ) );
+    const int64_t alice_ram = ram_usage( "alice"_n );
+    const int64_t carol_ram = ram_usage( "carol"_n );
+    BOOST_REQUIRE_EQUAL( success(), transfer( "sysio.token"_n, "alice"_n, "sysio.swap"_n,
+                                              asset::from_string("1.0000 EOS"), "deposit to: carol" ) );
+    BOOST_REQUIRE_EQUAL( 1'0000, deposit_of( "carol"_n, SYSTEM_TOKEN ) );
+    BOOST_REQUIRE_EQUAL( sysio_account, deposit_payer( "carol"_n, SYSTEM_TOKEN ) );
+    BOOST_REQUIRE_EQUAL( alice_ram, ram_usage( "alice"_n ) );
+    BOOST_REQUIRE_EQUAL( carol_ram, ram_usage( "carol"_n ) );
+
+    // Withdrawing and closing leave the holder's RAM unchanged.
+    BOOST_REQUIRE_EQUAL( success(), withdraw( "carol"_n, "carol"_n, extend( asset::from_string("0.5000 EOS") ) ) );
+    BOOST_REQUIRE_EQUAL( success(), closeext( "carol"_n, "carol"_n, SYSTEM_TOKEN ) );
+    BOOST_REQUIRE( !has_deposit( "carol"_n, SYSTEM_TOKEN ) );
+    BOOST_REQUIRE_EQUAL( carol_ram, ram_usage( "carol"_n ) );
 } FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_SUITE_END()

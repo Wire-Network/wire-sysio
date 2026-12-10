@@ -1,5 +1,6 @@
 #include <sysio/chain/webassembly/interface.hpp>
 #include <sysio/chain/protocol_state_object.hpp>
+#include <sysio/chain/transaction.hpp>
 #include <sysio/chain/transaction_context.hpp>
 #include <sysio/chain/apply_context.hpp>
 #include <fc/io/datastream.hpp>
@@ -12,16 +13,8 @@
 #include <bls12-381/bls12-381.hpp>
 #include <openssl/blake2.h>
 
-// local helpers
-namespace {
-    uint32_t ceil_log2(uint32_t n)
-    {
-        if (n <= 1) {
-            return 0;
-        }
-        return 32 - __builtin_clz(n - 1);
-    };
-}
+#include <algorithm>
+#include <span>
 
 // bls implementation
 namespace {
@@ -51,6 +44,8 @@ namespace sysio::chain::webassembly {
 
       fc::raw::unpack( ds, s );
       fc::raw::unpack( pubds, p );
+      assert_all_unpacked( ds, "assert_recover_key signature" );
+      assert_all_unpacked( pubds, "assert_recover_key public key" );
 
       using sig_type = fc::crypto::signature::sig_type;
       using key_type = fc::crypto::public_key::key_type;
@@ -61,10 +56,7 @@ namespace sysio::chain::webassembly {
                  "Unactivated key type used when creating assert_recover_key");
       SYS_ASSERT(p.which() == s.which(), crypto_api_exception,
                  "Public key type does not match signature type");
-
-      if(context.control.is_speculative_block())
-         SYS_ASSERT(s.variable_size() <= context.control.configured_subjective_signature_length_limit(),
-                    sig_variable_size_limit_exception, "signature variable length component size greater than subjective maximum");
+      assert_signature_variable_size(s);
 
       // Every signature type, including ed25519, takes the same recover-then-compare path that recover_key and
       // transaction authorization use. ed25519 signatures embed the signer's public key, and
@@ -82,16 +74,16 @@ namespace sysio::chain::webassembly {
                                    span<const char> sig,
                                    span<char> pub ) const {
       // recover_key is the rc-returning variant of signature recovery: contract-observable failure modes (bad sig
-      // structure, unactivated / unknown sig variant, secp256k1 / r1 / ed recovery math failure) surface as rc = -1
-      // so callers can accept untrusted user-submitted signatures without aborting the transaction. Contracts
-      // that want the throw-on-any-failure semantics use assert_recover_key instead.
-      //
-      // The one exception is the speculative-block variable-size subjective guard further down -- that throw
-      // stays, by design. See the DEFERRED note at the throw site for the rationale and the path to removing it.
+      // structure, unactivated / unknown sig variant, variable-size component over
+      // config::max_signature_variable_size, secp256k1 / r1 / ed recovery math failure) surface as rc = -1 so
+      // callers can accept untrusted user-submitted signatures without aborting the transaction. Contracts that want
+      // the throw-on-any-failure semantics use assert_recover_key instead.
       fc::crypto::signature s;
       try {
          fc::datastream<const char*> ds( sig.data(), sig.size() );
          fc::raw::unpack( ds, s );
+         if ( ds.remaining() != 0 )
+            return -1;  // trailing bytes
       } catch ( const fc::exception& ) {
          return -1;  // empty / truncated / bad-variant-tag sig
       }
@@ -100,22 +92,11 @@ namespace sysio::chain::webassembly {
       if ( !s.contains_type(sig_type::k1, sig_type::r1, sig_type::wa, sig_type::em, sig_type::ed) )
          return -1;  // unknown or not-yet-activated sig variant
 
-      // DEFERRED -- subjective per-node DoS guard on WebAuthn variable-size fields (auth_data + client_json). Keeps
-      // throwing, NOT converted to rc = -1, because `configured_subjective_signature_length_limit` is a per-node
-      // config value (default 16384, CLI-overridable). Converting to rc = -1 would expose that subjective value
-      // to contracts: two producers with different configured limits would see different rc for the same sig, and
-      // any contract branching on rc < 0 would diverge. Throwing avoids the leak because the trx is rejected
-      // entirely before the contract observes anything. Original subjective-by-design choice documented in the
-      // webauthn-support PR (dabc79476b, May 2019); Spring still has the identical shape. To make recover_key
-      // fully non-throwing, the cap must first become consensus-uniform: either (C) hardcode 16384 as an objective
-      // limit (also removing `maximum_variable_signature_length` from controller_config and the CLI option) or
-      // (D) promote to chain_config_v0 so governance can tune via setparams. Either path also removes the
-      // trx-metadata-level `check_variable_sig_size` in favor of the new uniform mechanism. Until one lands,
-      // recover_key still throws on this specific path.
-      if ( context.control.is_speculative_block() )
-         SYS_ASSERT( s.variable_size() <= context.control.configured_subjective_signature_length_limit(),
-                     sig_variable_size_limit_exception,
-                     "signature variable length component size greater than subjective maximum" );
+      try {
+         assert_signature_variable_size( s );
+      } catch ( const sig_variable_size_limit_exception& ) {
+         return -1;  // variable-size component over config::max_signature_variable_size
+      }
 
       fc::crypto::public_key recovered;
       try {
@@ -178,7 +159,7 @@ namespace sysio::chain::webassembly {
    }
 
    int32_t interface::alt_bn128_add(span<const char> op1, span<const char> op2, span<char> result ) const {
-      if (op1.size() != 64 ||  op2.size() != 64 ||  result.size() < 64 ||
+      if (op1.size() != 64 ||  op2.size() != 64 ||  result.size() != 64 ||
          bn256::g1_add(std::span<const uint8_t, 64>{(const uint8_t*)op1.data(), 64},
                        std::span<const uint8_t, 64>{(const uint8_t*)op2.data(), 64},
                        std::span<uint8_t, 64>{ (uint8_t*)result.data(), 64}) == -1)
@@ -187,7 +168,7 @@ namespace sysio::chain::webassembly {
    }
 
    int32_t interface::alt_bn128_mul(span<const char> g1_point, span<const char> scalar, span<char> result) const {
-      if (g1_point.size() != 64 ||  scalar.size() != 32 ||  result.size() < 64 ||
+      if (g1_point.size() != 64 ||  scalar.size() != 32 ||  result.size() != 64 ||
          bn256::g1_scalar_mul(std::span<const uint8_t, 64>{(const uint8_t*)g1_point.data(), 64},
                               std::span<const uint8_t, 32>{(const uint8_t*)scalar.data(), 32},
                               std::span<uint8_t, 64>{ (uint8_t*)result.data(), 64}) == -1)
@@ -208,36 +189,19 @@ namespace sysio::chain::webassembly {
                               span<const char> exp,
                               span<const char> modulus,
                               span<char> out) const {
-      if (context.control.is_speculative_block()) {
-         unsigned int base_modulus_size = std::max(base.size(), modulus.size());
+      if (base.size() > config::max_mod_exp_operand_size || modulus.size() > config::max_mod_exp_operand_size)
+         return return_code::failure;
 
-         if (base_modulus_size < exp.size()) {
-            SYS_THROW(subjective_block_production_exception,
-                      "mod_exp restriction: exponent bit size cannot exceed bit size of either base or modulus");
-         }
+      auto checktime = [this]() { context.trx_context.checktime(); };
 
-         static constexpr uint64_t bit_calc_limit = 106;
-
-         uint64_t bit_calc = 5 * ceil_log2(exp.size()) + 8 * ceil_log2(base_modulus_size);
-
-         if (bit_calc_limit < bit_calc) {
-            SYS_THROW(subjective_block_production_exception,
-                      "mod_exp restriction: bit size too large for input arguments");
-         }
-      }
-
-      bytes bbase(base.data(), base.data() + base.size());
-      bytes bexp(exp.data(), exp.data() + exp.size());
-      bytes bmod(modulus.data(), modulus.data() + modulus.size());
-
-      auto maybe_err = fc::modexp(bbase, bexp, bmod);
+      auto maybe_err = fc::modexp(base, exp, modulus, checktime);
       if(std::holds_alternative<fc::modular_arithmetic_error>(maybe_err)) {
          return return_code::failure;
       }
 
       const auto& res = std::get<bytes>(maybe_err);
 
-      if( out.size() < res.size() )
+      if( out.size() != res.size() )
          return return_code::failure;
 
       std::memcpy( out.data(), res.data(), res.size() );
@@ -249,10 +213,9 @@ namespace sysio::chain::webassembly {
                                 span<const char> message,
                                 span<const char> t0_offset,
                                 span<const char> t1_offset,
-                                int32_t final,
+                                bool final,
                                 span<char> out) const {
 
-      bool _final = final == 1;
       bytes bstate(state.data(), state.data() + state.size());
       bytes bmessage(message.data(), message.data() + message.size());
       bytes bt0_offset(t0_offset.data(), t0_offset.data() + t0_offset.size());
@@ -260,14 +223,14 @@ namespace sysio::chain::webassembly {
 
       auto checktime = [this]() { context.trx_context.checktime(); };
 
-      auto maybe_err = fc::blake2b(rounds, bstate, bmessage, bt0_offset, bt1_offset, _final, checktime);
+      auto maybe_err = fc::blake2b(rounds, bstate, bmessage, bt0_offset, bt1_offset, final, checktime);
       if(std::holds_alternative<fc::blake2b_error>(maybe_err)) {
          return return_code::failure;
       }
 
       const auto& res = std::get<bytes>(maybe_err);
 
-      if( out.size() < res.size() )
+      if( out.size() != res.size() )
          return return_code::failure;
 
       std::memcpy( out.data(), res.data(), res.size() );
@@ -290,8 +253,7 @@ namespace sysio::chain::webassembly {
       return return_code::success;
   }
 
-   void interface::sha3( span<const char> input, span<char> output, int32_t keccak ) const {
-      bool _keccak = keccak == 1;
+   void interface::sha3( span<const char> input, span<char> output, bool keccak ) const {
       const size_t bs = sysio::chain::config::hashing_checktime_block_size;
       const char* data = input.data();
       uint32_t datalen = input.size();
@@ -303,10 +265,11 @@ namespace sysio::chain::webassembly {
          context.trx_context.checktime();
       }
       enc.write( data, datalen);
-      auto res = enc.result(!_keccak);
+      auto res = enc.result(!keccak);
 
-      auto copy_size = std::min( output.size(), res.data_size() );
-      std::memcpy( output.data(), res.data(), copy_size );
+      SYS_ASSERT( output.size() == res.data_size(), wasm_execution_error, "sha3 output must be {} bytes, got {}",
+                  res.data_size(), output.size() );
+      std::memcpy( output.data(), res.data(), res.data_size() );
    }
 
    int32_t interface::k1_recover( span<const char> signature, span<const char> digest, span<char> pub) const {
@@ -320,7 +283,7 @@ namespace sysio::chain::webassembly {
 
       const auto& res = std::get<bytes>(maybe_err);
 
-      if( pub.size() < res.size() )
+      if( pub.size() != res.size() )
          return return_code::failure;
 
       std::memcpy( pub.data(), res.data(), res.size() );
@@ -445,7 +408,16 @@ namespace sysio::chain::webassembly {
          if(i%4 == 0)
             context.trx_context.checktime();
       }
-      bls12_381::fp12 r = bls12_381::pairing::calculate(v, [this](){ context.trx_context.checktime();});
+      const auto yield = [this]() { context.trx_context.checktime(); };
+      const std::span<const std::tuple<bls12_381::g1, bls12_381::g2>> pairs(v);
+      // The Miller loops of consecutive batches multiply to the Miller loop of all the pairs.
+      bls12_381::fp12 r = bls12_381::fp12::one();
+      for(size_t first = 0; first < pairs.size(); first += config::bls_pairing_batch_size) {
+         const size_t count = std::min<size_t>(config::bls_pairing_batch_size, pairs.size() - first);
+         r.multiplyAssign(bls12_381::pairing::miller_loop(pairs.subspan(first, count), yield));
+      }
+      if(!pairs.empty())
+         bls12_381::pairing::final_exponentiation(r);
       r.toBytesLE(std::span<uint8_t, 576>((uint8_t*)result.data(), 576), from_mont::yes);
       return return_code::success;
    }

@@ -113,7 +113,9 @@ try:
     jumboAcc = Account("itsjumbotime")
     jumboAcc.ownerPublicKey = "SYS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV"
     jumboAcc.activePublicKey = "SYS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV"
-    nonProdNode.createInitializeAccount(jumboAcc, cluster.sysioAccount, nodeOwner=cluster.carlAccount, stakedDeposit=0, waitForTransBlock=False, stakeNet=10000, stakeCPU=10000, buyRAM=2000000, exitOnError=True)
+    # sysio runs sysio.bios on this cluster, so the account starts with unlimited resources and takes no ROA policy.
+    trans = nonProdNode.createInitializeAccount(jumboAcc, cluster.sysioAccount, stakedDeposit=0, waitForTransBlock=False, exitOnError=True)
+    assert nonProdNode.waitForTransactionInBlock(nonProdNode.getTransId(trans)), "Failed to create the jumbo account"
 
     contract = "jumborow"
     contractDir = "unittests/system-test-contracts/%s" % (contract)
@@ -152,7 +154,7 @@ try:
     targetTpsPerGenerator = 10
     testTrxGenDurationSec=60*60
     numTrxGenerators=2
-    cluster.launchTrxGenerators(contractOwnerAcctName=cluster.sysioAccount.name, acctNamesList=[cluster.defproduceraAccount.name, cluster.defproducerbAccount.name],
+    cluster.launchTrxGenerators(contractOwnerAcctName=cluster.noopAccount.name, acctNamesList=[cluster.defproduceraAccount.name, cluster.defproducerbAccount.name],
                                 acctPrivKeysList=[cluster.defproduceraAccount.activePrivateKey,cluster.defproducerbAccount.activePrivateKey], nodeId=prodNode3.nodeId,
                                 tpsPerGenerator=targetTpsPerGenerator, numGenerators=numTrxGenerators, durationSec=testTrxGenDurationSec,
                                 waitToComplete=False)

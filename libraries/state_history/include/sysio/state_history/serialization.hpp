@@ -43,6 +43,13 @@ history_serial_wrapper<std::decay_t<T>> make_history_serial_wrapper(const chainb
    return {{obj}, type, db};
 }
 
+/// A permission row with the name of its parent, which the row holds only as an id.
+struct history_permission_row {
+   const sysio::chain::permission_object& obj;
+   sysio::chain::permission_name          parent; ///< empty for `owner`
+   const chainbase::database&             db;
+};
+
 template <typename P, typename T>
 struct history_context_wrapper_stateless {
    const P& context;
@@ -158,6 +165,13 @@ void history_pack_big_bytes(datastream<ST>& ds, const sysio::chain::shared_blob&
 }
 
 template <typename ST>
+void history_pack_big_bytes(datastream<ST>& ds, std::string_view v) {
+   history_pack_varuint64(ds, v.size());
+   if (!v.empty())
+      ds.write(v.data(), v.size());
+}
+
+template <typename ST>
 void history_pack_big_bytes(datastream<ST>& ds, const std::optional<sysio::chain::bytes>& v) {
    fc::raw::pack(ds, v.has_value());
    if (v)
@@ -235,29 +249,24 @@ datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper_stat
 // Clients resolve table_id → table name via contract ABI.
 
 template <typename ST>
-datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper<sysio::chain::kv_object>& obj) {
+datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper<sysio::chain::kv_row>& obj) {
    fc::raw::pack(ds, fc::unsigned_int(0)); // struct_version
    fc::raw::pack(ds, as_type<uint64_t>(obj.obj.code.to_uint64_t()));
    fc::raw::pack(ds, as_type<uint64_t>(obj.obj.payer.to_uint64_t()));
    fc::raw::pack(ds, as_type<uint16_t>(obj.obj.table_id));
-   sysio::chain::bytes key_bytes(obj.obj.key.data(), obj.obj.key.data() + obj.obj.key.size());
-   history_pack_big_bytes(ds, key_bytes);
+   history_pack_big_bytes(ds, obj.obj.key);
    history_pack_big_bytes(ds, obj.obj.value);
    return ds;
 }
 
 template <typename ST>
-datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper<sysio::chain::kv_index_object>& obj) {
+datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper<sysio::chain::kv_index_entry>& obj) {
    fc::raw::pack(ds, fc::unsigned_int(0)); // struct_version
    fc::raw::pack(ds, as_type<uint64_t>(obj.obj.code.to_uint64_t()));
    fc::raw::pack(ds, as_type<uint64_t>(obj.obj.payer.to_uint64_t()));
    fc::raw::pack(ds, as_type<uint16_t>(obj.obj.table_id));
-   history_pack_varuint64(ds, obj.obj.sec_key.size());
-   if (obj.obj.sec_key.size() > 0)
-      ds.write(obj.obj.sec_key.data(), obj.obj.sec_key.size());
-   history_pack_varuint64(ds, obj.obj.pri_key.size());
-   if (obj.obj.pri_key.size() > 0)
-      ds.write(obj.obj.pri_key.data(), obj.obj.pri_key.size());
+   history_pack_big_bytes(ds, obj.obj.sec_key);
+   history_pack_big_bytes(ds, obj.obj.pri_key);
    return ds;
 }
 
@@ -290,8 +299,6 @@ datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper_stat
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.target_block_net_usage_pct));
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.max_transaction_net_usage));
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.net_usage_leeway));
-   fc::raw::pack(ds, as_type<uint32_t>(obj.obj.context_free_discount_net_usage_num));
-   fc::raw::pack(ds, as_type<uint32_t>(obj.obj.context_free_discount_net_usage_den));
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.max_block_cpu_usage));
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.target_block_cpu_usage_pct));
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.max_transaction_cpu_usage));
@@ -305,6 +312,7 @@ datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper_stat
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.max_kv_key_size));
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.max_kv_value_size));
    fc::raw::pack(ds, as_type<uint32_t>(obj.obj.max_kv_secondary_key_size));
+   fc::raw::pack(ds, as_type<uint32_t>(obj.obj.notify_cpu_stipend));
    return ds;
 }
 
@@ -384,27 +392,13 @@ datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper<sysi
 }
 
 template <typename ST>
-datastream<ST>& operator<<(datastream<ST>& ds, const history_serial_wrapper<sysio::chain::permission_object>& obj) {
+datastream<ST>& operator<<(datastream<ST>& ds, const history_permission_row& row) {
    fc::raw::pack(ds, fc::unsigned_int(0));
-   fc::raw::pack(ds, as_type<uint64_t>(obj.obj.owner.to_uint64_t()));
-   fc::raw::pack(ds, as_type<uint64_t>(obj.obj.name.to_uint64_t()));
-   if (obj.obj.parent._id) {
-      auto&       index  = obj.db.get_index<sysio::chain::permission_index>();
-      const auto* parent = index.find(obj.obj.parent);
-      if (!parent) {
-         auto undo = index.last_undo_session();
-         auto it   = std::find_if(undo.removed_values.begin(), undo.removed_values.end(),
-                                [&](auto& x) { return x.id._id == obj.obj.parent; });
-         SYS_ASSERT(it != undo.removed_values.end(), sysio::chain::plugin_exception,
-                    "can not find parent of permission_object");
-         parent = &*it;
-      }
-      fc::raw::pack(ds, as_type<uint64_t>(parent->name.to_uint64_t()));
-   } else {
-      fc::raw::pack(ds, as_type<uint64_t>(0));
-   }
-   fc::raw::pack(ds, as_type<fc::time_point>(obj.obj.last_updated));
-   fc::raw::pack(ds, make_history_serial_wrapper(obj.db, as_type<sysio::chain::shared_authority>(obj.obj.auth)));
+   fc::raw::pack(ds, as_type<uint64_t>(row.obj.owner.to_uint64_t()));
+   fc::raw::pack(ds, as_type<uint64_t>(row.obj.name.to_uint64_t()));
+   fc::raw::pack(ds, as_type<uint64_t>(row.parent.to_uint64_t()));
+   fc::raw::pack(ds, as_type<fc::time_point>(row.obj.last_updated));
+   fc::raw::pack(ds, make_history_serial_wrapper(row.db, as_type<sysio::chain::shared_authority>(row.obj.auth)));
    return ds;
 }
 
@@ -549,7 +543,6 @@ datastream<ST>& operator<<(datastream<ST>& ds, const history_context_wrapper_sta
    }
    fc::raw::pack(ds, as_type<uint64_t>(obj.obj.receiver.to_uint64_t()));
    fc::raw::pack(ds, make_history_serial_wrapper(as_type<sysio::chain::action>(obj.obj.act)));
-   fc::raw::pack(ds, as_type<bool>(obj.obj.context_free));
    fc::raw::pack(ds, as_type<int64_t>(debug_mode ? obj.obj.elapsed.count() : 0));
    if (debug_mode)
       fc::raw::pack(ds, as_type<std::string>(obj.obj.console));

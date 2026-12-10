@@ -44,6 +44,9 @@ namespace sysio {
          /// FEE_DENOMINATOR/fee units, a window that is a thousand whole tokens for a
          /// zero-precision symbol.
          static constexpr uint64_t MIN_SWAP_FEE = 1;
+         /// The account billed for this contract's rows. `sysio.swap` holds only the RAM
+         /// its code needs, so its rows are billed to `sysio`, as `sysio.token`'s are.
+         static constexpr name RAM_PAYER = "sysio"_n;
 
          using contract::contract;
          /// Deployment configuration, required before anything else works. The fee
@@ -67,7 +70,8 @@ namespace sysio {
          /// `yield_leg`, when set, must be the first leg and names it as a shadow
          /// token, making the pair a yield pool: the pool absorbs the WIRE yield
          /// distributed on the shadow it holds, and sells queued yield shadow through
-         /// itself. Empty makes a plain pool. Both seeds must already be on deposit.
+         /// itself. Empty makes a plain pool. The pair's rows are billed to `sysio`.
+         /// Both seeds must already be on deposit.
          /// The system token's always can be; the first leg has no pair yet, so its
          /// seed transfer must also carry this contract's authority.
          [[sysio::action]] void inittoken(name user, symbol new_symbol,
@@ -93,18 +97,28 @@ namespace sysio {
          /// It must stay under the depth cap, though: a floor above the cap caps every
          /// clip below the floor and the pair stops selling entirely.
          ///
-         /// Keep `depth_cap_bps` below roughly twice the pair's fee. The cap is what
-         /// makes a tick not worth sandwiching: an attacker pays the round-trip fee on
-         /// their own position to capture a share of the clip's price impact, so the
-         /// attack only clears its cost once a clip can move the pool by more than the
-         /// fee costs them.
+         /// `depth_cap_bps` may not exceed the pair's fee, and `changefee` will not lower
+         /// the fee below it. A sandwich around one tick pays only when the clip moves the
+         /// price by more than the attacker's two fees, and a clip is at most
+         /// `depth_cap_bps` of the shadow side it sells into, so none pays beyond a unit
+         /// of rounding. `tickyield` holds the stored cap to the fee as well, so a
+         /// zero-fee yield pool never sells.
+         ///
+         /// That bounds one tick, not the sale. A position held across several ticks pays
+         /// the two fees once and collects every clip's move, so it gains once what sells
+         /// during the hold exceeds about the fee's share of the shadow side. It carries
+         /// the hold's price risk, and the lowered price is open to arbitrage. A longer
+         /// horizon or a higher fee lengthens the hold.
          [[sysio::action]] void setyield(symbol_code pair_token,
            uint32_t conversion_horizon_sec, uint32_t depth_cap_bps, int64_t clip_floor);
          /// Settle the WIRE yield a yield pool is owed on the shadow it holds into the
          /// pool's other leg, minting nothing: the pool is credited now and the token's
          /// `claim` delivers the same amount in the same transaction (a mismatch fails
-         /// it). Runs implicitly before every mint and burn; this call lets anyone
-         /// settle between them. No authorization is required.
+         /// it). Runs implicitly before every exchange, mint and burn, which are priced
+         /// against the settled pool, so a client quoting `min_expected`, `max_asset*`
+         /// or `min_asset*` adds the owed yield (see `owed_yield`) to the other leg
+         /// first. This call lets anyone settle between them. No authorization is
+         /// required.
          [[sysio::action]] void accrueyield(symbol_code pair_token);
          /// Announce that `from` is about to transfer exactly `quantity` of the pair's
          /// shadow to this contract as queued yield for the pool: the transfer, when it
@@ -112,19 +126,17 @@ namespace sysio {
          /// announcement per account is pending at a time; a new one replaces it, and
          /// while one is pending any other transfer from `from` is refused. Typed and
          /// memo-free, so a contract can do both steps inline in one transaction.
-         /// Requires `from`'s authority.
-         /// Requires `from`'s authority, and bills `from` for the row, so the
-         /// announcement carries `{from, sysio.payer}` alongside its active permission.
+         /// Requires `from`'s authority. The row is billed to `sysio`.
          [[sysio::action]] void fundyield(name from, symbol_code pair_token, asset quantity);
-         /// Drop `from`'s pending announcement and refund its row. Their transfers go
+         /// Drop `from`'s pending announcement and erase its row. Their transfers go
          /// back to being ordinary deposits. Announcing again replaces a pending row,
          /// so this is for leaving none at all. Requires `from`'s authority.
          [[sysio::action]] void cancelyield(name from);
          /// Sell one clip of a yield pool's reservoir through the pool and hand the
          /// proceeds to the shadow token's holders. The clip is the reservoir's share
          /// of the horizon elapsed since the last tick, floored, capped by
-         /// `depth_cap_bps` of `last_tick_depth` or the current shadow side, whichever
-         /// is smaller, and by what is queued; it is sold
+         /// `depth_cap_bps`, or the pair's fee if that is lower, of `last_tick_depth`
+         /// or the current shadow side, whichever is smaller, and by what is queued; it is sold
          /// at the pool's own curve and fee, after the pool's owed yield has been
          /// settled, and the proceeds go out through the token's `addyield`, so the
          /// pool takes its own share back on the next accrual.
@@ -144,12 +156,15 @@ namespace sysio {
          /// Requires `setyield` to have run. No authorization is required.
          [[sysio::action]] void tickyield(symbol_code pair_token);
          [[sysio::on_notify("*::transfer")]] void ontransfer(name from, name to, asset quantity, string memo);
-         [[sysio::action]] void openext( const name& user, const name& payer, const extended_symbol& ext_symbol);
+         /// Erase `user`'s deposit row for `ext_symbol`, sending any balance to `to`.
+         /// Deposit rows are billed to `sysio` and created by the first credit.
          [[sysio::action]] void closeext ( const name& user, const name& to, const extended_symbol& ext_symbol, string memo);
          [[sysio::action]] void withdraw(name user, name to, extended_asset to_withdraw, string memo);
          [[sysio::action]] void addliquidity(name user, asset to_buy, asset max_asset1, asset max_asset2);
          [[sysio::action]] void remliquidity(name user, asset to_sell, asset min_asset1, asset min_asset2);
          [[sysio::action]] void exchange( name user, symbol_code pair_token, extended_asset ext_asset_in, asset min_expected );
+         /// Set the pair's fee to `newfee`, in [0, MAX_FEE] (fee authority). A yield
+         /// pool's fee may not go below its `depth_cap_bps`; see `setyield`.
          [[sysio::action]] void changefee(symbol_code pair_token, int newfee);
          /// Bring the pair's cumulative-price accumulators up to the current block
          /// time without trading, so a reader can take an up-to-date snapshot. No
@@ -158,7 +173,8 @@ namespace sysio {
 
          [[sysio::action]] void transfer(const name& from, const name& to,
            const asset& quantity, const string&  memo );
-         [[sysio::action]] void open( const name& owner, const symbol& symbol, const name& ram_payer );
+         /// Erase `owner`'s empty pair-token balance row for `symbol`. Balance rows are billed to
+         /// `sysio` and created by the first credit.
          [[sysio::action]] void close( const name& owner, const symbol& symbol );
 
       private:
@@ -307,8 +323,9 @@ namespace sysio {
          void restart_tick_clock(const pair_key& key);
          /// The WIRE this contract is owed right now on the shadow it holds, from the
          /// token's public state: `shadow::owed` over the contract's row and the current
-         /// index. Zero when the token has never distributed (no index row), so a
-         /// plain token in a yield leg reads as owing nothing.
+         /// index. Zero when the token has no index row or a zero index (it has never
+         /// distributed, so a plain token in a yield leg owes nothing), or when the
+         /// contract has no row in it.
          uint64_t owed_yield(const extended_symbol& shadow) const;
          /// Settle the owed yield of a yield pool into its other leg without minting:
          /// credit the pool, record the receipt keyed by the shadow contract, and call
@@ -321,6 +338,8 @@ namespace sysio {
          /// owed amount and collides with the receipt the first one left.
          currency_stats accrue(const pair_key& key, const currency_stats& token);
 
+         /// Credit (positive) or debit (negative) `value` to `owner`'s deposit of its token.
+         /// The first credit creates the row, billed to `sysio`; a debit needs the balance.
          void add_signed_ext_balance( const name& owner, const extended_asset& value );
          void add_signed_liq(name user, asset to_buy, bool is_buying, asset max_asset1, asset max_asset2);
          void memoexchange(name user, extended_asset ext_asset_in, string_view details);
@@ -336,6 +355,12 @@ namespace sysio {
          /// itself. Stated in output units, which is the only place the condition is
          /// price-independent.
          static int64_t min_fee_bearing_output(int fee);
+         /// Whether a clip ceiling of `depth_cap_bps` is within `fee`, the bound
+         /// `setyield` and `changefee` hold on a yield pool (see `setyield`). Both are
+         /// in ten-thousandths, so they compare directly.
+         static bool cap_within_fee(uint32_t depth_cap_bps, int fee);
+         static_assert( uint32_t(FEE_DENOMINATOR) == opp::amm::BPS_TOTAL,
+                        "cap_within_fee compares a fee and a depth cap in the same unit" );
          /// Settle an exact-input swap of `paying` through the pair `evo_token`: the
          /// output is the constant-product quote (amm::out_given_in at equal weights)
          /// net of the pair's fee (amm::split_wire_fee, at least MIN_SWAP_FEE when the
@@ -357,8 +382,12 @@ namespace sysio {
          /// the time since the last update. Must run BEFORE the pools change, so the
          /// interval is weighted at the price that actually held during it.
          void update_price_accumulators(const currency_stats& token);
-         void placeindex(name user, symbol evo_symbol, extended_asset pool1, extended_asset pool2 );
-         void add_balance( const name& owner, const asset& value, const name& ram_payer );
+         /// Index the pair `evo_symbol` by its two legs, billed to `sysio`. Fails if those two legs, in
+         /// either order, already form a pair.
+         void placeindex(symbol evo_symbol, const extended_asset& pool1, const extended_asset& pool2);
+         /// Credit `value` to `owner`'s pair-token balance, creating the row; billed to `sysio`.
+         void add_balance( const name& owner, const asset& value );
+         /// Debit `value` from `owner`'s pair-token balance; billed to `sysio`.
          void sub_balance( const name& owner, const asset& value );
    };
 }

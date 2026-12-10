@@ -132,10 +132,62 @@ BOOST_FIXTURE_TEST_CASE(account_results_total_resources_test, chain_plugin_teste
 
     read_only::get_account_results results = get_account_info(name("alice1111111"));
     BOOST_CHECK(results.total_resources.get_type() != fc::variant::type_id::null_type);
+    BOOST_CHECK_EQUAL("alice1111111", results.total_resources["owner"].as_string());
     BOOST_CHECK_EQUAL(core_from_string("0.0010"), results.total_resources["net_weight"].as<asset>());
     BOOST_CHECK_EQUAL(core_from_string("0.0010"), results.total_resources["cpu_weight"].as<asset>());
     BOOST_CHECK_EQUAL(results.total_resources["ram_bytes"].as_int64(), 10401144); // 100000*104+newaccount_ram(1144)
 
+    // total_resources is the account's chain limits, reported natively in the same response
+    BOOST_CHECK_EQUAL(results.total_resources["ram_bytes"].as_int64(), results.ram_quota);
+    BOOST_CHECK_EQUAL(results.total_resources["net_weight"].as<asset>().get_amount(), results.net_weight);
+    BOOST_CHECK_EQUAL(results.total_resources["cpu_weight"].as<asset>().get_amount(), results.cpu_weight);
+
+} FC_LOG_AND_RETHROW() }
+
+/// total_resources needs a finite RAM limit; unlimited NET and CPU weights are reported as zero.
+BOOST_FIXTURE_TEST_CASE(account_results_total_resources_unlimited_limits_test, chain_plugin_tester) { try {
+    produce_blocks(10);
+    // created before the system contract is deployed and without a RAM gift or ROA policy: every limit unlimited
+    create_account("nolimits1111"_n, config::system_account_name, false, false, false, false);
+    setup_system_accounts();
+    produce_blocks();
+
+    const read_only::get_account_results unlimited = get_account_info("nolimits1111"_n);
+    BOOST_REQUIRE_LT(unlimited.ram_quota, 0);
+    BOOST_CHECK(unlimited.total_resources.is_null());
+
+    // sysio.roa gives sysio a finite RAM limit and leaves its NET and CPU unlimited
+    const read_only::get_account_results system = get_account_info(config::system_account_name);
+    BOOST_REQUIRE_GE(system.ram_quota, 0);
+    BOOST_REQUIRE_LT(system.net_weight, 0);
+    BOOST_REQUIRE_LT(system.cpu_weight, 0);
+    BOOST_REQUIRE(!system.total_resources.is_null());
+    BOOST_CHECK_EQUAL(config::system_account_name.to_string(), system.total_resources["owner"].as_string());
+    BOOST_CHECK_EQUAL(core_from_string("0.0000"), system.total_resources["net_weight"].as<asset>());
+    BOOST_CHECK_EQUAL(core_from_string("0.0000"), system.total_resources["cpu_weight"].as<asset>());
+    BOOST_CHECK_EQUAL(system.total_resources["ram_bytes"].as_int64(), system.ram_quota);
+} FC_LOG_AND_RETHROW() }
+
+/// A weight beyond the asset range is reported at the range's maximum instead of failing the request.
+BOOST_FIXTURE_TEST_CASE(account_results_total_resources_caps_weight_at_asset_range_test, chain_plugin_tester) { try {
+    produce_blocks(10);
+    setup_system_accounts();
+    produce_blocks();
+    create_account("alice1111111"_n, config::system_account_name);
+
+    const int64_t ram_bytes = get_account_info("alice1111111"_n).ram_quota;
+    const int64_t beyond_asset_range = asset::max_amount + 1;
+    BOOST_REQUIRE_EQUAL(success(), push_action(config::system_account_name, "setalimits"_n, mvo()
+                                                  ("account", "alice1111111")
+                                                  ("ram_bytes", ram_bytes)
+                                                  ("net_weight", beyond_asset_range)
+                                                  ("cpu_weight", 10)));
+
+    const read_only::get_account_results results = get_account_info("alice1111111"_n);
+    BOOST_REQUIRE_EQUAL(results.net_weight, beyond_asset_range);
+    BOOST_REQUIRE(!results.total_resources.is_null());
+    BOOST_CHECK_EQUAL(results.total_resources["net_weight"].as<asset>().get_amount(), asset::max_amount);
+    BOOST_CHECK_EQUAL(results.total_resources["cpu_weight"].as<asset>().get_amount(), 10);
 } FC_LOG_AND_RETHROW() }
 
 // Byte-identical compat between the variant-cb path (fc::variant +
@@ -160,9 +212,9 @@ BOOST_FIXTURE_TEST_CASE(get_account_streaming_vs_variant_byte_identical, chain_p
 
 // Byte-identical compat for the new get_block_stream direct path.  Builds a
 // populated block (account creation + a transfer; both decode through the
-// resolver-located sysio.token / system ABI), then compares
-// `to_string(convert_block(block))` against the streaming
-// `convert_block_stream(block, json_writer)` output.  Drives the
+// sysio.token / system ABIs copied by captured_abis::capture), then compares
+// `to_string(convert_block(block, abis))` against the streaming
+// `convert_block_stream(block, abis, json_writer)` output.  Drives the
 // abi_serializer::to_json_stream<signed_block> template -- any drift in the
 // ABI-aware stream path's token order, quoting, or action data form would
 // surface here.
@@ -181,16 +233,15 @@ BOOST_FIXTURE_TEST_CASE(get_block_streaming_vs_variant_byte_identical, chain_plu
    read_only ro(*control, {}, {}, _tracked_votes,
                 fc::microseconds::maximum(), fc::microseconds::maximum(), {});
 
-   auto resolver_v = ro.get_block_serializers(signed_block, fc::microseconds::maximum());
-   auto resolver_s = ro.get_block_serializers(signed_block, fc::microseconds::maximum());
+   const sysio::chain_apis::captured_abis abis = sysio::chain_apis::captured_abis::capture(*control, *signed_block);
 
-   const fc::variant variant_block = ro.convert_block(signed_block, resolver_v);
+   const fc::variant variant_block = ro.convert_block(signed_block, abis);
    const std::string variant_path = fc::json::to_string(variant_block, fc::time_point::maximum());
 
    std::string stream_path;
    {
       fc::json_writer w(stream_path);
-      ro.convert_block_stream(signed_block, resolver_s, w);
+      ro.convert_block_stream(signed_block, abis, w);
       BOOST_REQUIRE(w.balanced());
    }
 

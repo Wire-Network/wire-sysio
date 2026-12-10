@@ -69,8 +69,8 @@ observe readiness. The batch operator skips pending entries and builds their job
 
 A client that delivers OPP envelopes (one handed an `OPPInbound` address by `create_outpost_client`) must
 also fund a delivery: its `max_gas_limit`, bounded by EIP-7825's 16 777 216 per-transaction cap, has to
-reach `DELIVERY_MINIMUM_GAS_CEILING` (9 932 160 gas — what an envelope at the 32 768-byte platform cap
-costs to deliver and tip, dispatch one attestation at its allowance, and emit). The relay refuses to be
+reach `DELIVERY_MINIMUM_GAS_CEILING` (6 232 160 gas — what an envelope at the 32 768-byte platform cap
+costs to deliver and tip, dispatch one attestation at its allowance, and close). The relay refuses to be
 built on a smaller ceiling, since a full-cap envelope could never complete on it. The total-cost term binds
 at the fee a call is sent at: when `max_total_native_cost_wei / max_fee_per_gas_wei` is below that minimum
 the relay starts with a warning, and deliveries at fees near the policy maximum spill into more
@@ -117,7 +117,7 @@ confirmations — OPP writes are consensus-critical and must not silently drop.
 
 | Wrapper | Contract | Members |
 |---|---|---|
-| `opp_contract_client` | `OPP.sol` | `emitOutboundEnvelope(uint32)` (recovery-only write; no in-tree steady-state caller), `getLatestOutboundEnvelope()` view |
+| `opp_contract_client` | `OPP.sol` | `publishOutboundEnvelope(uint32,bytes[])` (permissionless), `getFinalizedOutbound(uint32)`, `latestOutboundEpoch()`, `publishedOutboundCursor()`, `outboundEnvelopes(uint32)`, `latestFinalizedOutboundEpoch()`, `outboundMessageCount()` and `finalizedOutboundMessageEnd()` views; the `OutboundMessage` and `OPPEnvelope` events |
 | `opp_inbound_contract_client` | `OPPInbound.sol` | `epochIn(uint32,bytes)` (funded per call, returns the confirmed receipt), `nextEpochIndex()`, `dispatchSpill(uint32)`, `epochDeliveries(uint32,address)`, `pendingEpochHash()`, `pendingConsensusForDigest(bytes32)` and `attestationHandlers(uint16)` views |
 | `syndication_pool_contract_client` | `SyndicationPool.sol` (Wire-Network/wire-ethereum#207) | `realizeYield()` |
 
@@ -135,7 +135,12 @@ bytes; every continuation re-supplies them.
 `epochDeliveries(epoch, self)` and `pendingEpochHash()` read at ONE block number — the head when the tick
 starts, then the block each confirmed call landed in (from its receipt) — never at `latest`, which a
 backend lagging the block that just confirmed could serve from before the call. A backend that does not
-know the block yet is retried for a bounded time. The reads are not at the read confirmation (see Inbound
+know the block yet is retried for a bounded time: a refusal that says so (`-32000 header not found` or
+`missing trie node` from geth and erigon, `Block not found` from besu, EIP-1474's `-32001` from reth and
+nethermind — `outpost_ethereum_client_detail::is_block_unavailable_refusal`) is retried for up to 30 s and
+the timeout it ends in names the node's last refusal, while any other refusal of the read (malformed
+parameters, an unknown method, a revert) ends the tick at once with the node's reason, since no retry would
+change it. The reads are not at the read confirmation (see Inbound
 reads) either. The cursor is the outpost's bookkeeping for work in progress, a reorg under it costs a paid
 re-delivery before the tip or a refused continuation after it, and gating on confirmation depth would wait
 it out between continuations.
@@ -146,14 +151,16 @@ From those reads the relay decides, per `outpost_ethereum_client_detail::decide_
 |---|---|
 | `nextEpochIndex > epoch`, or the spill cursor reports `finalized` | Nothing to send; an EMPTY tx id marks the epoch handled, once the read confirmation shows it too |
 | `nextEpochIndex < epoch` | The outpost is behind: `outpost_delivery_incomplete_exception`, retried next tick |
-| Tipped and unfinished, and this relay's recorded digest IS `pendingEpochHash` | Continue: re-send the envelope (after checking its `keccak256` is the settled digest) |
-| Tipped and unfinished on a digest this relay did not deliver, or delivered a minority of | Nothing to send; its deliverers carry the continuation |
+| Tipped and unfinished | Continue: the outpost admits a continuation from any caller with the agreed bytes, so whatever this relay recorded (the settled digest, a minority digest, or nothing), it re-sends the envelope when its `keccak256` is the settled digest, and otherwise sends nothing, leaving the epoch to the relays holding the agreed envelope |
 | Untipped, nothing recorded for this relay | Deliver |
-| Untipped, this relay recorded, and `pendingConsensusForDigest(own digest)` says the boundary has elapsed and a strict majority agrees | Re-deliver, so the outpost re-runs its path-2 tip |
-| Untipped, this relay recorded, otherwise | Nothing to send until more of the group delivers |
+| Untipped, this relay recorded | Nothing to send until more of the group delivers: the outpost tips on the delivery that completes a strict majority; the tick logs `pendingConsensusForDigest(own digest)` at debug, and a failed read of it only drops the tally from that line |
+
+The outpost keeps no time: its consensus is a count, so nothing here reads when an epoch began or how long the
+depot's epochs last.
 
 **Each call is funded to what it has left to carry** (`delivery_gas_budget`): a fixed cost, a per-byte cost,
-an allowance per attestation the cursor says is still to dispatch, and the emit — doubled for each call this
+an allowance per attestation the cursor says is still to dispatch, and the close (`FINALIZE_GAS_ALLOWANCE`,
+the outpost's 300 000-gas floor for closing the envelope) — doubled for each call this
 tick that fell short, never above the ceiling. The ceiling (`delivery_gas_ceiling`) is the policy's
 `max_gas_limit` bounded by EIP-7825's cap AND by what `max_total_native_cost` pays for at the current fee,
 so a budget it admits is never refused by the policy at signing. The node's estimate is deliberately not
@@ -165,8 +172,9 @@ refused before anything is signed.
 **Every call paid for must move the cursor.** After each confirmed call the relay reads the outpost again at
 the receipt's block; a call that advanced nothing (no delivery recorded, no tip, no dispatch progress, no
 finalization) was under-funded for the attestation at the cursor, and the next one is funded higher. A
-node refusal at estimate time is classified by its revert: `OPP_DispatchUnderfunded` and
-`OPP_HandlerGasExhausted` below the ceiling retry once at the ceiling; `OPP_NonSequentialEpoch`,
+node refusal at estimate time is classified by its revert: `OPP_DispatchUnderfunded`,
+`OPP_FinalizeUnderfunded` (a continuation of a fully dispatched epoch short of the gas to close it, which could
+only defer the close again) and `OPP_HandlerGasExhausted` below the ceiling retry once at the ceiling; `OPP_NonSequentialEpoch`,
 `OPP_OperatorAlreadyDelivered`, `OPP_NotActiveOperator` and `OPP_DigestMismatch` mean the outpost moved
 under the read (another relay's call landed), so the relay re-reads at the head and decides again, a
 bounded number of times. A call at the ceiling that advances nothing, or is refused for gas at the ceiling,
@@ -183,7 +191,8 @@ relay's digest) first reads the outpost again at the read confirmation's block. 
 epoch closed or tipped, or this relay's delivery recorded, the tick ends in
 `outpost_delivery_incomplete_exception` and the next tick checks again, sending nothing while the head still
 shows the delivery. A delivery that a reorg removes before it is that deep is seen missing at the head on a
-later tick and delivered again, rather than left to the job's one consensus retry.
+later tick and delivered again. The job calls every tick until the depot records this operator's inbound
+reply; a recorded delivery sends nothing, so those calls cost only the reads.
 
 ### In-flight transactions
 
@@ -243,12 +252,61 @@ delivery then goes out at the next nonce from the outpost's state.
 
 ### Inbound reads
 
-`read_inbound_envelope` makes one `getLatestOutboundEnvelope` view call, and `read_emitted_envelope_digest`
-(the underwriter's check) one `outboundEnvelopes(epoch)` call, at the client's **read confirmation**, never
-at the head. WIRE consensus on inbound is committed forward against this read, so an operator that read a
-slot a reorg then removes could reach WIRE-side consensus on it. The decoded result's epoch is compared with
-the requested one and a mismatch returns an empty vector at debug level, since observing the preceding epoch
-is normal until the `epochIn` that emits this one overwrites the slot.
+OPP stores no outbound payload. Each message is emitted whole as an `OutboundMessage(messageIndex, chainHash,
+message)` event and folded into a hash chain (`h_n = keccak256(h_{n-1} || keccak256(message_n))`); the
+outpost's consensus tip closes an epoch's envelope at a point on that chain (`getFinalizedOutbound(epoch)`:
+end hash, message end, timestamp, the block of the envelope's first message, and the block it was published
+in); anyone publishes it with `publishOutboundEnvelope(epoch, messages)`, which re-chains the list, refuses any
+other, and emits the assembled envelope as `OPPEnvelope(data)`.
+
+**Following.** `follow_outpost` runs on its own cron job every `batch-outpost-follow-ms` (4 s by default, a third
+of a slot), whether or not the operator is elected. It reads the `OutboundMessage` logs from a block cursor to the
+head, in ranges of at most 1,000 blocks, into a cache that checks every message against the chain hash its own
+event carries: no block is skipped whatever the spacing, which bounds only how stale the cache may be. The cache
+starts from the outpost's state at the head: the published cursor, and the block of the first message after it
+(the finalized envelope waiting for publication, an early-closed envelope or the open envelope, whichever first
+holds one), so a restart
+rescans exactly the pending messages. Each range is taken in, and the cursor moved past it, before the next is
+read, so a catch-up longer than one call's deadline (after an RPC outage, say) keeps what it finished. The cache
+is locked only to take a range in, never across a read of the node: the delivery path reads the same cache under
+the signer journal's lock and waits on no follow RPC. A message that does not follow from what the cache holds (a
+reorg, or a node that skipped a log) clears it, and the next follow starts again; a range read while another path
+started the cache again is dropped.
+
+**Publishing.** The relay whose `epochIn` finalized the epoch publishes the envelope that call closed, once the
+finalization is as deep as the read confirmation, i.e. once `getFinalizedOutbound(epoch)` there is the record the
+call's receipt reported. The envelope is fixed then, and no reorg inside the window can turn the publication into
+a revert. The call's tick only notes it, and follows the messages the call emitted from its receipt; the job calls
+again every tick until the depot holds the envelope, and the first tick that finds the finalization settled
+publishes it from the cache (or the logs from the envelope's first-message block). A finalization that settles
+elsewhere than the call put it (a reorg undid the call) is dropped, and the read path publishes the settled one.
+Publications go through the signer's journal (`submission_purpose::publish`) like `epochIn`, so they are repriced,
+replaced and settled the same way; one that fails is left to the read path and never fails the delivery. An epoch
+whose envelope is empty needs no publication: the outpost's tip publishes it in the same call that finalizes it.
+
+**The previous envelope first.** The outpost takes in no epoch while the envelope answering the one before it is
+unpublished (`OPP_OutboundEpochNotPublished`), so at most one envelope ever waits for publication. Normally it was
+published long before: the depot builds the next epoch from it. A reorg can still drop the publication while the
+depot keeps its copy. Before every `epochIn` the relay checks for a waiting envelope at the block it decides from
+and publishes it first, through the journal at the earlier nonce; while its messages are not in hand, nothing is
+sent that tick. A call refused for a waiting envelope is read again at the head, like any stale refusal.
+
+**Reading.** `read_inbound_envelope` reads `getFinalizedOutbound(epoch)` at the client's **read confirmation**,
+never at the head. That record fixes the envelope: its end on the chain, its message count and its timestamp,
+and the header's previous-envelope hash is fixed by the earlier epochs. Every publication of the epoch carries the
+same bytes, so once the finalization is settled the publication need not be: a settled one is read from the
+`OPPEnvelope` logs of the recorded block, and one at the head is read from its block and delivered once it matches
+the settled record (epoch, timestamp, and exactly the messages that chain from the previous epoch's settled end to
+this one's). While the epoch is finalized but unpublished at the head, the read publishes it, the one envelope that
+can be waiting, from the cache (or, missing it, the `OutboundMessage` logs from the envelope's first-message block),
+re-chained against the finalized end before anything is paid for; it publishes nothing while a delivery holds the
+signer. `read_emitted_envelope_digest` (the underwriter's check) reads `outboundEnvelopes(epoch)` at the
+read confirmation. `read_outbound_backlog` reads `pendingOutbound()` at the read confirmation: the latest epoch
+the outpost finalized an envelope for, the messages no epoch has finalized yet, and when the oldest of them was
+emitted. The outpost records that message's block, not its time, and estimates the time from the block's age at
+12 seconds a slot, back from the reading block's timestamp; a missed slot makes the estimate later, never earlier.
+WIRE consensus on inbound is committed forward against these reads, so an
+operator that read a finalization a reorg then removes could reach WIRE-side consensus on it.
 
 The read confirmation is one of:
 
@@ -267,14 +325,16 @@ warning level when it starts and at info level when it ends.
 **Each operator chooses its own read confirmation, and bears the consequences.** Consensus is what the group's
 majority delivers. An operator reading weaker than its group delivers first, and across a reorg deeper than
 its setting can deliver an envelope the chain no longer holds and be slashed for it. One reading stronger
-delivers after the group has reached consensus, so its delivery is a no-op recorded as a miss each epoch; and
+delivers after the group has reached consensus: its delivery is recorded while the depot still takes it, in
+the epoch or within the chain's late-delivery window, and is a miss after that; and
 across a reorg deeper than the group's setting, the group's envelope is the canonical one and it is the
 minority. Reading as the group does is the setting that avoids both.
 
 ### Outpost cranks
 
-Once per epoch, right after this operator's envelope delivery lands, the outbound relay job calls
-`crank_outpost`. On Ethereum that is the liq syndication pool's `realizeYield()`
+While this operator is elected on the chain, the outbound relay job calls `crank_outpost` after its delivery
+call, at most once per chain minimum, whether or not the chain advances. On Ethereum that is the liq syndication
+pool's `realizeYield()`
 (Wire-Network/wire-ethereum#207): the pool folds the liqETH yield it accrued since its last report into its
 principal and reports the delta as one `LIQ_YIELD` attestation — the counterpart of the Solana relay's
 `report_liq_yield`. Nothing has to tell the relay the pool's address: it reads
@@ -288,9 +348,10 @@ level.
 refusals as outcomes rather than failures: `WIRE_NoYield()` and `WIRE_YieldBelowDeadband(uint64,uint64)` are
 the quiet steady state (debug), `WIRE_PoolUnderbacked(uint64,uint64)` is a warning (the loss path is not in
 that contract), and `EnforcedPause()` — raised only by `SyndicationPool`'s own pause, when its panic role has
-frozen the pool (the OPP endpoint has no pause) — is logged at info every epoch until it is unpaused. Any other
+frozen the pool (the OPP endpoint has no pause) — is logged at info on every crank until it is unpaused. Any other
 revert — a signer without the pool's `yield_operator` role, a foreign implementation — and any transport failure
-propagate to the job, which logs the failed crank and retries with the next epoch's delivery. The relay never cranks `payPendingDesyndication`; paying a
+propagate to the job, which logs the failed crank and tries again a chain minimum later. The relay never cranks
+`payPendingDesyndication`; paying a
 desyndication stored while the pool was paused is the operator playbook's step.
 
 ## Enabling / configuration
@@ -404,10 +465,15 @@ Per-client runtime lines are prefixed with the SPI label `outpost_ethereum_clien
 
 - `epochIn delivered|continued epoch=... bytes=... gas=... block=... tx=... — recorded=... tipped=...
   dispatched=... finalized=...` for each confirmed call, summarising the `OPPInbound` events in its receipt.
-- `skipping epoch=... delivery — the outpost has already finalized it`, `tipped on a digest this relay did
-  not deliver`, `delivery already recorded; consensus not tipped`, `re-delivering to run the boundary tip`
-  and `not delivered — the outpost is still on epoch ...` for each decision that sends nothing (or
-  re-sends).
+- `skipping epoch=... delivery — the outpost has already finalized it`, `tipped on digest ... but this relay
+  delivered ...`, `delivery already recorded; consensus not tipped (agreeing=... group=...)` and `not
+  delivered — the outpost is still on epoch ...` for each decision that sends nothing.
+- `publishing outbound epoch ... (... messages)` and `published outbound epoch ... in block ...` for each
+  publication sent, and at warning level a finalized epoch whose messages are not in hand or do not chain to the
+  finalized end, a publication after a finalizing call that failed, and a head publication that does not match
+  the settled record.
+- `following outbound messages from message ... reading from block ...` when the cache starts, and at warning
+  level `outbound message ... does not follow the messages held` when it starts again.
 - `refused at ... gas (...); retrying at the ceiling` at warning level for a gas refusal below the ceiling,
   and `cannot advance past attestation N at the ceiling` at error level — once per cursor position — when
   no funding carries the attestation there; `still open after N calls in one tick` at warning level when
@@ -440,8 +506,9 @@ discovery (configured, deferred, malformed, out-of-range, prolonged refusal, act
 independent clients and cancellation), signature-provider rejection cases, contract-client construction and
 ABI encoding, the
 delivery decision table, settlement and receipt classification, the gas budget and ceilings, and every
-delivery path — one call, tip-and-spill continued in the same tick, resume from a tipped cursor, minority
-and never-delivered digests, consensus retry gated on the outpost's own majority view, pinned-block reads,
+delivery path — one call, tip-and-spill continued in the same tick, resume from a tipped cursor, a minority
+digest left to its deliverers, a late member continuing with the agreed bytes, a recorded delivery awaiting
+peers, pinned-block reads,
 escalation after a call that advanced nothing and the stall report at the ceiling, revert classification,
 outpost behind, the per-tick bound, epoch advanced, deadline abandonment, and the empty and over-cap
 rejections — the read confirmation (each tag, the depth, the finalized block when fresher, the finality-lag
@@ -458,7 +525,9 @@ replacement that beats a signing the read backend does not show, a cancel at the
 cap when the market asks for more, a journaled call outbid when something
 else holds its nonce, the check before every send, the replacement and outbid fees and the per-transaction
 caps, and the network hash
-of a signed transaction against foundry's vectors — and the outpost crank: idle without the pool ABI or a registered handler, binding the
+of a signed transaction against foundry's vectors — the outbound backlog read (`pendingOutbound()` at the read
+confirmation: a dated and an empty backlog, one before the first finalized epoch, a clamped count, malformed results) — and the
+outpost crank: idle without the pool ABI or a registered handler, binding the
 registered pool and re-binding on a change, the pool's own three refusals, unrecognised reverts and protocol
 errors, and deadline abandonment.
 `outpost_ethereum_transaction_policy_tests` covers the expenditure-policy boundary: that a rejection happens
@@ -468,26 +537,16 @@ signing checks the policy without sending, that a signing's recorded hash and by
 outcome, once per hash, that a first `epochIn` the node refuses keeps its signing, and that a partial client
 map is never published. No test dials a public endpoint.
 
+The scripted and recording RPC-level node doubles validate requests before answering them
+(`fc-test/execution_api_strictness.hpp`: `0x`-prefixed byte strings, canonical quantities, fixed-length
+addresses and hashes, valid block parameters, the `TransactionArgs` exclusions, positional arity).
+The whole-envelope delivery fixture also stubs OPPInbound views at the contract-client level;
+those calls bypass the RPC-level checks. Their serialized wire format is covered separately by
+libfc's `ethereum_client_requests` suite, which drives a real client through a recording HTTP server.
+
 CTest runs this binary through the build tree's `tests/bind_registry.py`, which keeps its host-wide WIRE
 bind-registry lease alive for the test process and exposes the ports in `SYSIO_TEST_PORTS`. The wrapper uses
 Python's standard library. For direct filtered runs, use that wrapper before the binary and Boost arguments.
-
-A companion RPC tool is built alongside the plugin when `ENABLE_TESTS` is on:
-
-```bash
-ninja -C build/debug outpost_ethereum_client_tool
-./build/debug/bin/outpost_ethereum_client_tool --signature-provider ... --outpost-ethereum-client ... --ethereum-abi-file ...
-```
-
-It is a fixed demonstration against a local anvil chain, not a general RPC probe. It initializes
-`signature_provider_manager_plugin`, `outpost_client_plugin`, and this plugin, then drives the **first**
-configured client through a hard-coded script: it requires at least two `--ethereum-abi-file` entries and
-uses the second for an `OPPEnvelope` event read against a fixed contract address, then uses the first to read
-a counter contract at another fixed address and **sign and broadcast a `setNumber` transaction** that
-increments it. Both addresses are compiled in and match a local anvil deployment; it takes the same options
-this README documents, but there is no option that redirects those addresses. Do not point it at a real
-network: it will spend gas from the configured signer and write to whatever contract happens to sit at that
-counter address.
 
 ## Related plugins
 

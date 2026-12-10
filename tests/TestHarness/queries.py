@@ -470,10 +470,22 @@ class NodeopQueries:
 
         return balances
 
-    # Gets subjective bill info for an account
     def getAccountSubjectiveInfo(self, account):
+        """The account's subjective CPU bill: `used` microseconds and the node's `max` allowance."""
         acct = self.getSysioAccount(account)
         return acct["subjective_cpu_bill_limit"]
+
+    def getAccountSubjectiveNetInfo(self, account):
+        """The account's subjective NET bill: `used` bytes and the node's `max` allowance."""
+        acct = self.getSysioAccount(account)
+        return acct["subjective_net_bill_limit"]
+
+    # Require producer_api_plugin
+    def getSubjectiveBills(self, limit=None):
+        """The `limit` (100 by default, 1000 at most) largest subjective bills of the node, most CPU first, with the
+        node's allowances and the `total` number of billed accounts."""
+        payload = {} if limit is None else {"limit": limit}
+        return self.processUrllibRequest("producer", "get_subjective_bills", payload, exitOnError=True)["payload"]
 
     # Gets accounts mapped to key. Returns json object
     def getAccountsByKey(self, key, exitOnError=False):

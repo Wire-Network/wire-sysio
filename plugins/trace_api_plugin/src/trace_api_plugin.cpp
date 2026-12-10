@@ -631,34 +631,4 @@ void trace_api_plugin::handle_sighup() {
    fc::logger::update( logger_name, _log );
 }
 
-trace_api_rpc_plugin::trace_api_rpc_plugin() = default;
-
-trace_api_rpc_plugin::~trace_api_rpc_plugin() = default;
-
-void trace_api_rpc_plugin::set_program_options(appbase::options_description& cli, appbase::options_description& cfg) {
-   trace_api_common_impl::set_program_options(cli, cfg);
-}
-
-void trace_api_rpc_plugin::plugin_initialize(const appbase::variables_map& options) {
-   handle_sighup(); // setup logging
-
-   auto common = std::make_shared<trace_api_common_impl>();
-   common->plugin_initialize(options);
-
-   rpc = std::make_shared<trace_api_rpc_plugin_impl>(common);
-   rpc->plugin_initialize(options);
-}
-
-void trace_api_rpc_plugin::plugin_startup() {
-   rpc->plugin_startup();
-}
-
-void trace_api_rpc_plugin::plugin_shutdown() {
-   rpc->plugin_shutdown();
-}
-
-void trace_api_rpc_plugin::handle_sighup() {
-   fc::logger::update( logger_name, _log );
-}
-
 }

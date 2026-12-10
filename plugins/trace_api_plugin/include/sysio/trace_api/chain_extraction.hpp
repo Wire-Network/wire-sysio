@@ -117,7 +117,7 @@ private:
       std::vector<pending_abi_op>     ops;
       std::unordered_set<chain::name> lazy_collected_this_trx;
       for (const auto& at : trace.action_traces) {
-         if (!at.receipt) continue; // skip context-free or failed actions
+         if (!at.receipt) continue; // skip failed actions
 
          const chain::name account = at.act.account;
 
@@ -302,9 +302,12 @@ private:
          traces.reserve( block->transactions.size() + 1 );
          block_trxs_entry tt;
          tt.ids.reserve(block->transactions.size() + 1);
+         // Absent only in the rare case the onblock failed: its trace has no receipt, so on_applied_transaction
+         // skipped it.
          if( onblock_trace ) {
             traces.emplace_back( to_transaction_trace( *onblock_trace ));
             commit_abi_ops( bt.number, onblock_trace->trace->id );
+            tt.ids.emplace_back( onblock_trace->trace->id );
          }
          for( const auto& r : block->transactions ) {
             const chain::transaction_id_type& id = r.trx.id();

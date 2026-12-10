@@ -24,13 +24,14 @@ chain_api_plugin::plugin_startup
   '-- http_plugin::add_api / add_async_api  (one entry per /v1/chain/<call>)
 ```
 
-Three things are decided at registration time and visible to operators:
+Four things are decided at registration time and visible to operators:
 
 - **Which thread runs a call.** Most endpoints are registered with `add_api(..., exec_queue::read_only)`, so
   the call goes on the read-only queue, whose tasks run in parallel on the read-only thread pool as well as on
   the main application thread, for as long as nothing from the read-write queue is executing.
-  `get_info`, `get_accounts_by_authorizers`, `send_read_only_transaction`, `get_raw_block`, and
-  `get_block_header` are registered with `add_async_api` and run on an `http_plugin` worker thread.
+  `get_info`, `get_accounts_by_authorizers`, `send_read_only_transaction`, `get_raw_block`,
+  `get_block_header`, and `get_block_info` are registered with `add_async_api` and run on an `http_plugin` worker
+  thread.
   `get_block`, `get_account`, and `get_table_rows` run on the app thread but return a function that is posted
   back onto the HTTP thread pool to do the final serialization, keeping ABI conversion off the app thread.
   Transaction calls run asynchronously: keys are recovered in parallel, then the work is posted to the
@@ -40,6 +41,11 @@ Three things are decided at registration time and visible to operators:
   reachable on every listener, exactly like `/v1/node/get_supported_apis`. Read calls are `chain_ro`; the four
   transaction-submission calls are `chain_rw`. With `--http-category-address` this is what lets a node publish
   reads publicly while keeping writes on loopback.
+- **Whether a response can be refused.** `compute_transaction` and the four transaction-submission calls are
+  registered with `http_response_policy::always_sent`: their response reports the transaction's execution, so it
+  is sent even when `http-max-bytes-in-flight-mb` is exceeded by then. The budget refuses these calls only on
+  intake, before the transaction is submitted. Every other call's response, `send_read_only_transaction`'s
+  included, gets a 503 when it does not fit.
 - **Which calls exist at all.** `get_accounts_by_authorizers` is registered only when `chain_plugin` reports
   account queries enabled (`enable-account-queries = true`), and `get_transaction_status` only when the
   transaction finality status feature is enabled
@@ -119,7 +125,7 @@ Every endpoint takes a JSON body by POST. "Params" below names the fields of the
 
 | URL | Params | Code | Purpose |
 |---|---|---|---|
-| `/v1/chain/get_account` | `account_name`, `expected_core_symbol` (optional) | 200 | Account state: privilege, last code update, core liquid balance, RAM quota and usage, NET/CPU weights and limits, permissions, and linked actions. |
+| `/v1/chain/get_account` | `account_name`, `expected_core_symbol` (optional) | 200 | Account state: privilege, last code update, core liquid balance, RAM quota and usage, NET/CPU weights and limits, permissions, and linked actions. `subjective_cpu_bill_limit` and `subjective_net_bill_limit` give the answering node's subjective bill of the account (`used`) and that node's allowance above the account's own CPU or NET (`max`, from `subjective-account-cpu-allowed-us` and `subjective-account-net-allowed-bytes`). |
 | `/v1/chain/get_code` | `account_name`, `code_as_wasm` | 200 | Deployed contract code, its hash, and ABI. |
 | `/v1/chain/get_code_hash` | `account_name` | 200 | Just the deployed code hash. |
 | `/v1/chain/get_abi` | `account_name` | 200 | The account's ABI as JSON. |
@@ -127,7 +133,7 @@ Every endpoint takes a JSON body by POST. "Params" below names the fields of the
 | `/v1/chain/get_raw_abi` | `account_name`, `abi_hash` (optional) | 200 | Raw ABI blob plus code and ABI hashes; supplying `abi_hash` lets the caller skip the body when unchanged. |
 | `/v1/chain/get_block` | `block_num_or_id` | 200 | A full block, ABI-decoded. Serialization runs on the HTTP thread pool. |
 | `/v1/chain/get_raw_block` | `block_num_or_id` | 200 | The same block without ABI decoding. Runs on an HTTP thread. |
-| `/v1/chain/get_block_info` | `block_num` | 200 | Block header summary for one block number. |
+| `/v1/chain/get_block_info` | `block_num`, `include_transactions` | 200 | Block header summary for one block number, read from the header alone. `include_transactions` adds `transaction_ids` (its transaction receipts, in block order) and `action_count` (the actions those transactions carry, not inline actions or notifications); that reads the whole block, and the response grows by one id per transaction. Runs on an HTTP thread. |
 | `/v1/chain/get_block_header` | `block_num_or_id`, `include_extensions` | 200 | Block id and signed header; extensions are read off disk only when requested. Runs on an HTTP thread. |
 | `/v1/chain/get_block_header_state` | `block_num_or_id` | 200 | Block identity and header, taken from the fork database (the best branch when looked up by number, any branch when looked up by id) and otherwise from the block log, so the block need not be reversible. The response carries `block_num`, `id`, and `header` only. |
 | `/v1/chain/get_table_rows` | `code`, `table`, `scope`, `json`, `find`, `index_name`, `lower_bound`, `upper_bound`, `limit`, `reverse`, `show_payer`, `values_only`, `time_limit_ms` | 200 | Paged contract table scan. The result carries `more` and `next_key` for pagination; the page is also bounded by the call deadline and by 8 MiB of raw row data. |

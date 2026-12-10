@@ -4,7 +4,31 @@
 
 #include "sysio.msig.hpp"
 
+#include <sysio.system/canonical_transaction.hpp>
+
+#include <algorithm>
+
 namespace sysio {
+
+namespace {
+/// Marks its actor as the payer of an action's CPU and NET when it is the action's first
+/// authorization (see `action::payer()` on the host).
+constexpr name payer_permission = "sysio.payer"_n;
+
+/// Returns true if `levels` names some permission level more than once. Sorts its own copy, so the check is
+/// O(n log n) and the caller's order is unchanged.
+bool has_repeated_level( std::vector<permission_level> levels ) {
+   std::sort( levels.begin(), levels.end() );
+   return std::adjacent_find( levels.begin(), levels.end() ) != levels.end();
+}
+
+/// True once the pending block time is past `expiration`, as the chain's own transaction expiration check decides.
+/// The expiration is promoted to a microsecond `time_point`: `expiration < current_time_point()` would instead
+/// convert the current time to whole seconds.
+bool has_expired(time_point_sec expiration) {
+   return time_point(expiration) < current_time_point();
+}
+}
 
 transaction_header get_trx_header(const char* ptr, size_t sz);
 bool trx_is_authorized(const std::vector<permission_level>& approvals, const std::vector<char>& packed_trx);
@@ -120,21 +144,26 @@ void multisig::propose( name proposer,
                         ignore<transaction> trx )
 {
    require_auth( proposer );
+   // The proposer, not msig, pays the CPU and NET of propose, whose data is the proposed transaction.
+   require_auth( permission_level{ proposer, payer_permission } );
    auto& ds = get_datastream();
 
    const char* trx_pos = ds.pos();
-   size_t size = ds.remaining();
+   const transaction proposed_trx = sysiosystem::unpack_canonical_transaction( ds );
+   check_action_data_consumed( ds );
+   const size_t size = static_cast<size_t>( ds.pos() - trx_pos );
 
-   transaction_header trx_header;
-   std::vector<action> context_free_actions;
-   ds >> trx_header;
-   check( trx_header.expiration >= sysio::time_point_sec(current_time_point()), "transaction expired" );
-   ds >> context_free_actions;
-   check( context_free_actions.empty(), "not allowed to `propose` a transaction with context-free actions" );
+   check( !has_expired(proposed_trx.expiration), "transaction expired" );
+   check( proposed_trx.context_free_actions.empty(), "not allowed to `propose` a transaction with context-free actions" );
+   check( proposed_trx.transaction_extensions.empty(),
+          "not allowed to `propose` a transaction with transaction extensions" );
 
    proposals proptable( get_self(), proposer.value );
    auto pk = proposal_key{proposal_name.value};
    check( !proptable.contains(pk), "proposal with the same name exists" );
+
+   // `approve` and `unapprove` move one entry at a time, so a level listed once here is never held twice.
+   check( !has_repeated_level(requested), "requested approvals must not repeat a permission level" );
 
    auto packed_requested = pack(requested);
    auto res =  check_transaction_authorization(
@@ -218,7 +247,7 @@ void multisig::propose( name proposer,
 }
 
 void multisig::approve( name proposer, name proposal_name, permission_level level,
-                        const sysio::binary_extension<sysio::checksum256>& proposal_hash )
+                        const sysio::checksum256& proposal_hash )
 {
    require_auth( level );
 
@@ -227,19 +256,14 @@ void multisig::approve( name proposer, name proposal_name, permission_level leve
    // Non-const so we can std::move into `assemble_packed_trx` below.
    auto prop = proptable.get( pk, "proposal not found" );
 
-   if( proposal_hash ) {
-      if (is_chunked(prop)) {
-         // Chunked proposals have an empty `packed_transaction` field — can't re-hash from
-         // it, so use the precomputed `trx_hash` stored at propose time. This avoids the
-         // cost of reassembling the chunks on every approve call.
-         check( prop.trx_hash.has_value() && *prop.trx_hash == *proposal_hash,
-                "hash provided does not match stored proposal trx_hash" );
-      } else {
-         // Inline proposals: hash the inline blob directly. Same path the contract took
-         // before chunked storage was introduced; `assert_sha256` is the chain intrinsic
-         // and is the historical hash semantic external tooling depends on.
-         assert_sha256( prop.packed_transaction.data(), prop.packed_transaction.size(), *proposal_hash );
-      }
+   // Every approval is checked against the contents it names. `cancel` erases the approvals row
+   // with the proposal and `propose` starts it empty, so no recorded approval outlives them.
+   if (is_chunked(prop)) {
+      // No inline blob to hash: compare with the `trx_hash` stored at propose time.
+      check( prop.trx_hash.has_value() && *prop.trx_hash == proposal_hash,
+             "hash provided does not match stored proposal trx_hash" );
+   } else {
+      assert_sha256( prop.packed_transaction.data(), prop.packed_transaction.size(), proposal_hash );
    }
 
    approvals apptable( get_self(), proposer.value );
@@ -376,8 +400,7 @@ void multisig::cancel( name proposer, name proposal_name, name canceler ) {
    if( canceler != proposer ) {
       // Header parse is chunk-aware: pulls from the inline blob if present, otherwise
       // from chunk 0.
-      check( read_trx_header(prop, get_self(), proposer).expiration < sysio::time_point_sec(current_time_point()),
-             "cannot cancel until expiration" );
+      check( has_expired(read_trx_header(prop, get_self(), proposer).expiration), "cannot cancel until expiration" );
    }
 
    // Snapshot chunk_count before erasing the parent row so chunk cleanup below has the
@@ -420,21 +443,17 @@ void multisig::exec( name proposer, name proposal_name, name executer ) {
    // below operates on `packed`.
    const auto packed = assemble_packed_trx(std::move(prop), get_self(), proposer);
 
-   transaction_header trx_header;
-   std::vector<action> context_free_actions;
-   std::vector<action> actions;
-   datastream<const char*> ds( packed.data(), packed.size() );
-   ds >> trx_header;
-   check( trx_header.expiration >= sysio::time_point_sec(current_time_point()), "transaction expired" );
-   ds >> context_free_actions;
-   check( context_free_actions.empty(), "not allowed to `exec` a transaction with context-free actions" );
-   ds >> actions;
+   // Validated here, not only at propose, so rows stored by an earlier contract version are covered.
+   const transaction trx = sysiosystem::unpack_canonical_transaction( packed.data(), packed.size() );
+   check( !has_expired(trx.expiration), "transaction expired" );
+   check( trx.context_free_actions.empty(), "not allowed to `exec` a transaction with context-free actions" );
+   check( trx.transaction_extensions.empty(), "not allowed to `exec` a transaction with transaction extensions" );
 
    auto table_op = [](auto&& table, auto&& key) { table.erase(key); };
    bool ok = trx_is_authorized(get_approvals_and_adjust_table(get_self(), proposer, proposal_name, table_op), packed);
    check( ok, "transaction authorization failed" );
 
-   if ( trx_header.delay_sec.value > 0 ) {
+   if ( trx.delay_sec.value > 0 ) {
       // The authorization recheck above establishes that the proposal is authorized NOW,
       // not that it has been authorized for the whole delay. Only `approve` can record the
       // deadline, and only on the approval that made the proposal authorized, so a missing
@@ -445,7 +464,7 @@ void multisig::exec( name proposer, name proposal_name, name executer ) {
       check( **earliest_exec_time <= current_time_point(), "too early to execute" );
    }
 
-   for (const auto& act : actions) {
+   for (const auto& act : trx.actions) {
       act.send();
    }
 

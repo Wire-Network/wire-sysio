@@ -91,6 +91,10 @@ namespace sysio::trace_api {
    /// Key of the action list in a get_token_transfers response.
    inline constexpr std::string_view transfers_list_key = "transfers";
 
+   /// Soft ceiling on matched raw action and return bytes for either range route.
+   /// A page includes all matching actions from the block that reaches this ceiling.
+   inline constexpr size_t max_action_bytes_per_response = 1024 * 1024;
+
    /**
     * A transaction holding at least one action a get_actions / get_token_transfers scan matched.  The scan moves
     * the matched actions out of the block trace it read, so building the response never holds a whole block.
@@ -113,7 +117,7 @@ namespace sysio::trace_api {
       std::vector<matched_transaction> transactions;
       size_t                           action_count   = 0;
       /// Highest block number fully scanned, reported as the response's block_num_end.  Equals the clamped
-      /// block_num_end on a complete scan; lower when max_actions_per_response stopped the scan early.  Clients
+      /// block_num_end on a complete scan; lower when a response ceiling stopped the scan early.  Clients
       /// resume at last_block_num + 1.
       uint32_t                         last_block_num = 0;
    };
@@ -142,22 +146,15 @@ namespace sysio::trace_api {
 
    /**
     * Fill query.block_num_start / block_num_end from an already-parsed request body object.
+    * Free function so the HTTP handlers' behaviour is unit-testable.
     *
-    * fc's as<uint32_t>() narrows with a raw static_cast of as_uint64(), so an oversized JSON value
-    * (e.g. 2^32) would silently wrap to a small block number instead of failing, and mixed oversized
-    * values could bypass the start <= end validation after truncation.  Parse through as_uint64()
-    * and range-check explicitly instead; out-of-range values throw, which the HTTP handlers
-    * translate into a 400 response.  Free function so the HTTP handlers' behaviour is unit-testable.
-    *
-    * @throws fc::exception when a present field does not fit in uint32_t.
+    * @throws fc::exception when a present field does not fit in uint32_t; the HTTP handlers
+    *         translate it into a 400 response.
     */
    inline void parse_query_block_range(const fc::variant_object& obj, action_query& query) {
       auto parse_field = [&obj](const char* field, uint32_t& out) {
-         if (!obj.contains(field))
-            return;
-         const uint64_t value = obj[field].as_uint64();
-         FC_ASSERT(value <= std::numeric_limits<uint32_t>::max(), "{} out of range: {}", field, value);
-         out = static_cast<uint32_t>(value);
+         if (obj.contains(field))
+            out = obj[field].as<uint32_t>();
       };
       parse_field("block_num_start", query.block_num_start);
       parse_field("block_num_end",   query.block_num_end);
@@ -315,7 +312,7 @@ namespace sysio::trace_api {
        *
        * Blocks are scanned in ascending order.  Within each block, actions are listed in ascending
        * global_sequence order.  Matching actions in the (caller-clamped) block range are returned up
-       * to max_actions_per_response; if that ceiling is reached the scan stops at the next block
+       * to the action-count or raw-byte ceiling; when either is reached the scan stops at the next block
        * boundary and the response's block_num_end reports the last block fully scanned, so the
        * client can resume at block_num_end + 1.  Capping the block window itself remains the
        * caller's responsibility (trace-max-block-range).
@@ -332,6 +329,7 @@ namespace sysio::trace_api {
 
       /// get_token_transfers: as get_actions_emitter, with the slim shape (transfer-relevant fields only: no
       /// execution-tree ordinals, receipt sequences, ram_deltas or resource usage) listed under "transfers".
+      /// Subject to the same action-count and raw-byte ceilings as get_actions.
       actions_emitter get_token_transfer_actions_emitter(const action_query& query) {
          return make_actions_emitter(query, action_shape::slim, transfers_list_key);
       }
@@ -398,10 +396,12 @@ namespace sysio::trace_api {
        * Collect the action traces in the query's block range that match its filter, without decoding them.  Each
        * match is moved out of the block trace it was read from, along with its transaction's fields, so a block is
        * held only while it is scanned.  Stops at the block boundary where the match count reaches
-       * max_actions_per_response (see get_actions_emitter).
+       * max_actions_per_response or the matches' raw action data and return values reach
+       * max_action_bytes_per_response (see get_actions_emitter).
        */
       actions_scan scan_actions(const action_query& query) {
          actions_scan scan;
+         size_t action_bytes = 0;
 
          // Hoist filter state out of the hot loop: avoids re-loading the optional's discriminator and value on every
          // action comparison in the inner scan.
@@ -435,7 +435,7 @@ namespace sysio::trace_api {
          // back to 0 at ++block_num and spin forever.  bn stays in [start, end+1] and never wraps; the
          // HTTP-side clamp is then only a range bound, not the sole thing preventing an infinite loop.
 
-         // Default to reporting a complete scan; lowered below only if the action ceiling stops us
+         // Default to reporting a complete scan; lowered below only if a response ceiling stops us
          // early.  On natural completion this stays at the clamped end, so trailing blocks with no
          // recorded data are still counted as scanned and a client resumes past them, not before.
          scan.last_block_num = query.block_num_end;
@@ -509,17 +509,19 @@ namespace sysio::trace_api {
                   matched.net_usage_words      = trx.net_usage_words;
                   matched.irreversible         = irreversible_block;
                   matched.actions.reserve(matches.size());
-                  for (action_trace_v0* ap : matches)
+                  for (action_trace_v0* ap : matches) {
+                     action_bytes += ap->data.size() + ap->return_value.size();
                      matched.actions.push_back(std::move(*ap));
+                  }
                   scan.action_count += matches.size();
                }
             }, std::get<0>(*data));
 
-            // Stop at this block boundary once the response reaches the ceiling.  The current block
+            // Stop at this block boundary once the response reaches either ceiling.  The current block
             // was scanned in full above, so no partial block is ever returned and a client resuming
             // at last_block_num + 1 neither skips nor duplicates actions.  Worst-case overshoot is
             // one block's matching actions.
-            if (scan.action_count >= max_actions_per_response) {
+            if (scan.action_count >= max_actions_per_response || action_bytes >= max_action_bytes_per_response) {
                scan.last_block_num = block_num;
                break;
             }

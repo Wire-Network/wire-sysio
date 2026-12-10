@@ -12,7 +12,12 @@
 #include <fc/io/datastream.hpp>
 #include <fc/io/raw.hpp>
 
+#include <secp256k1.h>
+
 #include <algorithm>
+#include <array>
+#include <numeric>
+#include <string_view>
 #include <variant>
 
 using namespace fc::crypto;
@@ -334,6 +339,66 @@ BOOST_AUTO_TEST_CASE(test_em_is_canonical) try {
    BOOST_TEST(!em::public_key::is_canonical(non_canonical.get<em::signature_shim>()._data));
 } FC_LOG_AND_RETHROW();
 
+namespace {
+/// Header byte of a K1 compact signature by a compressed key less that of one by an uncompressed key
+constexpr unsigned char k1_compressed_header_offset = 4;
+/// Offsets of r and s in a K1 compact signature: the header byte, then r, then s
+constexpr size_t k1_r_offset = 1;
+constexpr size_t k1_s_offset = 33;
+/// Size of r and of s
+constexpr size_t k1_scalar_size = 32;
+/// Number of digests test_k1_is_canonical signs
+constexpr int k1_canonical_digests = 16;
+
+/// @return the high-S form of the canonical K1 signature sig, which recovers the same key: s negated modulo the curve
+///         order, which flips the parity of the recovery id
+ecc::compact_signature k1_high_s_form(ecc::compact_signature sig) {
+   static secp256k1_context* const ctx = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
+   // s is a scalar below the curve order, which secret key negation takes to the curve order less s
+   BOOST_REQUIRE(secp256k1_ec_seckey_negate(ctx, sig.data() + k1_s_offset));
+   sig[0] = ecc::compact_signature_compressed_header + ((sig[0] - ecc::compact_signature_compressed_header) ^ 1);
+   return sig;
+}
+} // namespace
+
+BOOST_AUTO_TEST_CASE(test_k1_is_canonical) try {
+   const private_key key = private_key::from_string("5KQwrPbwdL6PhXujxW37FSSQZ1JiwsST4cqQzDeyXtP79zkvFD3");
+   // headers below every compact signature header, and the first above those of a compressed key
+   const std::array<unsigned char, 3> bad_headers{
+      0, ecc::compact_signature_compressed_header - k1_compressed_header_offset - 1,
+      ecc::compact_signature_compressed_header + ecc::compact_signature_recovery_ids };
+
+   for (int n = 0; n < k1_canonical_digests; ++n) {
+      const sha256 digest = sha256::hash("k1 canonical form " + std::to_string(n));
+      const ecc::compact_signature sig = key.sign(digest).get<ecc::signature_shim>()._data;
+      const ecc::public_key expected = ecc::public_key::recover(sig, digest);
+      BOOST_TEST(ecc::public_key::is_canonical(sig));
+
+      // the other forms of the signature recover the same key, and are not canonical
+      const ecc::compact_signature high_s = k1_high_s_form(sig);
+      BOOST_TEST((ecc::public_key::recover(high_s, digest) == expected));
+      BOOST_TEST(!ecc::public_key::is_canonical(high_s));
+
+      ecc::compact_signature uncompressed = sig;
+      uncompressed[0] -= k1_compressed_header_offset;
+      BOOST_TEST((ecc::public_key::recover(uncompressed, digest) == expected));
+      BOOST_TEST(!ecc::public_key::is_canonical(uncompressed));
+
+      for (const unsigned char header : bad_headers) {
+         ecc::compact_signature bad_header = sig;
+         bad_header[0] = header;
+         BOOST_TEST(!ecc::public_key::is_canonical(bad_header));
+      }
+
+      // r or s not below the curve order
+      for (const size_t offset : { k1_r_offset, k1_s_offset }) {
+         ecc::compact_signature overflow = sig;
+         std::fill_n(overflow.begin() + offset, k1_scalar_size, 0xff);
+         BOOST_TEST(!ecc::public_key::is_canonical(overflow));
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
 // public_key::operator< must order key bytes UNSIGNED (it routes through
 // less_comparator -> std::memcmp). authority validate() relies on this exact
 // ordering, and CDT-side contract code sorts keys with the same semantics, so a
@@ -379,6 +444,52 @@ BOOST_AUTO_TEST_CASE(test_ed_priv_str) try {
    fc::variant test_privkey_variant{priv_key};
    private_key test_private_key2 = test_privkey_variant.as<private_key>();
    BOOST_CHECK_EQUAL(priv_key.to_string({}), test_private_key2.to_string({}));
+} FC_LOG_AND_RETHROW();
+
+namespace {
+
+/// Fixed vectors shared with clio's tests (tests/clio_em_key_test.py, tests/clio_system_createlink_test.py) and
+/// @wireio/sdk-core's PrivateKey tests, so libfc and sdk-core write and read one private key string form.
+/// EM is the EIP-155 example secret 0x46 * 32; ED is the ed25519 seed 0x01..0x20.
+constexpr std::string_view em_private_vector =
+   "PVT_EM_0x4646464646464646464646464646464646464646464646464646464646464646";
+constexpr std::string_view em_public_vector =
+   "PUB_EM_044bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb493382"
+   "ce28cab79ad7119ee1ad3ebcdb98a16805211530ecc6cfefa1b88e6dff99232a";
+constexpr std::string_view ed_private_vector =
+   "PVT_ED_2Ana1pUpv2ZbMVkwF5FXapYeBEjdxDatLn7nvJkhgTSdZd8hbDHTd21as7EAsg7ypityqfsw2pMQKJcVDVcAEsd";
+constexpr std::string_view ed_public_vector   = "PUB_ED_9C6hybhQ6Aycep9jaUnP6uL9ZYvDjUp1aSkFWPUFJtpj";
+constexpr std::string_view em_prefix          = "PVT_EM_";
+constexpr std::string_view hex_prefix         = "0x";
+constexpr uint8_t          ed_first_seed_byte = 1;
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(test_em_priv_str_vector) try {
+   const auto key = private_key::from_string(std::string{em_private_vector});
+   BOOST_CHECK(key.type() == private_key::key_type::em);
+   BOOST_CHECK_EQUAL(key.to_string({}, true), em_private_vector);
+   BOOST_CHECK_EQUAL(key.get_public_key().to_string({}, true), em_public_vector);
+
+   // The payload is the 0x hex secret, which also parses bare, with or without the 0x.
+   const auto native = key.to_string({});
+   BOOST_CHECK_EQUAL(std::string{em_prefix} + native, em_private_vector);
+   BOOST_CHECK(private_key::from_string(native, private_key::key_type::em) == key);
+   BOOST_CHECK(private_key::from_string(std::string{em_prefix} + native.substr(hex_prefix.size())) == key);
+} FC_LOG_AND_RETHROW();
+
+BOOST_AUTO_TEST_CASE(test_ed_priv_str_vector) try {
+   const auto key = private_key::from_string(std::string{ed_private_vector});
+   BOOST_CHECK(key.type() == private_key::key_type::ed);
+   BOOST_CHECK_EQUAL(key.to_string({}, true), ed_private_vector);
+   BOOST_CHECK_EQUAL(key.get_public_key().to_string({}, true), ed_public_vector);
+
+   // The payload is base58 of the 64-byte secret key: the seed, then the public key.
+   std::array<uint8_t, crypto_sign_SEEDBYTES> seed{};
+   std::iota(seed.begin(), seed.end(), ed_first_seed_byte);
+   const auto& secret = key.get<ed::private_key_shim>()._data;
+   BOOST_TEST(std::equal(seed.begin(), seed.end(), secret.begin()));
+   BOOST_CHECK(private_key::from_string(key.to_string({}), private_key::key_type::ed) == key);
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(test_ed_sig_str) try {
@@ -706,6 +817,54 @@ BOOST_AUTO_TEST_CASE(test_sol_client_signer_sign_verify) try {
    // Tampered message should fail
    auto bad = ethereum::to_uint8_span("tampered bytes");
    BOOST_TEST(!s.verify(sig, bad));
+} FC_LOG_AND_RETHROW();
+
+BOOST_AUTO_TEST_CASE(test_sol_client_signer_signs_via_sign_raw_without_private_key) try {
+   // A provider with no local key signs through `sign_raw`, as an AWS KMS Ed25519 provider does. Ed25519 is
+   // deterministic, so the result must equal the local-key signature.
+   const private_key               key    = private_key::generate(private_key::key_type::ed);
+   const ed::private_key_shim      ed_key = key.get<ed::private_key_shim>();
+   const std::span<const uint8_t>  payload = ethereum::to_uint8_span("solana transaction bytes");
+
+   signature_provider_t remote;
+   remote.key_type   = chain_key_type_solana;
+   remote.public_key = key.get_public_key();
+   remote.sign_raw   = [ed_key](std::span<const uint8_t> data) {
+      return signature(signature::storage_type(ed_key.sign_raw(data.data(), data.size())));
+   };
+
+   const sol_client_signer s(remote);
+   const signature         sig = s.sign(payload);
+   BOOST_TEST(s.verify(sig, payload));
+   BOOST_TEST(remote.self_verified->load());
+   BOOST_CHECK_EQUAL(sig.to_string({}), sol_client_signer(make_provider(key, chain_key_type_solana)).sign(payload)
+                                           .to_string({}));
+} FC_LOG_AND_RETHROW();
+
+BOOST_AUTO_TEST_CASE(test_sol_client_signer_rejects_sign_raw_for_another_key) try {
+   const private_key              advertised = private_key::generate(private_key::key_type::ed);
+   const ed::private_key_shim other =
+      private_key::generate(private_key::key_type::ed).get<ed::private_key_shim>();
+   const std::span<const uint8_t> payload    = ethereum::to_uint8_span("solana transaction bytes");
+
+   signature_provider_t remote;
+   remote.key_type   = chain_key_type_solana;
+   remote.public_key = advertised.get_public_key();
+   remote.sign_raw   = [other](std::span<const uint8_t> data) {
+      return signature(signature::storage_type(other.sign_raw(data.data(), data.size())));
+   };
+
+   BOOST_CHECK_THROW(sol_client_signer(remote).sign(payload), fc::assert_exception);
+   BOOST_TEST(!remote.self_verified->load());
+} FC_LOG_AND_RETHROW();
+
+BOOST_AUTO_TEST_CASE(test_sol_client_signer_requires_private_key_or_sign_raw) try {
+   const private_key    key = private_key::generate(private_key::key_type::ed);
+   signature_provider_t provider;
+   provider.key_type   = chain_key_type_solana;
+   provider.public_key = key.get_public_key();
+
+   BOOST_CHECK_THROW(sol_client_signer(provider).sign(ethereum::to_uint8_span("bytes")), fc::assert_exception);
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(test_wire_signer_k1) try {

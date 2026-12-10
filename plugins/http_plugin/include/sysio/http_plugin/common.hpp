@@ -2,12 +2,12 @@
 
 #include <magic_enum/magic_enum.hpp>
 
-#include <sysio/chain/thread_utils.hpp>// for thread pool
 #include <sysio/http_plugin/http_plugin.hpp>
 
 #include <fc/io/json_stream.hpp>
 #include <fc/io/raw.hpp>
 #include <fc/log/logger_config.hpp>
+#include <fc/thread_utils.hpp>
 #include <fc/time.hpp>
 #include <fc/utility.hpp>
 #include <fc/network/listener.hpp>
@@ -31,14 +31,19 @@
 #include <boost/asio/basic_stream_socket.hpp>
 #include <boost/asio/detail/config.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <regex>
 #include <set>
 #include <string>
+#include <utility>
 
 
 namespace sysio {
@@ -65,12 +70,6 @@ struct abstract_conn {
    virtual std::string verify_max_bytes_in_flight(size_t extra_bytes) = 0;
    virtual std::string verify_max_requests_in_flight() = 0;
 
-   /// Reserve sz bytes against the bytes_in_flight budget. Used to account for request/response payload
-   /// memory held while work is in flight. Must be paired with exactly one decrement_bytes_in_flight(sz).
-   virtual void increment_bytes_in_flight(size_t sz) = 0;
-
-   /// Release sz bytes previously reserved with increment_bytes_in_flight.
-   virtual void decrement_bytes_in_flight(size_t sz) = 0;
    virtual void send_busy_response(std::string&& what) = 0;
 
    /// Answer the exception being handled with an error response. Call only from a catch block, as the caller's last
@@ -94,15 +93,19 @@ struct abstract_conn {
 };
 
 using abstract_conn_ptr = std::shared_ptr<abstract_conn>;
+class request_body_reservation;
 
 /**
 * internal url handler that contains more parameters than the handlers provided by external systems
 */
-using internal_url_handler_fn = std::function<void(abstract_conn_ptr, string&&, string&&, url_response_callback&&)>;
+using internal_url_handler_fn =
+   std::function<void(abstract_conn_ptr, string&&, string&&, url_response_callback&&, request_body_reservation)>;
 struct internal_url_handler {
    internal_url_handler_fn fn;
    api_category category;
    http_content_type content_type = http_content_type::json;
+   /// Whether the bytes-in-flight budget can refuse the handler's response.
+   http_response_policy response_policy = http_response_policy::budgeted;
 };
 
 /**
@@ -112,10 +115,13 @@ struct internal_url_handler {
 * one owns the URL.  No content_type slot - the streaming cb always emits
 * application/json directly into the response buffer.
 */
-using internal_url_handler_stream_fn = std::function<void(abstract_conn_ptr, string&&, string&&, url_response_stream_callback&&)>;
+using internal_url_handler_stream_fn = std::function<void(abstract_conn_ptr, string&&, string&&,
+                                                         url_response_stream_callback&&, request_body_reservation)>;
 struct internal_url_handler_stream {
    internal_url_handler_stream_fn fn;
    api_category category;
+   /// Whether the bytes-in-flight budget can refuse the handler's response.
+   http_response_policy response_policy = http_response_policy::budgeted;
 };
 /**
 * Helper method to calculate the "in flight" size of a fc::variant
@@ -169,18 +175,19 @@ typedef map<string, detail::internal_url_handler> url_handlers_type;
 // path; an endpoint registers either form, never both.
 typedef map<string, detail::internal_url_handler_stream> url_handlers_stream_type;
 
-/// A request body has this long, plus its size at request_body_min_bytes_per_second, to arrive once its header is read.
-/// Past that the connection is closed, which releases the body's bytes_in_flight reservation: a stalled upload cannot
-/// hold its share of the budget for longer, while a slow one that keeps coming is not cut off.
-inline constexpr std::chrono::seconds request_body_read_allowance{10};
-/// The average rate, in bytes per second, a request body must at least keep up; see request_body_read_allowance.
-inline constexpr uint64_t request_body_min_bytes_per_second = 64 * 1024;
+/// A request body has this long, plus its size at transfer_min_bytes_per_second, to arrive once its header is read,
+/// and a response as long to be written once its write starts. Past that the connection is closed, which releases the
+/// bytes the transfer holds against bytes_in_flight: a stalled peer cannot hold its share of the budget for longer,
+/// while a slow one that keeps up is not cut off.
+inline constexpr std::chrono::seconds transfer_allowance{10};
+/// The average rate, in bytes per second, a request body or a response must at least keep up; see transfer_allowance.
+inline constexpr uint64_t transfer_min_bytes_per_second = 64 * 1024;
 
-/// The time a request body of `body_size` bytes has to arrive once its header is read; see request_body_read_allowance.
-inline std::chrono::microseconds request_body_read_timeout(size_t body_size) {
+/// The time a request body or a response of `size` bytes has to be transferred; see transfer_allowance.
+inline std::chrono::microseconds transfer_timeout(size_t size) {
    constexpr uint64_t microseconds_per_second = 1'000'000;
-   return request_body_read_allowance +
-          std::chrono::microseconds(body_size * microseconds_per_second / request_body_min_bytes_per_second);
+   return transfer_allowance +
+          std::chrono::microseconds(size * microseconds_per_second / transfer_min_bytes_per_second);
 }
 
 struct http_plugin_state {
@@ -190,7 +197,6 @@ struct http_plugin_state {
    bool access_control_allow_credentials = false;
    size_t max_body_size{2 * 1024 * 1024};
 
-   std::atomic<size_t> bytes_in_flight{0};
    std::atomic<int32_t> requests_in_flight{0};
    size_t max_bytes_in_flight = 0;
    int32_t max_requests_in_flight = -1;
@@ -207,7 +213,7 @@ struct http_plugin_state {
 
    uint16_t thread_pool_size = 2;
    struct http; // http is a namespace so use an embedded type for the named_thread_pool tag
-   sysio::chain::named_thread_pool<http> thread_pool;
+   fc::named_thread_pool<http> thread_pool;
 
    fc::logger& logger;
    std::function<void(http_plugin::metrics)> update_metrics;
@@ -217,7 +223,92 @@ struct http_plugin_state {
    explicit http_plugin_state(fc::logger& log)
        : logger(log) {}
 
+   /// Return a snapshot of the bytes currently counted against the budget.
+   size_t bytes_in_flight() const noexcept {
+      return bytes_in_flight_.load();
+   }
+
+   /// Count response bytes, including responses that must be sent over budget.
+   void account_response_bytes(size_t size) noexcept {
+      bytes_in_flight_ += size;
+   }
+
+   /// Release bytes previously counted by request admission or response accounting.
+   void release_bytes_in_flight(size_t size) noexcept {
+      bytes_in_flight_ -= size;
+   }
+
+   /// Check whether extra bytes fit in a snapshot of the budget. Response writes account for their bytes separately.
+   std::string verify_max_bytes_in_flight(size_t extra_bytes) {
+      const auto current = bytes_in_flight_.load(std::memory_order_relaxed);
+      return bytes_fit(current, extra_bytes) ? std::string{} : bytes_in_flight_error(current, extra_bytes);
+   }
+
+   /// Check and reserve body bytes against the same counter value, retrying when another operation changes it.
+   [[nodiscard]] std::string try_reserve_request_body(size_t size) {
+      auto current = bytes_in_flight_.load(std::memory_order_relaxed);
+      do {
+         if (!bytes_fit(current, size))
+            return bytes_in_flight_error(current, size);
+      } while (!bytes_in_flight_.compare_exchange_weak(current, current + size, std::memory_order_relaxed));
+      return {};
+   }
+
+private:
+   std::atomic<size_t> bytes_in_flight_{0};
+
+   /// Whether `extra_bytes` fit alongside `current`, which response writes can push over the budget.
+   bool bytes_fit(size_t current, size_t extra_bytes) const {
+      return current <= max_bytes_in_flight && extra_bytes <= max_bytes_in_flight - current;
+   }
+
+   /// Report the refused total, saturated at the counter's maximum representable value.
+   std::string bytes_in_flight_error(size_t current, size_t extra_bytes) {
+      const auto total = current + std::min(extra_bytes, std::numeric_limits<size_t>::max() - current);
+      fc_dlog(get_logger(), "503 - too many bytes in flight: {}", total);
+      return "Too many bytes in flight: " + std::to_string(total);
+   }
 };
+
+namespace detail {
+/// Owns request-body bytes already admitted by the session.
+class request_body_reservation {
+public:
+   /// Adopt bytes already reserved by the session. A zero byte count creates an empty guard.
+   request_body_reservation(const std::shared_ptr<http_plugin_state>& state, size_t reserved) noexcept
+      : state_(reserved != 0 ? state : nullptr), size_(reserved) {}
+
+   /// Transfer the reservation and leave the source empty.
+   request_body_reservation(request_body_reservation&& other) noexcept
+      : state_(std::move(other.state_)), size_(std::exchange(other.size_, 0)) {}
+
+   /// Return any bytes this guard still owns.
+   ~request_body_reservation() { release(); }
+
+   /// True even when a chunked request used none of its allowance.
+   [[nodiscard]] bool admitted() const noexcept { return bool(state_); }
+
+   /// Return the unused allowance after a chunked read and retain admission for the decoded size.
+   void shrink_to(size_t size) noexcept {
+      assert(size <= size_);
+      if (size < size_) {
+         state_->release_bytes_in_flight(size_ - size);
+         size_ = size;
+      }
+   }
+
+   /// Return the remaining bytes and clear the admission state.
+   void release() noexcept {
+      if (size_ != 0)
+         state_->release_bytes_in_flight(std::exchange(size_, 0));
+      state_.reset();
+   }
+
+private:
+   std::shared_ptr<http_plugin_state> state_;
+   size_t size_;
+};
+} // namespace detail
 
 /**
 * Construct a lambda appropriate for url_response_callback that will
@@ -225,20 +316,33 @@ struct http_plugin_state {
 *
 * @param plugin_state - plugin state object, shared state of http_plugin
 * @param session_ptr - beast_http_session object on which to invoke send_response
+* @param content_type - the content type of the handler that answers
+* @param response_policy - whether a 503 replaces a response that does not fit the bytes-in-flight budget
 * @return lambda suitable for url_response_callback
 */
-inline auto make_http_response_handler(http_plugin_state& plugin_state, detail::abstract_conn_ptr session_ptr, http_content_type content_type) {
-   return [&plugin_state,
-           session_ptr{std::move(session_ptr)}, content_type](int code, std::optional<fc::variant> response) mutable {
+inline auto make_http_response_handler(http_plugin_state& plugin_state, detail::abstract_conn_ptr session_ptr,
+                                       http_content_type content_type, http_response_policy response_policy) {
+   return [&plugin_state, session_ptr{std::move(session_ptr)}, content_type,
+           response_policy](int code, std::optional<fc::variant> response) mutable {
       auto payload_size = detail::in_flight_sizeof(response);
-      plugin_state.bytes_in_flight += payload_size;
+      plugin_state.account_response_bytes(payload_size);
 
       // post back to an HTTP thread to allow the response handler to be called from any thread
       boost::asio::dispatch(plugin_state.thread_pool.get_executor(),
-                        [&plugin_state, session_ptr{std::move(session_ptr)}, code, payload_size, response = std::move(response), content_type]() {
-                           auto on_exit = fc::make_scoped_exit([&](){plugin_state.bytes_in_flight -= payload_size;});
+                        [&plugin_state, session_ptr{std::move(session_ptr)}, code, payload_size,
+                         response = std::move(response), content_type, response_policy]() {
+                           auto on_exit = fc::make_scoped_exit([&] {
+                              plugin_state.release_bytes_in_flight(payload_size);
+                           });
 
-                           if(auto error_str = session_ptr->verify_max_bytes_in_flight(0); !error_str.empty()) {
+                           // Why the budget refuses the response with `extra_bytes` more in flight; empty to send it.
+                           const auto refusal = [&](size_t extra_bytes) -> std::string {
+                              if (response_policy == http_response_policy::always_sent)
+                                 return {};
+                              return session_ptr->verify_max_bytes_in_flight(extra_bytes);
+                           };
+
+                           if(auto error_str = refusal(0); !error_str.empty()) {
                               session_ptr->send_busy_response(std::move(error_str));
                               return;
                            }
@@ -251,13 +355,13 @@ inline auto make_http_response_handler(http_plugin_state& plugin_state, detail::
                               if (content_type == http_content_type::plaintext && !plaintext_body)
                                  session_ptr->set_content_type_header(http_content_type::json);
                               // HTTP 204 never carries a body, including JSON-RPC notifications.
-                              if (code == magic_enum::enum_integer(boost::beast::http::status::no_content)) {
+                              if (code == static_cast<int>(magic_enum::enum_integer(boost::beast::http::status::no_content))) {
                                  session_ptr->send_response({}, code);
                               } else if (response.has_value()) {
                                  std::string json = plaintext_body
                                                        ? response->as_string()
                                                        : fc::json::to_string(*response, fc::time_point::maximum());
-                                 if (auto error_str = session_ptr->verify_max_bytes_in_flight(json.size()); error_str.empty())
+                                 if (auto error_str = refusal(json.size()); error_str.empty())
                                     session_ptr->send_response(std::move(json), code);
                                  else
                                     session_ptr->send_busy_response(std::move(error_str));
@@ -302,10 +406,13 @@ inline auto make_http_response_handler(http_plugin_state& plugin_state, detail::
 * collected rows, a block, a trace) is charged while the call waits.  The dispatched lambda below
 * re-checks the budget before emitting and drains over-budget work with the busy
 * response without running the emitter at all.
+*
+* An http_response_policy::always_sent response is counted the same way but never refused.
 */
-inline auto make_http_stream_response_handler(http_plugin_state& plugin_state, detail::abstract_conn_ptr session_ptr) {
+inline auto make_http_stream_response_handler(http_plugin_state& plugin_state, detail::abstract_conn_ptr session_ptr,
+                                              http_response_policy response_policy) {
    return url_response_stream_callback{
-      [&plugin_state, session_ptr{std::move(session_ptr)}]
+      [&plugin_state, session_ptr{std::move(session_ptr)}, response_policy]
       (int code, stream_emitter emitter) mutable {
 
          // Note on threading: boost::asio::dispatch on a thread_pool executor runs
@@ -319,7 +426,8 @@ inline auto make_http_stream_response_handler(http_plugin_state& plugin_state, d
          // or read-write queue), it correctly bounces JSON serialization + socket
          // I/O onto the http thread pool.
          boost::asio::dispatch(plugin_state.thread_pool.get_executor(),
-            [&plugin_state, session_ptr{std::move(session_ptr)}, code, emitter{std::move(emitter)}]() mutable {
+            [&plugin_state, session_ptr{std::move(session_ptr)}, code, emitter{std::move(emitter)},
+             response_policy]() mutable {
                // `charged` mirrors what this response has contributed to the shared
                // bytes_in_flight budget; settle_to trues the contribution up against the
                // buffer's actual size at guard checkpoints, after emission completes, and
@@ -328,26 +436,34 @@ inline auto make_http_stream_response_handler(http_plugin_state& plugin_state, d
                size_t charged = 0;
                auto settle_to = [&plugin_state, &charged](size_t actual) {
                   if (actual >= charged)
-                     plugin_state.bytes_in_flight += actual - charged;
+                     plugin_state.account_response_bytes(actual - charged);
                   else
-                     plugin_state.bytes_in_flight -= charged - actual;
+                     plugin_state.release_bytes_in_flight(charged - actual);
                   charged = actual;
                };
                auto on_exit = fc::make_scoped_exit([&settle_to]() { settle_to(0); });
+
+               // Why the budget refuses the response; empty to send it. An always-sent response is counted, never
+               // refused.
+               const auto refusal = [&]() -> std::string {
+                  if (response_policy == http_response_policy::always_sent)
+                     return {};
+                  return session_ptr->verify_max_bytes_in_flight(0);
+               };
                try {
                   // Queued-payload reservations (bind_stream's source_size_estimate, still
                   // held by the emitter) and every other request's charges are visible here:
                   // reject over-budget work before emitting anything, mirroring the variant
                   // path's pre-serialization verify.
-                  if (auto error_str = session_ptr->verify_max_bytes_in_flight(0); !error_str.empty()) {
+                  if (auto error_str = refusal(); !error_str.empty()) {
                      session_ptr->send_busy_response(std::move(error_str));
                      return;
                   }
                   std::string body;
                   {
-                     fc::json_writer w(body, [&settle_to, &session_ptr](size_t buffer_size) {
+                     fc::json_writer w(body, [&settle_to, &refusal](size_t buffer_size) {
                         settle_to(buffer_size);
-                        if (auto error_str = session_ptr->verify_max_bytes_in_flight(0); !error_str.empty())
+                        if (auto error_str = refusal(); !error_str.empty())
                            throw detail::stream_response_budget_exceeded{std::move(error_str)};
                      });
                      // The writer's abort decides the response, whether a serializer swallowed it and
@@ -363,7 +479,7 @@ inline auto make_http_stream_response_handler(http_plugin_state& plugin_state, d
                         std::rethrow_exception(abort);
                   }
                   settle_to(body.size());
-                  if (auto error_str = session_ptr->verify_max_bytes_in_flight(0); !error_str.empty())
+                  if (auto error_str = refusal(); !error_str.empty())
                      session_ptr->send_busy_response(std::move(error_str));
                   else
                      session_ptr->send_response(std::move(body), code);

@@ -9,7 +9,7 @@ This plan covers the implementation of a snapshot distribution system with on-ch
 ## Goals
 
 - Allow new nodes to bootstrap quickly from a verified snapshot rather than replaying all blocks
-- Ensure snapshot authenticity via on-chain attestation from a quorum of registered snapshot providers
+- Ensure snapshot authenticity via on-chain attestation from a quorum of top-ranked producers
 - Deterministic snapshot generation so all providers produce identical root hashes for the same block
 - Provide a simple HTTP endpoint for snapshot + peer list discovery
 - Strictly verify auto-fetched snapshots against on-chain attestation while preserving manual `--snapshot` as an operator-trusted escape hatch
@@ -83,16 +83,14 @@ Wire writes are 10% faster than Spring's no-hash baseline (buffer consolidation 
 
 ### Approach: On-Chain Voting Contract
 
-Rather than building a parallel BLS signing and P2P voting layer, snapshot attestation uses a simple on-chain voting contract. Producers register delegate accounts ("snapshot providers") that compute snapshot hashes and vote on-chain. Once a quorum of registered providers agree on a hash for a given block, the record is marked as attested.
+Rather than building a parallel BLS signing and P2P voting layer, snapshot attestation uses a simple on-chain voting contract. Any producer in the top 30 can vote, with no registration: a provider node holding only the producer's `snapshot` permission key computes snapshot hashes and votes on-chain. Once a quorum of producers agree on a hash for a given block, the record is marked as attested.
 
 This approach was chosen over BLS aggregate signatures because:
 - No new P2P message types or vote accumulation logic needed
 - No requirement for BLS key sharing between producer and snapshot nodes
 - Producers opt in — not all need to run snapshot infrastructure
 - Uses existing transaction/action infrastructure entirely
-- The trust assumption is a quorum of durable provider registrations whose producers were
-  schedulable when they entered the provider set; rotation afterwards is ungated, so a live mapping
-  does not imply its producer is schedulable now
+- The trust assumption is a quorum of producers that each held a top-30 rank position when it voted
 
 ### System Contract Actions (in `sysio.system`)
 
@@ -105,10 +103,8 @@ Actions are implemented as a sub-contract class (`snapshot_attest`) following th
 **Actions:**
 
 ```
-regsnapprov(producer, snap_account)       // producer auth — register a snapshot provider
-delsnapprov(producer)                     // producer auth — retire a snapshot provider
-votesnaphash(snap_account, block_id, snapshot_hash)  // snap_account auth
-setsnpcfg(min_providers)                  // sysio auth — set fixed K
+votesnaphash(producer, block_id, snapshot_hash)  // producer auth, normally producer@snapshot
+setsnpcfg(min_providers, block_spacing)   // sysio auth — set K and initialize cadence
 getsnaphash(block_num)                    // read-only — returns attested record
 ```
 
@@ -116,32 +112,33 @@ getsnaphash(block_num)                    // read-only — returns attested reco
 
 | Table | Primary Key | Description |
 |-------|------------|-------------|
-| `snapconfig` | singleton | `{ min_providers }` |
-| `snapprovs` | `snap_account` | `{ snap_account, producer }` + `byproducer` secondary |
+| `snapconfig` | singleton | `{ min_providers, block_spacing }` |
 | `snapvotes` | auto-increment `id` | `{ id, block_num, block_id, snapshot_hash, voters[] }` + `byblocknum` secondary |
 | `snaprecords` | `block_num` | `{ block_num, block_id, snapshot_hash, attested_at_block }` |
 
-**Registration:**
-- A producer calls `regsnapprov` to designate a `snap_account` as their snapshot provider. A producer that currently holds no mapping must be registered, active, and ranked at or below 30. Rank is position in a walk that tests `is_schedulable`, so an ACTIVE `OPERATOR_TYPE_PRODUCER` row in sysio.opreg and an active finalizer key are required alongside it; a producer missing either is absent from the ranked list, and the rejection names which condition failed rather than reporting rank for all three.
-- Repeating the same registration is idempotent; registering a new snap_account atomically rotates that producer's mapping without retracting producer-keyed votes. Rotation is deliberately not eligibility-gated, and `delsnapprov` does not subsume it: leaving is one-way because re-registering is gated, so an ineligible producer that rotates keeps a delegation it can carry back into eligibility. It replaces that producer's single row, so it grants nothing a gated registration would. The gate keys on the absence of a current mapping, so a producer whose row was evicted by the capacity prune is gated again when it re-registers.
-- The table is capped at 30. Producer lifecycle actions do no attestation work. Only a gated registration that finds the table full lazily removes mappings, evicting every producer that would now fail the gate: one that has no `producers` row, has gone inactive, lost its ACTIVE `OPERATOR_TYPE_PRODUCER` row in sysio.opreg or its active finalizer key, or ranks outside the top 30. Pending votes remain monotonic.
+**Who can vote:**
+- Any producer holding one of the first 30 positions can vote; there is no registration. Rank is position in a walk that tests `is_schedulable_at_live_minimum`, so an active producer row, an ACTIVE `OPERATOR_TYPE_PRODUCER` row in sysio.opreg whose bond clears the live collateral minimum (bootstrapped exempt) and an active finalizer key are all required. The rank is read on every vote, so a raised minimum moves the band at once rather than when the rescore sweep arrives.
+- The provider node signs as `producer@snapshot`, a permission linked to `votesnaphash` only. Rotating that key is a native `updateauth` and needs no contract call. Revoking a compromised key means replacing it and removing the vote link in one transaction, signed with authority that satisfies the link's current requirement, then deleting any permission created under `snapshot` and restoring the link: the `snapshot` permission can create those and move the vote link onto them or onto `owner`. sysio sponsors the permission's RAM, as for up to 10 permissions of any account.
 **Voting:**
-- The contract accepts only block heights divisible by 25,000, matching the automatic provider schedule; manual/on-demand heights are rejected.
-- Votes accumulate per `(block_num, block_id, snapshot_hash)` tuple. A producer can vote at multiple scheduled heights but cannot equivocate at one height, and exact retries of a pending tuple are idempotent while the producer keeps its operator standing (a retry of a finalized tuple is a no-op). A vote is accepted only while the producer is an ACTIVE PRODUCER operator in sysio.opreg that clears the live collateral minimum (bootstrapped operators exempt), so a raised minimum applies at the next vote.
-- Registration, producer, and configuration churn never retracts an accepted vote.
+- The contract accepts only positive block heights divisible by configured `block_spacing`, matching the automatic provider schedule; manual/on-demand heights are rejected. The cadence is based on block number, never elapsed slots or time.
+- Votes accumulate per `(block_num, block_id, snapshot_hash)` tuple. A producer can vote at multiple scheduled heights but cannot equivocate at one height, and exact retries of a pending tuple are idempotent while the producer can still vote (a retry of a finalized tuple is a no-op while its height remains eligible under the current cadence). A raised collateral minimum applies at the next vote.
+- Producer and configuration churn never retracts an accepted vote.
 **Attestation threshold:**
 - `min_providers` is the fixed governance-set K required for every tuple.
 - It defaults to zero, disabling voting until governance configures it in the range 1..30.
-- K does not scale with registrations. Configuration changes apply to pending heights, and an exact retry from a producer that still has operator standing can finalize a tuple that already meets a lowered K.
+- K does not scale with the number of producers that vote. Configuration changes apply to pending heights, and an exact retry from a producer that can still vote can finalize a tuple that already meets a lowered K.
+**Snapshot cadence:**
+- `block_spacing` accepts every positive uint32 interval, with a 25,000-block default.
+- Governance may change spacing at any time. Nodes read the two-uint32 KV row once at startup and must restart to adopt changes. Small intervals are for tests; production should use much larger values to avoid excessive snapshot overhead. Grace is `floor(min(block_spacing, 25000) / 2)` blocks, never more than 12,500 blocks.
 **Storage:**
 - `snap_vote` stores each competing tuple and its monotonic producer voters. Votes remain at every scheduled height until finalization.
 - When one tuple reaches quorum, the contract writes `snap_record { block_num, block_id, snapshot_hash, attested_at_block }` and purges pending tuples through that height.
 - Once a height has a final record, a conflicting block ID or hash raises disagreement error 9001.
-- Only scheduled heights can create rows. Attested records arrive at roughly 2,523 per year at a 0.5-second block interval and consume negligible long-term storage.
+- Only scheduled heights can create rows. Record frequency follows the configured cadence and compact records keep long-term storage bounded in practice.
 ### Snapshot Provider Node
 
 A snapshot provider is a syncing node (not a producer, not a finalizer) that:
-1. Generates snapshots every 25,000 blocks (automatic, at exact multiples: block 25000, 50000, 75000, ...)
+1. Generates snapshots at exact multiples of the network's configured `block_spacing`
 2. Computes the deterministic BLAKE3 root hash
 3. Submits `votesnaphash` transactions to the chain
 4. Optionally serves snapshots over HTTP (Phase 3)
@@ -149,36 +146,37 @@ A snapshot provider is a syncing node (not a producer, not a finalizer) that:
 **Config:**
 
 ```ini
-snapshot-provider-account = <account>    # enables snapshot provider mode + hash voting
+snapshot-producer-name = <account>    # enables snapshot provider mode + hash voting
 ```
 
-When `snapshot-provider-account` is set:
-- A snapshot schedule is automatically created with `block_spacing = 25000` (constant, not configurable — all providers must use the same interval to produce snapshots at identical block heights).
+When `snapshot-producer-name` is set:
+- Startup creates or reuses the exact automatic request shape for its cached `block_spacing` (25,000 if no row exists), removing provider-owned requests with different spacing or bounds. An interval above half the uint32 height range cannot repeat, so it logs a diagnostic and leaves automatic scheduling disabled. Manual requests are preserved; there is no per-irreversible-block cadence refresh.
 - On each finalized scheduled snapshot, a `votesnaphash` transaction is automatically submitted; unscheduled manual snapshots are not voted.
 - If the contract returns a disagreement error (hash mismatch with attested record), the node logs a fatal error and shuts down.
 
-Role exclusivity is enforced at startup: `snapshot-provider-account` cannot be used alongside `producer-name`.
+Role exclusivity is enforced at startup: `snapshot-producer-name` cannot be used alongside `producer-name`.
 
 ### Snapshot Verification on Load
 
-When a node starts with `--snapshot-endpoint`, it captures the auto-fetched snapshot's block number, block ID, and BLAKE3 root hash. It first validates the required ABI schemas and enabled configuration before replay. A configuration-read or disabled-configuration rejection tells the operator to delete the loaded chain state before restarting without `--snapshot-endpoint`. Once the node syncs and LIB advances past the snapshot block, it verifies the tuple against on-chain `snaprecords`:
+When a node starts with `--snapshot-endpoint`, it captures the auto-fetched snapshot's block number, block ID, and BLAKE3 root hash. Before replay, it validates the required ABI schemas and checks enabled state and cadence directly in the loaded snapshot. After replay, it captures the resulting startup configuration for the running node. Configuration and cadence rejections tell the operator to delete the loaded chain state before restarting without `--snapshot-endpoint`. Once the node syncs and LIB advances past the snapshot block, it verifies the tuple against on-chain `snaprecords`:
 
-- **Invalid system ABI, missing/incompatible `snaprecords` or `snapconfig` schema, or disabled configuration:** Fatal startup error before replay.
+- **Invalid system ABI or missing/incompatible table schemas:** Fatal startup error before replay.
+- **Disabled or invalid startup configuration/cadence:** Fatal error before startup completes.
 - **No record or persistent table-read failure after sync and grace:** Fatal error.
 - **Block ID and hash match:** Success — snapshot integrity confirmed.
 - **Block ID or hash mismatch:** Fatal error; node shuts down.
 
-Manual `--snapshot` bypasses the ABI, configuration, and post-sync attestation checks because the operator explicitly selected and trusts that file.
+Manual `--snapshot` bypasses the attestation ABI, enabled-state, and post-sync verification requirements because the operator explicitly selected and trusts that file. The shared post-replay startup read still validates any existing cadence configuration.
 
 ### Exit Criteria
 
 - ✅ Contract actions implemented and tested
-- ✅ Multiple snapshot providers register, compute hashes, vote
+- ✅ Multiple top-ranked producers compute hashes and vote
 - ✅ Attestation record created when quorum reached
 - ✅ Auto-fetching node verifies the snapshot block ID and hash after syncing
 - ✅ C++ covers scheduled fixed-K voting, attestation-record persistence, snapshot round trips,
   strict auto-fetch policy, and the trusted manual-snapshot bypass; wall-clock integration covers
-  manual-height rejection and provider lifecycle
+  manual-height rejection and a ranked producer's vote
 
 ---
 
@@ -227,7 +225,7 @@ All endpoints use `api_category::snapshot_ro` and are registered during `plugin_
 
 | Endpoint | Registration | Request | Response |
 |----------|-------------|---------|----------|
-| `POST /v1/snapshot/latest` | `add_raw_handler` (chain reads use the read-only queue) | no params | newest attested, on-disk scheduled metadata; 404 if absent; 503 if discovery is unavailable |
+| `POST /v1/snapshot/latest` | `add_raw_handler` (chain reads use the read-only queue) | no params | newest irreversibly attested on-disk metadata, regardless of startup quorum or later cadence changes; 404 if absent; 503 if discovery is unavailable |
 | `POST /v1/snapshot/by_block` | `add_api` (read_only queue) | `{ block_num: N }` | matching catalog metadata, or 404 |
 | `POST /v1/snapshot/download` | `add_raw_handler` | `{ block_num: N }` | Binary file for a servable entry, with `Content-Disposition: attachment`; supports `Range` (206 Partial Content) |
 
@@ -287,12 +285,11 @@ The block number is encoded as a trailing path component of the URL. If the last
    This works naturally with `--delete-all-blocks` which clears state before snapshot handling.
 3. **Fetch metadata:** POST to `/v1/snapshot/latest` or `/v1/snapshot/by_block` depending on URL format.
    A by-block response must identify exactly the block requested in the URL.
-4. **Cadence check:** Reject metadata whose block number is not an exact 25,000-block cadence
-   height. Such a snapshot can never receive an on-chain attestation, so it is rejected before download.
-5. **Download snapshot:** Uses bounded `fc::http_client::post_to_file()` streaming to POST to
+4. **Download snapshot:** Uses bounded `fc::http_client::post_to_file()` streaming to POST to
    `/v1/snapshot/download`, enforce size and disk-headroom bounds, and atomically save the response to the local
    snapshots directory.
-6. **Snapshot identity and root verification:** Uses `threaded_snapshot_reader::load_index()` to read the footer and compare the stored root hash against the advertised `root_hash`. This is a fast metadata-only check that catches download corruption. Full integrity verification (re-hashing all sections) happens during snapshot loading. The loaded scheduled head must equal the advertised block. The system ABI schemas and nonzero fixed K are validated immediately after loading and before replay; the attested block ID and hash are checked after syncing.
+5. **Snapshot identity and root verification:** Uses `threaded_snapshot_reader::load_index()` to read the footer and compare the stored root hash against the advertised `root_hash`. This is a fast metadata-only check that catches download corruption. Full integrity verification (re-hashing all sections) happens during snapshot loading. The loaded head must equal the advertised block.
+6. **Configuration and cadence check:** Before replay, validate table schemas, read `{ min_providers, block_spacing }` directly from KV, require enabled state and positive spacing, and classify the loaded height against that snapshot's value. After replay, read the resulting running-node startup value once. Catch up any deferred irreversible attestation verification before startup completes; continue verification while syncing if needed.
 7. **Continue normal loading:** Sets `snapshot_path` to downloaded file and `snapshot_auto_fetched = true`. No `--genesis-json` needed — snapshot contains genesis.
 
 The bootstrap logic is encapsulated in `chain_plugin_impl::fetch_snapshot_from_endpoint()`.
@@ -306,17 +303,17 @@ Manual `--snapshot` is the operator-trusted escape hatch and bypasses attestatio
 |-----------|--------|
 | Manual `--snapshot` | Trusted load; no attestation checks |
 | Specifically requested block differs from returned metadata | **FATAL** — rejected before download |
-| Endpoint metadata outside the 25,000-block cadence | **FATAL** — rejected before download |
+| Loaded snapshot height outside its own cadence | **FATAL** — rejected before replay with state-deletion guidance |
 | Loaded snapshot head differs from endpoint metadata | **FATAL** — rejected before replay |
 | Missing/incompatible `snaprecords` or `snapconfig` schema | **FATAL** — startup rejected before replay |
-| Missing, malformed, or zero `min_providers` configuration | **FATAL** — startup rejected before replay |
+| Malformed/disabled startup configuration or zero spacing | **FATAL** — rejected before startup completes |
 | No record or persistent read failure after grace | **FATAL** — shutdown |
 | Block ID or hash mismatch | **FATAL** — shutdown |
 | Block ID and hash match | Success |
 
 **Retry-based verification:** The attestation check (`verify_snapshot_attestation()`) runs on each irreversible block after the snapshot block. In the real-world flow, a snapshot is taken first, then providers independently generate their own snapshots (which can take minutes), submit votes, reach quorum, and the attestation becomes irreversible. The bootstrap node loads the snapshot, syncs forward, and eventually reaches the block containing the attestation record.
 
-The auto-fetched snapshot must contain a valid system ABI with compatible physical `snaprecords` and `snapconfig` table identifiers, keys, and value schemas. Its configuration row must enable a nonzero K; bounded startup reads use a one-second cold-state budget per attempt and these checks run before block replay. A configuration-read or disabled-configuration rejection tells the operator to delete the loaded chain state before restarting without `--snapshot-endpoint`. The record check then retries on each finalized block while the node is still catching up (finalized block time more than ~30 seconds behind wall-clock), and it applies the same retry behavior to transient table-read failures. At the live tip, both missing records and read failures remain pending for a grace window of 12,500 finalized blocks past the snapshot height (half the 25,000-block provider snapshot interval). After grace, the node shuts down because the remote source is untrusted without an on-chain record.
+The auto-fetched snapshot must contain a valid system ABI with compatible physical `snaprecords` and `snapconfig` table identifiers, keys, and value schemas. Its configuration row must enable a nonzero K, contain a positive spacing, and classify the loaded height as scheduled. These checks run before replay using the fixed binary KV row without an ABI decode, queue, timeout or retry. After replay, a second direct read captures the running node's startup value. Configuration and cadence rejections tell the operator to delete the loaded chain state before restarting without `--snapshot-endpoint`. The record check then retries on each finalized block while the node is still catching up (finalized block time more than ~30 seconds behind wall-clock), and it applies the same retry behavior to transient table-read failures. At the live tip, both missing records and read failures remain pending for `floor(min(block_spacing, 25000) / 2)` finalized blocks past the snapshot height, capped at 12,500 independently of untrusted state. After that grace, the node shuts down because the remote source is untrusted without an on-chain record.
 
 **Note:** ABI compatibility is verified before replay. Record existence and the attested block ID/hash are verified after sync, because the node cannot query later on-chain state before it has replayed to that state.
 
@@ -326,13 +323,13 @@ The auto-fetched snapshot must contain a valid system ABI with compatible physic
 
 ```
 [Producer Node]                    [Snapshot Provider Node]
-  producer-name = <account>          snapshot-provider-account = <snap_account>
-  (no snapshot-provider-account)     (no producer-name)
+  producer-name = <account>          snapshot-producer-name = <account>
+  (no snapshot-producer-name)        (no producer-name)
 ```
 
-The producer registers the snapshot provider's account via `regsnapprov`. The snapshot provider node syncs the chain, automatically generates snapshots every 25,000 blocks, votes on hashes via `votesnaphash`, and optionally serves snapshots over HTTP. No shared keys between the two nodes.
+A producer in the top 30 needs no registration: it gives the snapshot provider node its `snapshot` permission key. The snapshot provider node syncs the chain, automatically generates snapshots at the configured cadence, votes on hashes via `votesnaphash`, and optionally serves snapshots over HTTP. The producer's other keys stay off that node.
 
-For a complete operator setup guide — including producer registration, provider account delegation, attestation quorum configuration, snapshot generation, attestation voting, and HTTP network configuration with `--http-category-address` — see [`plugins/snapshot_api_plugin/README.md`](../plugins/snapshot_api_plugin/README.md).
+For a complete operator setup guide — including the snapshot permission, attestation quorum configuration, snapshot generation, attestation voting, and HTTP network configuration with `--http-category-address` — see [`plugins/snapshot_api_plugin/README.md`](../plugins/snapshot_api_plugin/README.md).
 
 ---
 
@@ -341,18 +338,20 @@ For a complete operator setup guide — including producer registration, provide
 ### Implemented Tests
 
 **Contract tests** (`contracts/tests/sysio.snapshot_attest_tests.cpp`):
-- Registration: authority/eligibility checks and rejections that name the failed condition, idempotent rotation, `delsnapprov` retirement, ungated rotation and retirement by a producer that has since become ineligible, bounded capacity, side-effect-free conflicts, and traceable lazy stale-row pruning only when full
-- Configuration: validation, authority, explicit initialization, and current fixed-K enforcement
-- Voting: scheduled/future bounds, idempotency, per-height equivocation rejection, and independent heights
-- Quorum: fixed K independent of registration count, governance changes on pending tuples, and explicit K=1 behavior
+- Eligibility: any top-30 producer votes with no setup, a non-producer and a parked producer are refused, and the rank band follows producers parking
+- Snapshot permission: votes signed by the linked permission, an unlinked permission refused, the key unable to sign anything but votes, and a rotated key retiring the old one
+- Configuration: authority, quorum bounds, any positive uint32 cadence, and mutable quorum/cadence
+- Voting: exact and adjacent configured-height bounds, future bounds, idempotency, per-height equivocation rejection, and independent heights
+- Quorum: fixed K independent of the ranked producer count, governance changes on pending tuples, and explicit K=1 behavior
 - Storage: monotonic producer votes, finalization purge, historical-height closure, disagreement error 9001, and `getsnaphash` behavior
 **Chain-plugin policy tests** (`plugins/chain_plugin/test/plugin_config_test.cpp`):
+- direct startup KV reads, post-replay governance state, and successful deliberate replay termination
 - transient table-read retry/grace behavior and decoder-timeout floor
 - pre-replay `snaprecords`/`snapconfig` schema validation, enabled-configuration policy, recovery diagnostics, and trusted manual-snapshot bypass
 - loaded block-ID and root-hash tuple matching
 - endpoint metadata must honor an explicitly requested block and identify the loaded scheduled snapshot head exactly
 - real auto-fetch download, enabled-config preflight, retained-block replay, and terminal tuple verification
-- disabled attestation configuration rejected before replay
+- disabled attestation configuration rejected before startup completes
 
 **Unit tests** (`unittests/snapshot_attest_tests.cpp` — 5 tests):
 - `snapshot_hash_matches_attestation` — full chain with system contract, snapshot hash matches on-chain record
@@ -361,9 +360,10 @@ For a complete operator setup guide — including producer registration, provide
 - `snapshot_no_attestation_detected` — no vote → no record found
 - `attestation_survives_snapshot_load` — attestation data survives snapshot round-trip in `snapshotted_tester`
 
-**Integration test** (`tests/snapshot_attest_test.py` — 2 tests):
-- Manual snapshot creation and rejection outside the fixed production cadence
-- Provider registration and snapshot-account rotation
+**Integration test** (`tests/snapshot_attest_test.py` — 3 tests):
+- Manual snapshot creation and rejection outside the configured test cadence, then a ranked producer attesting it
+- Provider startup cadence, snapshot creation, restart after governance changes, unchanged-cadence reuse, and manual-request preservation
+- Manual-first persisted request IDs, the half-range recurring boundary, and disabled automatic scheduling above it
 
 **Snapshot API policy tests** (`tests/snapshot_api_plugin_tests.cpp`):
 - scheduled explicit serving requires a complete, exact block-ID/root tuple whose attestation block is irreversible
@@ -384,13 +384,14 @@ Phase 3 (API endpoints):
 
 Phase 4 (bootstrap):
 - Base-URL bootstrap fails discovery when no attested scheduled snapshot is downloadable
-- A specific manual snapshot URL is rejected before download for the same cadence invariant
+- A specific manual snapshot URL is rejected before startup completes for the same cadence invariant
 - Raw snapshot downloads honor HTTP `max-bytes-in-flight` admission control
 
-C++ tests construct cadence heights without waiting for 25,000 wall-clock blocks and cover the
-contract record, scheduled-serving attestation gate, snapshot round trip, and strict auto-fetch verification. The
-integration test proves manual endpoint snapshots cannot enter base-URL discovery and fail closed before download when
-requested explicitly.
+C++ fixtures configure a 250-block cadence and cover the contract record, scheduled-serving
+attestation gate, snapshot round trip, and strict auto-fetch verification. Integration coverage
+proves manual endpoint snapshots cannot enter base-URL discovery: the serving API fails closed
+before download, and the bootstrap client rejects an explicitly requested manual snapshot before
+replay, using the loaded snapshot's own configuration.
 
 ---
 
@@ -400,11 +401,11 @@ requested explicitly.
 - **Hash algorithm:** BLAKE3 — faster than SHA-256, uses LLVM's bundled implementation
 - **Snapshot format:** Single-file binary with section index at end (not tar.zst — simpler, deterministic, already 10% faster than Spring)
 - **Signing mechanism:** On-chain voting contract in `sysio.system`, not BLS aggregate signatures
-  (no P2P changes; trust rests on durable registrations whose producers were schedulable when they entered the provider set)
-- **Snapshot interval:** Every 25,000 blocks, constant (not configurable) — all providers must use the same interval
-- **Attestation threshold:** governance sets a fixed K in `min_providers`; it does not scale with registration count
+  (no P2P changes; trust rests on producers that held a top-30 rank position when they voted)
+- **Snapshot interval:** governance sets any positive uint32 cadence in `snapconfig`, default 25,000; nodes read it once at startup and operators restart them after changes.
+- **Attestation threshold:** governance sets a fixed K in `min_providers`; it does not scale with the number of producers that vote
 - **Contract location:** Actions added to `sysio.system` as a sub-contract class (not a separate `sysio.snapshot` contract) for direct access to the producers table and rank index
-- **Manual snapshot verification:** manual `--snapshot` is operator-trusted and bypasses attestation checks. Auto-fetch via `--snapshot-endpoint` requires compatible `snaprecords`/`snapconfig` schemas and nonzero K before replay, then strictly verifies after sync.
+- **Manual snapshot verification:** manual `--snapshot` is operator-trusted and bypasses attestation checks. Auto-fetch via `--snapshot-endpoint` requires compatible table schemas, nonzero K and cadence validation against the snapshot's own state before replay; post-replay state supplies the running node's startup value. Attestation verification is caught up and continues after sync when pending.
 - **Compression for distribution:** Serve uncompressed via `file_body` (kernel sendfile). Compression breaks Range headers, adds CPU cost per download, and operators already handle this via reverse proxies (nginx `gzip_static` / CDN). If needed later, generate `.bin.zst` alongside `.bin` during snapshot finalization and serve via `Accept-Encoding` negotiation.
 - **Download rate limiting:** No custom limiting needed. HTTP plugin's existing `max_bytes_in_flight` and `max_requests_in_flight` provide sufficient back-pressure. Operators use reverse proxies for finer control.
 - **API style for snapshot endpoints:** POST with JSON body (not GET with path params) for consistency with existing API pattern and to avoid modifying the HTTP dispatcher's exact-match routing.

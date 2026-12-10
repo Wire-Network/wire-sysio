@@ -78,15 +78,24 @@ The CLI options select where the node comes up from:
 - **A snapshot file** — `--snapshot <path>`. Operator-trusted; no attestation is verified.
 - **A snapshot endpoint** — `--snapshot-endpoint <url>`, which downloads and hash-checks a snapshot from a
   serving node and then loads it. This path is not trusted the same way, and it carries hard constraints. The
-  endpoint must serve a snapshot taken at a block number that is a multiple of 25000, because only those
-  heights are attested on chain, and the snapshot must contain readable, enabled on-chain attestation state.
-  After the node syncs past the snapshot's height, the loaded block id and root hash are checked against the
-  on-chain attestation record on each finalized block: a record that does not match the loaded snapshot stops
-  the node immediately, with no grace, while a record that has not appeared yet keeps verification pending.
-  Verification only concludes once the node has caught up to the live tip: until then every finalized block
-  simply retries, with no limit. Past that point a missing record is tolerated for a grace window of 12,500
-  finalized blocks beyond the snapshot height before the node is stopped. The option requires an empty
-  database; use `--delete-all-blocks` to clear existing data.
+  loaded state must declare compatible attestation schemas. Before replay, its readable, enabled
+  attestation state provides block spacing `S`; the loaded snapshot head must be a positive
+  multiple of `S`. Rejections tell the operator to delete the loaded state. Endpoint metadata is not trusted
+  to establish cadence. After replay the resulting configuration becomes the running node's startup value.
+  After the node syncs past the snapshot's height,
+  the loaded block id and root hash are checked against the on-chain attestation record on each finalized
+  block: a record that does not match the loaded snapshot stops the node immediately, with no grace, while a
+  record that has not appeared yet keeps verification pending. Verification only concludes once the node has
+  caught up to the live tip: until then every finalized block simply retries, with no limit. Past that point a
+  missing record is tolerated for `floor(min(block_spacing, 25000) / 2)` finalized blocks beyond the snapshot height,
+  using the post-replay startup spacing rather than the pre-replay classification value `S`,
+  before the node is stopped. The option requires an empty database; use `--delete-all-blocks` to clear
+  existing data.
+
+Cadence is read once after startup replay directly from the two-uint32 `snapconfig` KV row, with a 25,000-block
+fallback if no row exists. Restart nodes after governance changes the interval; small values are for testing,
+and production should use much larger intervals to avoid excessive snapshot overhead. Small intervals
+shorten verification grace; large intervals cannot extend it beyond 12,500 blocks.
 
 Both snapshot paths share the chain-state size setting as their download and state ceiling
 (`--chain-state-db-size-mb`), and the endpoint path accepts per-caller HTTPS transport overrides
@@ -131,7 +140,7 @@ wasm-runtime = sys-vm-jit
 read-mode = head
 validation-mode = full
 api-accept-transactions = true
-abi-serializer-max-time-ms = 15
+abi-serializer-max-time-ms = 100
 
 # Optional features.
 enable-account-queries = true
@@ -187,9 +196,8 @@ them change how the node starts or make it print something and exit.
 | `chain-state-db-guard-size-mb` | `128` | Shut the node down safely when free space in the chain state database drops below this size in MiB. |
 | `chain-threads` | `4` | Number of worker threads in the controller thread pool. Must be greater than 0. |
 | `vote-threads` | unset | Number of worker threads in the vote processor pool. On a node with `producer-name` both an unset value and an explicit 0 are replaced by 4, so voting cannot be disabled there. Elsewhere, unset leaves the pool at 0 and the node neither accepts nor propagates votes on P2P. |
-| `abi-serializer-max-time-ms` | `15` | Maximum ABI serialization time allowed, in milliseconds. |
+| `abi-serializer-max-time-ms` | `100` | Maximum time, in milliseconds, to build the serializer for one ABI and to convert one action's data or table row. It is also the time a `get_block` or transaction response may spend building serializers and decoding action data, all together; actions left once that time is spent are returned as hex only. See [ABI conversions](#abi-conversions). |
 | `signature-cpu-billable-pct` | `50` | Percentage of actual signature-recovery CPU to bill, as a whole number. |
-| `maximum-variable-signature-length` | `16384` | Subjective limit, in bytes, on the variable components of a variable-length signature. |
 
 ### Execution runtime
 
@@ -272,12 +280,40 @@ process-wide `outbound-http-*` fallback that `http_client_plugin` registers.
 | `truncate-at-block` | `0` | Stop hard replay or block-log recovery at this block number when non-zero. Combined with `terminate-at-block`, prunes received blocks from the fork database on exit. |
 | `terminate-at-block` | `0` | Stop the node after reaching this block number when non-zero. To pause at a block instead, use `/v1/producer/pause_at_block`. |
 | `snapshot` | unset | File to read the snapshot state from. |
-| `snapshot-endpoint` | unset | Fetch a snapshot from a URL and bootstrap. `http(s)://host:port` fetches the latest snapshot; `http(s)://host:port/50000` fetches the snapshot at block 50000. The served snapshot's block number must be a multiple of 25000, since only those heights are attested on chain. Requires an empty database. |
+| `snapshot-endpoint` | unset | Fetch a snapshot from a URL and bootstrap. `http(s)://host:port` fetches the latest snapshot; `http(s)://host:port/50000` fetches the snapshot at block 50000. After load, the snapshot head must be a positive multiple of its startup configured block spacing `S`. Requires an empty database. |
 
 ## HTTP API
 
 `chain_plugin` registers no HTTP handlers. It exposes `chain_apis::read_only` and `chain_apis::read_write`,
 which [`chain_api_plugin`](../chain_api_plugin/README.md) publishes as `/v1/chain/*`.
+
+### ABI conversions
+
+- `get_block`, and `push_transaction`, `push_transactions`, `send_transaction`, `send_transaction2` without
+  `retry_trx`, `compute_transaction` and `send_read_only_transaction` once their transactions complete, copy the
+  packed ABIs of the accounts the block or traces name where chain state is read, and do nothing else with them there.
+  Looking up their serializers, building those not cached, and decoding the response run on the http thread pool,
+  within `abi-serializer-max-time-ms` together. Serializers are cached across requests, keyed by the SHA-256 of the
+  packed ABI.
+- Packing the JSON action data of these requests and of `get_required_keys` runs where chain state is read, within
+  `http-max-response-time-ms`. A serializer it builds comes from the same cache and gets `abi-serializer-max-time-ms`,
+  cut short at that deadline. A transaction whose packing runs out of either time is not submitted, and the request
+  fails with `packed_transaction_type_exception`.
+- Once a transaction has run, its response always carries its trace: action data that cannot be decoded in time stays
+  hex, and a trace that fails to decode altogether is returned undecoded.
+- `get_table_rows` builds its serializer for each request on the http thread pool, without the cache. The build and
+  the decode of each row may each take `abi-serializer-max-time-ms`.
+
+These paths still convert with `abi-serializer-max-time-ms` per action or table read on the thread that reads chain
+state, so their cost there scales with it. On a node without read-only threads, such as a producer, the read_only
+queue is the main thread.
+
+- Transaction retry (`send_transaction2` with `retry_trx`), which decodes each tracked trace when its transaction is
+  applied.
+- [`account_watch_plugin`](../account_watch_plugin/README.md).
+- Transaction trace logging at debug level in `producer_plugin`.
+- `read_table_rows_checked` for internal callers: `batch_operator_plugin` with the setting, `snapshot_api_plugin`
+  with its default, and snapshot attestation with the larger of the two.
 
 ## Diagnostics
 

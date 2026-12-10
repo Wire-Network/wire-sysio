@@ -6,9 +6,12 @@
  *        the plugin's tests drive them without a chain.
  */
 
+#include "exposure_policy.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -28,6 +31,7 @@
 #include <sysio/chain/asset.hpp>
 #include <sysio/chain/name.hpp>
 #include <sysio/chain/symbol.hpp>
+#include <sysio.bond/bond_increment.hpp>
 
 namespace sysio::batch_operator_detail::underwriter {
 
@@ -67,13 +71,25 @@ namespace bond {
 /// `sysio.synd` identifiers the underwriter touches.
 namespace synd {
    constexpr auto account         = "sysio.synd";
+   constexpr auto table_envelopes = "envelopes";
    constexpr auto action_crank    = "crank";
    constexpr auto action_pruneenv = "pruneenv";
    namespace field {
-      constexpr auto limit      = "limit";
-      constexpr auto chain_code = "chain_code";
-      constexpr auto token_code = "token_code";
+      constexpr auto limit       = "limit";
+      constexpr auto chain_code  = "chain_code";
+      constexpr auto token_code  = "token_code";
+      constexpr auto epoch_index = "epoch_index";
+      constexpr auto digest      = "digest";
+      constexpr auto request_id  = "request_id";
    }
+}
+
+/// Fields on the irreversible `sysio.msgch::outpcons` stream tips.
+namespace msgch::field {
+   constexpr auto chain_code        = "chain_code";
+   constexpr auto epoch_index       = "epoch_index";
+   constexpr auto consensus_reached = "consensus_reached";
+   constexpr auto envelope_digest   = "envelope_digest";
 }
 
 /// `sysio.andon` identifiers the underwriter reads: while the cord is pulled it bonds, approves and claims nothing.
@@ -174,6 +190,23 @@ struct bond_position {
    chain::asset owed_wire = chain::asset(0, wire::asset_symbol);
 };
 
+/// One submitted accept, retained even if its callback times out or reports a refusal.
+struct pending_accept {
+   fc::slug_name token_code{};       ///< registry code of the token reserved by this submission
+   chain::asset amount{};           ///< submitted contribution, reserved against exposure and wallet funds
+   chain::asset bonded_before{};    ///< our bond row's amount before submission, used to recognize inclusion
+   fc::time_point_sec expires_at{};   ///< the exact signed transaction expiration, judged by LIB time
+};
+
+/// At most one unobserved accept per request for this underwriter.
+using pending_accept_map = std::map<request_id_t, pending_accept>;
+
+/// Wait past old submissions even on failover to a node with an older LIB; only LIB may clear the deadline.
+inline fc::time_point_sec startup_accept_deadline(fc::time_point lib_time, fc::time_point wall_time,
+                                                  fc::microseconds transaction_lifetime) {
+   return fc::time_point_sec(std::max(lib_time, wall_time) + transaction_lifetime);
+}
+
 /// Decode a `bonds` row (`values_only`) when it is `underwriter`'s, else nullopt; its amount is in the token of its
 /// request among `requests`. Throws when the row is the underwriter's but does not decode, names no underwriter, or
 /// names a request missing from `requests`: a bond it cannot read or attribute to a token must stop the pass rather
@@ -197,20 +230,14 @@ inline std::optional<bond_position> decode_bond(const fc::variant_object& row, c
    };
 }
 
-/// Whether `sysio.synd` has queue work that only a crank moves: an envelope request still in play (OPEN, BONDED or
-/// HELD), or one ruled whose outcome it has not acknowledged yet.
-inline bool synd_has_work(const std::vector<request>& requests) {
-   return std::ranges::any_of(requests, [](const request& r) {
-      return is_envelope_request(r) && (!is_terminal(r.state) || !r.outcome_acknowledged);
-   });
-}
-
 /// The lowest request id a later pass still needs to read: every request in play, ruled but not acknowledged, or
-/// bonded by the underwriter. Request ids only grow and a settled request never comes back into play, so the rows
-/// below it can be skipped. One past the newest read when nothing needs a later look; `from` when nothing was read.
+/// bonded by the underwriter or awaiting submission finality. Request ids only grow and a settled request never comes
+/// back into play, so earlier rows can be skipped. One past the newest read when nothing needs a later look;
+/// `from` when nothing was read.
 inline request_id_t next_scan_start(request_id_t from, const std::vector<request>& requests,
                                     const std::map<request_id_t, bond_position>& bonds,
-                                    const std::set<request_id_t>&                bonded) {
+                                    const std::set<request_id_t>&                bonded,
+                                    const pending_accept_map& pending = {}) {
    std::optional<request_id_t> lowest;
    const auto                  keep = [&](request_id_t id) { lowest = std::min(lowest.value_or(id), id); };
    request_id_t                next = from;
@@ -220,8 +247,35 @@ inline request_id_t next_scan_start(request_id_t from, const std::vector<request
    }
    for (const auto& [id, bond] : bonds) keep(id);
    for (const request_id_t id : bonded) keep(id);
+   for (const auto& [id, accept] : pending) keep(id);
    return lowest.value_or(next);
 }
+
+/// Request ids read in id order from some id on, and whether the read stopped before the end of the table.
+struct request_id_page {
+   std::vector<request_id_t> ids;
+   bool                      more = false;   ///< rows past the last id were left unread
+};
+
+/// Successive `sysio.bond::prune` calls over the requests issued before a sweep began. Requests issued during a sweep
+/// wait for the next one, so steady intake cannot hold the cursor among new requests and away from old ones.
+struct prune_sweep {
+   request_id_t                from = 0;   ///< where the next prune starts
+   std::optional<request_id_t> last;       ///< newest request id when this sweep began (0: none); unset between sweeps
+
+   /// Move past a prune of `limit` from `from`, given `page`, the ids from `from` read before the push: to the id after
+   /// the first `limit`, or to a new sweep once that passes `last` or the end of the table. A read cut short before
+   /// that id stays put. No request is skipped: erased rows only make a prune examine further.
+   void advance(const request_id_page& page, uint32_t limit) {
+      if (page.ids.size() <= limit && page.more) return;
+      if (page.ids.size() > limit && last && page.ids[limit] <= *last) {
+         from = page.ids[limit];
+         return;
+      }
+      from = 0;
+      last.reset();
+   }
+};
 
 /// The envelope requests among `bonded` ruled INVALID, in id order: the underwriter's bond on each is forfeited.
 /// Whether the bond row is paid, or even still there, does not matter: anyone may `claim` a forfeited bond's yield,
@@ -273,6 +327,9 @@ struct envelope_statement {
    uint32_t      epoch_index = 0;    ///< the depot epoch the envelope was accepted for
    fc::sha256    digest{};           ///< the envelope's epoch digest, as `sysio.msgch` accepted it
    fc::slug_name token_code{};       ///< the liq token the statement covers
+
+   /// Equality binds every part of a request's accepted envelope identity, including its token.
+   bool operator==(const envelope_statement&) const = default;
 };
 
 /// Bytes of one encoded statement: the chain code, the epoch, the digest and the token code, little-endian and
@@ -295,29 +352,97 @@ inline std::optional<envelope_statement> decode_statement(const std::vector<char
 /// The (outpost chain, depot epoch) an envelope statement names.
 using envelope_key = std::pair<fc::slug_name, uint32_t>;
 
-/// The (chain, epoch) of every OPEN envelope request with a remainder to bond: the outpost records a pass reads.
-inline std::set<envelope_key> wanted_envelopes(const std::vector<request>& requests) {
-   std::set<envelope_key> wanted;
+/// An irreversible `sysio.msgch::outpcons` tip. Acceptance enforces the predecessor digest at every step, so an
+/// independently matching outpost digest authenticates the accepted prefix, not just this epoch's envelope.
+struct envelope_checkpoint {
+   uint32_t   epoch_index = 0;
+   fc::sha256 digest{};
+};
+
+/// The latest accepted tip per outpost, read afresh each pass; never carried across a deployment change or restart.
+using envelope_checkpoints = std::map<fc::slug_name, envelope_checkpoint>;
+
+/// Decode an accepted stream tip. The ABI stores `chain_code` as uint64, not as a slug-name string.
+/// Missing, malformed, unaccepted or empty tips cannot authenticate a prefix.
+inline std::optional<std::pair<fc::slug_name, envelope_checkpoint>>
+decode_checkpoint(const fc::variant_object& row) {
+   try {
+      const fc::slug_name chain_code{row[msgch::field::chain_code].as_uint64()};
+      const auto epoch = row[msgch::field::epoch_index].as_uint64();
+      const auto digest = row[msgch::field::envelope_digest].as<fc::sha256>();
+      if (chain_code == fc::slug_name{} || !row[msgch::field::consensus_reached].as_bool() ||
+          epoch > std::numeric_limits<uint32_t>::max() || digest == fc::sha256{}) return std::nullopt;
+      return std::pair{chain_code, envelope_checkpoint{static_cast<uint32_t>(epoch), digest}};
+   } catch (const fc::exception&) {
+      return std::nullopt;
+   }
+}
+
+/// Each request's original accepted `sysio.synd::envelopes` identity, including its immutable digest. Unlike a bare
+/// epoch comparison this binds the statement being bonded to an envelope actually dispatched by `sysio.msgch`.
+using accepted_envelopes = std::map<request_id_t, envelope_statement>;
+
+/// Decode an accepted syndication envelope row, keeping its request id so a neighboring primary-key row cannot
+/// authenticate another request. Missing/malformed rows are not evidence.
+inline std::optional<std::pair<request_id_t, envelope_statement>>
+decode_accepted_envelope(const fc::variant_object& row) {
+   try {
+      const request_id_t id = row[synd::field::request_id].as_uint64();
+      const auto epoch = row[synd::field::epoch_index].as_uint64();
+      if (id == 0 || epoch > std::numeric_limits<uint32_t>::max()) return std::nullopt;
+      envelope_statement s{
+         .chain_code = row[synd::field::chain_code].as<fc::slug_name>(),
+         .epoch_index = static_cast<uint32_t>(epoch),
+         .digest = row[synd::field::digest].as<fc::sha256>(),
+         .token_code = row[synd::field::token_code].as<fc::slug_name>(),
+      };
+      if (s.digest == fc::sha256{}) return std::nullopt;
+      return std::pair{id, s};
+   } catch (const fc::exception&) {
+      return std::nullopt;
+   }
+}
+
+/// Whether `emitted` independently authenticates the checkpoint's exact chain and epoch. Empty digests cannot
+/// authenticate an uninitialized stream; the caller reads WIRE at LIB and the outpost at settled commitment.
+inline bool checkpoint_verified(fc::slug_name chain_code, const envelope_checkpoint& checkpoint,
+                                const std::map<envelope_key, fc::sha256>& emitted) {
+   const auto record = emitted.find({chain_code, checkpoint.epoch_index});
+   return checkpoint.digest != fc::sha256{} && record != emitted.end() && record->second == checkpoint.digest;
+}
+
+/// The requests sharing each (chain, epoch) that still needs coverage. Keep request ids because one token's
+/// accepted membership cannot suppress another token's direct lookup when their envelope epoch is shared.
+using wanted_envelope_requests = std::map<envelope_key, std::set<request_id_t>>;
+
+/// Every OPEN envelope request with a remainder to bond, grouped by its independently readable source record.
+inline wanted_envelope_requests wanted_envelopes(const std::vector<request>& requests) {
+   wanted_envelope_requests wanted;
    for (const request& r : requests) {
       if (r.state != request_state::OPEN || !is_envelope_request(r) || r.bonded >= r.covered) continue;
       if (const std::optional<envelope_statement> s = decode_statement(r.statement)) {
-         wanted.emplace(s->chain_code, s->epoch_index);
+         wanted[{s->chain_code, s->epoch_index}].insert(r.id);
       }
    }
    return wanted;
 }
 
-/// The digest each outpost recorded for the `wanted` epochs, read with `read(chain, epoch)`. A chain whose read
-/// throws is reported through `on_failure(chain, why)` once and not read again, so it holds back only its own
-/// requests.
+/// Final outpost records proving the `wanted` requests, directly or through accepted checkpoints, read with
+/// `read(chain, epoch)`. A chain whose read throws is reported through `on_failure(chain, why)` once and not read
+/// again, so it holds back only its own requests. Prefer one recent checkpoint per chain. Skip an older direct
+/// lookup only when every request sharing that epoch has accepted membership. Otherwise retain the direct epoch
+/// lookup, including its contradictory-digest behavior.
 template <typename Read, typename OnFailure>
-std::map<envelope_key, fc::sha256> collect_emitted(const std::set<envelope_key>& wanted, Read&& read,
-                                                   OnFailure&& on_failure) {
+std::map<envelope_key, fc::sha256> collect_emitted(const wanted_envelope_requests& wanted, Read&& read,
+                                                OnFailure&& on_failure,
+                                                const envelope_checkpoints& checkpoints = {},
+                                                const accepted_envelopes& accepted = {}) {
    std::map<envelope_key, fc::sha256> emitted;
    std::set<fc::slug_name>            failed;
-   for (const envelope_key& key : wanted) {
+   std::set<envelope_key>            attempted;
+   const auto read_once = [&](const envelope_key& key) {
       const auto& [chain_code, epoch] = key;
-      if (failed.contains(chain_code)) continue;
+      if (failed.contains(chain_code) || !attempted.insert(key).second) return;
       try {
          if (const std::optional<fc::sha256> digest = read(chain_code, epoch)) emitted.emplace(key, *digest);
       } catch (const fc::exception& e) {
@@ -327,6 +452,17 @@ std::map<envelope_key, fc::sha256> collect_emitted(const std::set<envelope_key>&
          on_failure(chain_code, std::string(e.what()));
          failed.insert(chain_code);
       }
+   };
+   for (const auto& [key, requests] : wanted) {
+      const auto& [chain_code, epoch] = key;
+      const auto checkpoint = checkpoints.find(chain_code);
+      if (checkpoint != checkpoints.end() && checkpoint->second.digest != fc::sha256{}) {
+         read_once({chain_code, checkpoint->second.epoch_index});
+         if (epoch <= checkpoint->second.epoch_index &&
+             std::ranges::all_of(requests, [&](request_id_t id) { return accepted.contains(id); }) &&
+             checkpoint_verified(chain_code, checkpoint->second, emitted)) continue;
+      }
+      read_once(key);
    }
    return emitted;
 }
@@ -335,18 +471,34 @@ std::map<envelope_key, fc::sha256> collect_emitted(const std::set<envelope_key>&
 enum class wait_reason : uint8_t {
    BAD_STATEMENT,    ///< the statement does not decode
    TOKEN_MISMATCH,   ///< the statement's token is not the request's bond token
-   UNVERIFIED,       ///< the outpost holds no final record of an envelope for that epoch
+   UNVERIFIED,       ///< neither a direct outpost record nor an authenticated accepted prefix proves the statement
    CONTRADICTED,     ///< the outpost recorded another digest for that epoch: the statement is false
-   NO_CAP,           ///< no exposure cap is configured for the token
-   OVER_CAP,         ///< bonding it would exceed the token's exposure cap
-   LOW_BALANCE       ///< the underwriter does not hold enough of the token
+   NOT_ACCEPTED,     ///< defense in depth: a synd bug produced a request inconsistent with its immutable row
+   NO_CAP,           ///< neither capped nor unlimited exposure is configured for the token
+   INVALID_PRECISION, ///< the token cannot represent the contract's bond increment
+   PENDING_ACCEPT,   ///< a submitted contribution is not yet visible in the irreversible view
+   STARTUP_FINALITY, ///< pre-restart transactions may still be live beyond the irreversible view
+   OVER_CAP,         ///< the token's remaining exposure allowance cannot fund one bond increment
+   LOW_BALANCE,      ///< the underwriter cannot fund one bond increment from its token balance
+   BELOW_MINIMUM     ///< a first contribution would fall below the request's minimum first bond
 };
 
 /// Bond `amount` on request `request_id`.
 struct accept_action {
    request_id_t request_id = 0;
    chain::asset amount{};
+   fc::slug_name token_code{};   ///< registry code needed to reserve the submitted contribution
+   chain::asset bonded_before{}; ///< our row amount in the view used to plan this contribution
 };
+
+/// Reserve every transaction that reached submission, including one whose callback did not confirm success.
+inline void remember_submitted_accept(pending_accept_map& pending, const accept_action& accept,
+                                      std::optional<fc::time_point_sec> expiration) {
+   if (expiration) {
+      pending.insert_or_assign(accept.request_id, pending_accept{accept.token_code, accept.amount,
+                                                               accept.bonded_before, *expiration});
+   }
+}
 
 /// An OPEN request left for a later pass.
 struct waiting_request {
@@ -356,6 +508,7 @@ struct waiting_request {
 
 /// Everything one pass decides.
 struct plan {
+   pending_accept_map           pending_accepts; ///< submitted accepts still unaccounted for by the view
    std::vector<accept_action>   accepts;
    std::vector<request_id_t>    approves;       ///< BONDED by the underwriter with the window passed
    std::vector<request_id_t>    claims;         ///< APPROVED or VALID with principal or WIRE yield still owed to it
@@ -376,8 +529,14 @@ struct plan_inputs {
    std::set<request_id_t>                bonded;
    /// The digest each outpost recorded for the envelope it emitted, for the (chain, epoch) pairs read this pass.
    std::map<envelope_key, fc::sha256> emitted;
-   std::map<fc::slug_name, chain::asset> caps;       ///< token code -> most the underwriter may have bonded at once
+   envelope_checkpoints             checkpoints; ///< WIRE's irreversible accepted stream tips
+   accepted_envelopes               accepted;    ///< request membership in those accepted streams
+   /// Token code -> exposure policy. Absent and default-created policies permit no new underwriting.
+   std::map<fc::slug_name, exposure_policy> exposure_policies;
    std::map<fc::slug_name, chain::asset> balances;   ///< token code -> the underwriter's balance
+   pending_accept_map                 pending_accepts;
+   /// On startup, wait until LIB passes one transaction lifetime after the later of startup LIB and wall time.
+   std::optional<fc::time_point_sec>   accepts_after;
    fc::time_point                    now{};
    /// The `sysio.andon` cord is pulled: nothing is bonded, approved or claimed until it clears.
    bool                              frozen = false;
@@ -386,9 +545,12 @@ struct plan_inputs {
 };
 
 /// Decide one pass. Only envelope requests are underwritten, and only when the outpost's own record of the envelope
-/// it emitted for the statement's epoch carries the statement's digest. OPEN requests are taken oldest first, so a
-/// pair's envelopes are bonded in the order `sysio.synd` releases them; each bonds its whole remainder or waits. A
-/// bond counts against its token's cap until `claim` returns it, unless it was forfeited.
+/// it emitted for the statement's epoch carries the statement's digest, or a later authenticated checkpoint covers
+/// the request's exact accepted syndication envelope. This relies on WIRE's finalized execution of the enforced
+/// envelope hash chain; it is not a standalone historical inclusion proof. OPEN requests are taken oldest first, so a
+/// pair's envelopes are bonded in the order `sysio.synd` releases them. Each contribution is limited by the uncovered
+/// remainder, available exposure and wallet balance, rounded down to a 0.01-token increment so other underwriters can
+/// complete the coverage. A bond counts against its token's cap until `claim` returns it, unless it was forfeited.
 inline plan plan_actions(const plan_inputs& in) {
    std::map<request_id_t, const request*> by_id;
    for (const request& r : in.requests) by_id.emplace(r.id, &r);
@@ -401,6 +563,23 @@ inline plan plan_actions(const plan_inputs& in) {
       sum = sum + b.amount;
    }
    std::map<fc::slug_name, chain::asset> balances = in.balances;
+   plan out;
+   for (const auto& [id, pending] : in.pending_accepts) {
+      const auto r = by_id.find(id);
+      if (r != by_id.end() && r->second->state != request_state::OPEN) continue;
+      const auto own = in.bonds.find(id);
+      if (own != in.bonds.end() && own->second.amount >= pending.bonded_before + pending.amount) continue;
+      // Equality is not expired: a transaction can still execute at its expiration timestamp.
+      if (in.now > pending.expires_at.to_time_point()) continue;
+      out.pending_accepts.emplace(id, pending);
+      chain::asset& used = outstanding.try_emplace(pending.token_code, 0, pending.amount.get_symbol()).first->second;
+      used = used + pending.amount;
+      const auto balance = balances.find(pending.token_code);
+      if (balance != balances.end()) {
+         const int64_t left = std::max(int64_t{0}, balance->second.get_amount() - pending.amount.get_amount());
+         balance->second = chain::asset(left, balance->second.get_symbol());
+      }
+   }
 
    std::vector<const request*> ordered;
    for (const request& r : in.requests) {
@@ -408,7 +587,6 @@ inline plan plan_actions(const plan_inputs& in) {
    }
    std::ranges::sort(ordered, {}, &request::id);
 
-   plan out;
    out.forfeited = forfeited_requests(in.requests, in.bonded);
    for (const request* r : ordered) {
       const auto bond = in.bonds.find(r->id);
@@ -420,21 +598,57 @@ inline plan plan_actions(const plan_inputs& in) {
          if (in.frozen || in.halted || r->bonded >= r->covered) break;
          const chain::asset remainder = r->covered - r->bonded;
          auto wait = [&](wait_reason why) { out.waiting.push_back({r->id, why}); };
+         if (out.pending_accepts.contains(r->id)) { wait(wait_reason::PENDING_ACCEPT); break; }
+         if (in.accepts_after && in.now <= in.accepts_after->to_time_point()) {
+            wait(wait_reason::STARTUP_FINALITY); break;
+         }
          const std::optional<envelope_statement> s = decode_statement(r->statement);
          if (!s) { wait(wait_reason::BAD_STATEMENT); break; }
          if (s->token_code != r->token_code) { wait(wait_reason::TOKEN_MISMATCH); break; }
          const auto emitted = in.emitted.find({s->chain_code, s->epoch_index});
-         if (emitted == in.emitted.end()) { wait(wait_reason::UNVERIFIED); break; }
-         if (emitted->second != s->digest) { wait(wait_reason::CONTRADICTED); break; }
-         const auto cap = in.caps.find(r->token_code);
-         if (cap == in.caps.end()) { wait(wait_reason::NO_CAP); break; }
+         if (emitted != in.emitted.end()) {
+            if (emitted->second != s->digest) { wait(wait_reason::CONTRADICTED); break; }
+         } else {
+            const auto checkpoint = in.checkpoints.find(s->chain_code);
+            const auto member = in.accepted.find(r->id);
+            if (checkpoint == in.checkpoints.end() || s->epoch_index > checkpoint->second.epoch_index ||
+                !checkpoint_verified(s->chain_code, checkpoint->second, in.emitted) || member == in.accepted.end()) {
+               wait(wait_reason::UNVERIFIED); break;
+            }
+            // Healthy synd creates the request statement from this immutable row. This extra equality guard
+            // fails closed if a future synd bug violates that contract; it is not an ordinary rejection path.
+            if (member->second != *s) { wait(wait_reason::NOT_ACCEPTED); break; }
+         }
+         const auto policy = in.exposure_policies.find(r->token_code);
+         if (policy == in.exposure_policies.end() || std::holds_alternative<disabled_exposure>(policy->second)) {
+            wait(wait_reason::NO_CAP); break;
+         }
          chain::asset& used = outstanding.try_emplace(r->token_code, 0, remainder.get_symbol()).first->second;
-         if (used + remainder > cap->second) { wait(wait_reason::OVER_CAP); break; }
+         const auto step = bond_increment::for_decimals(remainder.get_symbol().decimals());
+         if (!step) { wait(wait_reason::INVALID_PRECISION); break; }
+         const int64_t increment = static_cast<int64_t>(*step);
+         chain::asset available = remainder;
+         if (const auto* cap = std::get_if<chain::asset>(&policy->second)) {
+            if (used >= *cap) { wait(wait_reason::OVER_CAP); break; }
+            available = *cap - used;
+            if (available.get_amount() < increment) { wait(wait_reason::OVER_CAP); break; }
+         }
          const auto balance = balances.find(r->token_code);
-         if (balance == balances.end() || balance->second < remainder) { wait(wait_reason::LOW_BALANCE); break; }
-         out.accepts.push_back({r->id, remainder});
-         used            = used + remainder;
-         balance->second = balance->second - remainder;
+         if (balance == balances.end() || balance->second.get_amount() < increment) {
+            wait(wait_reason::LOW_BALANCE); break;
+         }
+         const int64_t affordable = std::min({remainder.get_amount(), available.get_amount(),
+                                              balance->second.get_amount()});
+         const chain::asset contribution(affordable - affordable % increment, remainder.get_symbol());
+         // sysio.bond refuses a first bond below the request's minimum; a submitted accept reserves funds either way.
+         if (!ours && !bond_increment::meets_first_bond_minimum(contribution.get_amount(), r->covered.get_amount(),
+                                                                remainder.get_amount())) {
+            wait(wait_reason::BELOW_MINIMUM); break;
+         }
+         out.accepts.push_back({r->id, contribution, r->token_code,
+                               ours ? bond->second.amount : chain::asset(0, remainder.get_symbol())});
+         used            = used + contribution;
+         balance->second = balance->second - contribution;
          break;
       }
       case request_state::BONDED:

@@ -12,6 +12,7 @@
 #include <boost/asio.hpp>
 
 #include <atomic>
+#include <cassert>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <regex>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace sysio {
 
@@ -28,26 +30,17 @@ namespace sysio {
          return log;
       }
 
-      /**
-       * RAII reservation against http_plugin_state::bytes_in_flight.  The increment runs in the
-       * constructor and the decrement in the destructor, so the reservation is bound to a successfully
-       * constructed guard: if allocating the guard throws (e.g. std::bad_alloc while admitting a request
-       * under memory pressure) the increment never runs, and once constructed the matching decrement is
-       * guaranteed exactly once when the guard is destroyed.  Held via shared_ptr at the call site so the
-       * posted app-thread lambda stays copyable (boost::asio::post requires a copyable handler) and the
-       * release fires only when the final copy is destroyed.
-       */
-      struct bytes_in_flight_reservation {
-         detail::abstract_conn_ptr conn;
-         size_t                    size = 0;
-
-         bytes_in_flight_reservation(detail::abstract_conn_ptr c, size_t sz)
-            : conn(std::move(c)), size(sz) { conn->increment_bytes_in_flight(size); }
-         ~bytes_in_flight_reservation() { conn->decrement_bytes_in_flight(size); }
-
-         bytes_in_flight_reservation(const bytes_in_flight_reservation&) = delete;
-         bytes_in_flight_reservation& operator=(const bytes_in_flight_reservation&) = delete;
-      };
+      /// Requests without a body reservation still need an admission check if their handler retains bodies.
+      [[nodiscard]] bool admit_bodyless_request(const detail::abstract_conn_ptr& conn,
+                                                const detail::request_body_reservation& reservation) {
+         if (reservation.admitted())
+            return true;
+         if (auto error_str = conn->verify_max_bytes_in_flight(0); !error_str.empty()) {
+            conn->send_busy_response(std::move(error_str));
+            return false;
+         }
+         return true;
+      }
 
       /// What the exception being handled says. Call only from a catch block.
       std::string current_exception_text() {
@@ -69,16 +62,21 @@ namespace sysio {
        */
       class single_response {
       public:
-         /// `path` names the request's endpoint in log lines.
-         explicit single_response(std::shared_ptr<const std::string> path) : path_(std::move(path)) {}
+         /// `path` names the request's endpoint in log lines. `request`, if any, counts the request against
+         /// bytes_in_flight until it is answered, and is released once the answer counts its own bytes.
+         explicit single_response(std::shared_ptr<const std::string> path,
+                                  std::shared_ptr<detail::request_body_reservation> request = {})
+            : path_(std::move(path)), request_(std::move(request)) {}
 
          /// Wrap a handler's response callback so that it answers only if nothing has yet.
          static url_response_callback guard(std::shared_ptr<single_response> self, url_response_callback then) {
             return [self = std::move(self), then = std::move(then)](int code, std::optional<fc::variant> response) {
-               if (self->claim())
+               if (self->claim()) {
                   then(code, std::move(response));
-               else
+                  self->release_request();
+               } else {
                   fc_elog(logger(), "{}: response {} after the request was answered; dropped", self->path(), code);
+               }
             };
          }
 
@@ -86,10 +84,12 @@ namespace sysio {
          static url_response_stream_callback guard(std::shared_ptr<single_response> self,
                                                    url_response_stream_callback then) {
             return [self = std::move(self), then = std::move(then)](int code, stream_emitter emitter) mutable {
-               if (self->claim())
+               if (self->claim()) {
                   then(code, std::move(emitter));
-               else
+                  self->release_request();
+               } else {
                   fc_elog(logger(), "{}: response {} after the request was answered; dropped", self->path(), code);
+               }
             };
          }
 
@@ -97,11 +97,13 @@ namespace sysio {
          /// from a catch block.
          template <typename Report>
          void report_exception(Report&& report) {
-            if (claim())
+            if (claim()) {
                report();
-            else
+               release_request();
+            } else {
                fc_elog(logger(), "{}: exception after the request was answered; dropped: {}", path(),
                        current_exception_text());
+            }
          }
 
          /// Take the answer: true for the first caller only.
@@ -114,8 +116,17 @@ namespace sysio {
          const std::string& path() const { return *path_; }
 
       private:
+         /// The request is answered, and its answer counts its own bytes: stop counting the request. Called only by
+         /// the answer's claimant.
+         void release_request() {
+            if (request_)
+               request_->release();
+         }
+
          std::shared_ptr<const std::string> path_; ///< shared by every request to the endpoint
-         std::atomic<bool> answered_{false};       ///< set by the first claim()
+         /// counts the request until it is answered; null when the request is not counted that long
+         std::shared_ptr<detail::request_body_reservation> request_;
+         std::atomic<bool> answered_{false}; ///< set by the first claim()
       };
 
       /**
@@ -136,8 +147,6 @@ namespace sysio {
             return conn_->verify_max_bytes_in_flight(extra_bytes);
          }
          std::string verify_max_requests_in_flight() override { return conn_->verify_max_requests_in_flight(); }
-         void increment_bytes_in_flight(size_t sz) override { conn_->increment_bytes_in_flight(sz); }
-         void decrement_bytes_in_flight(size_t sz) override { conn_->decrement_bytes_in_flight(sz); }
 
          // The rest uses the session, so only until the request is answered.
          void set_content_type_header(http_content_type content_type) override {
@@ -300,37 +309,37 @@ namespace sysio {
           * Make an internal_url_handler that will run the url_handler on the app() thread and then
           * return to the http thread pool for response processing
           *
-          * The returned handler reserves the request body against bytes_in_flight on admission and releases
-          * it (via a shared bytes_in_flight_reservation) when the posted app-thread work completes or is discarded.
+          * The posted app-thread work holds the session's body reservation through completion or cancellation.
+          * An always-sent handler's answer shares ownership and releases the reservation when it answers.
           * The request is answered once, by the handler's response or its exception (single_response).
           * @param entry - the endpoint and its handler
           * @param to_queue - execution queue to post to
           * @param priority - priority to post to the app thread at
           * @param content_type - json or plain txt
+          * @param response_policy - whether the bytes-in-flight budget can refuse the response
           * @return the constructed internal_url_handler
           */
-         static detail::internal_url_handler make_app_thread_url_handler(api_entry&& entry, appbase::exec_queue to_queue, int priority, http_content_type content_type ) {
+         static detail::internal_url_handler make_app_thread_url_handler(api_entry&& entry,
+                                                                         appbase::exec_queue to_queue, int priority,
+                                                                         http_content_type content_type,
+                                                                         http_response_policy response_policy) {
             detail::internal_url_handler handler;
             handler.content_type = content_type;
+            handler.response_policy = response_policy;
             handler.category = entry.category;
             auto next_ptr = std::make_shared<url_handler>(std::move(entry.handler));
             handler.fn = [priority, to_queue, next_ptr=std::move(next_ptr),
-                          path=std::make_shared<const std::string>(entry.path)]
-                       ( detail::abstract_conn_ptr conn, string&& r, string&& b, url_response_callback&& then ) {
-               if (auto error_str = conn->verify_max_bytes_in_flight(b.size()); !error_str.empty()) {
-                  conn->send_busy_response(std::move(error_str));
-                  return; // admission rejected before any reservation was made, nothing to release
-               }
-
-               // The request body is about to be moved into the (unbounded) app-thread queue, where it can
-               // sit until a possibly-slow handler runs.  Reserve its bytes against bytes_in_flight now that
-               // admission passed, so the queued memory is visible to concurrent verify_max_bytes_in_flight()
-               // checks instead of accumulating uncounted.  The reservation is released exactly once when the
-               // posted work below is destroyed -- whether it runs to completion, throws, returns early on
-               // shutdown, or is discarded unrun when the queue is cleared.
-               auto body_in_flight_guard = std::make_shared<bytes_in_flight_reservation>(conn, b.size());
-
-               std::shared_ptr<single_response> answer = std::make_shared<single_response>(path);
+                          path=std::make_shared<const std::string>(entry.path), response_policy]
+                       (detail::abstract_conn_ptr conn, string&& r, string&& b, url_response_callback&& then,
+                        detail::request_body_reservation reservation) {
+               if (!admit_bodyless_request(conn, reservation))
+                  return;
+               // Shared ownership keeps the posted work copyable and allows the answer to retain the reservation.
+               auto body_in_flight_guard = std::make_shared<detail::request_body_reservation>(std::move(reservation));
+               // An always-sent response is not refused once it is ready, so the request stays counted until it is
+               // answered, by the handler or by an exception.
+               std::shared_ptr<single_response> answer = std::make_shared<single_response>(
+                  path, response_policy == http_response_policy::always_sent ? body_in_flight_guard : nullptr);
                url_response_callback wrapped_then = single_response::guard(answer, std::move(then));
 
                // post to the app thread taking shared ownership of next (via std::shared_ptr),
@@ -354,21 +363,35 @@ namespace sysio {
          /**
           * Make an internal_url_handler that will run the url_handler directly
           *
-          * Runs inline on the http thread with no app-thread queueing, so the request body does not linger
-          * in a queue and is not separately reserved against bytes_in_flight here. The request is answered once,
-          * by the handler's response or its exception (single_response).
+          * Runs inline on the http thread. An always-sent handler keeps the body reservation until it answers.
+          * Other handlers give it back before they run. The request is answered once, by the handler's response
+          * or its exception (single_response).
           * @param entry - the endpoint and its handler
           * @param content_type - json or plain txt
+          * @param response_policy - whether the bytes-in-flight budget can refuse the response
           * @return the constructed internal_url_handler
           */
-         static detail::internal_url_handler make_http_thread_url_handler(api_entry&& entry, http_content_type content_type) {
+         static detail::internal_url_handler make_http_thread_url_handler(api_entry&& entry,
+                                                                          http_content_type content_type,
+                                                                          http_response_policy response_policy) {
             detail::internal_url_handler handler;
             handler.content_type = content_type;
+            handler.response_policy = response_policy;
             handler.category = entry.category;
-            handler.fn = [next=std::move(entry.handler), path=std::make_shared<const std::string>(entry.path)](
+            handler.fn = [next=std::move(entry.handler), path=std::make_shared<const std::string>(entry.path),
+                          response_policy](
                             const detail::abstract_conn_ptr& conn, string&& r, string&& b,
-                            url_response_callback&& then ) mutable {
-               std::shared_ptr<single_response> answer = std::make_shared<single_response>(path);
+                            url_response_callback&& then, detail::request_body_reservation reservation) mutable {
+               std::shared_ptr<detail::request_body_reservation> pending_answer;
+               if (response_policy == http_response_policy::always_sent) {
+                  if (!admit_bodyless_request(conn, reservation))
+                     return;
+                  pending_answer = std::make_shared<detail::request_body_reservation>(std::move(reservation));
+               } else {
+                  reservation.release();
+               }
+               std::shared_ptr<single_response> answer =
+                  std::make_shared<single_response>(path, std::move(pending_answer));
                try {
                   next(std::move(r), std::move(b), single_response::guard(answer, std::move(then)));
                } catch( ... ) {
@@ -384,28 +407,29 @@ namespace sysio {
           * and forwards a streaming-cb that the api lambda invokes with a closure
           * which the http_plugin thread pool will run later.
           *
-          * Reserves the request body against bytes_in_flight and answers the request once, exactly as
+          * Holds the session's body reservation and answers the request once, exactly as
           * make_app_thread_url_handler does.
           */
-         static detail::internal_url_handler_stream make_app_thread_url_handler_stream(api_entry_stream&& entry, appbase::exec_queue to_queue, int priority) {
+         static detail::internal_url_handler_stream make_app_thread_url_handler_stream(api_entry_stream&& entry,
+                                                                                       appbase::exec_queue to_queue,
+                                                                                       int priority,
+                                                                                       http_response_policy response_policy) {
             detail::internal_url_handler_stream handler;
             handler.category = entry.category;
+            handler.response_policy = response_policy;
             auto next_ptr = std::make_shared<url_handler_stream>(std::move(entry.handler));
             handler.fn = [priority, to_queue, next_ptr=std::move(next_ptr),
-                          path=std::make_shared<const std::string>(entry.path)]
-                       ( detail::abstract_conn_ptr conn, string&& r, string&& b, url_response_stream_callback&& then ) {
-               if (auto error_str = conn->verify_max_bytes_in_flight(b.size()); !error_str.empty()) {
-                  conn->send_busy_response(std::move(error_str));
+                          path=std::make_shared<const std::string>(entry.path), response_policy]
+                       ( detail::abstract_conn_ptr conn, string&& r, string&& b, url_response_stream_callback&& then,
+                         detail::request_body_reservation reservation ) {
+               if (!admit_bodyless_request(conn, reservation))
                   return;
-               }
-
-               // Mirror the variant-cb handler above: the body is about to sit in the (unbounded)
-               // app-thread queue, so reserve its bytes against bytes_in_flight until the posted
-               // work is destroyed (run, thrown, or discarded).  Without this, queued streaming
-               // request bodies accumulate uncounted and evade verify_max_bytes_in_flight.
-               auto body_in_flight_guard = std::make_shared<bytes_in_flight_reservation>(conn, b.size());
-
-               std::shared_ptr<single_response> answer = std::make_shared<single_response>(path);
+               // Shared ownership keeps the posted work copyable and allows the answer to retain the reservation.
+               auto body_in_flight_guard = std::make_shared<detail::request_body_reservation>(std::move(reservation));
+               // An always-sent response is not refused once it is ready, so the request stays counted until it is
+               // answered, by the handler or by an exception.
+               std::shared_ptr<single_response> answer = std::make_shared<single_response>(
+                  path, response_policy == http_response_policy::always_sent ? body_in_flight_guard : nullptr);
                url_response_stream_callback wrapped_then = single_response::guard(answer, std::move(then));
 
                app().executor().post( priority, to_queue,
@@ -426,16 +450,29 @@ namespace sysio {
           * Streaming-cb counterpart of make_http_thread_url_handler.  Runs the api
           * lambda directly on the http_plugin thread (the streaming cb's emitter
           * runs on the same pool, so the api lambda doing minimal work and
-          * immediately handing off to the cb is fine).  The request is answered once,
-          * by the handler's response or its exception (single_response).
+          * immediately handing off to the cb is fine).  An always-sent handler keeps the
+          * body reservation until it answers; other handlers give it back before they run.
+          * The request is answered once, by the handler's response or its exception (single_response).
           */
-         static detail::internal_url_handler_stream make_http_thread_url_handler_stream(api_entry_stream&& entry) {
+         static detail::internal_url_handler_stream make_http_thread_url_handler_stream(api_entry_stream&& entry,
+                                                                                        http_response_policy response_policy) {
             detail::internal_url_handler_stream handler;
             handler.category = entry.category;
-            handler.fn = [next=std::move(entry.handler), path=std::make_shared<const std::string>(entry.path)](
+            handler.response_policy = response_policy;
+            handler.fn = [next=std::move(entry.handler), path=std::make_shared<const std::string>(entry.path),
+                          response_policy](
                             const detail::abstract_conn_ptr& conn, string&& r, string&& b,
-                            url_response_stream_callback&& then ) mutable {
-               std::shared_ptr<single_response> answer = std::make_shared<single_response>(path);
+                            url_response_stream_callback&& then, detail::request_body_reservation reservation ) mutable {
+               std::shared_ptr<detail::request_body_reservation> pending_answer;
+               if (response_policy == http_response_policy::always_sent) {
+                  if (!admit_bodyless_request(conn, reservation))
+                     return;
+                  pending_answer = std::make_shared<detail::request_body_reservation>(std::move(reservation));
+               } else {
+                  reservation.release();
+               }
+               std::shared_ptr<single_response> answer =
+                  std::make_shared<single_response>(path, std::move(pending_answer));
                try {
                   next(std::move(r), std::move(b), single_response::guard(answer, std::move(then)));
                } catch( ... ) {
@@ -778,7 +815,8 @@ namespace sysio {
               from_category(entry.category), entry.path, addrs);
    }
 
-   void http_plugin::add_handler(api_entry&& entry, appbase::exec_queue q, int priority, http_content_type content_type) {
+   void http_plugin::add_handler(api_entry&& entry, appbase::exec_queue q, int priority, http_content_type content_type,
+                                 http_response_policy response_policy) {
       log_add_handler(my.get(), entry);
       std::string path  = entry.path;
       // Symmetric with add_handler_stream: a path registered on the streaming map
@@ -786,16 +824,19 @@ namespace sysio {
       // streaming map first.
       SYS_ASSERT( !my->plugin_state->url_handlers_stream.contains(path), chain::plugin_config_exception,
                   "http url {} is not unique - already registered on the streaming cb path", path );
-      auto p = my->plugin_state->url_handlers.emplace(path, my->make_app_thread_url_handler(std::move(entry), q, priority, content_type));
+      auto p = my->plugin_state->url_handlers.emplace(
+         path, my->make_app_thread_url_handler(std::move(entry), q, priority, content_type, response_policy));
       SYS_ASSERT( p.second, chain::plugin_config_exception, "http url {} is not unique", path );
    }
 
-   void http_plugin::add_async_handler(api_entry&& entry, http_content_type content_type) {
+   void http_plugin::add_async_handler(api_entry&& entry, http_content_type content_type,
+                                       http_response_policy response_policy) {
       log_add_handler(my.get(), entry);
       std::string path  = entry.path;
       SYS_ASSERT( !my->plugin_state->url_handlers_stream.contains(path), chain::plugin_config_exception,
                   "http url {} is not unique - already registered on the streaming cb path", path );
-      auto p = my->plugin_state->url_handlers.emplace(path, my->make_http_thread_url_handler(std::move(entry), content_type));
+      auto p = my->plugin_state->url_handlers.emplace(
+         path, my->make_http_thread_url_handler(std::move(entry), content_type, response_policy));
       SYS_ASSERT( p.second, chain::plugin_config_exception, "http url {} is not unique", path );
    }
 
@@ -811,7 +852,8 @@ namespace sysio {
       }
    }
 
-   void http_plugin::add_handler_stream(api_entry_stream&& entry, appbase::exec_queue q, int priority) {
+   void http_plugin::add_handler_stream(api_entry_stream&& entry, appbase::exec_queue q, int priority,
+                                        http_response_policy response_policy) {
       log_add_handler(my.get(), entry.category, entry.path);
       std::string path = entry.path;
       // The two handler maps are keyed identically; assert disjointness so a stale
@@ -823,10 +865,10 @@ namespace sysio {
                   "http url {} is not unique - already registered on the variant cb path", path );
       SYS_ASSERT( !smap.contains(path), chain::plugin_config_exception,
                   "http url {} is not unique - already registered on the streaming cb path", path );
-      smap.emplace(path, my->make_app_thread_url_handler_stream(std::move(entry), q, priority));
+      smap.emplace(path, my->make_app_thread_url_handler_stream(std::move(entry), q, priority, response_policy));
    }
 
-   void http_plugin::add_async_handler_stream(api_entry_stream&& entry) {
+   void http_plugin::add_async_handler_stream(api_entry_stream&& entry, http_response_policy response_policy) {
       log_add_handler(my.get(), entry.category, entry.path);
       std::string path = entry.path;
       auto& vmap = my->plugin_state->url_handlers;
@@ -835,7 +877,7 @@ namespace sysio {
                   "http url {} is not unique - already registered on the variant cb path", path );
       SYS_ASSERT( !smap.contains(path), chain::plugin_config_exception,
                   "http url {} is not unique - already registered on the streaming cb path", path );
-      smap.emplace(path, my->make_http_thread_url_handler_stream(std::move(entry)));
+      smap.emplace(path, my->make_http_thread_url_handler_stream(std::move(entry), response_policy));
    }
 
    void http_plugin::add_raw_handler(string path, api_category category, raw_url_handler handler) {
@@ -846,7 +888,9 @@ namespace sysio {
       auto handler_ptr = std::make_shared<raw_url_handler>(std::move(handler));
       internal_handler.fn = [handler_ptr, api = from_category(category),
                              endpoint = std::make_shared<const std::string>(path)](
-                               detail::abstract_conn_ptr conn, string&& r, string&& b, url_response_callback&& then) {
+                               detail::abstract_conn_ptr conn, string&& r, string&& b, url_response_callback&& then,
+                               detail::request_body_reservation reservation) {
+         reservation.release();
          std::shared_ptr<answering_conn> raw_conn = std::make_shared<answering_conn>(
             std::move(conn), std::make_shared<single_response>(endpoint), api, std::move(then));
          try {
@@ -984,18 +1028,19 @@ namespace sysio {
    }
 
    size_t http_plugin::bytes_in_flight() const {
-      return my->plugin_state->bytes_in_flight;
+      return my->plugin_state->bytes_in_flight();
    }
 
    std::shared_ptr<void> http_plugin::reserve_bytes_in_flight(size_t size) {
       if (size == 0)
          return {};
-      my->plugin_state->bytes_in_flight += size;
+      // Counted unconditionally, like a response's bytes: the payload is already captured.
+      my->plugin_state->account_response_bytes(size);
       // Deleter-only token: the null pointer carries no object, but the deleter still runs
       // exactly once when the last copy is destroyed, releasing the charge.  Capturing the
       // plugin_state shared_ptr keeps the counter alive past plugin shutdown.
       return std::shared_ptr<void>(static_cast<void*>(nullptr),
-                                   [state = my->plugin_state, size](void*) { state->bytes_in_flight -= size; });
+                                   [state = my->plugin_state, size](void*) { state->release_bytes_in_flight(size); });
    }
 
    std::atomic<bool>& http_plugin::listening() {

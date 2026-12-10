@@ -483,7 +483,7 @@ usage: PerformanceHarnessScenarioRunner.py findMax testBpOpMode overrideBasicTes
        [--genesis GENESIS] [--num-blocks-to-prune NUM_BLOCKS_TO_PRUNE]
        [--signature-cpu-billable-pct SIGNATURE_CPU_BILLABLE_PCT]
        [--chain-threads CHAIN_THREADS]
-       [--database-map-mode {mapped,heap,locked}]
+       [--database-map-mode {mapped,mapped_private,heap,locked}]
        [--cluster-log-lvl {all,debug,info,warn,error,off}]
        [--net-threads NET_THREADS]
        [--disable-subjective-billing DISABLE_SUBJECTIVE_BILLING]
@@ -547,9 +547,10 @@ Performance Test Basic Base:
                         Percentage of actual signature recovery cpu to bill. Whole number percentages, e.g. 50 for 50%
   --chain-threads CHAIN_THREADS
                         Number of worker threads in controller thread pool
-  --database-map-mode {mapped,heap,locked}
-                        Database map mode ("mapped", "heap", or "locked").
+  --database-map-mode {mapped,mapped_private,heap,locked}
+                        Database map mode ("mapped", "mapped_private", "heap", or "locked").
                         In "mapped" mode database is memory mapped as a file.
+                        In "mapped_private" mode database is memory mapped as a file using a private mapping (no disk writeback until program exit).
                         In "heap" mode database is preloaded in to swappable memory and will use huge pages if available.
                         In "locked" mode database is preloaded, locked in to memory, and will use huge pages if available.
   --cluster-log-lvl {all,debug,info,warn,error,off}
@@ -583,7 +584,7 @@ Performance Test Basic Base:
   --print-missing-transactions
                         Toggles if missing transactions are be printed upon test completion.
   --account-name ACCOUNT_NAME
-                        Name of the account to create and assign a contract to
+                        Name of the account to create and assign a contract to. sysio and sysio.noop keep the contracts the bootstrap deploys
   --contract-dir CONTRACT_DIR
                         Path to contract dir
   --wasm-file WASM_FILE
@@ -640,7 +641,7 @@ The following classes and scripts are typically used by the Performance Harness 
                                   [--num-blocks-to-prune NUM_BLOCKS_TO_PRUNE]
                                   [--signature-cpu-billable-pct SIGNATURE_CPU_BILLABLE_PCT]
                                   [--chain-threads CHAIN_THREADS]
-                                  [--database-map-mode {mapped,heap,locked}]
+                                  [--database-map-mode {mapped,mapped_private,heap,locked}]
                                   [--cluster-log-lvl {all,debug,info,warn,error,off}]
                                   [--net-threads NET_THREADS]
                                   [--disable-subjective-billing DISABLE_SUBJECTIVE_BILLING]
@@ -709,9 +710,10 @@ Performance Test Basic Base:
                         Percentage of actual signature recovery cpu to bill. Whole number percentages, e.g. 50 for 50% (default: 0)
   --chain-threads CHAIN_THREADS
                         Number of worker threads in controller thread pool (default: 2)
-  --database-map-mode {mapped,heap,locked}
-                        Database map mode ("mapped", "heap", or "locked").
+  --database-map-mode {mapped,mapped_private,heap,locked}
+                        Database map mode ("mapped", "mapped_private", "heap", or "locked").
                         In "mapped" mode database is memory mapped as a file.
+                        In "mapped_private" mode database is memory mapped as a file using a private mapping (no disk writeback until program exit).
                         In "heap" mode database is preloaded in to swappable memory and will use huge pages if available.
                         In "locked" mode database is preloaded, locked in to memory, and will use huge pages if available. (default: mapped)
   --cluster-log-lvl {all,debug,info,warn,error,off}
@@ -740,12 +742,12 @@ Performance Test Basic Base:
   --print-missing-transactions
                         Toggles if missing transactions are be printed upon test completion. (default: False)
   --account-name ACCOUNT_NAME
-                        Name of the account to create and assign a contract to (default: sysio)
+                        Name of the account to create and assign a contract to. sysio and sysio.noop keep the contracts the bootstrap deploys (default: sysio.noop)
   --contract-dir CONTRACT_DIR
-                        Path to contract dir (default: contracts/sysio.system)
+                        Path to contract dir (default: unittests/test-contracts/noop)
   --wasm-file WASM_FILE
-                        WASM file name for contract (default: sysio.system.wasm)
-  --abi-file ABI_FILE   ABI file name for contract (default: sysio.system.abi)
+                        WASM file name for contract (default: noop.wasm)
+  --abi-file ABI_FILE   ABI file name for contract (default: noop.abi)
   --user-trx-data-file USER_TRX_DATA_FILE
                         Path to transaction data JSON file (default: None)
   --wasm-runtime {sys-vm-jit,sys-vm}
@@ -821,8 +823,14 @@ Transaction Generator command line options.:
                                         generation can be in violation before
                                         quitting. Defaults to 1000000 (1s).
   --log-dir arg                         set the logs directory
-  --stop-on-trx-failed arg (=1)         stop transaction generation if sending
-                                        fails.
+  --stop-on-trx-failed arg (=1)         stop transaction generation if the
+                                        generator cannot create, sign or hand a
+                                        transaction to its provider. Failures
+                                        reported after a transaction is sent,
+                                        such as an HTTP error or a transaction
+                                        the node rejects, are logged and
+                                        counted as errors but do not stop
+                                        generation.
   --abi-file arg                        The path to the contract abi file to
                                         use for the supplied transaction action
                                         data
@@ -1330,9 +1338,6 @@ Finally, the full detail test report for each of the determined max TPS throughp
         "disableRamBillingNotifyChecks": null,
         "_disableRamBillingNotifyChecksNodeopDefault": false,
         "_disableRamBillingNotifyChecksNodeopArg": "--disable-ram-billing-notify-checks",
-        "maximumVariableSignatureLength": null,
-        "_maximumVariableSignatureLengthNodeopDefault": 16384,
-        "_maximumVariableSignatureLengthNodeopArg": "--maximum-variable-signature-length",
         "trustedProducer": null,
         "_trustedProducerNodeopDefault": null,
         "_trustedProducerNodeopArg": "--trusted-producer",
@@ -1701,10 +1706,10 @@ Finally, the full detail test report for each of the determined max TPS throughp
       }
     },
     "specifiedContract": {
-      "contractDir": "contracts/sysio.system",
-      "wasmFile": "sysio.system.wasm",
-      "abiFile": "sysio.system.abi",
-      "account": "Name: sysio"
+      "contractDir": "unittests/test-contracts/noop",
+      "wasmFile": "noop.wasm",
+      "abiFile": "noop.abi",
+      "account": "Name: sysio.noop"
     },
     "genesisPath": "tests/PerformanceHarness/genesis.json",
     "maximumP2pPerHost": 5000,
@@ -1986,9 +1991,6 @@ The Performance Test Basic generates, by default, a report that details results 
         "disableRamBillingNotifyChecks": null,
         "_disableRamBillingNotifyChecksNodeopDefault": false,
         "_disableRamBillingNotifyChecksNodeopArg": "--disable-ram-billing-notify-checks",
-        "maximumVariableSignatureLength": null,
-        "_maximumVariableSignatureLengthNodeopDefault": 16384,
-        "_maximumVariableSignatureLengthNodeopArg": "--maximum-variable-signature-length",
         "trustedProducer": null,
         "_trustedProducerNodeopDefault": null,
         "_trustedProducerNodeopArg": "--trusted-producer",
@@ -2357,10 +2359,10 @@ The Performance Test Basic generates, by default, a report that details results 
       }
     },
     "specifiedContract": {
-      "contractDir": "contracts/sysio.system",
-      "wasmFile": "sysio.system.wasm",
-      "abiFile": "sysio.system.abi",
-      "account": "Name: sysio"
+      "contractDir": "unittests/test-contracts/noop",
+      "wasmFile": "noop.wasm",
+      "abiFile": "noop.abi",
+      "account": "Name: sysio.noop"
     },
     "genesisPath": "tests/PerformanceHarness/genesis.json",
     "maximumP2pPerHost": 5000,

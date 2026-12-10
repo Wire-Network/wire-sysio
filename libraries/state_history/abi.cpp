@@ -143,7 +143,6 @@ extern const char* const state_history_plugin_abi = R"({
                 { "name": "receipt", "type": "action_receipt?" },
                 { "name": "receiver", "type": "name" },
                 { "name": "act", "type": "action" },
-                { "name": "context_free", "type": "bool" },
                 { "name": "elapsed", "type": "int64" },
                 { "name": "console", "type": "string" },
                 { "name": "account_ram_deltas", "type": "account_delta[]" },
@@ -158,7 +157,6 @@ extern const char* const state_history_plugin_abi = R"({
                 { "name": "receipt", "type": "action_receipt?" },
                 { "name": "receiver", "type": "name" },
                 { "name": "act", "type": "action" },
-                { "name": "context_free", "type": "bool" },
                 { "name": "elapsed", "type": "int64" },
                 { "name": "console", "type": "string" },
                 { "name": "account_ram_deltas", "type": "account_delta[]" },
@@ -312,16 +310,6 @@ extern const char* const state_history_plugin_abi = R"({
             ]
         },
         {
-            "name": "contract_row_v0", "fields": [
-                { "type": "name", "name": "code" },
-                { "type": "name", "name": "scope" },
-                { "type": "name", "name": "table" },
-                { "type": "uint64", "name": "primary_key" },
-                { "type": "name", "name": "payer" },
-                { "type": "bytes", "name": "value" }
-            ]
-        },
-        {
             "name": "contract_row_kv_v0", "fields": [
                 { "type": "name", "name": "code" },
                 { "type": "name", "name": "payer" },
@@ -375,8 +363,6 @@ extern const char* const state_history_plugin_abi = R"({
                 { "type": "uint32", "name": "target_block_net_usage_pct" },
                 { "type": "uint32", "name": "max_transaction_net_usage" },
                 { "type": "uint32", "name": "net_usage_leeway" },
-                { "type": "uint32", "name": "context_free_discount_net_usage_num" },
-                { "type": "uint32", "name": "context_free_discount_net_usage_den" },
                 { "type": "uint32", "name": "max_block_cpu_usage" },
                 { "type": "uint32", "name": "target_block_cpu_usage_pct" },
                 { "type": "uint32", "name": "max_transaction_cpu_usage" },
@@ -389,7 +375,8 @@ extern const char* const state_history_plugin_abi = R"({
                 { "type": "uint32", "name": "max_action_return_value_size" },
                 { "type": "uint32", "name": "max_kv_key_size" },
                 { "type": "uint32", "name": "max_kv_value_size" },
-                { "type": "uint32", "name": "max_kv_secondary_key_size" }
+                { "type": "uint32", "name": "max_kv_secondary_key_size" },
+                { "type": "uint32", "name": "notify_cpu_stipend" }
             ]
         },
         {
@@ -658,7 +645,6 @@ extern const char* const state_history_plugin_abi = R"({
         { "name": "account", "types": ["account_v0"] },
         { "name": "account_metadata", "types": ["account_metadata_v0"] },
         { "name": "code", "types": ["code_v0"] },
-        { "name": "contract_row", "types": ["contract_row_v0"] },
         { "name": "contract_row_kv", "types": ["contract_row_kv_v0"] },
         { "name": "contract_index_kv", "types": ["contract_index_kv_v0"] },
         { "name": "chain_config", "types": ["chain_config_v0"] },
@@ -683,9 +669,8 @@ extern const char* const state_history_plugin_abi = R"({
         { "name": "account", "type": "account", "key_names": ["name"] },
         { "name": "account_metadata", "type": "account_metadata", "key_names": ["name"] },
         { "name": "code", "type": "code", "key_names": ["vm_type", "vm_version", "code_hash"] },
-        { "name": "contract_row", "type": "contract_row", "key_names": ["code", "scope", "table", "primary_key"] },
-        { "name": "contract_row_kv", "type": "contract_row_kv", "key_names": ["code", "table_id"] },
-        { "name": "contract_index_kv", "type": "contract_index_kv", "key_names": ["code", "table_id"] },
+        { "name": "contract_row_kv", "type": "contract_row_kv", "key_names": ["code", "table_id", "key"] },
+        { "name": "contract_index_kv", "type": "contract_index_kv", "key_names": ["code", "table_id", "sec_key", "pri_key"] },
         { "name": "global_property", "type": "global_property", "key_names": [] },
         { "name": "generated_transaction", "type": "generated_transaction", "key_names": ["sender", "sender_id"] },
         { "name": "protocol_state", "type": "protocol_state", "key_names": [] },

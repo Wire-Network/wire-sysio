@@ -202,6 +202,45 @@
       ]
     },
     {
+      "name": "cleanup_epoch_deliveries",
+      "discriminator": [
+        198,
+        175,
+        134,
+        17,
+        5,
+        116,
+        158,
+        21
+      ],
+      "accounts": [
+        {
+          "name": "reaper",
+          "signer": true
+        },
+        {
+          "name": "config"
+        },
+        {
+          "name": "latest_outbound_envelope"
+        },
+        {
+          "name": "epoch_deliveries",
+          "writable": true
+        },
+        {
+          "name": "payer",
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "epoch_index",
+          "type": "u32"
+        }
+      ]
+    },
+    {
       "name": "dispatch_attestations",
       "discriminator": [
         142,
@@ -433,6 +472,19 @@
         66,
         63
       ]
+    },
+    {
+      "name": "OutboundMessageBuffer",
+      "discriminator": [
+        133,
+        145,
+        100,
+        61,
+        28,
+        106,
+        209,
+        197
+      ]
     }
   ],
   "types": [
@@ -480,7 +532,7 @@
             "type": "u32"
           },
           {
-            "name": "current_epoch_started_at",
+            "name": "_reserved_epoch_started_at",
             "type": "i64"
           },
           {
@@ -560,6 +612,10 @@
           {
             "name": "epoch_index",
             "type": "u32"
+          },
+          {
+            "name": "payer",
+            "type": "pubkey"
           },
           {
             "name": "deliveries",
@@ -812,6 +868,84 @@
           {
             "name": "operator",
             "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AttestationDesc",
+      "serialization": "bytemuck",
+      "repr": {
+        "kind": "c"
+      },
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "offset",
+            "type": "u32"
+          },
+          {
+            "name": "len",
+            "type": "u32"
+          },
+          {
+            "name": "attestation_type",
+            "type": "i32"
+          }
+        ]
+      }
+    },
+    {
+      "name": "OutboundMessageBuffer",
+      "serialization": "bytemuck",
+      "repr": {
+        "kind": "c"
+      },
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "_reserved_swap_id",
+            "type": "u64"
+          },
+          {
+            "name": "used_data_bytes",
+            "type": "u32"
+          },
+          {
+            "name": "attestation_count",
+            "type": "u16"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          },
+          {
+            "name": "version",
+            "type": "u8"
+          },
+          {
+            "name": "descriptors",
+            "type": {
+              "array": [
+                {
+                  "defined": {
+                    "name": "AttestationDesc"
+                  }
+                },
+                128
+              ]
+            }
+          },
+          {
+            "name": "data",
+            "type": {
+              "array": [
+                "u8",
+                8192
+              ]
+            }
           }
         ]
       }
