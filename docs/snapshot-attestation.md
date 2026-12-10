@@ -195,8 +195,8 @@ clio set action permission myproducer1 sysio votesnaphash snapshot -p myproducer
 ```
 
 The chain bills the permission and its link to the producer (432 bytes for one fixed-size key), and
-sysio's system contract moves the same bytes from sysio's pool, as for up to 10 permissions and 10
-links of any account.
+sysio's system contract moves the same bytes from sysio's pool, as for any account's permissions and
+links up to its 4,320-byte sponsorship allowance.
 
 ### Voting and quorum
 

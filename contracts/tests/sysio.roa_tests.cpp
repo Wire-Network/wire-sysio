@@ -1468,7 +1468,7 @@ BOOST_FIXTURE_TEST_CASE( session_onboarding_grant_and_setup, sysio_roa_full_test
    create_accounts( {sessmgr}, false, false, false, false );
    const auto user   = create_newuser( issuer );
    base_tester::push_action( config::system_account_name, "setauthspon"_n, config::system_account_name,
-                             mvo()( "max_permissions", 0 )( "max_links", 0 )( "max_total_bytes", fc::variant() ) );
+                             mvo()( "max_account_bytes", 0 ) );
    produce_block();
 
    // create_newuser seeds the account with the creator's active key, so one signature satisfies

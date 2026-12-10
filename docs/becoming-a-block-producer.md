@@ -93,9 +93,9 @@ ties between equal scores. Registering again, or parking and returning, keeps it
 
 It also moves 4,576 bytes of RAM from the system pool to your account. The keys producers usually add
 (a claim key for `claimpay` and `claimremit`, the snapshot key a provider node votes with, an operations
-key) are permissions and action links, which sysio sponsors for every account up to 10 of each. The
-grant pays for the rest: extra `owner`/`active` keys, the `regpeerkey` and `limitauthchg` rows, links
-past 10, and WebAuthn or BLS key bytes. Producer rows are never erased, so the grant comes once per
+key, extra `owner`/`active` keys) are permissions and action links, which sysio sponsors for every
+account up to 4,320 bytes. The grant pays for the rest: the `regpeerkey` and `limitauthchg` rows, and
+keys and links past that allowance. Producer rows are never erased, so the grant comes once per
 account; genesis producers, which keep a single key, receive none.
 
 Creating a producer row, or reactivating one parked with `unregprod`, succeeds only after

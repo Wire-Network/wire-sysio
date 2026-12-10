@@ -255,11 +255,11 @@ set_resource_limits( new_account_name, 0, 0, 0 );
 transfer_ram( get_self(), new_account_name, sysiosystem::newaccount_ram );  // 1144 bytes
 ```
 
-Permissions and action links the account adds later are billed to it by the chain, and sysio sponsors
-them: sysio.system's `updateauth` and `linkauth` handlers move the billed bytes from sysio's pool, up to
-a single-key permission's worth each, for up to 10 permissions and 10 links per account at a time
-(`setauthspon` changes the caps), and return them when the permission or link is removed. See
-`contracts/sysio.system/include/sysio.system/auth_sponsor.hpp`.
+Permissions and action links the account adds later, and keys it adds to `owner` and `active` past the
+one each starts with, are billed to it by the chain, and sysio sponsors them: sysio.system's
+`updateauth` and `linkauth` handlers move the billed bytes from sysio's pool, up to 4,320 bytes per
+account (`setauthspon` changes the allowance), and return them when the permission shrinks or the
+permission or link is removed. See `contracts/sysio.system/include/sysio.system/auth_sponsor.hpp`.
 
 For a **user** account making an ordinary contract-paid call, consensus never consults those zeros.
 It signs, the contract pays, the transaction succeeds. Opt into self-pay and they are consulted like
@@ -408,8 +408,8 @@ already holds, and takes those bytes out of `sysio`'s share. A later redeploy go
 
 `sysio`'s pool is fully funded at activation, whether or not any node owner has registered. At
 1,144 bytes per account it supports roughly 6.04 million accounts. An account that also uses all of
-its sponsored permissions and links takes up to about 4.7 KB more (4,320 bytes moved to it and its
-row in sysio.system), so at full use the pool covers roughly 1.2 million accounts.
+its sponsorship allowance takes up to about 4.9 KB more (4,320 bytes moved to it and up to 610 bytes for
+its row in sysio.system), so at full use the pool covers roughly 1.1 million accounts.
 
 Rows a node owner causes bill that owner: a policy costs **204 bytes** (a 16-byte key and a 76-byte
 value over `billable_size_v<kv_object>` of 112), a sponsorship **144 bytes** (a 16-byte key and

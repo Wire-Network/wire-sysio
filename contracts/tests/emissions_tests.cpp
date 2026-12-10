@@ -8312,7 +8312,7 @@ BOOST_FIXTURE_TEST_CASE( regproducer_grants_ram_once_to_a_collateralized_produce
 
 // sysio sponsors a producer's snapshot-vote and claim keys and their links, so a producer starting from exactly
 // `newaccount_ram` adds them without the grant. The grant pays for what sponsorship does not, such as more keys on
-// `active`.
+// `active` once the account's sponsorship allowance is used up.
 BOOST_FIXTURE_TEST_CASE( regproducer_grant_covers_what_sponsorship_does_not, producer_score_tester ) try {
    const account_name producer = producer_names(1).front();
    setup_collateralized_operator(producer);
@@ -8336,11 +8336,15 @@ BOOST_FIXTURE_TEST_CASE( regproducer_grant_covers_what_sponsorship_does_not, pro
    produce_blocks(1);
    BOOST_REQUIRE_EQUAL( free_before, free_ram() );
 
+   // An allowance of zero stands in for a used-up one: what is sponsored stays, and nothing more is.
+   BOOST_REQUIRE_EQUAL( success(), push_system_action(config::system_account_name, "setauthspon"_n, mvo()
+      ("max_account_bytes", 0)) );
    authority wide_active;
    wide_active.threshold = 1;
    for (uint32_t i = 0; i < 5; ++i)
       wide_active.keys.push_back(key_weight{get_public_key(producer, "active" + std::to_string(i)), 1});
    wide_active.sort_fields();
+   BOOST_REQUIRE_EQUAL( free_before, free_ram() );
    BOOST_REQUIRE_EXCEPTION( set_authority(producer, config::active_name, wide_active, config::owner_name),
                             ram_usage_exceeded, [](const auto&) { return true; } );
 

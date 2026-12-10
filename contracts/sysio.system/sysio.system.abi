@@ -109,16 +109,8 @@
             "base": "",
             "fields": [
                 {
-                    "name": "max_permissions",
+                    "name": "max_account_bytes",
                     "type": "uint32"
-                },
-                {
-                    "name": "max_links",
-                    "type": "uint32"
-                },
-                {
-                    "name": "max_total_bytes",
-                    "type": "uint64?"
                 }
             ]
         },
@@ -1464,16 +1456,8 @@
             "base": "",
             "fields": [
                 {
-                    "name": "max_permissions",
+                    "name": "max_account_bytes",
                     "type": "uint32"
-                },
-                {
-                    "name": "max_links",
-                    "type": "uint32"
-                },
-                {
-                    "name": "max_total_bytes",
-                    "type": "uint64?"
                 }
             ]
         },
