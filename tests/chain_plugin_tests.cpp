@@ -1310,6 +1310,7 @@ BOOST_FIXTURE_TEST_CASE( get_block_charges_the_block_it_queues, validating_teste
    plugin.set_queued_bytes_reserver([&](size_t bytes) {
       reserved = bytes;
       ++reservations;
+      // Non-null while it holds bytes, as http_plugin::reserve_bytes_in_flight's token is.
       std::shared_ptr<void> token = std::make_shared<size_t>(bytes);
       charge = token;
       return token;

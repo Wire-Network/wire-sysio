@@ -30,6 +30,23 @@ namespace sysio {
          return log;
       }
 
+      /// Bytes counted against bytes_in_flight from construction until destruction. Holding the plugin state keeps the
+      /// counter alive past plugin shutdown.
+      class bytes_in_flight_charge {
+      public:
+         bytes_in_flight_charge(std::shared_ptr<http_plugin_state> state, size_t size)
+            : state_(std::move(state)), size_(size) {
+            state_->account_response_bytes(size_);
+         }
+         ~bytes_in_flight_charge() { state_->release_bytes_in_flight(size_); }
+         bytes_in_flight_charge(const bytes_in_flight_charge&)            = delete;
+         bytes_in_flight_charge& operator=(const bytes_in_flight_charge&) = delete;
+
+      private:
+         std::shared_ptr<http_plugin_state> state_;
+         size_t                             size_;
+      };
+
       /// Requests without a body reservation still need an admission check if their handler retains bodies.
       [[nodiscard]] bool admit_bodyless_request(const detail::abstract_conn_ptr& conn,
                                                 const detail::request_body_reservation& reservation) {
@@ -1035,12 +1052,7 @@ namespace sysio {
       if (size == 0)
          return {};
       // Counted unconditionally, like a response's bytes: the payload is already captured.
-      my->plugin_state->account_response_bytes(size);
-      // Deleter-only token: the null pointer carries no object, but the deleter still runs
-      // exactly once when the last copy is destroyed, releasing the charge.  Capturing the
-      // plugin_state shared_ptr keeps the counter alive past plugin shutdown.
-      return std::shared_ptr<void>(static_cast<void*>(nullptr),
-                                   [state = my->plugin_state, size](void*) { state->release_bytes_in_flight(size); });
+      return std::make_shared<bytes_in_flight_charge>(my->plugin_state, size);
    }
 
    std::atomic<bool>& http_plugin::listening() {

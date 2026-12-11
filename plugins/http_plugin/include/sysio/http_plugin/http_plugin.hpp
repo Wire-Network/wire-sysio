@@ -259,7 +259,8 @@ namespace sysio {
          * destroyed -- so a typed result captured into a stream_emitter is accounted for
          * exactly as long as it is alive, including the time it sits on the http thread
          * pool queue before emission (the streaming analogue of the variant path's
-         * pre-dispatch in_flight_sizeof charge).  Returns an empty token for size 0.
+         * pre-dispatch in_flight_sizeof charge).  A token that holds bytes is non-null; size 0
+         * returns an empty token.
          */
         std::shared_ptr<void> reserve_bytes_in_flight(size_t size);
 

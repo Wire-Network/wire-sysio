@@ -1385,6 +1385,29 @@ BOOST_FIXTURE_TEST_CASE(stream_stored_exception_status_codes, http_plugin_test_f
    BOOST_CHECK(get_status("/v1/test/missing_block") == boost::beast::http::status::bad_request);  // 400
 }
 
+/// A reservation's token is non-null while it holds bytes, and the bytes are released when its last copy is destroyed.
+/// A zero-byte reservation is an empty token.
+BOOST_FIXTURE_TEST_CASE(reservation_token_holds_its_charge, http_plugin_test_fixture) {
+   const std::string server_address =
+      "--http-server-address=" + test_http_endpoint("127.0.0.1", stream_deferred_payload_index);
+   http_plugin* http_plugin = init({"--plugin=sysio::http_plugin", server_address.c_str()});
+   BOOST_REQUIRE(http_plugin);
+
+   constexpr size_t      charge = 4096;
+   const size_t          before = http_plugin->bytes_in_flight();
+   std::shared_ptr<void> token  = http_plugin->reserve_bytes_in_flight(charge);
+   BOOST_CHECK(token);
+   BOOST_CHECK_EQUAL(http_plugin->bytes_in_flight(), before + charge);
+
+   std::shared_ptr<void> copy = token;
+   token.reset();
+   BOOST_CHECK_EQUAL(http_plugin->bytes_in_flight(), before + charge);
+   copy.reset();
+   BOOST_CHECK_EQUAL(http_plugin->bytes_in_flight(), before);
+
+   BOOST_CHECK(!http_plugin->reserve_bytes_in_flight(0));
+}
+
 // Streaming-path twin of request_body_bytes_in_flight: request bodies queued to the app thread
 // through the streaming-cb registration path (make_app_thread_url_handler_stream) must take the
 // same bytes_in_flight reservation the variant path takes. Without it the sampled value below
