@@ -205,6 +205,8 @@ ENV PATH="${APP_BUILD_DIR}/bin:${PATH}"
 # Setup development environment with both app and cdt source code volumes.
 ## DO NOT BUILD, JUST SETUP VOLUMES
 FROM source-deps AS platform-dev
+RUN --mount=type=bind,source=install-cdt-llvm.sh,target=/tmp/install-cdt-llvm.sh \
+    sh /tmp/install-cdt-llvm.sh
 RUN mkdir -p ${PLATFORM_DIR}
 VOLUME ["${PLATFORM_DIR}"]
 WORKDIR ${PLATFORM_DIR}
@@ -215,7 +217,7 @@ ENV PATH="${CDT_DEV_BUILD_DIR}/bin:${APP_DEV_BUILD_DIR}/bin:${PATH}"
 FROM app-build-repo AS cdt-source-repo
 ARG CDT_BRANCH=master
 WORKDIR /wire
-RUN git clone --recursive -b ${CDT_BRANCH} https://github.com/Wire-Network/wire-cdt.git
+RUN git clone --recursive -b "${CDT_BRANCH}" https://github.com/Wire-Network/wire-cdt.git
 WORKDIR /wire/wire-cdt
 RUN if [ -f ./vcpkg/bootstrap-vcpkg.sh ]; then ./vcpkg/bootstrap-vcpkg.sh; else echo "vcpkg bootstrap script not found, skipping"; fi
 
@@ -223,18 +225,22 @@ RUN if [ -f ./vcpkg/bootstrap-vcpkg.sh ]; then ./vcpkg/bootstrap-vcpkg.sh; else 
 # Build the Wire CDT from source (for local development purposes).
 ## BUILD WITH LOCAL SOURCE CODE
 FROM cdt-source-repo AS cdt-build-repo
-RUN mkdir -p ${CDT_BUILD_DIR}
-WORKDIR ${CDT_BUILD_DIR} 
-RUN env CC=${CC} CXX=${CXX} \
-        cmake -S $(realpath --relative-to=$PWD ${APP_DIR}) \
+RUN --mount=type=bind,source=install-cdt-llvm.sh,target=/tmp/install-cdt-llvm.sh \
+    if [ -f "${CDT_DIR}/cmake/SystemLLVM.cmake" ]; then sh /tmp/install-cdt-llvm.sh; fi
+WORKDIR ${CDT_BUILD_DIR}
+RUN set -eu; \
+    if [ -f "${CDT_DIR}/cmake/SystemLLVM.cmake" ]; then \
+        unset VCPKG_CHAINLOAD_TOOLCHAIN_FILE VCPKG_OVERLAY_TRIPLETS; \
+        export CC=/usr/bin/clang-23 CXX=/usr/bin/clang++-23; \
+    fi; \
+    cmake -S "${CDT_DIR}" \
         -B . \
         -G Ninja \
-        -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
-        -DCMAKE_TOOLCHAIN_FILE=${APP_DIR}/vcpkg/scripts/buildsystems/vcpkg.cmake \
-        -DCMAKE_C_COMPILER=${CC} \
-        -DCMAKE_CXX_COMPILER=${CXX} \
-        -DCMAKE_PREFIX_PATH="${CLANG_18_DIR}" \
-        -Dsysio_DIR=${APP_BUILD_DIR} \
-        -DENABLE_CCACHE=ON
-
-RUN  cmake --build . -- -j$(( $([[ "$(nproc)" -gt ${MAX_JOBS} ]] && echo ${MAX_JOBS} || nproc) - 1 ))
+        -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+        -DCMAKE_TOOLCHAIN_FILE="${CDT_DIR}/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+        -DCMAKE_C_COMPILER="${CC}" \
+        -DCMAKE_CXX_COMPILER="${CXX}" \
+        -DENABLE_CCACHE=ON; \
+    jobs="$(nproc)"; \
+    if [ "$jobs" -gt "${MAX_JOBS}" ]; then jobs="${MAX_JOBS}"; fi; \
+    cmake --build . --parallel "$jobs"
