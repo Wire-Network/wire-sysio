@@ -153,7 +153,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
-          * 5. sysio sponsors the permission's RAM, up to a per-account count (auth_sponsor.hpp).
+          * 5. sysio sponsors the permission's RAM, up to a per-account byte allowance (auth_sponsor.hpp).
           *
           * @param account - the account for which the permission is updated
           * @param permission - the permission name which is updated
@@ -168,8 +168,7 @@ namespace sysiosystem {
                           authority              auth,
                           binary_extension<name> authorized_by ) {
             check_auth_change(get_self(), account, authorized_by);
-            sponsor_permission(get_self(), account, permission,
-                               auth_sponsor::permission_gift(auth.keys.size(), auth.accounts.size()));
+            sponsor_permission(get_self(), account, permission, auth);
          }
 
          /**
@@ -219,7 +218,7 @@ namespace sysiosystem {
           *    not empty, then authorized_by must be in the array.
           * 4. If the account has opted into limitauthchg, and disallow_perms is
           *    not empty, then authorized_by must not be in the array.
-          * 5. sysio sponsors the link's RAM, up to a per-account count (auth_sponsor.hpp).
+          * 5. sysio sponsors the link's RAM, up to a per-account byte allowance (auth_sponsor.hpp).
           *
           * @param account - the permission's owner to be linked and the payer of the RAM needed to store this link,
           * @param code - the owner of the action to be linked,
