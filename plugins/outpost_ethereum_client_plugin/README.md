@@ -288,7 +288,8 @@ once per epoch and again when a reorg finalizes it anew. A relay with no seat, o
 Publications go through the signer's journal (`submission_purpose::publish`) like `epochIn`, so they are repriced,
 replaced and settled the same way, but a pending publication is sent again only while it is still the relay's to
 send (the epoch still waits, in the finalizer's heads or on the relay's turn); otherwise a zero-value cancel replaces
-it at its nonce. A relay whose own earlier publication lands while it settles the journal sends no second one. The
+it at its nonce, and the publication's signings are kept only to find a receipt and to price the cancel over, never
+sent again. A relay whose own earlier publication lands while it settles the journal sends no second one. The
 batch operator polls the read for the group announced for the next advance too, so the group holding the turns
 reads. A publication that fails is left to the turns and never fails the delivery. An empty envelope
 needs no publication: the outpost's tip publishes it in the call that finalizes it.

@@ -77,6 +77,10 @@ struct ethereum_submission {
    submission_state                state = submission_state::pending;
    /// The block holding it while `state` is `landed`.
    std::optional<fc::uint256>      landed_at;
+   /// Signings of the transaction this submission sent before another replaced it at its nonce (a publication no
+   /// longer the relay's to send, replaced by a cancel): watched for a receipt and outbid like `attempts`, never
+   /// sent again.
+   std::vector<submission_attempt> replaced_attempts;
 };
 
 /// How long the relay waits on a nonce it has no record of before cancelling it: a pending transaction

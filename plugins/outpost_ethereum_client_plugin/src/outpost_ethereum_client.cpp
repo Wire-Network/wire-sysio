@@ -519,6 +519,13 @@ std::string describe_submission(const ethereum_submission& submission) {
 
 /// Record `attempt` on `submission` unless its hash already is: signing the
 /// same transaction at the same fees gives the same bytes.
+/// Every signing of `submission` that may have reached a node: its own, then those of a transaction it replaced.
+std::vector<submission_attempt> every_signing(const ethereum_submission& submission) {
+   std::vector<submission_attempt> signings = submission.attempts;
+   signings.insert(signings.end(), submission.replaced_attempts.begin(), submission.replaced_attempts.end());
+   return signings;
+}
+
 void record_attempt(ethereum_submission& submission, submission_attempt attempt) {
    const auto recorded = std::ranges::any_of(submission.attempts, [&](const submission_attempt& existing) {
       return same_hex(existing.tx_hash, attempt.tx_hash);
@@ -1176,7 +1183,8 @@ void outpost_ethereum_client::refresh_submission(ethereum_submission& submission
    std::optional<fc::uint256> landed_at;
    std::string                landed_hash;
    bool                       reverted = false;
-   for (const auto& attempt : submission.attempts) {
+   const std::vector<submission_attempt> signings = every_signing(submission);
+   for (const submission_attempt& attempt : signings) {
       const fc::variant receipt = client->get_transaction_receipt(attempt.tx_hash);
       if (receipt.is_null()) continue;
       landed_at   = parse_epoch_in_receipt(attempt.tx_hash, receipt).block_number;
@@ -1207,7 +1215,7 @@ void outpost_ethereum_client::refresh_submission(ethereum_submission& submission
    case submission_state::superseded:
       wlog("outpost_ethereum_client[{}]: the nonce of {} was used by a transaction none of its {} hashes match; "
            "the outpost's state decides what to send next",
-           to_string(), describe_submission(submission), submission.attempts.size());
+           to_string(), describe_submission(submission), signings.size());
       break;
    case submission_state::pending:
       wlog("outpost_ethereum_client[{}]: {} is pending again after a reorg{}", to_string(),
@@ -1293,17 +1301,21 @@ std::optional<fc::uint256> outpost_ethereum_client::settle_submissions(fc::time_
       for (auto& submission : journal.submissions) {
          if (submission.state != submission_state::pending) continue;
          // A publication is sent again only while it is still this relay's to send. Otherwise what goes out at its
-         // nonce is the zero-value cancel, which carries none of its calldata; its signings stay on record, so one
-         // that lands all the same is still found.
+         // nonce is the zero-value cancel, which carries none of its calldata; the publication's signings move to
+         // `replaced_attempts`, watched and outbid but never sent again, so one that lands all the same is found.
          if (submission.purpose == submission_purpose::publish && !publication_still_due(submission.epoch_index)) {
             wlog("outpost_ethereum_client[{}]: {} is no longer this relay's to send; a cancel replaces it at its "
                  "nonce if anything is sent again",
                  to_string(), describe_submission(submission));
             submission.purpose     = submission_purpose::cancel;
             submission.transaction = cancel_transaction_at(submission.transaction.nonce);
+            submission.replaced_attempts.insert(submission.replaced_attempts.end(), submission.attempts.begin(),
+                                                submission.attempts.end());
+            submission.attempts.clear();
          }
-         std::vector<submission_attempt> held;
-         for (const auto& attempt : submission.attempts) {
+         const std::vector<submission_attempt> signings = every_signing(submission);
+         std::vector<submission_attempt>       held;
+         for (const submission_attempt& attempt : signings) {
             if (!client->get_transaction_by_hash(attempt.tx_hash).is_null()) held.push_back(attempt);
          }
          const auto caps = detail::transaction_fee_caps(policy, submission.transaction);
@@ -1317,8 +1329,16 @@ std::optional<fc::uint256> outpost_ethereum_client::settle_submissions(fc::time_
          if (step == detail::in_flight_step::wait) continue;
          // Priced over every signing on record: one the node asked does not
          // show may still be held by another node behind the endpoint.
-         if (const auto fees = detail::resend_fees(step, detail::highest_fees(submission.attempts), market, caps)) {
+         if (const auto fees = detail::resend_fees(step, detail::highest_fees(signings), market, caps)) {
             resubmit(submission, *fees, magic_enum::enum_name(step));
+            continue;
+         }
+         // Only its own signings can be sent again as they were; a cancel that replaced a publication has none yet.
+         if (submission.attempts.empty()) {
+            wlog("outpost_ethereum_client[{}]: {} needs a {} the fee caps leave no room for (market max_fee={} "
+                 "tip={}); waiting for what holds its nonce",
+                 to_string(), describe_submission(submission), magic_enum::enum_name(step),
+                 market.max_fee_per_gas.str(), market.tip.str());
             continue;
          }
          // No replacement fits the caps. The highest signing, sent again as it

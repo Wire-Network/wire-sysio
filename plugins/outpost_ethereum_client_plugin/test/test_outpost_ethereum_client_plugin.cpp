@@ -3844,44 +3844,87 @@ BOOST_AUTO_TEST_CASE(delivery_leaves_the_waiting_envelope_to_another_members_tur
    BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 1u);
 } FC_LOG_AND_RETHROW();
 
+namespace {
+
+/// A delivery fixture whose relay, on seat 0's turn, sent the previous epoch's publication and saw no receipt for it:
+/// the journal holds it pending. Returns that submission.
+sysio::ethereum_submission script_pending_publication(whole_envelope_delivery_fixture& fixture,
+                                                      const std::vector<char>&         envelope) {
+   script_previous_epoch(fixture, test_stale_wire_epoch - 1);
+   fixture.opp_script.unconfirmed_publications = {1};
+   BOOST_CHECK_THROW(deliver_tick(fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+   BOOST_REQUIRE_EQUAL(fixture.opp_script.publications.size(), 1u);
+   const auto published = fixture.only_submission();
+   BOOST_REQUIRE(published.purpose == sysio::submission_purpose::publish);
+   return published;
+}
+
+/// Check that what replaced `published` at its nonce is a cancel, the one transaction sent since: the publication's
+/// signing is kept apart and was not sent again.
+void check_replaced_by_a_cancel(const whole_envelope_delivery_fixture& fixture,
+                                const sysio::ethereum_submission&      published) {
+   const auto replaced = fixture.only_submission();
+   BOOST_CHECK(replaced.purpose == sysio::submission_purpose::cancel);
+   BOOST_CHECK(replaced.transaction.nonce == published.transaction.nonce);
+   BOOST_CHECK(replaced.transaction.to == fixture.entry->client->get_signer_address());
+   BOOST_CHECK(replaced.transaction.data.empty());
+   BOOST_REQUIRE_EQUAL(replaced.replaced_attempts.size(), 1u);
+   BOOST_CHECK_EQUAL(replaced.replaced_attempts.front().tx_hash, published.attempts.front().tx_hash);
+   BOOST_REQUIRE_EQUAL(replaced.attempts.size(), 1u);
+   BOOST_REQUIRE_EQUAL(fixture.rpc->sent_hashes.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture.rpc->sent_hashes.front(), replaced.attempts.front().tx_hash);
+   BOOST_CHECK_NE(fixture.rpc->sent_hashes.front(), published.attempts.front().tx_hash);
+   BOOST_CHECK_EQUAL(fixture.opp_script.publications.size(), 1u);
+}
+
+} // namespace
+
 /// A publication left pending is sent again only while it is still the relay's to send. Priced out once the chain is in
-/// another seat's turn, what goes out at its nonce is a zero-value cancel, with the publication's signing kept on
-/// record; still on its own turn, the publication itself is replaced at higher fees.
+/// another seat's turn, what goes out at its nonce is a zero-value cancel, the publication's signing kept apart; still
+/// on its own turn, the publication itself is replaced at higher fees.
 BOOST_AUTO_TEST_CASE(a_pending_publication_off_its_turn_is_replaced_by_a_cancel) {
    constexpr std::string_view priced_out_base_fee_hex = "0x100";
    for (const bool turn_passed : {true, false}) {
       BOOST_TEST_CONTEXT("turn passed " << turn_passed) {
-         auto fixture  = create_whole_envelope_delivery_fixture();
-         auto envelope = make_envelope(mid_envelope_bytes);
-         script_previous_epoch(*fixture, test_stale_wire_epoch - 1);
-         fixture->opp_script.unconfirmed_publications = {1};
-         BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
-         BOOST_REQUIRE_EQUAL(fixture->opp_script.publications.size(), 1u);
-         const auto published = fixture->only_submission();
-         BOOST_REQUIRE(published.purpose == sysio::submission_purpose::publish);
+         auto       fixture   = create_whole_envelope_delivery_fixture();
+         const auto envelope  = make_envelope(mid_envelope_bytes);
+         const auto published = script_pending_publication(*fixture, envelope);
 
          fixture->rpc->head_block   = fc::uint256{turn_passed ? test_head_block + publication_turn_blocks
                                                               : test_head_block + publication_turn_blocks - 1};
          fixture->rpc->base_fee_hex = std::string(priced_out_base_fee_hex);
          BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
 
-         BOOST_CHECK_EQUAL(fixture->opp_script.publications.size(), 1u);
-         const auto replaced = fixture->only_submission();
-         BOOST_CHECK(replaced.transaction.nonce == published.transaction.nonce);
-         BOOST_REQUIRE_EQUAL(replaced.attempts.size(), 2u);
-         BOOST_CHECK_EQUAL(replaced.attempts.front().tx_hash, published.attempts.front().tx_hash);
-         BOOST_REQUIRE_EQUAL(fixture->rpc->sent_hashes.size(), 1u);
-         BOOST_CHECK_EQUAL(fixture->rpc->sent_hashes.front(), replaced.attempts.back().tx_hash);
          if (turn_passed) {
-            BOOST_CHECK(replaced.purpose == sysio::submission_purpose::cancel);
-            BOOST_CHECK(replaced.transaction.to == fixture->entry->client->get_signer_address());
-            BOOST_CHECK(replaced.transaction.data.empty());
+            check_replaced_by_a_cancel(*fixture, published);
          } else {
+            const auto replaced = fixture->only_submission();
             BOOST_CHECK(replaced.purpose == sysio::submission_purpose::publish);
             BOOST_CHECK(replaced.transaction.gas_limit == fc::uint256{test_publication_gas});
+            BOOST_CHECK(replaced.replaced_attempts.empty());
+            BOOST_REQUIRE_EQUAL(replaced.attempts.size(), 2u);
+            BOOST_REQUIRE_EQUAL(fixture->rpc->sent_hashes.size(), 1u);
+            BOOST_CHECK_EQUAL(fixture->rpc->sent_hashes.front(), replaced.attempts.back().tx_hash);
          }
       }
    }
+}
+
+/// A publication the node dropped is sent again off the relay's turn only as a cancel, even at the fees it was signed
+/// at: the publication's recorded bytes are never re-broadcast.
+BOOST_AUTO_TEST_CASE(a_dropped_publication_off_its_turn_is_sent_again_only_as_a_cancel) {
+   auto       fixture   = create_whole_envelope_delivery_fixture();
+   const auto envelope  = make_envelope(mid_envelope_bytes);
+   const auto published = script_pending_publication(*fixture, envelope);
+
+   // The node holds nothing at the nonce any more, and the market is where the publication was signed.
+   fixture->rpc->known_hashes.clear();
+   fixture->rpc->pending_nonce = fixture->rpc->latest_nonce;
+   fixture->rpc->head_block    = fc::uint256{test_head_block + publication_turn_blocks};
+   BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+
+   check_replaced_by_a_cancel(*fixture, published);
+   BOOST_CHECK(fixture->only_submission().attempts.front().fees == published.attempts.front().fees);
 }
 
 /// A waiting envelope whose messages this relay cannot yet assemble blocks the delivery: nothing is sent, no
