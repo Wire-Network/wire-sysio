@@ -12,7 +12,7 @@ const pinnable_mapped_file::map_mode test_modes[] = {
 };
 
 BOOST_DATA_TEST_CASE(grow_shrink, boost::unit_test::data::make(test_modes), map_mode) {
-   temp_directory temp_dir;
+   temp_directory temp_dir(disk_temp_root);
    const auto& temp = temp_dir.path();
    const size_t db_start_size  = 8u*1024u*1024u;
    const size_t db_grow_size   = 16u*1024u*1024u;
