@@ -19,6 +19,8 @@
 
 #include <fc/variant_object.hpp>
 #include <fc/io/json.hpp>
+#include <fc/io/json_stream.hpp>
+#include <fc/reflect/json_stream.hpp>
 
 #include <algorithm>
 #include <array>
@@ -59,6 +61,52 @@ std::string asserter_abi_with_field(std::string_view field) {
 /// Serializer builds the shared cache has started so far.
 uint64_t shared_builds() {
    return chain_apis::shared_abi_serializer_cache().builds();
+}
+
+/// The JSON `emit` writes.
+std::string emitted_json(const std::function<void(fc::json_writer&)>& emit) {
+   std::string json;
+   {
+      fc::json_writer w(json);
+      emit(w);
+   }
+   return json;
+}
+
+/// The JSON `emit` writes, parsed back.
+fc::variant parsed_emission(const std::function<void(fc::json_writer&)>& emit) {
+   return fc::json::from_string(emitted_json(emit));
+}
+
+/// `value` as its endpoint streams it, parsed back.
+template <typename T>
+fc::variant streamed(const T& value) {
+   return parsed_emission([&value](fc::json_writer& w) { fc::to_json_stream(value, w); });
+}
+
+/// The `processed` trace of a transaction call's result as its response carries it: push_transaction's variant as is,
+/// and a streamed trace emitted, as the http thread pool would, and parsed back.
+fc::variant processed_of(const fc::variant& processed) {
+   return processed;
+}
+fc::variant processed_of(const chain_apis::streamed_processed_trace& processed) {
+   return streamed(processed);
+}
+
+using block_emit_fn = chain_apis::read_only::get_block_stream_emit_fn;
+
+/// The function emitting the block `prepared` was made for, as the http thread pool makes it.
+block_emit_fn block_emitter(const deferred_call<block_emit_fn>& prepared) {
+   t_or_exception<block_emit_fn> emit = prepared();
+   BOOST_REQUIRE(std::holds_alternative<block_emit_fn>(emit));
+   return std::get<block_emit_fn>(std::move(emit));
+}
+
+/// The block get_block responds with for `params`, parsed back: read, its ABIs copied and emitted, as
+/// read_only::get_block_stream_async does across its threads.
+fc::variant get_block_response(const chain_apis::read_only& plugin, const chain_apis::read_only::get_block_params& params) {
+   return parsed_emission(
+      block_emitter(plugin.prepare_block_stream(plugin.get_raw_block(params, fc::time_point::maximum()))));
 }
 
 /// An ABI whose `store` action takes an array of structs, so its data can be made as slow to decode as a test needs.
@@ -122,15 +170,16 @@ void expect_abis_copied_at_completion(validating_tester& chain, std::string_view
    start([&completed](next_function_variant<Result>&& result) { completed = std::move(result); });
    BOOST_CHECK_EQUAL(shared_builds(), builds);
    BOOST_REQUIRE(completed);
-   using deferred_t = std::function<t_or_exception<Result>()>;
+   using deferred_t = deferred_call<Result>;
    BOOST_REQUIRE(std::holds_alternative<deferred_t>(*completed));
 
    chain.set_abi("asserter"_n, test_contracts::asserter_abi());
    chain.produce_block();
    const t_or_exception<Result> decoded = std::get<deferred_t>(*completed)();
    BOOST_REQUIRE(std::holds_alternative<Result>(decoded));
+   const fc::variant processed = processed_of(std::get<Result>(decoded).processed);
    BOOST_CHECK_EQUAL(shared_builds(), builds + 1);
-   const fc::variant& data = std::get<Result>(decoded).processed["action_traces"][size_t(0)]["act"]["data"];
+   const fc::variant& data = processed["action_traces"][size_t(0)]["act"]["data"];
    BOOST_REQUIRE(data.is_object());
    BOOST_CHECK(data.get_object().contains(std::string(field)));
    BOOST_CHECK(!data.get_object().contains("condition"));
@@ -258,9 +307,7 @@ BOOST_FIXTURE_TEST_CASE( block_num_string_outside_uint32_is_unknown_block, valid
       }},
       {"get_block", [&](const std::string& block_num_or_id) {
          const chain_apis::read_only::get_block_params params{block_num_or_id};
-         auto result = plugin.get_block(params, deadline)();
-         BOOST_REQUIRE(std::holds_alternative<fc::variant>(result));
-         return std::get<fc::variant>(result)["block_num"].as<uint32_t>();
+         return get_block_response(plugin, params)["block_num"].as<uint32_t>();
       }},
       {"get_block_header", [&](const std::string& block_num_or_id) {
          const chain_apis::read_only::get_block_header_params params{block_num_or_id, false};
@@ -325,8 +372,8 @@ BOOST_FIXTURE_TEST_CASE( get_block_info_lists_transactions_only_when_asked, vali
    chain_apis::read_only plugin(*control, {}, {}, _tracked_votes, fc::microseconds::maximum(),
                                 fc::microseconds::maximum(), nullptr);
    const auto info = [&](uint32_t block_num, bool include_transactions = true) {
-      return plugin.get_block_info({.block_num = block_num, .include_transactions = include_transactions},
-                                   fc::time_point::maximum());
+      return streamed(plugin.get_block_info({.block_num = block_num, .include_transactions = include_transactions},
+                                            fc::time_point::maximum()));
    };
    /// A transaction of `actions` reqauth actions signed by the system account; `expiration` sets it apart.
    const auto reqauth_trx = [&](size_t actions, uint32_t expiration) {
@@ -526,6 +573,59 @@ BOOST_FIXTURE_TEST_CASE( get_account, validating_tester ) try {
       }
    }
 } FC_LOG_AND_RETHROW() /// get_account
+
+// get_account's deferred call holds the whole Phase-1 result -- every permission and linked action, and the
+// total_resources computed with sysio.roa deployed -- while it waits on the http thread pool, so the size it reports
+// for the bytes-in-flight budget must cover that result, with the ROA ABI and without it.
+BOOST_FIXTURE_TEST_CASE( get_account_reservation_covers_result, validating_tester ) try {
+   produce_block();
+   create_accounts({"alice"_n, "bob"_n}, false, false);
+
+   constexpr uint32_t link_count = 16;
+   for (uint32_t i = 0; i < link_count; ++i) {
+      const permission_name requirement = i % 2 == 0 ? config::active_name : config::sysio_any_name;
+      link_authority("alice"_n, "bob"_n, requirement, name(std::string("act") + char('a' + i)));
+   }
+   produce_block();
+
+   std::optional<sysio::chain_apis::tracked_votes> _tracked_votes;
+   chain_apis::read_only plugin(*(this->control), {}, {}, _tracked_votes, fc::microseconds::maximum(), fc::microseconds::maximum(), nullptr);
+   chain_apis::read_only::get_account_params p{"alice"_n};
+
+   // The reported size, the packed size of the result Phase 1 captured, and whether it carries total_resources.
+   auto reservation_and_result = [&]() {
+      const auto call = plugin.get_account(p, fc::time_point::maximum());
+      auto res = call();
+      BOOST_REQUIRE(!std::holds_alternative<fc::exception_ptr>(res));
+      auto result = std::get<chain_apis::read_only::get_account_results>(std::move(res));
+      BOOST_REQUIRE_EQUAL(link_count / 2, result.sysio_any_linked_actions.size());
+      return std::tuple{call.retained_size(), fc::raw::pack_size(result), !result.total_resources.is_null()};
+   };
+
+   const auto* roa = control->find_account_metadata(config::roa_account_name);
+   BOOST_REQUIRE(roa != nullptr);
+   BOOST_REQUIRE(roa->abi.size() > 0);
+   {
+      const auto [retained, result_size, has_total_resources] = reservation_and_result();
+      BOOST_TEST(has_total_resources);
+      BOOST_TEST(retained >= result_size);
+   }
+
+   // Clear the ROA ABI: total_resources is left out, but the result still waits on the queue.
+   signed_transaction trx;
+   trx.actions.emplace_back(vector<permission_level>{{config::roa_account_name, config::active_name}},
+                            setabi{.account = config::roa_account_name, .abi = {}});
+   set_transaction_headers(trx);
+   trx.sign(get_private_key(config::roa_account_name, "active"), control->get_chain_id());
+   push_transaction(trx);
+   produce_block();
+   BOOST_REQUIRE_EQUAL(0u, control->find_account_metadata(config::roa_account_name)->abi.size());
+   {
+      const auto [retained, result_size, has_total_resources] = reservation_and_result();
+      BOOST_TEST(!has_total_resources);
+      BOOST_TEST(retained >= result_size);
+   }
+} FC_LOG_AND_RETHROW() /// get_account_reservation_covers_result
 
 BOOST_FIXTURE_TEST_CASE( get_account_of_a_retired_account, validating_tester ) try {
    const auto contract = "sysio.dtest"_n;
@@ -956,14 +1056,15 @@ BOOST_FIXTURE_TEST_CASE( push_transaction_honors_request_deadline, validating_te
                                [&pushed](next_function_variant<push_results_t>&& result) { pushed = std::move(result); });
    expect_not_submitted(pushed);
 
-   std::optional<next_function_variant<push_results_t>> sent;
+   using send_results_t = chain_apis::read_write::send_transaction_results;
+   std::optional<next_function_variant<send_results_t>> sent;
    rw_expired.send_transaction(params.get_object(),
-                               [&sent](next_function_variant<push_results_t>&& result) { sent = std::move(result); });
+                               [&sent](next_function_variant<send_results_t>&& result) { sent = std::move(result); });
    expect_not_submitted(sent);
 
-   std::optional<next_function_variant<push_results_t>> sent2;
+   std::optional<next_function_variant<send_results_t>> sent2;
    rw_expired.send_transaction2({.return_failure_trace = true, .transaction = params},
-                                [&sent2](next_function_variant<push_results_t>&& result) { sent2 = std::move(result); });
+                                [&sent2](next_function_variant<send_results_t>&& result) { sent2 = std::move(result); });
    expect_not_submitted(sent2);
 
    using compute_results_t = chain_apis::read_only::compute_transaction_results;
@@ -1071,7 +1172,7 @@ BOOST_FIXTURE_TEST_CASE( push_transaction_defers_trace_decode, validating_tester
 
    std::optional<chain_apis::trx_retry_db> no_retry;
    using results_t  = chain_apis::read_write::push_transaction_results;
-   using deferred_t = std::function<t_or_exception<results_t>()>;
+   using deferred_t = deferred_call<results_t>;
    const auto push = [&](const fc::microseconds& max_time) {
       chain_apis::read_write rw(*control, no_retry, max_time, fc::microseconds::maximum(), true);
       std::optional<next_function_variant<results_t>> pushed;
@@ -1097,7 +1198,7 @@ BOOST_FIXTURE_TEST_CASE( push_transaction_defers_trace_decode, validating_tester
    BOOST_CHECK_EQUAL(spent.processed["action_traces"][size_t(0)]["act"]["hex_data"].as_string(), hex_data);
 
    using batch_results_t  = chain_apis::read_write::push_transactions_results;
-   using batch_deferred_t = std::function<t_or_exception<batch_results_t>()>;
+   using batch_deferred_t = deferred_call<batch_results_t>;
    const auto push_batch = [&](const fc::microseconds& max_time) {
       chain_apis::read_write rw(*control, no_retry, max_time, fc::microseconds::maximum(), true);
       std::optional<next_function_variant<batch_results_t>> pushed;
@@ -1143,9 +1244,8 @@ BOOST_FIXTURE_TEST_CASE( get_block_honors_response_budget, validating_tester ) t
    std::optional<chain_apis::tracked_votes> tracked_votes;
    const auto block_json = [&](const fc::microseconds& max_time) {
       chain_apis::read_only plugin(*control, {}, {}, tracked_votes, max_time, fc::microseconds::maximum(), nullptr);
-      const t_or_exception<fc::variant> converted = plugin.get_block(param, fc::time_point::maximum())();
-      BOOST_REQUIRE(std::holds_alternative<fc::variant>(converted));
-      return json::to_string(std::get<fc::variant>(converted), fc::time_point::maximum());
+      return emitted_json(
+         block_emitter(plugin.prepare_block_stream(plugin.get_raw_block(param, fc::time_point::maximum()))));
    };
 
    const uint64_t    builds   = shared_builds();
@@ -1161,8 +1261,9 @@ BOOST_FIXTURE_TEST_CASE( get_block_honors_response_budget, validating_tester ) t
    BOOST_CHECK_EQUAL(shared_builds(), builds + 1);
 } FC_LOG_AND_RETHROW()
 
-/// get_block only copies the ABIs of the accounts its block names. The function it returns, which runs on the http
-/// thread pool, builds their serializers and decodes the block with the ABIs as they were when get_block ran.
+/// get_block's read-only phase (prepare_block_stream) only copies the ABIs of the accounts its block names. The emitter,
+/// which runs on the http thread pool, builds their serializers and decodes the block with the ABIs as they were when
+/// that phase ran.
 BOOST_FIXTURE_TEST_CASE( get_block_copies_abis_for_the_http_thread_pool, validating_tester ) try {
    create_accounts({"asserter"_n});
    set_code("asserter"_n, test_contracts::asserter_wasm());
@@ -1182,18 +1283,66 @@ BOOST_FIXTURE_TEST_CASE( get_block_copies_abis_for_the_http_thread_pool, validat
    chain_apis::read_only plugin(*control, {}, {}, tracked_votes, fc::microseconds::maximum(),
                                 fc::microseconds::maximum(), nullptr);
 
-   const uint64_t builds  = shared_builds();
-   const auto     convert = plugin.get_block(param, fc::time_point::maximum());
+   const uint64_t builds   = shared_builds();
+   const auto     prepared = plugin.prepare_block_stream(plugin.get_raw_block(param, fc::time_point::maximum()));
    BOOST_CHECK_EQUAL(shared_builds(), builds);
 
    set_abi("asserter"_n, test_contracts::asserter_abi());
    produce_block();
-   const t_or_exception<fc::variant> converted = convert();
-   BOOST_REQUIRE(std::holds_alternative<fc::variant>(converted));
-   const std::string block_json = json::to_string(std::get<fc::variant>(converted), fc::time_point::maximum());
+   const std::string block_json = emitted_json(block_emitter(prepared));
    BOOST_CHECK(block_json.find("\"block_probe\":1,\"message\":\"fine\"") != std::string::npos);
    BOOST_CHECK(block_json.find("\"condition\"") == std::string::npos);
    BOOST_CHECK_EQUAL(shared_builds(), builds + 1);
+} FC_LOG_AND_RETHROW()
+
+/// get_block reads its block on an http thread and queues it on the read-only queue to copy its ABIs. The block is
+/// charged from before it is queued; the charge moves into the deferred call and then the emitter, so it is held once
+/// until the block is emitted, and the deferred call's own retained size counts only the ABI copies.
+BOOST_FIXTURE_TEST_CASE( get_block_charges_the_block_it_queues, validating_tester ) try {
+   const signed_block_ptr block = produce_block();
+   appbase::scoped_app app;
+   std::optional<chain_apis::tracked_votes> tracked_votes;
+   chain_apis::read_only plugin(*control, {}, {}, tracked_votes, fc::microseconds::maximum(),
+                                fc::microseconds::maximum(), nullptr);
+   size_t              reserved     = 0;
+   size_t              reservations = 0;
+   std::weak_ptr<void> charge;
+   plugin.set_queued_bytes_reserver([&](size_t bytes) {
+      reserved = bytes;
+      ++reservations;
+      // Non-null while it holds bytes, as http_plugin::reserve_bytes_in_flight's token is.
+      std::shared_ptr<void> token = std::make_shared<size_t>(bytes);
+      charge = token;
+      return token;
+   });
+   const size_t abi_bytes = chain_apis::captured_abis::capture(*control, *block).abi_bytes();
+
+   std::optional<next_function_variant<block_emit_fn>> completed;
+   plugin.get_block_stream_async({std::to_string(block->block_num())},
+                                 [&completed](next_function_variant<block_emit_fn>&& result) {
+                                    completed = std::move(result);
+                                 });
+   BOOST_CHECK_GE(reserved, sizeof(signed_block));
+   BOOST_CHECK(!charge.expired());
+   BOOST_CHECK(!completed);
+
+   app->executor().get_io_context().poll();
+   while (app->executor().execute_highest()) {}
+   BOOST_REQUIRE(completed);
+   BOOST_REQUIRE(std::holds_alternative<deferred_call<block_emit_fn>>(*completed));
+   BOOST_CHECK_EQUAL(std::get<deferred_call<block_emit_fn>>(*completed).retained_size(), abi_bytes);
+   BOOST_CHECK(!charge.expired());
+
+   std::optional<block_emit_fn> emitter = block_emitter(std::get<deferred_call<block_emit_fn>>(*completed));
+   completed.reset();
+   BOOST_CHECK(!charge.expired());
+   BOOST_CHECK(parsed_emission(*emitter)["block_num"].as<uint32_t>() == block->block_num());
+   emitter.reset();
+   BOOST_CHECK(charge.expired());
+   BOOST_CHECK_EQUAL(reservations, 1u);
+
+   // Without a charge to take over, the deferred call counts the block as well.
+   BOOST_CHECK_GE(plugin.prepare_block_stream(block).retained_size(), sizeof(signed_block) + abi_bytes);
 } FC_LOG_AND_RETHROW()
 
 /// Each transaction API only copies the ABIs its trace names when the transaction completes. The function it returns,
@@ -1229,10 +1378,11 @@ BOOST_FIXTURE_TEST_CASE( transaction_completions_copy_abis_for_the_http_thread_p
    expect_abis_copied_at_completion<push_results_t>(*this, "push_probe", [&](next_function<push_results_t> next) {
       rw.push_transaction(params.get_object(), std::move(next));
    });
-   expect_abis_copied_at_completion<push_results_t>(*this, "send_probe", [&](next_function<push_results_t> next) {
+   using send_results_t = chain_apis::read_write::send_transaction_results;
+   expect_abis_copied_at_completion<send_results_t>(*this, "send_probe", [&](next_function<send_results_t> next) {
       rw.send_transaction(params.get_object(), std::move(next));
    });
-   expect_abis_copied_at_completion<push_results_t>(*this, "send2_probe", [&](next_function<push_results_t> next) {
+   expect_abis_copied_at_completion<send_results_t>(*this, "send2_probe", [&](next_function<send_results_t> next) {
       rw.send_transaction2({.return_failure_trace = true, .transaction = params}, std::move(next));
    });
    using compute_results_t = chain_apis::read_only::compute_transaction_results;
@@ -1246,7 +1396,7 @@ BOOST_FIXTURE_TEST_CASE( transaction_completions_copy_abis_for_the_http_thread_p
    set_abi("asserter"_n, asserter_abi_with_field("batch_probe"));
    produce_block();
    using batch_results_t  = chain_apis::read_write::push_transactions_results;
-   using batch_deferred_t = std::function<t_or_exception<batch_results_t>()>;
+   using batch_deferred_t = deferred_call<batch_results_t>;
    const uint64_t builds = shared_builds();
    std::optional<next_function_variant<batch_results_t>> pushed;
    rw.push_transactions({params.get_object(), params.get_object()},
@@ -1332,14 +1482,14 @@ BOOST_FIXTURE_TEST_CASE( trace_decode_out_of_time_returns_trace, validating_test
          BOOST_CHECK_EQUAL(action_traces[i]["receipt"]["global_sequence"].as_uint64(), i + 1);
    };
 
-   using results_t  = chain_apis::read_write::push_transaction_results;
-   using deferred_t = std::function<t_or_exception<results_t>()>;
-   const auto decoded = [](const std::optional<next_function_variant<results_t>>& completed) {
+   using results_t      = chain_apis::read_write::push_transaction_results;
+   using send_results_t = chain_apis::read_write::send_transaction_results;
+   const auto decoded = []<typename Result>(const std::optional<next_function_variant<Result>>& completed) {
       BOOST_REQUIRE(completed);
-      BOOST_REQUIRE(std::holds_alternative<deferred_t>(*completed));
-      t_or_exception<results_t> result = std::get<deferred_t>(*completed)();
-      BOOST_REQUIRE(std::holds_alternative<results_t>(result));
-      return std::get<results_t>(std::move(result));
+      BOOST_REQUIRE(std::holds_alternative<deferred_call<Result>>(*completed));
+      t_or_exception<Result> result = std::get<deferred_call<Result>>(*completed)();
+      BOOST_REQUIRE(std::holds_alternative<Result>(result));
+      return std::get<Result>(std::move(result));
    };
 
    std::optional<next_function_variant<results_t>> pushed;
@@ -1349,17 +1499,17 @@ BOOST_FIXTURE_TEST_CASE( trace_decode_out_of_time_returns_trace, validating_test
    BOOST_CHECK(push_result.transaction_id == trace->id);
    expect_cut_short(push_result.processed["action_traces"]);
 
-   std::optional<next_function_variant<results_t>> sent;
+   std::optional<next_function_variant<send_results_t>> sent;
    rw.send_transaction(params.get_object(),
-                       [&sent](next_function_variant<results_t>&& result) { sent = std::move(result); });
-   const results_t send_result = decoded(sent);
+                       [&sent](next_function_variant<send_results_t>&& result) { sent = std::move(result); });
+   const send_results_t send_result = decoded(sent);
    BOOST_CHECK(send_result.transaction_id == trace->id);
-   expect_cut_short(send_result.processed["action_traces"]);
+   expect_cut_short(processed_of(send_result.processed)["action_traces"]);
 
    // One budget covers every trace of push_transactions: the second trace starts after it is spent, so all its data
    // stays hex, and it is still returned whole.
    using batch_results_t  = chain_apis::read_write::push_transactions_results;
-   using batch_deferred_t = std::function<t_or_exception<batch_results_t>()>;
+   using batch_deferred_t = deferred_call<batch_results_t>;
    std::optional<next_function_variant<batch_results_t>> batch_pushed;
    rw.push_transactions({params.get_object(), params.get_object()},
                         [&batch_pushed](next_function_variant<batch_results_t>&& result) {

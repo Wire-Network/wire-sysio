@@ -28,6 +28,7 @@ namespace fc
   /// @}
 
   class variant;
+  class json_writer;
 
   fc::uint128 to_uint128(std::uint64_t hi, uint64_t lo);
   fc::uint128 to_uint128(const fc::variant& v);
@@ -48,6 +49,11 @@ namespace fc
   void from_variant( const variant& var,  uint128& vo );
   void from_variant( const variant& var,  int128& vo );
   /// @}
+
+  /// JSON shape: always-quoted decimal string, matching to_json_stream(variant, w)
+  /// for int128_type / uint128_type variants.
+  void to_json_stream( const uint128& var, json_writer& w );
+  void to_json_stream( const int128& var,  json_writer& w );
 
   namespace raw
   {

@@ -1,5 +1,6 @@
 #pragma once
 #include <fc/exception/exception.hpp>
+#include <fc/serialize_as_string.hpp>
 #include <sysio/chain/exceptions.hpp>
 #include <sysio/chain/types.hpp>
 #include <sysio/chain/core_symbol.hpp>
@@ -71,6 +72,14 @@ namespace sysio::chain {
           *         a nonzero top byte, which a symbol's precision leaves no room for
           */
          string name() const;
+
+         /// The JSON form of a symbol_code: its `name()`. Throws as `name()` does.
+         std::string to_string() const { return name(); }
+
+         /// Parse a bare symbol-name string (e.g. "SYS") into a symbol_code.  Routes through
+         /// symbol's precision-zero constructor, which validates that all characters are
+         /// uppercase letters and length <= 7.
+         static symbol_code from_string(std::string_view s);
       };
 
       class symbol : fc::reflect_init {
@@ -161,6 +170,10 @@ namespace sysio::chain {
             friend struct fc::reflector<symbol>;
       }; // class symbol
 
+      inline symbol_code symbol_code::from_string(std::string_view s) {
+         return symbol(0, s).to_symbol_code();
+      }
+
       inline string symbol_code::name() const {
          const uint64_t symbol_value = value << symbol::precision_bits;
          SYS_ASSERT( (symbol_value >> symbol::precision_bits) == value, symbol_type_exception,
@@ -211,22 +224,8 @@ namespace sysio::chain {
       }
 } // namespace sysio::chain
 
-namespace fc {
-   inline void to_variant(const sysio::chain::symbol& var, fc::variant& vo) { vo = var.to_string(); }
-   inline void from_variant(const fc::variant& var, sysio::chain::symbol& vo) {
-      vo = sysio::chain::symbol::from_string(var.get_string());
-   }
-}
-
-namespace fc {
-   inline void to_variant(const sysio::chain::symbol_code& var, fc::variant& vo) {
-      vo = var.name();
-   }
-   inline void from_variant(const fc::variant& var, sysio::chain::symbol_code& vo) {
-      vo = sysio::chain::symbol(0, var.get_string()).to_symbol_code();
-   }
-}
-
 FC_REFLECT(sysio::chain::symbol_code, (value))
 FC_REFLECT(sysio::chain::symbol, (m_value))
 FC_REFLECT(sysio::chain::extended_symbol, (sym)(contract))
+FC_SERIALIZE_AS_STRING(sysio::chain::symbol)
+FC_SERIALIZE_AS_STRING(sysio::chain::symbol_code)

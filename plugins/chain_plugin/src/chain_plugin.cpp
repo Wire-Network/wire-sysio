@@ -2279,6 +2279,30 @@ namespace chain_apis {
 
 const string read_only::KEYi64 = "i64";
 
+namespace {
+   /// Dominant retained memory of a transaction trace held by a queued response closure:
+   /// per-action payload bytes, console output, and return values.  A reservation-grade
+   /// estimate, deliberately ignoring small fixed-size fields -- same semantics as
+   /// detail::in_flight_sizeof.
+   size_t trace_retained_size(const chain::transaction_trace& trace) {
+      size_t sz = sizeof(trace);
+      for (const auto& at : trace.action_traces) {
+         sz += sizeof(at) + at.act.data.size() + at.console.size() + at.return_value.size();
+      }
+      return sz;
+   }
+
+   /// Same for a block held alive by a queued response closure.  Each receipt's
+   /// packed_transaction already knows its own byte count, so this is a cheap walk over the
+   /// receipt list rather than a full pack of the block.
+   size_t block_retained_size(const chain::signed_block& block) {
+      size_t sz = sizeof(block);
+      for (const auto& receipt : block.transactions)
+         sz += receipt.trx.get_estimated_size();
+      return sz;
+   }
+}
+
 get_info_db::get_info_results read_only::get_info(const read_only::get_info_params&, const fc::time_point&) const {
    SYS_ASSERT(gidb, plugin_config_exception, "get_info being accessed when not enabled");
 
@@ -2475,8 +2499,29 @@ std::string append_primary_position(std::string cursor, std::string_view primary
    return cursor;
 }
 
-read_only::get_table_rows_return_t
-read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::time_point& deadline ) const {
+/// Render a json=true row `key` the codec could not NAME, the same way on the variant and
+/// streaming paths. The hex is scope-relative, matching strip_scope_fields on the JSON path,
+/// so the hex form and a decoded key describe the same key; untagged hex still means "within
+/// the scope", so it remains feedable as a bound.
+///
+/// Except when the remainder is EMPTY — a row whose whole key is the scope prefix. "" reads
+/// as no bound at all, so the displayed key would not be replayable; emit the tagged complete
+/// key instead, which is (see to_raw_cursor).
+std::string unnamed_key_to_hex(std::string_view key, size_t scope_prefix_size) {
+   if (key.size() == scope_prefix_size)
+      return to_raw_cursor(key);
+   return fc::to_hex(key.data() + scope_prefix_size, static_cast<uint32_t>(key.size() - scope_prefix_size));
+}
+
+size_t read_only::phase1_retained_size(const read_only::table_rows_phase1& hp) {
+   size_t sz = fc::raw::pack_size(hp.abi) + hp.next_key.size();
+   for (const auto& row : hp.rows)
+      sz += owned_table_row_bytes(row.key.size(), row.value.size());
+   return sz;
+}
+
+read_only::table_rows_phase1
+read_only::collect_table_rows_phase1( const read_only::get_table_rows_params& p, const fc::time_point& deadline ) const {
    abi_def abi = sysio::chain_apis::get_abi( db, p.code );
    const auto& tbl = get_kv_table_def( abi, p.table );
 
@@ -2569,19 +2614,15 @@ read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::
       // else: scope is empty — iterate ALL scopes (no prefix filtering)
    }
 
-   // Phase 1: Collect raw rows on the main thread.
-   // Phase 2 (the returned lambda): ABI-decode on the http thread pool.
-   using raw_row = owned_table_row;
-   struct http_params_t {
-      bool json;
-      bool show_payer;
-      bool more;
-      std::string next_key;
-      std::vector<raw_row> rows;
-   };
+   // Phase 1: Collect raw rows on the main thread; the caller's Phase 2 closure
+   // ABI-decodes on the http thread pool.
+   using raw_row       = owned_table_row;
+   using http_params_t = table_rows_phase1;
 
    bool show_payer = p.show_payer.has_value() && *p.show_payer;
-   http_params_t hp{ p.json, show_payer, false, {}, {} };
+   http_params_t hp;
+   hp.json       = p.json;
+   hp.show_payer = show_payer;
 
 
    // --- Resolve index_name ---
@@ -2711,7 +2752,7 @@ read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::
       //                        only has to NOTICE it)
       //   json=true  + hex   -> within-scope, like the key object
       //   json=false         -> always complete, by the contract this PR restores
-      const std::string hex = fc::trim_hex_prefix(body);
+      const std::string_view hex = fc::trim_hex_prefix(body);
       out.complete          = !p.json || hex.size() != body.size();
       const auto v          = fc::from_hex(hex);
       out.bytes.assign(v.begin(), v.end());
@@ -3014,90 +3055,12 @@ read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::
          }
       }
 
-      // Phase 2: ABI decode on http thread pool
-      return [p = std::move(hp), abi = std::move(abi), table_name = p.table,
-              key_shapes = std::move(key_shapes),
-              scope_key_count,
-              scope_prefix_size = scope_prefix_bytes.size(),
-              abi_serializer_max_time = abi_serializer_max_time,
-              shorten_abi_errors = shorten_abi_errors,
-              all_rows    = p.all_rows,
-              values_only = p.values_only.value_or(false),
-              filter      = p.filter]() mutable ->
-         chain::t_or_exception<read_only::get_table_rows_result> {
-         get_table_rows_result result;
-         result.more = p.more;
-         result.next_key = std::move(p.next_key);
-
-         abi_serializer abis;
-         abis.set_abi(std::move(abi), abi_serializer::create_yield_function(abi_serializer_max_time));
-         auto table_type = abis.get_table_type(table_name);
-
-         for (auto& row : p.rows) {
-            fc::mutable_variant_object obj;
-            // For secondary queries, decode the primary key as the key field
-            if (p.json) {
-               // A key the codec cannot name comes back as bare hex — the same escape
-               // every other undecodable ABI value uses. It is exact (hex IS the raw
-               // bytes) and the json=true bound parser accepts it back, so next_key
-               // stays feedable.
-               try {
-                  FC_ASSERT(key_shapes, "be_key_codec: key shape unresolved");
-                  auto full_key = chain::be_key_codec::decode_key(
-                     row.key.data(), row.key.size(), *key_shapes);
-                  obj["key"] = strip_scope_fields(std::move(full_key), scope_key_count);
-               } catch (...) {
-                  // strip_scope_fields drops the scope on the JSON path, so the hex
-                  // form is scope-relative too and the two describe the same key.
-                  // Untagged hex still means "within the scope", so it remains
-                  // feedable as a bound.
-                  //
-                  // Except when the remainder is EMPTY — a row whose whole key is the
-                  // scope prefix. "" reads as no bound at all, so the displayed key
-                  // would not be replayable; emit the tagged complete key instead,
-                  // which is (see to_raw_cursor).
-                  obj["key"] = row.key.size() == scope_prefix_size
-                                  ? to_raw_cursor(std::string_view(row.key.data(), row.key.size()))
-                                  : fc::to_hex(row.key.data() + scope_prefix_size,
-                                               row.key.size() - scope_prefix_size);
-               }
-            } else {
-               obj["key"] = fc::to_hex(row.key.data(), row.key.size());
-            }
-            // Decode value
-            if (p.json && !table_type.empty() && !row.value.empty()) {
-               try {
-                  obj["value"] = abis.binary_to_variant(table_type, row.value,
-                     abi_serializer::create_yield_function(abi_serializer_max_time),
-                     shorten_abi_errors);
-               } catch (...) {
-                  obj["value"] = fc::to_hex(row.value.data(), row.value.size());
-               }
-            } else {
-               obj["value"] = fc::to_hex(row.value.data(), row.value.size());
-            }
-            if (p.show_payer)
-               obj["payer"] = row.payer.to_string();
-            result.rows.push_back(std::move(obj));
-         }
-
-         // --- Post-pass: C++-only wrapper behaviors. Same shape as the primary-path Phase 2 below.
-         if (all_rows) { result.more = false; result.next_key.clear(); }
-         if (values_only) {
-            for (auto& row : result.rows) {
-               if (!row.is_object()) continue;
-               const auto& row_obj = row.get_object();
-               if (!row_obj.contains("value")) continue;
-               fc::variant value{row_obj["value"]};
-               row = std::move(value);
-            }
-         }
-         if (filter.has_value()) {
-            const auto& predicate = *filter;
-            std::erase_if(result.rows, [&](const fc::variant& row) { return !predicate(row); });
-         }
-         return result;
-      };
+      hp.abi               = std::move(abi);
+      hp.tbl_name          = p.table;
+      hp.key_shapes        = std::move(key_shapes);
+      hp.scope_key_count   = scope_key_count;
+      hp.scope_prefix_size = scope_prefix_bytes.size();
+      return hp;
    }
 
    // The primary collector is shared with in-process query consumers. Compatibility
@@ -3128,21 +3091,30 @@ read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::
       }
    }
 
-   return [hp = std::move(hp), abi = std::move(abi), tbl_name = p.table,
-           key_shapes = std::move(key_shapes),
-           scope_key_count,
-           scope_prefix_size = scope_prefix_bytes.size(),
-           abi_serializer_max_time = abi_serializer_max_time,
-           shorten_abi_errors = shorten_abi_errors,
-           all_rows    = p.all_rows,
-           values_only = p.values_only.value_or(false),
-           filter      = p.filter]() mutable
+   hp.abi               = std::move(abi);
+   hp.tbl_name          = p.table;
+   hp.key_shapes        = std::move(key_shapes);
+   hp.scope_key_count   = scope_key_count;
+   hp.scope_prefix_size = scope_prefix_bytes.size();
+   return hp;
+}
+
+read_only::get_table_rows_return_t
+read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::time_point& deadline ) const {
+   auto hp = collect_table_rows_phase1(p, deadline);
+   const size_t retained = phase1_retained_size(hp);
+   auto phase2 = [hp = std::move(hp),
+                  abi_serializer_max_time = abi_serializer_max_time,
+                  shorten_abi_errors      = shorten_abi_errors,
+                  all_rows                = p.all_rows,
+                  values_only             = p.values_only.value_or(false),
+                  filter                  = p.filter]() mutable
       -> chain::t_or_exception<read_only::get_table_rows_result> {
       read_only::get_table_rows_result result;
 
       abi_serializer abis;
-      abis.set_abi(std::move(abi), abi_serializer::create_yield_function(abi_serializer_max_time));
-      auto value_type = abis.get_table_type(tbl_name);
+      abis.set_abi(std::move(hp.abi), abi_serializer::create_yield_function(abi_serializer_max_time));
+      auto value_type = abis.get_table_type(hp.tbl_name);
 
       for (auto& row : hp.rows) {
          fc::mutable_variant_object obj;
@@ -3151,25 +3123,20 @@ read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::
          // json=true bound parser accepts back verbatim.
          if (hp.json) {
             try {
-               FC_ASSERT(key_shapes, "be_key_codec: key shape unresolved");
+               FC_ASSERT(hp.key_shapes, "be_key_codec: key shape unresolved");
                auto full_key = chain::be_key_codec::decode_key(
-                  row.key.data(), row.key.size(), *key_shapes);
-               obj("key", strip_scope_fields(std::move(full_key), scope_key_count));
+                  row.key.data(), row.key.size(), *hp.key_shapes);
+               obj("key", strip_scope_fields(std::move(full_key), hp.scope_key_count));
             } catch (...) {
-               // Scope-relative, matching strip_scope_fields on the JSON path -- except
-               // when the remainder is EMPTY, where "" would read as no bound and the
-               // displayed key would not be replayable. See the secondary path above.
-               obj("key", row.key.size() == scope_prefix_size
-                             ? to_raw_cursor(std::string_view(row.key.data(), row.key.size()))
-                             : fc::to_hex(row.key.data() + scope_prefix_size,
-                                          static_cast<uint32_t>(row.key.size() - scope_prefix_size)));
+               obj("key", unnamed_key_to_hex(std::string_view(row.key.data(), row.key.size()),
+                                             hp.scope_prefix_size));
             }
          } else {
             obj("key", fc::to_hex(row.key.data(), static_cast<uint32_t>(row.key.size())));
          }
 
          // Decode value -- fall back to hex if ABI decode fails
-         if (hp.json) {
+         if (hp.json && !value_type.empty() && !row.value.empty()) {
             try {
                obj("value", abis.binary_to_variant(value_type, row.value,
                                                     abi_serializer::create_yield_function(abi_serializer_max_time),
@@ -3187,8 +3154,8 @@ read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::
          result.rows.emplace_back(std::move(obj));
       }
 
-      result.more = hp.more;
-      result.next_key = hp.next_key;
+      result.more     = hp.more;
+      result.next_key = std::move(hp.next_key);
 
       // --- Post-pass: C++-only wrapper behaviors ---
       // `all_rows` walked the whole scan; a resume cursor is meaningless on the way out.
@@ -3220,6 +3187,101 @@ read_only::get_table_rows( const read_only::get_table_rows_params& p, const fc::
 
       return result;
    };
+   return {std::move(phase2), retained};
+}
+
+read_only::get_table_rows_stream_return_t
+read_only::get_table_rows_stream( const read_only::get_table_rows_params& p, const fc::time_point& deadline ) const {
+   SYS_ASSERT( !p.filter.has_value(), chain::contract_table_query_exception,
+               "get_table_rows_stream does not support the 'filter' predicate; use get_table_rows() instead" );
+   auto hp = collect_table_rows_phase1(p, deadline);
+   const size_t retained = phase1_retained_size(hp);
+   auto phase2 = [hp = std::move(hp),
+                  abi_serializer_max_time = abi_serializer_max_time,
+                  shorten_abi_errors      = shorten_abi_errors,
+                  all_rows                = p.all_rows,
+                  values_only             = p.values_only.value_or(false)]() mutable
+      -> chain::t_or_exception<get_table_rows_stream_emit_fn> {
+      // Build the abi_serializer on the http thread pool so the on-wire emit
+      // closure doesn't pay the abi_def move-construction cost during emission.
+      auto abis = std::make_shared<abi_serializer>();
+      abis->set_abi(std::move(hp.abi), abi_serializer::create_yield_function(abi_serializer_max_time));
+      auto value_type = abis->get_table_type(hp.tbl_name);
+
+      const bool effective_more = !all_rows && hp.more;
+      std::string effective_next_key = all_rows ? std::string{} : std::move(hp.next_key);
+
+      return [hp                      = std::move(hp),
+              abis                    = std::move(abis),
+              value_type              = std::move(value_type),
+              abi_serializer_max_time,
+              shorten_abi_errors,
+              values_only,
+              effective_more,
+              effective_next_key      = std::move(effective_next_key)]
+             (fc::json_writer& w) mutable {
+         auto emit_value = [&](const std::vector<char>& data) {
+            if (hp.json && !value_type.empty() && !data.empty()) {
+               // binary_to_json_stream writes tokens into `w` as it walks the ABI, so a
+               // mid-decode throw (truncated value, ABI/type drift) leaves a half-written
+               // fragment behind.  Rewind every byte written before falling back so the hex
+               // string below lands at a clean value position instead of producing
+               // structurally invalid JSON on the wire.
+               const auto cp = w.checkpoint();
+               try {
+                  abis->binary_to_json_stream(value_type, data, w,
+                                              abi_serializer::create_yield_function(abi_serializer_max_time),
+                                              shorten_abi_errors);
+                  return;
+               } catch (...) {
+                  w.rewind(cp);
+               }
+            }
+            // Empty value or non-json mode: emit hex (matches the variant path's
+            // fc::variant(vector<char>) -> to_hex on emit).
+            w.value_hex(data.data(), data.size());
+         };
+
+         w.begin_object();
+         w.key("rows");
+         w.begin_array();
+         for (auto& row : hp.rows) {
+            if (values_only) {
+               emit_value(row.value);
+               continue;
+            }
+            w.begin_object();
+            w.key("key");
+            if (hp.json) {
+               try {
+                  FC_ASSERT(hp.key_shapes, "be_key_codec: key shape unresolved");
+                  auto full_key = chain::be_key_codec::decode_key(
+                     row.key.data(), row.key.size(), *hp.key_shapes);
+                  fc::to_json_stream(strip_scope_fields(std::move(full_key), hp.scope_key_count), w);
+               } catch (...) {
+                  w.value_string(unnamed_key_to_hex(std::string_view(row.key.data(), row.key.size()),
+                                                    hp.scope_prefix_size));
+               }
+            } else {
+               w.value_hex(row.key.data(), row.key.size());
+            }
+            w.key("value");
+            emit_value(row.value);
+            if (hp.show_payer) {
+               w.key("payer");
+               w.value_string(row.payer.to_string());
+            }
+            w.end_object();
+         }
+         w.end_array();
+         w.key("more");
+         w.value_bool(effective_more);
+         w.key("next_key");
+         w.value_string(effective_next_key);
+         w.end_object();
+      };
+   };
+   return {std::move(phase2), retained};
 }
 
 read_only::get_table_by_scope_result read_only::get_table_by_scope( const read_only::get_table_by_scope_params& p,
@@ -3542,11 +3604,10 @@ read_only::get_finalizer_info_result read_only::get_finalizer_info( const read_o
    std::set<fc::crypto::bls::public_key> finalizer_keys;
 
    // Populate a particular finalizer policy
-   auto add_policy_to_result = [&](const finalizer_policy_ptr& from_policy, fc::variant& to_policy) {
+   auto add_policy_to_result = [&](const finalizer_policy_ptr& from_policy,
+                                   fc::nullable<chain::finalizer_policy>& to_policy) {
       if (from_policy) {
-         // Use string format of public key for easy uses
-         to_variant(*from_policy, to_policy);
-
+         to_policy = *from_policy;
          for (const auto& f: from_policy->finalizers) {
             finalizer_keys.insert(f.public_key);
          }
@@ -3652,18 +3713,46 @@ chain::signed_block_ptr read_only::get_raw_block(const read_only::get_raw_block_
    return block;
 }
 
-std::function<chain::t_or_exception<fc::variant>()> read_only::get_block(const get_raw_block_params& params, const fc::time_point& deadline) const {
-   chain::signed_block_ptr block = get_raw_block(params, deadline);
+void read_only::get_block_stream_async(get_block_params params,
+                                        chain::next_function<get_block_stream_emit_fn> next) const {
+   try {
+      // Phase 0 (http thread pool):  block fetch.  get_raw_block is thread-safe per
+      // controller.  The deadline argument is unused by the current get_raw_block
+      // body; pass time_point::maximum so it's a no-op.
+      chain::signed_block_ptr block = get_raw_block(params, fc::time_point::maximum());
 
-   using return_type = t_or_exception<fc::variant>;
-   // Only the ABIs are copied here, on the read_only queue; the returned function, which runs on the http thread pool,
-   // looks up and builds their serializers and decodes the block.
+      // The block waits on the read-only queue: charged from here, the charge moves into the deferred call.
+      std::shared_ptr<void> queued_charge =
+         reserve_queued_bytes ? reserve_queued_bytes(block_retained_size(*block)) : nullptr;
+
+      // Hop 1:  post the ABI capture onto the read-only queue.  Phase 2 (emit_fn build)
+      // returns to the http pool via the deferred alternative of next_function_variant.
+      app().executor().post(appbase::priority::medium_low,
+                            appbase::exec_queue::read_only,
+         [this, block = std::move(block), queued_charge = std::move(queued_charge), next = std::move(next)]() mutable {
+            try {
+               next(prepare_block_stream(std::move(block), std::move(queued_charge)));
+            } CATCH_AND_CALL(next);
+         });
+   } CATCH_AND_CALL(next);
+}
+
+chain::deferred_call<read_only::get_block_stream_emit_fn>
+read_only::prepare_block_stream(chain::signed_block_ptr block, std::shared_ptr<void> block_charge) const {
    captured_abis abis = captured_abis::capture(db, *block);
-   return [this, abis = std::move(abis), block = std::move(block)]() -> return_type {
-      try {
-         return convert_block(block, abis);
-      } CATCH_AND_RETURN(return_type);
-   };
+   // The deferred call holds the block and the ABI copies alive while it waits on the http pool queue;
+   // report what `block_charge` does not already cover so the transport can charge it.
+   const size_t retained = (block_charge ? 0 : block_retained_size(*block)) + abis.abi_bytes();
+   return {[this, block = std::move(block), abis = std::move(abis), block_charge = std::move(block_charge)]() mutable
+              -> chain::t_or_exception<get_block_stream_emit_fn> {
+              // Serializers are looked up while the block is emitted, so the decode budget counts from there.
+              return get_block_stream_emit_fn{
+                 [this, block = std::move(block), abis = std::move(abis),
+                  block_charge = std::move(block_charge)](fc::json_writer& w) {
+                    convert_block_stream(block, abis, w);
+                 }};
+           },
+           retained};
 }
 
 read_only::get_block_header_result read_only::get_block_header(const read_only::get_block_header_params& params, const fc::time_point& deadline) const{
@@ -3685,7 +3774,7 @@ read_only::get_block_header_result read_only::get_block_header(const read_only::
          } SYS_RETHROW_EXCEPTIONS(chain::block_id_type_exception, "Invalid block ID: {}", params.block_num_or_id)
       }
       SYS_ASSERT( header, unknown_block_exception, "Could not find block header: {}", params.block_num_or_id);
-      return { header->calculate_id(), fc::variant{*header}, {}};
+      return { header->calculate_id(), std::move(*header), {}};
    } else {
       signed_block_ptr block;
       if( block_num ) {
@@ -3696,7 +3785,7 @@ read_only::get_block_header_result read_only::get_block_header(const read_only::
          } SYS_RETHROW_EXCEPTIONS(chain::block_id_type_exception, "Invalid block ID: {}", params.block_num_or_id)
       }
       SYS_ASSERT( block, unknown_block_exception, "Could not find block header: {}", params.block_num_or_id);
-      return { block->calculate_id(), fc::variant{static_cast<signed_block_header>(*block)}, block->block_extensions};
+      return { block->calculate_id(), static_cast<const signed_block_header&>(*block), block->block_extensions };
    }
 }
 
@@ -3716,8 +3805,31 @@ fc::variant read_only::convert_block( const chain::signed_block_ptr& block, cons
          ( "ref_block_prefix", ref_block_prefix );
 }
 
-fc::variant read_only::get_block_info(const read_only::get_block_info_params& params, const fc::time_point&) const {
+void read_only::convert_block_stream( const chain::signed_block_ptr& block, const captured_abis& abis,
+                                      fc::json_writer& w ) const {
+   const fc::time_point     deadline = fc::time_point::now().safe_add(abi_serializer_max_time);
+   captured_abi_serializers serializers(abi_serializer_max_time, deadline);
+   const auto               resolver = serializers.resolver_for(abis);
+   chain::impl::stream_sink sink(w);
+   chain::impl::abi_traverse_context ctx(abi_serializer::create_depth_yield_function(), abi_serializer_max_time);
+   ctx.set_action_data_deadline(deadline);
 
+   const auto block_id          = block->calculate_id();
+   const uint32_t ref_block_pfx = block_id._hash[1];
+
+   sink.begin_object();
+   chain::impl::abi_to_variant::emit_signed_block_body(sink, *block, resolver, ctx);
+   sink.key("id");
+   sink.emit<chain::block_id_type>(block_id);
+   sink.key("block_num");
+   sink.value_uint64(block->block_num());
+   sink.key("ref_block_prefix");
+   sink.value_uint64(ref_block_pfx);
+   sink.end_object();
+}
+
+read_only::get_block_info_results read_only::get_block_info(const get_block_info_params& params,
+                                                            const fc::time_point&) const {
    // Only the header is read unless the transactions are asked for, which needs the whole block. A block that does
    // not exist reads as empty; a read or decode error propagates rather than reporting an unknown block.
    std::optional<signed_block_header> header_only;
@@ -3733,30 +3845,31 @@ fc::variant read_only::get_block_info(const read_only::get_block_info_params& pa
    const auto id = header->calculate_id();
    const uint32_t ref_block_prefix = id._hash[1];
 
-   fc::mutable_variant_object info;
-   info("block_num", header->block_num())
-       ("ref_block_num", static_cast<uint16_t>(header->block_num()))
-       ("id", id)
-       ("timestamp", header->timestamp)
-       ("producer", header->producer)
-       ("previous", header->previous)
-       ("transaction_mroot", header->transaction_mroot)
-       ("finality_mroot", header->finality_mroot)
-       ("qc_claim", header->qc_claim)
-       ("producer_signatures", header->producer_signatures)
-       ("ref_block_prefix", ref_block_prefix);
+   get_block_info_results info{
+      .block_num           = header->block_num(),
+      .ref_block_num       = static_cast<uint16_t>(header->block_num()),
+      .id                  = id,
+      .timestamp           = header->timestamp,
+      .producer            = header->producer,
+      .previous            = header->previous,
+      .transaction_mroot   = header->transaction_mroot,
+      .finality_mroot      = header->finality_mroot,
+      .qc_claim            = header->qc_claim,
+      .producer_signatures = header->producer_signatures,
+      .ref_block_prefix    = ref_block_prefix,
+   };
 
    if (block) {
       // Unpacking the block already computed each transaction's id, so listing them costs only response size.
-      vector<transaction_id_type> transaction_ids;
+      std::vector<transaction_id_type> transaction_ids;
       transaction_ids.reserve(block->transactions.size());
       uint64_t action_count = 0;
       for (const auto& receipt : block->transactions) {
          transaction_ids.push_back(receipt.trx.id());
          action_count += receipt.trx.get_transaction().actions.size();
       }
-      info("transaction_ids", std::move(transaction_ids))
-          ("action_count", action_count);
+      info.transaction_ids = std::move(transaction_ids);
+      info.action_count    = action_count;
    }
    return info;
 }
@@ -3912,17 +4025,22 @@ void read_write::push_transaction(const read_write::push_transaction_params& par
          return;
       }
       using return_type = t_or_exception<push_transaction_results>;
+      pushed_trace pushed = std::get<pushed_trace>(std::move(result));
+      // The deferred call holds the trace and the ABI copies alive while it waits on the http pool queue.
+      const size_t retained = trace_retained_size(*pushed.trace) + pushed.abis.abi_bytes();
       // The function passed to next() runs on the http thread pool. max_time bounds each action's decode and, from
       // there, building serializers for the trace's ABIs and decoding its action data together.
-      next([pushed = std::get<pushed_trace>(std::move(result)), max_time]() -> return_type {
-         try {
-            const fc::time_point     deadline = fc::time_point::now().safe_add(max_time);
-            captured_abi_serializers serializers(max_time, deadline);
-            return return_type(push_transaction_results{
-               pushed.trace->id,
-               push_transaction_output(pushed.trace, pushed.abis, serializers, max_time, deadline)});
-         } CATCH_AND_RETURN(return_type);
-      });
+      next(chain::deferred_call<push_transaction_results>{
+         [pushed = std::move(pushed), max_time]() -> return_type {
+            try {
+               const fc::time_point     deadline = fc::time_point::now().safe_add(max_time);
+               captured_abi_serializers serializers(max_time, deadline);
+               return return_type(push_transaction_results{
+                  pushed.trace->id,
+                  push_transaction_output(pushed.trace, pushed.abis, serializers, max_time, deadline)});
+            } CATCH_AND_RETURN(return_type);
+         },
+         retained});
    });
 }
 
@@ -3942,9 +4060,15 @@ void read_write::push_remaining(size_t index, std::shared_ptr<const push_transac
       }
 
       using return_type = t_or_exception<push_transactions_results>;
+      // The deferred call holds every trace and its ABI copies alive while it waits on the http pool queue.
+      size_t retained = 0;
+      for (const pushed_trace_or_error& outcome : *pushed) {
+         if (const auto* trace = std::get_if<pushed_trace>(&outcome))
+            retained += trace_retained_size(*trace->trace) + trace->abis.abi_bytes();
+      }
       // The function passed to next() runs on the http thread pool. max_time bounds each action's decode and, from
       // there, building serializers for the ABIs of all the traces and decoding their action data together.
-      next([pushed, max_time = abi_serializer_max_time]() -> return_type {
+      next(chain::deferred_call<push_transactions_results>{[pushed, max_time = abi_serializer_max_time]() -> return_type {
          try {
             const fc::time_point     deadline = fc::time_point::now().safe_add(max_time);
             captured_abi_serializers serializers(max_time, deadline);
@@ -3968,7 +4092,7 @@ void read_write::push_remaining(size_t index, std::shared_ptr<const push_transac
             }
             return return_type(std::move(results));
          } CATCH_AND_RETURN(return_type);
-      });
+      }, retained});
    });
 }
 
@@ -4024,12 +4148,12 @@ void api_base::send_transaction_gen(API &api, send_transaction_params_t params, 
                      if( retry && api.trx_retry.has_value() && !trx_trace_ptr->except) {
                         // will be ack'ed via next later
                         api.trx_retry->track_transaction( ptrx, retry_num_blocks,
-                             [ptrx, next](const next_function_variant<std::unique_ptr<fc::variant>>& result ) {
+                             [ptrx, next](const next_function_variant<std::unique_ptr<chain_apis::streamed_processed_trace>>& result ) {
                                 if( std::holds_alternative<fc::exception_ptr>( result ) ) {
                                    next( std::get<fc::exception_ptr>( result ) );
                                 } else {
-                                   fc::variant& output = *std::get<std::unique_ptr<fc::variant>>( result );
-                                   next( Result{ptrx->id(), std::move( output )} );
+                                   auto& processed = *std::get<std::unique_ptr<chain_apis::streamed_processed_trace>>( result );
+                                   next( Result{ptrx->id(), std::move( processed )} );
                                 }
                              } );
                         retried = true;
@@ -4041,29 +4165,26 @@ void api_base::send_transaction_gen(API &api, send_transaction_params_t params, 
                   }
                   if (!retried) {
                      // We are still on the thread that ran the transaction, so only the ABIs are copied here. The
-                     // lambda passed to `next()` below runs on the http thread pool.
+                     // deferred call passed to `next()` below runs on the http thread pool and builds the
+                     // streamed_processed_trace, which defers serializer builds + JSON emission to response-emit time.
                      using return_type = t_or_exception<Result>;
-                     next([&api,
-                           trx_trace_ptr,
-                           abis = captured_abis::capture(api.db, *trx_trace_ptr)]() {
-                        try {
-                           fc::variant output;
+                     captured_abis abis = captured_abis::capture(api.db, *trx_trace_ptr);
+                     // The deferred call holds the trace and the ABI copies alive while it waits on the http pool
+                     // queue; report that so the transport can charge it.
+                     const size_t retained = trace_retained_size(*trx_trace_ptr) + abis.abi_bytes();
+                     next(chain::deferred_call<Result>{
+                        [&api,
+                         trx_trace_ptr,
+                         abis = std::move(abis)]() mutable {
                            try {
-                              // abi_serializer_max_time bounds each action's decode and, from here, building
-                              // serializers for the trace's ABIs and decoding its action data together.
-                              const fc::time_point deadline =
-                                 fc::time_point::now().safe_add(api.abi_serializer_max_time);
-                              captured_abi_serializers serializers(api.abi_serializer_max_time, deadline);
-                              abi_serializer::to_variant(*trx_trace_ptr, output, serializers.resolver_for(abis),
-                                                         api.abi_serializer_max_time, deadline);
-                           } catch (...) {
-                              // The transaction was processed, so its trace is reported whatever decoding ran into.
-                              output = *trx_trace_ptr;
-                           }
-                           const transaction_id_type& id = trx_trace_ptr->id;
-                           return return_type(Result{id, std::move( output )});
-                        } CATCH_AND_RETURN(return_type);
-                     });
+                              const transaction_id_type& id = trx_trace_ptr->id;
+                              return return_type(Result{id,
+                                 chain_apis::streamed_processed_trace{ std::move(trx_trace_ptr),
+                                                                        std::move(abis),
+                                                                        api.abi_serializer_max_time }});
+                           } CATCH_AND_RETURN(return_type);
+                        },
+                        retained});
                   }
                } CATCH_AND_CALL( next );
             }
@@ -4350,9 +4471,12 @@ read_only::get_account_return_t read_only::get_account( const get_account_params
 
       result.total_resources = total_resources_of(result);
    }
-   return [result = std::move(result)]() mutable -> chain::t_or_exception<read_only::get_account_results> {
-      return std::move(result);
-   };
+   // The result -- permissions and linked actions -- waits on the queue.
+   const size_t retained = fc::raw::pack_size(result);
+   return {[result = std::move(result)]() mutable -> chain::t_or_exception<read_only::get_account_results> {
+              return std::move(result);
+           },
+           retained};
    } SYS_RETHROW_EXCEPTIONS(chain::account_query_exception, "unable to retrieve account info")
 }
 
@@ -4496,6 +4620,13 @@ read_only::get_consensus_parameters(const get_consensus_parameters_params&, cons
    return results;
 }
 
+size_t queued_payload_size(const streamed_processed_trace& t) {
+   size_t sz = t.abis.abi_bytes();
+   if (t.trace)
+      sz += trace_retained_size(*t.trace);
+   return sz;
+}
+
 } // namespace chain_apis
 
 fc::variant chain_plugin::get_log_trx_trace(const transaction_trace_ptr& trx_trace ) const {
@@ -4527,5 +4658,35 @@ const controller::config& chain_plugin::chain_config() const {
    return *my->chain_config;
 }
 } // namespace sysio
+
+namespace fc {
+void to_json_stream(const sysio::chain_apis::streamed_processed_trace& t, fc::json_writer& w) {
+   if (!t.trace) {
+      w.value_null();
+      return;
+   }
+   // Checkpoint before the streaming attempt so a mid-emit throw can rewind the writer
+   // (truncate buffer + restore frame state) before the reflector-only fallback runs.
+   // Without this, the fallback would continue writing into a partially-emitted object,
+   // producing malformed JSON.
+   const auto cp = w.checkpoint();
+   try {
+      // max_serialization_time bounds each action's decode and, from here, building serializers for the trace's ABIs
+      // and decoding its action data together.
+      const fc::time_point deadline = fc::time_point::now().safe_add(t.max_serialization_time);
+      sysio::chain_apis::captured_abi_serializers serializers(t.max_serialization_time, deadline);
+      sysio::chain::abi_serializer::to_json_stream(*t.trace, w, serializers.resolver_for(t.abis),
+                                                   t.max_serialization_time, deadline);
+   } catch (...) {
+      // A response-budget abort ends the response; the writer would refuse the fallback anyway.
+      if (w.guard_abort())
+         throw;
+      w.rewind(cp);
+      // The transaction was processed, so its trace is reported whatever decoding ran into: emit it via the
+      // reflector with no ABI-aware action data decode.
+      to_json_stream(*t.trace, w);
+   }
+}
+} // namespace fc
 
 FC_REFLECT( sysio::chain_apis::detail::ram_market_exchange_state_t, (ignore1)(ignore2)(ignore3)(core_symbol)(ignore4) )

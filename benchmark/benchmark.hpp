@@ -37,6 +37,8 @@ void hash_benchmarking();
 void blake2_benchmarking();
 void bls_benchmarking();
 void merkle_benchmarking();
+void trace_api_json_benchmarking();
+void abi_serializer_benchmarking();
 void auth_benchmarking();
 /// Times kv_object operations directly against chainbase, with no WASM or intrinsic layer.
 void kv_chainbase_benchmarking();

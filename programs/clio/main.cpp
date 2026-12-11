@@ -1874,7 +1874,7 @@ constexpr std::size_t ethereum_secret_hex_length = 2 * sizeof(fc::em::private_ke
 /// Whether `text` is a raw Ethereum secret as a wallet exports it: 64 hex characters, with or without 0x. No WIF key
 /// matches, since WIF is base58 and at most 52 characters long.
 bool is_raw_ethereum_secret(const std::string& text) {
-   const std::string hex = fc::trim_hex_prefix(text);
+   const std::string_view hex = fc::trim_hex_prefix(text);
    return hex.size() == ethereum_secret_hex_length &&
           std::ranges::all_of(hex, [](unsigned char c) { return std::isxdigit(c) != 0; });
 }

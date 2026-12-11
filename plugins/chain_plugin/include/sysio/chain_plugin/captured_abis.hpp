@@ -40,6 +40,10 @@ public:
    /// Accounts captured, those with no ABI included.
    size_t size() const { return _abis.size(); }
 
+   /// Bytes of the ABI copies this capture holds, a copy it shares with other captures counted in full: an estimate of
+   /// the memory it keeps alive, for byte budgets.
+   size_t abi_bytes() const;
+
 private:
    /// Captures `account` unless it already is.
    void add(const chain::controller& chain, const chain::account_name& account);

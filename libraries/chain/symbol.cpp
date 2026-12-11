@@ -2,7 +2,7 @@
 #include <boost/algorithm/string.hpp>
 
 namespace sysio::chain {
-   
+
    symbol symbol::from_string(std::string_view from)
 {
    try {
