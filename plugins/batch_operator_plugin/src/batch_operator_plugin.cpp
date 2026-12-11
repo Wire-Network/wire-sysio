@@ -61,6 +61,10 @@ namespace {
    /// 12-second Ethereum slot. Following reads from a block cursor, so the spacing bounds only how stale what it
    /// holds may be; no block is skipped at any spacing.
    constexpr fc::microseconds OUTPOST_FOLLOW_POLL = fc::seconds(4);
+   /// How often each outpost relay reads its outpost's envelope for the current epoch, whatever the chain's epoch
+   /// length: a quarter of a 12-second Ethereum slot, so every member of the group reads every head and so takes its
+   /// one-block turn to publish an Ethereum outpost's envelope. Fixed, so every member polls alike.
+   constexpr fc::microseconds OUTPOST_INBOUND_POLL = fc::seconds(3);
    /// Minimum spacing between this operator's `sysio.swap::tickyield` pushes per
    /// yield pool (`--batch-yield-tick-interval-ms`).
    constexpr fc::microseconds YIELD_TICK_INTERVAL = fc::minutes(1);
@@ -392,8 +396,9 @@ struct batch_operator_plugin::impl {
    /// removes as the relayed chain set changes, and the underwriter's poll. Stopped at plugin_shutdown.
    sysio::services::cron_service_ptr cron_svc;
    std::vector<cron_service::job_id_t> cron_job_ids;
-   /// Cron job IDs for a scheduled outpost relay job's four entries, and the chain's poll interval the outbound,
-   /// inbound and backlog entries run at (the follow entry runs at `outpost_follow_poll`).
+   /// Cron job IDs for a scheduled outpost relay job's four entries, and the chain's poll interval the outbound and
+   /// backlog entries run at (the inbound entry runs at `OUTPOST_INBOUND_POLL`, the follow entry at
+   /// `outpost_follow_poll`).
    struct scheduled_opp_job_ids {
       cron_service::job_id_t outbound = 0;
       cron_service::job_id_t inbound  = 0;
@@ -521,6 +526,10 @@ struct batch_operator_plugin::impl {
       bool is_on_duty(uint64_t chain_code) const override {
          const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
          return view && batch_operator_detail::is_on_duty(*view);
+      }
+      bool is_in_announced_group(uint64_t chain_code) const override {
+         const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
+         return view && view->in_announced_group;
       }
       uint32_t current_epoch(uint64_t chain_code) const override {
          const std::optional<batch_operator_detail::chain_epoch_view> view = _impl.chain_epoch_of(chain_code);
@@ -1515,9 +1524,10 @@ struct batch_operator_plugin::impl {
       return id;
    }
 
-   /// Schedule the outbound, inbound and backlog cron jobs for a single relayed outpost, every `interval`, and its
-   /// follow job every `outpost_follow_poll`. Jobs already scheduled at another interval (the chain's epoch duration
-   /// changed) are rescheduled; the job's own mutex serializes a run of the old entries with one of the new.
+   /// Schedule the outbound and backlog cron jobs for a single relayed outpost, every `interval`, its inbound job
+   /// every `OUTPOST_INBOUND_POLL` and its follow job every `outpost_follow_poll`. Jobs already scheduled at another
+   /// interval (the chain's epoch duration changed) are rescheduled; the job's own mutex serializes a run of the old
+   /// entries with one of the new.
    void schedule_opp_job(uint64_t chain_code, const std::shared_ptr<sysio::outpost_opp_job>& job,
                          fc::microseconds interval) {
       if (!cron_svc || shutting_down) return;
@@ -1528,7 +1538,7 @@ struct batch_operator_plugin::impl {
       const cron_service::job_id_t outbound_id = schedule_opp_job_direction(
          chain_code, job, "outbound", &sysio::outpost_opp_job::run_outbound, interval);
       const cron_service::job_id_t inbound_id = schedule_opp_job_direction(
-         chain_code, job, "inbound", &sysio::outpost_opp_job::run_inbound, interval);
+         chain_code, job, "inbound", &sysio::outpost_opp_job::run_inbound, OUTPOST_INBOUND_POLL);
       const cron_service::job_id_t backlog_id = schedule_opp_job_direction(
          chain_code, job, "backlog", &sysio::outpost_opp_job::run_backlog, interval);
       const cron_service::job_id_t follow_id = schedule_opp_job_direction(

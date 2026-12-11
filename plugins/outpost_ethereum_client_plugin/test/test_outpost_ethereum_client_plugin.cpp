@@ -2752,7 +2752,8 @@ BOOST_AUTO_TEST_CASE(follow_outpost_reads_every_block_from_the_first_unpublished
    fixture->follow();   // No new block: nothing read.
    BOOST_CHECK_EQUAL(rpc.log_filters.size(), 2u);
 
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   // On the relay's next turn, the followed messages are what it publishes.
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, turn_start(test_group_size)).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
    BOOST_REQUIRE_EQUAL(fixture->publications.front().second.size(), 2u);
    BOOST_CHECK_EQUAL(fc::to_lower(fixture->publications.front().second[0]), "01");
@@ -2780,7 +2781,7 @@ BOOST_AUTO_TEST_CASE(follow_outpost_forgets_what_the_outpost_published) try {
    BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 2u);
 
    fixture->cursor = cursor;
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, turn_start(test_group_size)).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
    BOOST_CHECK_EQUAL(fixture->publications.front().second.size(), 2u);
    BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 3u);
@@ -3676,12 +3677,12 @@ BOOST_AUTO_TEST_CASE(delivery_does_not_publish_a_finalization_its_receipt_does_n
 } FC_LOG_AND_RETHROW();
 
 /// A finalizer whose own blocks pass while it settles its journal before publishing publishes only if the chain has
-/// reached its own seat's turn: seat 0's turn starts there, so seat 0 publishes and seat 1 leaves it to seat 0.
+/// reached its own seat's turn: there it is seat 1's, so seat 1 publishes and seat 0 leaves it to seat 1.
 BOOST_AUTO_TEST_CASE(delivery_finalizer_past_its_own_blocks_publishes_only_on_its_turn) try {
    namespace detail = sysio::outpost_ethereum_client_detail;
    constexpr uint64_t call_block = test_head_block + 1;
-   // One head into seat 0's turn, so the call's block is not the read confirmation's.
-   constexpr uint64_t into_the_turns = call_block + detail::PUBLICATION_FINALIZER_BLOCKS + 1;
+   // Seat 1's turn, past the call's block by more than the read confirmation's depth.
+   constexpr uint64_t into_the_turns = call_block + detail::PUBLICATION_FINALIZER_BLOCKS + publication_turn_blocks;
    for (const uint32_t own_seat : {0u, 1u}) {
       BOOST_TEST_CONTEXT("seat " << own_seat) {
          auto       fixture        = create_whole_envelope_delivery_fixture();
@@ -3696,7 +3697,7 @@ BOOST_AUTO_TEST_CASE(delivery_finalizer_past_its_own_blocks_publishes_only_on_it
          };
 
          BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
-         BOOST_CHECK_EQUAL(fixture->opp_script.publications.size(), own_seat == 0 ? 1u : 0u);
+         BOOST_CHECK_EQUAL(fixture->opp_script.publications.size(), own_seat == 1 ? 1u : 0u);
          BOOST_CHECK_EQUAL(fixture->rpc->finalization_log_filters.size(), 1u);
       }
    }
@@ -3842,6 +3843,46 @@ BOOST_AUTO_TEST_CASE(delivery_leaves_the_waiting_envelope_to_another_members_tur
    BOOST_CHECK(fixture->outpost->submissions().empty());
    BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 1u);
 } FC_LOG_AND_RETHROW();
+
+/// A publication left pending is sent again only while it is still the relay's to send. Priced out once the chain is in
+/// another seat's turn, what goes out at its nonce is a zero-value cancel, with the publication's signing kept on
+/// record; still on its own turn, the publication itself is replaced at higher fees.
+BOOST_AUTO_TEST_CASE(a_pending_publication_off_its_turn_is_replaced_by_a_cancel) {
+   constexpr std::string_view priced_out_base_fee_hex = "0x100";
+   for (const bool turn_passed : {true, false}) {
+      BOOST_TEST_CONTEXT("turn passed " << turn_passed) {
+         auto fixture  = create_whole_envelope_delivery_fixture();
+         auto envelope = make_envelope(mid_envelope_bytes);
+         script_previous_epoch(*fixture, test_stale_wire_epoch - 1);
+         fixture->opp_script.unconfirmed_publications = {1};
+         BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+         BOOST_REQUIRE_EQUAL(fixture->opp_script.publications.size(), 1u);
+         const auto published = fixture->only_submission();
+         BOOST_REQUIRE(published.purpose == sysio::submission_purpose::publish);
+
+         fixture->rpc->head_block   = fc::uint256{turn_passed ? test_head_block + publication_turn_blocks
+                                                              : test_head_block + publication_turn_blocks - 1};
+         fixture->rpc->base_fee_hex = std::string(priced_out_base_fee_hex);
+         BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+
+         BOOST_CHECK_EQUAL(fixture->opp_script.publications.size(), 1u);
+         const auto replaced = fixture->only_submission();
+         BOOST_CHECK(replaced.transaction.nonce == published.transaction.nonce);
+         BOOST_REQUIRE_EQUAL(replaced.attempts.size(), 2u);
+         BOOST_CHECK_EQUAL(replaced.attempts.front().tx_hash, published.attempts.front().tx_hash);
+         BOOST_REQUIRE_EQUAL(fixture->rpc->sent_hashes.size(), 1u);
+         BOOST_CHECK_EQUAL(fixture->rpc->sent_hashes.front(), replaced.attempts.back().tx_hash);
+         if (turn_passed) {
+            BOOST_CHECK(replaced.purpose == sysio::submission_purpose::cancel);
+            BOOST_CHECK(replaced.transaction.to == fixture->entry->client->get_signer_address());
+            BOOST_CHECK(replaced.transaction.data.empty());
+         } else {
+            BOOST_CHECK(replaced.purpose == sysio::submission_purpose::publish);
+            BOOST_CHECK(replaced.transaction.gas_limit == fc::uint256{test_publication_gas});
+         }
+      }
+   }
+}
 
 /// A waiting envelope whose messages this relay cannot yet assemble blocks the delivery: nothing is sent, no
 /// `epochIn` the outpost would refuse and no publication it would revert, and the tick ends for a later one.

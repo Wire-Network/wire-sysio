@@ -485,10 +485,10 @@ bool same_finalization(const finalized_epoch_event& event, const finalized_outbo
 /// land in before the first member reads a head on its turn.
 inline constexpr uint64_t PUBLICATION_FINALIZER_BLOCKS = 2;
 
-/// Heads in each group member's turn to publish an outbound epoch still waiting. Two, so a relay polling less often
-/// than once a block still reads a head inside its turn, and a publication sent late in the turn before still lands
-/// before this one starts.
-inline constexpr uint64_t PUBLICATION_TURN_BLOCKS = 2;
+/// Heads in each group member's turn to publish an outbound epoch still waiting. One: the batch operator reads every
+/// 3 s, so each member reads every head. A publication that slips past its block into the next turn is the one case
+/// that is paid for twice.
+inline constexpr uint64_t PUBLICATION_TURN_BLOCKS = 1;
 
 /**
  * Whether the member in `seat` of a group of `group_size` publishes, at `head`, an outbound epoch finalized in
@@ -715,6 +715,9 @@ private:
    ///  - forget every submission whose nonce is used at the read confirmation;
    ///  - check every other one against the head, so a call a reorg put back in
    ///    the mempool is pending again;
+   ///  - send a pending publication again only while it is still this
+   ///    relay's to send (`publication_still_due`); otherwise what goes out at
+   ///    its nonce is a zero-value cancel;
    ///  - replace a pending one at its nonce when the market priced it out,
    ///    over every signing on record; when no replacement fits the caps, send
    ///    its highest signing again, or, when that signing no longer pays the
@@ -882,11 +885,25 @@ private:
    /// (`publishes_on_turn`); never throws. Caller holds the signer journal's mutex.
    void publish_finalized_epoch(uint32_t epoch_index, const epoch_in_receipt& receipt, fc::time_point deadline_abs);
 
+   /// The publication turns of `epoch_index`, finalized as `record`: read at `head` once per epoch, and again when
+   /// `record` is another finalization than the one they were read for, and kept in `_publication_turns`. Null when
+   /// the relay has no OPPInbound or the call that finalized the epoch is not found yet. Caller holds the signer
+   /// journal's mutex.
+   /// @throws fc::exception on transport failure or an unparsable response.
+   const outpost_ethereum_client_detail::publication_turns*
+   publication_turns_for(uint32_t epoch_index, const outpost_ethereum_client_detail::finalized_outbound& record,
+                         const fc::uint256& head);
+
+   /// Whether a publication of `epoch_index` this relay has in flight is still its to send, at the head: the epoch
+   /// still waits there, and the head is in the finalizer's heads or on this relay's turn. While the turns cannot be
+   /// read yet, yes. Caller holds the signer journal's mutex.
+   /// @throws fc::exception on transport failure or an unparsable response.
+   bool publication_still_due(uint32_t epoch_index);
+
    /// Whether this relay publishes, at `head`, `epoch_index`, the outbound epoch waiting there with finalization
-   /// `record`: whether it is this relay's turn (`publication_turn_due`). The turns are read once per epoch, and
-   /// again when the record at the head is another finalization than the one they were read for, and kept in
-   /// `_publication_turns`. A relay without OPPInbound or a seat, or one that cannot find the call that finalized
-   /// the epoch yet, publishes nothing. Logs its decision. Caller holds the signer journal's mutex.
+   /// `record`: whether it is this relay's turn (`publication_turn_due`, turns from `publication_turns_for`). A relay
+   /// without OPPInbound or a seat, or one that cannot find the call that finalized the epoch yet, publishes nothing.
+   /// Logs its decision. Caller holds the signer journal's mutex.
    /// @throws fc::exception on transport failure or an unparsable response.
    bool publishes_on_turn(uint32_t epoch_index, const outpost_ethereum_client_detail::finalized_outbound& record,
                           const fc::uint256& head);
@@ -907,6 +924,10 @@ private:
    /// holds none of its seats.
    /// @throws fc::exception on transport failure or an unparsable response.
    std::pair<std::optional<uint32_t>, uint32_t> read_publication_seat(const fc::uint256& head);
+
+   /// A zero-value transfer to the signer itself at `nonce`, the fees set per signing: what replaces a transaction
+   /// at that nonce the relay no longer wants sent.
+   eip1559_tx cancel_transaction_at(const fc::uint256& nonce);
 
    /// The block the reads of what the outpost emitted are made at, from the
    /// client's `read_confirmation`. Across a reorg deeper than the shallower of

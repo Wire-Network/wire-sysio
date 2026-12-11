@@ -185,8 +185,24 @@ void outpost_opp_job::run_inbound() {
    // dispute's candidates.
    if (_depot.is_on_duty(chain_code)) {
       deliver_inbound(chain_code, epoch, /*late=*/false, _depot.delivery_timeout(chain_code));
+   } else if (_depot.is_in_announced_group(chain_code)) {
+      read_inbound_for_publication(epoch, _depot.delivery_timeout(chain_code));
    } else {
       dlog("outpost_opp_job[{}]: inbound skipped for epoch {} — not on duty for it", _client->to_string(), epoch);
+   }
+}
+
+void outpost_opp_job::read_inbound_for_publication(uint32_t epoch_index, fc::microseconds timeout) {
+   try {
+      const std::vector<char> raw = _client->read_inbound_envelope(epoch_index, timeout);
+      dlog("outpost_opp_job[{}]: read epoch {} for its publication as the next group, {} bytes, delivering nothing",
+           _client->to_string(), epoch_index, raw.size());
+   } catch (const fc::exception& e) {
+      wlog("outpost_opp_job[{}]: reading epoch {} for its publication failed: {}", _client->to_string(), epoch_index,
+           e.to_string());
+   } catch (const std::exception& e) {
+      wlog("outpost_opp_job[{}]: reading epoch {} for its publication failed: {}", _client->to_string(), epoch_index,
+           e.what());
    }
 }
 

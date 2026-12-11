@@ -279,15 +279,18 @@ from the block the call landed in (its tip block), without waiting for the final
 takes the next nonce after the call, so no fork includes it without the call, and the outpost refuses any message
 list but the finalized one. Its messages come from the cache, which the call's receipt tops up, or the logs from the
 envelope's first-message block. If that publication does not land, the group publishes the epoch in turns counted
-from the tip block: the `PUBLICATION_FINALIZER_BLOCKS` (2) after it are the finalizer's, then each seat of the group
+from the tip block: the `PUBLICATION_FINALIZER_BLOCKS` (2) heads from it on are no seat's, then each seat of the group
 authorized to relay the epoch the outpost takes next (`pendingConsensus()`, `authorizedGroupIndexFor`,
-`batchOpGroups`) holds `PUBLICATION_TURN_BLOCKS` (2) in seat order, starting again after the last seat. A member
+`batchOpGroups`) holds `PUBLICATION_TURN_BLOCKS` (1) in seat order, starting again after the last seat. A member
 publishes only on its own turn while the epoch is unpublished at the head. The tip block is the
 `OutboundEpochFinalized` log that matches the head's record, read back from the head to the epoch's first message,
 once per epoch and again when a reorg finalizes it anew. A relay with no seat, or no OPPInbound, has no turn.
 Publications go through the signer's journal (`submission_purpose::publish`) like `epochIn`, so they are repriced,
-replaced and settled the same way, and a relay whose own earlier publication lands while it settles the journal
-sends no second one. A publication that fails is left to the turns and never fails the delivery. An empty envelope
+replaced and settled the same way, but a pending publication is sent again only while it is still the relay's to
+send (the epoch still waits, in the finalizer's heads or on the relay's turn); otherwise a zero-value cancel replaces
+it at its nonce. A relay whose own earlier publication lands while it settles the journal sends no second one. The
+batch operator polls the read for the group announced for the next advance too, so the group holding the turns
+reads. A publication that fails is left to the turns and never fails the delivery. An empty envelope
 needs no publication: the outpost's tip publishes it in the call that finalizes it.
 
 **The previous envelope first.** The outpost takes in no epoch while the envelope answering the one before it is

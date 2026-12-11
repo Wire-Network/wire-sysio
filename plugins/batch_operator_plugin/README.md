@@ -58,8 +58,9 @@ and its backlog makes the chain due.
 **Inbound (Outposts → WIRE):**
 1. The outpost closes its outbound envelope once it has dispatched the inbound one (ETH: the `epochIn` that
    finishes dispatch finalizes it on the outbound hash chain, publishing it too when it is empty; otherwise the
-   relay that sent that call publishes it once the finalization settles, and the outpost takes in no further
-   epoch until it is published; SOL: the consensus-reaching `epoch_in` emits it)
+   relay that sent that call publishes it at once, and if that does not land the group publishes it in turns
+   from its reads; the outpost takes in no further epoch until it is published; SOL: the consensus-reaching
+   `epoch_in` emits it)
 2. Read the envelope: ETH, once the finalization is as deep as the read confirmation, from a publication that
    matches it; SOL, from outpost storage at finalized commitment
 3. Deliver its raw protobuf bytes to Depot (`sysio.msgch::deliver`)
@@ -68,6 +69,10 @@ and its backlog makes the chain due.
 
 While a dispute pauses the chain, nobody is elected on it, but the members of the group on duty still deliver the
 current epoch: the depot adds each version an eligible member delivers to the dispute's candidates.
+
+A member of the group announced to take duty at the next advance (`epochstate.next_group`) that is not on duty
+reads the current epoch's envelope each cycle and delivers nothing: the outpost's turns to publish it (ETH) fall
+to that group, and the depot needs the envelope before it advances.
 
 A member of the group that served the chain's previous epoch (`epochstate.previous_group`) that has
 no delivery recorded for that epoch delivers it late, credited when that epoch's books close, while
@@ -211,9 +216,10 @@ Each chain is paced by its own epoch duration:
 | Poll interval | 1/24 of the chain minimum, no shorter than 1 s and no longer than `--batch-epoch-poll-ms` | 15 s | 1 s |
 | Delivery timeout | 1/2 of the chain minimum, from 5 s to 60 s | 60 s | 5 s |
 
-A chain's outbound, inbound and backlog jobs run at its own poll interval; its follow job runs every
-`--batch-outpost-follow-ms`. The cron pool has a thread for each of the four, per outpost, so a follow waiting on
-a slow log read never holds up a delivery or a publication.
+A chain's outbound and backlog jobs run at its own poll interval; its inbound job runs every 3 s whatever the
+epoch length, so every member reads each head of an Ethereum outpost and takes its one-block publication turn; its
+follow job runs every `--batch-outpost-follow-ms`. The cron pool has a thread for each of the four, per outpost, so
+a follow waiting on a slow log read never holds up a delivery or a publication.
 The delivery timeout bounds each call to the chain's outpost (an outbound delivery, every
 transaction and confirmation wait included; an inbound read; a backlog read; the outpost
 crank) and each depot push for the chain (`sysio.msgch::deliver`, `chkcons`, `reportqueue`),

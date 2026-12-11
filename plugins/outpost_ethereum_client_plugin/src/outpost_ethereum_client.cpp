@@ -1292,6 +1292,16 @@ std::optional<fc::uint256> outpost_ethereum_client::settle_submissions(fc::time_
       const auto market = client->get_gas_config();
       for (auto& submission : journal.submissions) {
          if (submission.state != submission_state::pending) continue;
+         // A publication is sent again only while it is still this relay's to send. Otherwise what goes out at its
+         // nonce is the zero-value cancel, which carries none of its calldata; its signings stay on record, so one
+         // that lands all the same is still found.
+         if (submission.purpose == submission_purpose::publish && !publication_still_due(submission.epoch_index)) {
+            wlog("outpost_ethereum_client[{}]: {} is no longer this relay's to send; a cancel replaces it at its "
+                 "nonce if anything is sent again",
+                 to_string(), describe_submission(submission));
+            submission.purpose     = submission_purpose::cancel;
+            submission.transaction = cancel_transaction_at(submission.transaction.nonce);
+         }
          std::vector<submission_attempt> held;
          for (const auto& attempt : submission.attempts) {
             if (!client->get_transaction_by_hash(attempt.tx_hash).is_null()) held.push_back(attempt);
@@ -1349,17 +1359,7 @@ std::optional<fc::uint256> outpost_ethereum_client::settle_submissions(fc::time_
                  "and it is cancelled if still unaccounted for after {} s",
                  to_string(), what, journal.unaccounted_nonce_grace.to_seconds());
          } else if (now - journal.unaccounted_nonce->first_seen >= journal.unaccounted_nonce_grace) {
-            // A zero-value transfer to the signer, at the nonce; the fees are
-            // set per signing.
-            const eip1559_tx cancel_transaction{.chain_id                 = client->get_chain_id(),
-                                                .nonce                    = *unaccounted,
-                                                .max_priority_fee_per_gas = 0,
-                                                .max_fee_per_gas          = 0,
-                                                .gas_limit                = fc::uint256{PLAIN_TRANSFER_GAS},
-                                                .to                       = signer,
-                                                .value                    = 0,
-                                                .data                     = {},
-                                                .access_list              = {}};
+            const eip1559_tx    cancel_transaction = cancel_transaction_at(*unaccounted);
             ethereum_submission cancel{
                .purpose     = submission_purpose::cancel,
                .epoch_index = 0,
@@ -1777,6 +1777,19 @@ std::string outpost_ethereum_client::deliver_outbound_envelope(
       // and this relay publishes it now, ahead of the group's turns.
       if (summary.finalized && _opp_client) publish_finalized_epoch(epoch_index, receipt, deadline_abs);
    }
+}
+
+eip1559_tx outpost_ethereum_client::cancel_transaction_at(const fc::uint256& nonce) {
+   const auto& client = _entry->client;
+   return eip1559_tx{.chain_id                 = client->get_chain_id(),
+                     .nonce                    = nonce,
+                     .max_priority_fee_per_gas = 0,
+                     .max_fee_per_gas          = 0,
+                     .gas_limit                = fc::uint256{PLAIN_TRANSFER_GAS},
+                     .to                       = client->get_signer_address(),
+                     .value                    = 0,
+                     .data                     = {},
+                     .access_list              = {}};
 }
 
 eth::block_number_or_tag_t outpost_ethereum_client::read_settled_block() {
@@ -2345,33 +2358,56 @@ std::vector<char> outpost_ethereum_client::read_inbound_envelope(
    return {};
 }
 
-bool outpost_ethereum_client::publishes_on_turn(uint32_t epoch_index, const detail::finalized_outbound& record,
-                                                const fc::uint256& head) {
+const detail::publication_turns* outpost_ethereum_client::publication_turns_for(uint32_t epoch_index,
+                                                                             const detail::finalized_outbound& record,
+                                                                             const fc::uint256& head) {
    if (!_opp_inbound_client) {
       dlog("outpost_ethereum_client[{}]: no OPPInbound to read a seat from; leaving outbound epoch {} to the group",
            to_string(), epoch_index);
-      return false;
+      return nullptr;
+   }
+   if (_publication_turns && _publication_turns->finalization.epoch_index == epoch_index &&
+       detail::same_finalization(_publication_turns->finalization, record)) {
+      return &*_publication_turns;
    }
    const uint64_t head_block = head.convert_to<uint64_t>();
-   if (!_publication_turns || _publication_turns->finalization.epoch_index != epoch_index ||
-       !detail::same_finalization(_publication_turns->finalization, record)) {
-      const std::optional<std::pair<detail::finalized_epoch_event, uint64_t>> event =
-         find_finalization_event(epoch_index, record, head_block);
-      if (!event) {
-         wlog("outpost_ethereum_client[{}]: outbound epoch {} waits for publication at block {}, but no {} for it is "
-              "found back to block {}; looking again next poll",
-              to_string(), epoch_index, head_block, opp_abi_name::event_epoch_finalized, record.first_message_block);
-         return false;
-      }
-      const auto [seat, group_size] = read_publication_seat(head);
-      _publication_turns            = detail::publication_turns{
-                    .finalization = event->first, .tip_block = event->second, .seat = seat, .group_size = group_size};
-      ilog("outpost_ethereum_client[{}]: outbound epoch {} was finalized in block {}; this relay holds {} of a group "
-           "of {} taking turns to publish it",
-           to_string(), epoch_index, event->second, seat ? "seat " + std::to_string(*seat) : std::string("no seat"),
-           group_size);
+   const std::optional<std::pair<detail::finalized_epoch_event, uint64_t>> event =
+      find_finalization_event(epoch_index, record, head_block);
+   if (!event) {
+      wlog("outpost_ethereum_client[{}]: outbound epoch {} waits for publication at block {}, but no {} for it is "
+           "found back to block {}; looking again next poll",
+           to_string(), epoch_index, head_block, opp_abi_name::event_epoch_finalized, record.first_message_block);
+      return nullptr;
    }
-   const detail::publication_turns& turns = *_publication_turns;
+   const auto [seat, group_size] = read_publication_seat(head);
+   _publication_turns            = detail::publication_turns{
+                 .finalization = event->first, .tip_block = event->second, .seat = seat, .group_size = group_size};
+   ilog("outpost_ethereum_client[{}]: outbound epoch {} was finalized in block {}; this relay holds {} of a group "
+        "of {} taking turns to publish it",
+        to_string(), epoch_index, event->second, seat ? "seat " + std::to_string(*seat) : std::string("no seat"),
+        group_size);
+   return &*_publication_turns;
+}
+
+bool outpost_ethereum_client::publication_still_due(uint32_t epoch_index) {
+   const fc::uint256 head = _entry->client->get_block_number();
+   if (waiting_outbound_epoch(pinned(head)) != epoch_index) return false;
+   const std::optional<detail::finalized_outbound> record = read_finalized_outbound(epoch_index, pinned(head));
+   if (!record) return false;
+   const detail::publication_turns* turns = publication_turns_for(epoch_index, *record, head);
+   // Turns not read yet leave a publication in flight as it is: only a known turn retires one.
+   if (!turns) return true;
+   const uint64_t head_block = head.convert_to<uint64_t>();
+   return head_block < turns->tip_block + detail::PUBLICATION_FINALIZER_BLOCKS ||
+          (turns->seat && detail::publication_turn_due(turns->tip_block, *turns->seat, turns->group_size, head_block));
+}
+
+bool outpost_ethereum_client::publishes_on_turn(uint32_t epoch_index, const detail::finalized_outbound& record,
+                                                const fc::uint256& head) {
+   const detail::publication_turns* found = publication_turns_for(epoch_index, record, head);
+   if (!found) return false;
+   const uint64_t                   head_block = head.convert_to<uint64_t>();
+   const detail::publication_turns& turns      = *found;
    if (!turns.seat ||
        !detail::publication_turn_due(turns.tip_block, *turns.seat, turns.group_size, head_block)) {
       dlog("outpost_ethereum_client[{}]: outbound epoch {}, finalized in block {}, waits for publication at block {}; "
