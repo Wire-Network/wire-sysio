@@ -1296,28 +1296,30 @@ BOOST_FIXTURE_TEST_CASE( get_block_copies_abis_for_the_http_thread_pool, validat
 } FC_LOG_AND_RETHROW()
 
 /// get_block reads its block on an http thread and queues it on the read-only queue to copy its ABIs. The block is
-/// charged from before it is queued until next has handed on the deferred call, which carries its own charge.
+/// charged from before it is queued; the charge moves into the deferred call and then the emitter, so it is held once
+/// until the block is emitted, and the deferred call's own retained size counts only the ABI copies.
 BOOST_FIXTURE_TEST_CASE( get_block_charges_the_block_it_queues, validating_tester ) try {
-   produce_block();
+   const signed_block_ptr block = produce_block();
    appbase::scoped_app app;
    std::optional<chain_apis::tracked_votes> tracked_votes;
    chain_apis::read_only plugin(*control, {}, {}, tracked_votes, fc::microseconds::maximum(),
                                 fc::microseconds::maximum(), nullptr);
-   size_t                reserved = 0;
-   std::weak_ptr<void>   charge;
-   plugin.set_queued_bytes_reserver([&reserved, &charge](size_t bytes) {
+   size_t              reserved     = 0;
+   size_t              reservations = 0;
+   std::weak_ptr<void> charge;
+   plugin.set_queued_bytes_reserver([&](size_t bytes) {
       reserved = bytes;
+      ++reservations;
       std::shared_ptr<void> token = std::make_shared<size_t>(bytes);
       charge = token;
       return token;
    });
+   const size_t abi_bytes = chain_apis::captured_abis::capture(*control, *block).abi_bytes();
 
    std::optional<next_function_variant<block_emit_fn>> completed;
-   bool                                                charged_at_completion = false;
-   plugin.get_block_stream_async({std::to_string(control->head().block_num())},
-                                 [&](next_function_variant<block_emit_fn>&& result) {
-                                    charged_at_completion = !charge.expired();
-                                    completed             = std::move(result);
+   plugin.get_block_stream_async({std::to_string(block->block_num())},
+                                 [&completed](next_function_variant<block_emit_fn>&& result) {
+                                    completed = std::move(result);
                                  });
    BOOST_CHECK_GE(reserved, sizeof(signed_block));
    BOOST_CHECK(!charge.expired());
@@ -1326,10 +1328,20 @@ BOOST_FIXTURE_TEST_CASE( get_block_charges_the_block_it_queues, validating_teste
    app->executor().get_io_context().poll();
    while (app->executor().execute_highest()) {}
    BOOST_REQUIRE(completed);
-   BOOST_CHECK(charged_at_completion);
-   BOOST_CHECK(charge.expired());
    BOOST_REQUIRE(std::holds_alternative<deferred_call<block_emit_fn>>(*completed));
-   BOOST_CHECK_GE(std::get<deferred_call<block_emit_fn>>(*completed).retained_size(), sizeof(signed_block));
+   BOOST_CHECK_EQUAL(std::get<deferred_call<block_emit_fn>>(*completed).retained_size(), abi_bytes);
+   BOOST_CHECK(!charge.expired());
+
+   std::optional<block_emit_fn> emitter = block_emitter(std::get<deferred_call<block_emit_fn>>(*completed));
+   completed.reset();
+   BOOST_CHECK(!charge.expired());
+   BOOST_CHECK(parsed_emission(*emitter)["block_num"].as<uint32_t>() == block->block_num());
+   emitter.reset();
+   BOOST_CHECK(charge.expired());
+   BOOST_CHECK_EQUAL(reservations, 1u);
+
+   // Without a charge to take over, the deferred call counts the block as well.
+   BOOST_CHECK_GE(plugin.prepare_block_stream(block).retained_size(), sizeof(signed_block) + abi_bytes);
 } FC_LOG_AND_RETHROW()
 
 /// Each transaction API only copies the ABIs its trace names when the transaction completes. The function it returns,

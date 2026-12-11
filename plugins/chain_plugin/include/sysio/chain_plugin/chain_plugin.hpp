@@ -613,8 +613,8 @@ public:
    ///   - Phase 0 (http thread pool): registration uses `add_async_api_stream`, so the api method body runs on the
    ///     http worker that handled the request.  Does only `get_raw_block`, which is thread-safe per controller.
    ///   - Hop 1: the method posts onto `exec_queue::read_only` for the chainbase abi reads.  The block is charged
-   ///     with the queued_bytes_reserver from before it is posted until the Phase-2 deferred call, which
-   ///     bind_stream charges in turn, has been handed on.
+   ///     with the queued_bytes_reserver from before it is posted; the charge moves into the Phase-2 deferred
+   ///     call, which bind_stream charges for the ABI copies only.
    ///   - Phase 1 (read-only queue): `prepare_block_stream(block)` copies the ABIs of the accounts the block names,
    ///     then fires the next callback with the Phase-2 deferred call.
    ///   - Hop 2: bind_stream::async posts the deferred call back to the http thread pool.
@@ -629,8 +629,12 @@ public:
     * Phase 1 of get_block_stream_async, on a thread that may read chain state: copies the ABIs of the accounts `block`
     * names and returns the call that, on any thread, makes the function emitting `block` as get_block returns it. The
     * block decodes with the ABIs as they are now.
+    *
+    * `block_charge`, when set, already charges the block: it moves into the emitting function, and the call's retained
+    * size counts only the ABI copies.
     */
-   chain::deferred_call<get_block_stream_emit_fn> prepare_block_stream(chain::signed_block_ptr block) const;
+   chain::deferred_call<get_block_stream_emit_fn> prepare_block_stream(chain::signed_block_ptr block,
+                                                                       std::shared_ptr<void> block_charge = {}) const;
 
    /**
     * `block` as get_block returns it, its action data decoded with serializers for `abis`, taken by

@@ -33,9 +33,6 @@
 #include <future>
 #include <optional>
 
-#include <sys/socket.h>
-#include <sys/time.h>
-
 #include "test_ports.hpp"
 
 namespace bu = boost::unit_test;
@@ -1365,18 +1362,21 @@ BOOST_FIXTURE_TEST_CASE(stream_stored_exception_status_codes, http_plugin_test_f
    boost::asio::ip::tcp::resolver resolver(ctx);
 
    auto get_status = [&](const char* path) {
-      boost::asio::ip::tcp::socket s(ctx, boost::asio::ip::tcp::v4());
-      boost::asio::connect(s, resolver.resolve("127.0.0.1", port));
-      // A request left unanswered fails the read instead of hanging the test.
-      const timeval read_timeout{.tv_sec = 30, .tv_usec = 0};
-      BOOST_REQUIRE_EQUAL(::setsockopt(s.native_handle(), SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout)), 0);
-      boost::beast::http::request<boost::beast::http::empty_body> req(boost::beast::http::verb::get, path, 11);
+      net::io_context   ioc;
+      beast::tcp_stream stream(ioc);
+      stream.connect(resolver.resolve("127.0.0.1", port));
+      http::request<http::empty_body> req(http::verb::get, path, 11);
       req.set(http::field::host, endpoint);
-      boost::beast::http::write(s, req);
+      http::write(stream, req);
 
-      boost::beast::http::response<boost::beast::http::string_body> resp;
-      boost::beast::flat_buffer buffer;
-      boost::beast::http::read(s, buffer, resp);
+      // A request left unanswered fails the read at the deadline instead of hanging the test.
+      http::response<http::string_body> resp;
+      beast::flat_buffer                buffer;
+      beast::error_code                 read_error;
+      stream.expires_after(std::chrono::seconds(30));
+      http::async_read(stream, buffer, resp, [&read_error](beast::error_code ec, size_t) { read_error = ec; });
+      ioc.run();
+      BOOST_REQUIRE_MESSAGE(!read_error, path << ": " << read_error.message());
       return resp.result();
    };
 

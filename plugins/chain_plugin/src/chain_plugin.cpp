@@ -3721,8 +3721,7 @@ void read_only::get_block_stream_async(get_block_params params,
       // body; pass time_point::maximum so it's a no-op.
       chain::signed_block_ptr block = get_raw_block(params, fc::time_point::maximum());
 
-      // The block waits on the read-only queue: it stays charged until next() has handed on the deferred call,
-      // which carries its own charge.
+      // The block waits on the read-only queue: charged from here, the charge moves into the deferred call.
       std::shared_ptr<void> queued_charge =
          reserve_queued_bytes ? reserve_queued_bytes(block_retained_size(*block)) : nullptr;
 
@@ -3732,23 +3731,24 @@ void read_only::get_block_stream_async(get_block_params params,
                             appbase::exec_queue::read_only,
          [this, block = std::move(block), queued_charge = std::move(queued_charge), next = std::move(next)]() mutable {
             try {
-               next(prepare_block_stream(std::move(block)));
+               next(prepare_block_stream(std::move(block), std::move(queued_charge)));
             } CATCH_AND_CALL(next);
          });
    } CATCH_AND_CALL(next);
 }
 
 chain::deferred_call<read_only::get_block_stream_emit_fn>
-read_only::prepare_block_stream(chain::signed_block_ptr block) const {
+read_only::prepare_block_stream(chain::signed_block_ptr block, std::shared_ptr<void> block_charge) const {
    captured_abis abis = captured_abis::capture(db, *block);
    // The deferred call holds the block and the ABI copies alive while it waits on the http pool queue;
-   // report that so the transport can charge it.
-   const size_t retained = block_retained_size(*block) + abis.abi_bytes();
-   return {[this, block = std::move(block), abis = std::move(abis)]() mutable
+   // report what `block_charge` does not already cover so the transport can charge it.
+   const size_t retained = (block_charge ? 0 : block_retained_size(*block)) + abis.abi_bytes();
+   return {[this, block = std::move(block), abis = std::move(abis), block_charge = std::move(block_charge)]() mutable
               -> chain::t_or_exception<get_block_stream_emit_fn> {
               // Serializers are looked up while the block is emitted, so the decode budget counts from there.
               return get_block_stream_emit_fn{
-                 [this, block = std::move(block), abis = std::move(abis)](fc::json_writer& w) {
+                 [this, block = std::move(block), abis = std::move(abis),
+                  block_charge = std::move(block_charge)](fc::json_writer& w) {
                     convert_block_stream(block, abis, w);
                  }};
            },
