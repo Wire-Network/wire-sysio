@@ -116,6 +116,13 @@ namespace sysio::chain {
       bool set_pending_savanna_lib( const block_id_type& id, block_timestamp_type timestamp );
 
       /**
+       * Sets the pending savanna LIB to the last final block of the best head's finality core, or to the root when that
+       * is not past the root, even if that is lower than the pending savanna LIB now. For when blocks whose QC claims
+       * moved the pending savanna LIB leave the fork database: the claims of the blocks that remain decide it again.
+       */
+      void reset_pending_savanna_lib_to_head();
+
+      /**
        * @param ancestor the id of a possible ancestor block
        * @param descendant the id of a possible descendant block
        * @return false if either ancestor or descendant not found.

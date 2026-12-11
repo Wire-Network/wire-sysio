@@ -555,6 +555,9 @@ namespace sysio::testing {
             cfg.contracts_console = true;
             cfg.sysvmoc_config.cache_size = 1024*1024*8;
             cfg.vote_thread_pool_size = 3;
+            // Testers date blocks from a fixed genesis years back, so every block would count as far behind the wall
+            // clock and have its QC check deferred. They check QCs before accepting blocks unless a test opts in.
+            cfg.deferred_qc.min_block_age = fc::microseconds::maximum();
 
             // don't enforce OC compilation subject limits for tests,
             // particularly SYS EVM tests may run over those limits

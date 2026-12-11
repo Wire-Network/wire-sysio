@@ -354,6 +354,21 @@ namespace sysio::chain {
    }
 
    template<class BSP>
+   void fork_database_type<BSP>::reset_pending_savanna_lib_to_head() {
+      std::lock_guard g( my->mtx );
+      SYS_ASSERT( my->root, fork_database_exception, "root not yet set" );
+      my->pending_savanna_lib_id        = my->root->id();
+      my->pending_savanna_lib_timestamp = my->root->timestamp();
+      if (const bsp_t head = my->head_impl(include_root_t::no)) {
+         const block_num_type last_final = head->core.last_final_block_num();
+         if (last_final > my->root->block_num() && last_final < head->block_num()) {
+            const auto& ref = head->core.get_block_reference(last_final);
+            my->set_pending_savanna_lib_impl(ref.block_id, ref.timestamp);
+         }
+      }
+   }
+
+   template<class BSP>
    bool fork_database_impl<BSP>::set_pending_savanna_lib_impl(const block_id_type& id, block_timestamp_type timestamp) {
       block_num_type new_lib = block_header::num_from_id(id);
       block_num_type old_lib = block_header::num_from_id(pending_savanna_lib_id);

@@ -61,6 +61,12 @@ namespace sysio::chain {
       finalizer_authority_ptr pending_authority;
    };
 
+   /**
+    * Sum of the public keys of the finalizers of `policy` whose bit is set in `votes`: the key their aggregated
+    * signature verifies against. Bits past the policy's finalizers are ignored.
+    */
+   bls12_381::g1 aggregate_voter_public_keys(const finalizer_policy& policy, const vote_bitset_t& votes);
+
    struct qc_sig_t {
       std::optional<vote_bitset_t> strong_votes;
       std::optional<vote_bitset_t> weak_votes;

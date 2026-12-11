@@ -5,9 +5,11 @@
 #include <sysio/chain/webassembly/interface.hpp>
 #include <sysio/testing/tester.hpp>
 
+#include <fc/bitutil.hpp>
 #include <fc/exception/exception.hpp>
 #include <fmt/format.h>
 
+#include <atomic>
 #include <exception>
 #include <iterator>
 #include <string>
@@ -16,6 +18,19 @@
 namespace sysio::test_utils {
 
 using namespace sysio::chain;
+
+/// Bits of a block id's first 64-bit word that hold its hash: the low 32 bits, which hold the byte-reversed block
+/// number, are cleared.
+inline constexpr uint64_t block_id_hash_bits_mask = 0xffffffff00000000;
+
+/// A block id holding `block_num` in its leading four bytes, as every block id does, and unique per call.
+inline block_id_type make_unique_block_id(block_num_type block_num) {
+   static std::atomic<uint32_t> nonce{0};
+   block_id_type id = fc::sha256::hash(std::to_string(block_num) + "-" + std::to_string(++nonce));
+   id._hash[0] &= block_id_hash_bits_mask;
+   id._hash[0] += fc::endian_reverse_u32(block_num);
+   return id;
+}
 
 /// Escapes bytes for a wast data segment.
 inline std::string to_wast_string(const bytes& data) {

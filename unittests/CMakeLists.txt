@@ -88,6 +88,7 @@ set(UNIT_TEST_ARGS --report_level=detailed --log_level=test_suite --color_output
 # Suites that run no WASM, so that the runtime does not matter to them: one entry each, <suite>_unit_test.
 string(CONCAT UNIT_TEST_NO_RUNTIME_SUITES
     "^(be_key_codec|blake3_encoder|block_header|block_header_state|block_log_extraction|block_timestamp|"
+    "deferred_qc_verifier|"
     "chainbase_fast_path|crypto_golden|ed25519|finality_core|finality_misc|int128|merkle_tree|name|"
     "protocol_feature_digest|resource_limits|softfloat_golden|softfloat_thread_local|sysvmoc_code_cache|"
     "sysvmoc_signal_handler|thread_stack_size|transaction_dedup|wasm_jit_serialization)_tests?$")

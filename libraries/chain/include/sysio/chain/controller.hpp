@@ -1,6 +1,7 @@
 #pragma once
 #include <sysio/chain/block_state.hpp>
 #include <sysio/chain/block_handle.hpp>
+#include <sysio/chain/deferred_qc_config.hpp>
 #include <sysio/chain/block_log.hpp>
 #include <sysio/chain/kv_store.hpp>
 #include <sysio/chain/trace.hpp>
@@ -88,6 +89,7 @@ namespace sysio::chain {
    };
 
    struct controller_impl;
+   class deferred_qc_verifier;
    using chainbase::database;
    using chainbase::pinnable_mapped_file;
    using boost::signals2::signal;
@@ -175,6 +177,9 @@ namespace sysio::chain {
             uint32_t                 greylist_limit         = chain::config::maximum_elastic_resource_multiplier;
 
             flat_set<account_name>   profile_accounts;
+
+            /// Deferred QC signature verification during sync, on the chain thread pool. Not node options.
+            deferred_qc_config       deferred_qc;
          };
 
          enum class block_status {
@@ -246,6 +251,27 @@ namespace sysio::chain {
          bool get_testing_allow_voting_flag();
          void set_async_voting(async_t val);
          void set_async_aggregation(async_t val);
+
+         /**
+          * Sets the handler called, on a deferred QC verification thread, with the id of a block whose deferred QC
+          * check failed. The next apply_blocks() pops the applied blocks from it onward and removes its branch from
+          * the fork database; the handler may arrange for that and for rejecting the peer that sent the block. Set it
+          * before blocks are accepted; set an empty handler before what it calls goes away. Shutdown clears it before
+          * finishing the outstanding checks. thread-safe
+          */
+         void set_deferred_qc_failure_handler(std::function<void(const block_id_type&)> handler);
+
+         /// Whether a block with `timestamp` has its QC check deferred if accepted now: it is at least
+         /// deferred_qc_config::min_block_age old. Such a block stays reversible until its QC, and every earlier one
+         /// on its branch, has passed, and is not relayed. A block's answer only changes from no to yes as it ages.
+         /// thread-safe
+         bool is_qc_check_deferred(block_timestamp_type timestamp) const;
+
+         /// Whether a failed deferred QC check awaits removal of its branch by apply_blocks(). thread-safe
+         bool has_deferred_qc_failures() const;
+
+         /// The deferred QC verifier, for tests to hold, inspect and stop its checks. thread-safe
+         deferred_qc_verifier& testing_deferred_qc();
 
          struct accepted_block_result {
             const fork_db_add_t add_result;
