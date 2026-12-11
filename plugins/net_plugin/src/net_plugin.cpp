@@ -2273,9 +2273,11 @@ namespace sysio {
          // do not allow to get too far ahead (sync_fetch_span) of chain head
          // use chain head instead of fork head so we do not get too far ahead of applied blocks
          uint32_t head_num = my_impl->get_chain_head_num();
-         if (sync_ahead_within_span(blk_num, head_num, sync_fetch_span)) {
-            fc_dlog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} head {} fork_db size {}",
-                    sync_fetch_span, blk_num, head_num, my_impl->chain_plug->chain().fork_db_size());
+         if (sync_next_range_fits(sync_next_expected_num, sync_known_fork_db_root_num, head_num, sync_fetch_span)) {
+            fc_dlog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} next expected {} head {} "
+                                 "fork_db size {}",
+                    sync_fetch_span, blk_num, sync_next_expected_num, head_num,
+                    my_impl->chain_plug->chain().fork_db_size());
             return true;
          }
 
