@@ -130,6 +130,14 @@ struct depot_ops {
    virtual bool is_on_duty(uint64_t chain_code) const = 0;
 
    /**
+    * True when this batch operator sits in the group announced to take duty
+    * on outpost `chain_code` at its next advance (`epochstate.next_group`),
+    * on duty now or not. False while the chain's epoch state has not been
+    * read.
+    */
+   virtual bool is_in_announced_group(uint64_t chain_code) const = 0;
+
+   /**
     * The most recent `current_epoch_index` read from outpost `chain_code`'s
     * `sysio.epoch::epochstate` row, or 0 while it has not been read. Cached by
     * the depot implementation; refreshed by the epoch tick.

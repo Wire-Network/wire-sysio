@@ -149,7 +149,9 @@ public:
     * window, and refuses it otherwise. A client may have work to do before the
     * envelope can be read — the Ethereum outpost publishes an envelope only when
     * a relay hands it the epoch's messages, which its client does from here —
-    * and returns empty until it can. The bytes need not come from a settled
+    * and returns empty until it can. The group announced for the next advance
+    * reads too, delivering nothing, so such work is done by whichever group it
+    * falls to. The bytes need not come from a settled
     * block: on Ethereum the envelope is fixed once the outpost's record closing
     * it is settled, and any publication of it carries the same bytes, so the
     * client delivers a publication from the head once it matches that settled

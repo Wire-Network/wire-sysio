@@ -216,6 +216,8 @@ constexpr size_t evm_abi_word_bytes = 32;
 constexpr size_t hex_chars_per_byte = 2;
 constexpr size_t evm_abi_word_hex_chars = evm_abi_word_bytes * hex_chars_per_byte;
 constexpr size_t evm_function_selector_bytes = 4;
+constexpr size_t evm_address_bytes = 20;
+constexpr size_t evm_address_hex_chars = evm_address_bytes * hex_chars_per_byte;
 constexpr size_t evm_function_selector_hex_chars = evm_function_selector_bytes * hex_chars_per_byte;
 /// The offset word that opens a lone dynamic value's ABI encoding: its tail starts one word in.
 constexpr uint64_t single_dynamic_value_offset_bytes = evm_abi_word_bytes;
@@ -397,6 +399,12 @@ struct observed_delivery_call {
 /// The head block the scripted chain reports when a tick starts; each
 /// confirmed call lands one block later.
 constexpr uint64_t test_head_block = 100;
+/// The block the outbound fixtures' epochs are finalized in, so that the head is the first block of seat 0's turn
+/// to publish.
+constexpr uint64_t test_tip_block =
+   test_head_block - sysio::outpost_ethereum_client_detail::PUBLICATION_FINALIZER_BLOCKS;
+/// Blocks in one seat's turn to publish.
+constexpr uint64_t publication_turn_blocks = sysio::outpost_ethereum_client_detail::PUBLICATION_TURN_BLOCKS;
 /// Fee RPC answers for the scripted chain: a 10 wei tip over a 45 wei base
 /// fee, so the derived `max_fee_per_gas` is 100 wei and the policy's
 /// total-cost term never binds under the maximum policy.
@@ -410,6 +418,9 @@ constexpr int test_refused_send_rpc_code = -32000;
 
 /// The block parameter a read pinned to `block` carries.
 std::string pinned_block_hex(uint64_t block) { return format_rpc_quantity(fc::uint256{block}); }
+
+/// `word` with the `0x` prefix.
+std::string prefixed(std::string_view word) { return std::string(hex_prefix) + std::string(word); }
 
 /// Encode `getFinalizedOutbound(uint32)`'s five static words.
 std::string encode_finalized_outbound_result(std::string_view end_hash, uint64_t message_end, uint64_t timestamp_ms,
@@ -466,6 +477,14 @@ fc::variant outbound_message_log(uint64_t block, uint64_t index, std::string_vie
                           std::string(hex_prefix) + abi_word(index)},
                   std::string(chain_hash) + abi_word(outbound_message_data_offset_bytes) + abi_bytes_tail(message),
                   log_index);
+}
+
+/// The `OutboundEpochFinalized(epochIndex, firstMessage, messageEnd, endHash, timestampMs)` log of the call that
+/// finalized `epoch` in `block`.
+fc::variant outbound_epoch_finalized_log(uint64_t block, uint32_t epoch, uint64_t first_message, uint64_t message_end,
+                                         std::string_view end_hash, uint64_t timestamp_ms = test_finalized_timestamp) {
+   return opp_log(block, {prefixed(outbound_epoch_finalized_topic), prefixed(abi_word(epoch))},
+                  abi_word(first_message) + abi_word(message_end) + std::string(end_hash) + abi_word(timestamp_ms));
 }
 
 /// An `OPPEnvelope(data)` log.
@@ -565,6 +584,9 @@ struct scripted_rpc {
    fc::uint256 latest_nonce{0};
    fc::uint256 pending_nonce{0};
    fc::uint256 settled_nonce{0};
+   /// Run on every `eth_getTransactionCount` at `latest`, which only the journal's settle reads: what the chain does
+   /// while the relay settles its journal.
+   std::function<void()> on_latest_nonce_read;
    /// The base fee every scripted block reports.
    std::string base_fee_hex{test_base_fee_hex};
    /// The tip `eth_maxPriorityFeePerGas` reports.
@@ -575,8 +597,12 @@ struct scripted_rpc {
    std::vector<scripted_send> send_outcomes;
    /// The logs `eth_getLogs` filters by address, event topic and block range.
    std::vector<fc::variant> logs;
-   /// Every `eth_getLogs` filter, in order.
+   /// Every `eth_getLogs` filter, in order, but those for `OutboundEpochFinalized` alone.
    std::vector<fc::variant_object> log_filters;
+   /// Every `eth_getLogs` filter for `OutboundEpochFinalized` alone, in order: what the publication turns read. They
+   /// are kept out of `log_filters`, and out of any outage, so cases about the message and envelope logs count and
+   /// fail only those.
+   std::vector<fc::variant_object> finalization_log_filters;
    /// How many `eth_getLogs` calls the node answers before an outage leaves the rest unanswered; unset, it answers
    /// every one.
    std::optional<size_t> log_queries_before_outage;
@@ -644,6 +670,9 @@ private:
       }
       if (method == "eth_getTransactionCount") {
          const auto block = params.get_array().at(1).as_string();
+         if (block == eth::to_string(block_tag_t::latest) && _script->on_latest_nonce_read) {
+            _script->on_latest_nonce_read();
+         }
          const auto count = block == eth::to_string(block_tag_t::pending) ? _script->pending_nonce
                             : block == eth::to_string(block_tag_t::latest) ? _script->latest_nonce
                                                                            : _script->settled_nonce;
@@ -651,8 +680,14 @@ private:
       }
       if (method == "eth_getLogs") {
          const auto& filter = params.get_array().front().get_object();
-         _script->log_filters.push_back(filter);
-         if (_script->log_queries_before_outage && _script->log_filters.size() > *_script->log_queries_before_outage) {
+         // A topic position is one topic or an OR-array of them; the client sends either.
+         const auto& wanted = filter["topics"].get_array().front();
+         const auto& only   = wanted.is_array() && wanted.get_array().size() == 1 ? wanted.get_array().front() : wanted;
+         const bool  finalization_only =
+            only.is_string() && fc::to_lower(only.as_string()) == prefixed(outbound_epoch_finalized_topic);
+         (finalization_only ? _script->finalization_log_filters : _script->log_filters).push_back(filter);
+         if (!finalization_only && _script->log_queries_before_outage &&
+             _script->log_filters.size() > *_script->log_queries_before_outage) {
             if (_script->log_outage == scripted_log_outage::stalled) {
                // The real transport holds a request no longer than the caller's scoped deadline.
                const auto deadline = fc::task::current_deadline();
@@ -665,7 +700,6 @@ private:
          const auto from    = parse_rpc_quantity(filter["fromBlock"], "fromBlock");
          const auto to      = parse_rpc_quantity(filter["toBlock"], "toBlock");
          const auto address = fc::to_lower(filter["address"].as_string());
-         // A topic position is one topic or an OR-array of them; the client sends either.
          std::set<std::string> topics;
          const auto& first_position = filter["topics"].get_array().front();
          if (first_position.is_array()) {
@@ -724,8 +758,6 @@ fc::variant receipt_log(std::string_view address, const std::vector<std::string>
    return fc::mutable_variant_object("address", std::string(address))("topics", std::move(topic_variants))(
       "data", std::string(hex_prefix) + std::move(data_hex));
 }
-
-std::string prefixed(std::string_view word) { return std::string(hex_prefix) + std::string(word); }
 
 fc::variant epoch_delivery_log(std::string_view address, uint32_t epoch, std::string_view operator_hex,
                                std::string_view digest_word) {
@@ -803,6 +835,11 @@ struct scripted_opp {
    std::vector<block_number_or_tag_t>                          envelope_record_read_blocks;
    /// Thrown by the publication stub before anything is signed, when set.
    std::optional<fc::network::json_rpc::json_rpc_error>        publication_refusal;
+   /// Publications (1-based) whose receipt wait runs out: the stub signs and records them and throws the timeout,
+   /// and the head does not show them published.
+   std::set<size_t>                                            unconfirmed_publications;
+   /// A publication only reads pinned at or after its block see: the block, and the epoch it published.
+   std::optional<std::pair<uint64_t, uint32_t>>                later_publication;
 
    /// Record `epoch` finalized at the read confirmation, and as the latest finalized from then on.
    void finalize(uint32_t epoch, std::string_view end_hash, uint64_t message_end, uint64_t published_block = 0) {
@@ -836,8 +873,12 @@ void stub_opp(sysio::opp_contract_client& opp, scripted_opp& script, const std::
       return fc::variant(record == raw->finalized.end() ? encode_unfinalized_outbound_result() : record->second);
    };
    opp.latest_outbound_epoch = [raw, settled](const block_number_or_tag_t& block) {
-      return fc::variant(
-         encode_uint_result(settled(block) ? raw->settled_latest_published : raw->head_latest_published));
+      uint32_t published = settled(block) ? raw->settled_latest_published : raw->head_latest_published;
+      if (raw->later_publication && std::holds_alternative<std::string>(block) &&
+          parse_rpc_quantity(fc::variant(std::get<std::string>(block)), "block") >= raw->later_publication->first) {
+         published = std::max(published, raw->later_publication->second);
+      }
+      return fc::variant(encode_uint_result(published));
    };
    opp.published_outbound_cursor = [raw](const block_number_or_tag_t&) { return fc::variant(raw->cursor); };
    opp.latest_finalized_outbound_epoch = [raw](const block_number_or_tag_t&) {
@@ -870,7 +911,8 @@ void stub_opp(sysio::opp_contract_client& opp, scripted_opp& script, const std::
       std::vector<std::string> hex;
       for (const auto& message : messages) hex.push_back(message.as_string());
       raw->publications.emplace_back(epoch, std::move(hex));
-      raw->head_latest_published = std::max(raw->head_latest_published, epoch);
+      const bool unconfirmed = raw->unconfirmed_publications.contains(raw->publications.size());
+      if (!unconfirmed) raw->head_latest_published = std::max(raw->head_latest_published, epoch);
       const auto       nonce = rpc->pending_nonce;
       const eip1559_tx transaction{.chain_id                 = test_evm_chain_id,
                                    .nonce                    = nonce,
@@ -893,9 +935,59 @@ void stub_opp(sysio::opp_contract_client& opp, scripted_opp& script, const std::
                    .state       = sysio::submission_state::pending,
                    .landed_at   = std::nullopt,
       };
+      if (unconfirmed) {
+         rpc->known_hashes.insert(signed_tx.tx_hash);
+         rpc->pending_nonce = std::max(rpc->pending_nonce, fc::uint256{nonce + 1});
+         FC_THROW_EXCEPTION(fc::timeout_exception, "scripted receipt wait for publication {} ran out",
+                            raw->publications.size());
+      }
       const uint64_t block = rpc->head_block.convert_to<uint64_t>() + raw->publications.size();
       rpc->land(signed_tx.tx_hash, nonce.convert_to<uint64_t>(), block);
       return sysio::epoch_in_receipt{.tx_hash = signed_tx.tx_hash, .block_number = fc::uint256{block}, .logs = {}};
+   };
+}
+
+/// The `batchOpGroups` slot the stubbed OPPInbound authorizes for the epoch it takes next.
+constexpr uint64_t test_group_index = 2;
+
+/// The address seated at `seat` of the stubbed group when the relay is not: one no signer holds.
+std::string peer_operator_address(uint64_t seat) {
+   constexpr uint64_t peer_address_base = 0xa000;
+   return prefixed(abi_word(peer_address_base + seat).substr(evm_abi_word_hex_chars - evm_address_hex_chars));
+}
+
+/// The group a stubbed OPPInbound authorizes to relay the epoch it takes next, and the relay's seat in it: what
+/// decides whose turn it is to publish a waiting outbound epoch.
+struct scripted_roster {
+   uint32_t                next_epoch  = test_different_wire_epoch;
+   uint32_t                group_size  = test_group_size;
+   bool                    mapped      = true;
+   /// The relay's seat; `std::nullopt` leaves it out of the group.
+   std::optional<uint32_t> own_seat    = 0;
+   /// The relay's signer address, set once the relay is built.
+   std::string             relay_address;
+   /// Every `pendingConsensus` and `batchOpGroups` read.
+   size_t                  consensus_reads = 0;
+   size_t                  seat_reads      = 0;
+};
+
+/// Replace `inbound`'s roster views with answers from `roster`, which must outlive `inbound`'s use.
+void stub_roster(sysio::opp_inbound_contract_client& inbound, scripted_roster& roster) {
+   auto* raw = &roster;
+   inbound.pending_consensus = [raw](const block_number_or_tag_t&) {
+      ++raw->consensus_reads;
+      return fc::variant(encode_pending_consensus_result(raw->next_epoch, 0, raw->group_size));
+   };
+   inbound.authorized_group_index_for = [raw](const block_number_or_tag_t&, uint32_t& epoch) {
+      BOOST_CHECK_EQUAL(epoch, raw->next_epoch);
+      return fc::variant(std::string(hex_prefix) + abi_word(test_group_index) + abi_word(raw->mapped ? 1 : 0));
+   };
+   inbound.batch_op_groups = [raw](const block_number_or_tag_t&, uint64_t& group, uint64_t& seat) {
+      ++raw->seat_reads;
+      BOOST_CHECK_EQUAL(group, test_group_index);
+      BOOST_REQUIRE_LT(seat, raw->group_size);
+      const auto holder = raw->own_seat == seat ? raw->relay_address : peer_operator_address(seat);
+      return fc::variant(encode_address_word(holder) + abi_word(0));
    };
 }
 
@@ -927,6 +1019,8 @@ struct whole_envelope_delivery_fixture {
    std::string                                         opp_address;
    std::shared_ptr<sysio::opp_contract_client>         opp;
    scripted_opp                                        opp_script;
+   /// The group taking turns to publish a waiting outbound epoch, and the relay's seat in it.
+   scripted_roster                                     roster;
 
    /// Every `epochIn` that confirmed.
    std::vector<observed_delivery_call> delivery_calls;
@@ -1024,10 +1118,16 @@ struct whole_envelope_delivery_fixture {
    }
 
    /// Give the relay OPP too, stubbed from `opp_script`, as a batch operator's relay has: the calls that finalize
-   /// an epoch are then followed by its publication.
-   void attach_opp() {
+   /// an epoch are then followed by its publication. `left_out` names an ABI entry the set lacks, as an ABI file of
+   /// another OPP build may.
+   void attach_opp(std::optional<std::string_view> left_out = std::nullopt) {
       opp_address = std::string(test_opp_address);
-      const auto opp_abis = load_abi_fixture(opp_abi_fixture);
+      auto opp_abis = load_abi_fixture(opp_abi_fixture);
+      if (left_out) {
+         std::erase_if(opp_abis, [&](const fc::network::ethereum::abi::contract& entry) {
+            return entry.name == *left_out;
+         });
+      }
       abis.insert(abis.end(), opp_abis.begin(), opp_abis.end());
       opp = entry->client->get_contract<sysio::opp_contract_client>(opp_address, opp_abis);
       BOOST_REQUIRE(opp);
@@ -1324,8 +1424,10 @@ create_whole_envelope_delivery_fixture(ethereum_transaction_policy transaction_p
          if (raw->consensus_refusal) throw *raw->consensus_refusal;
          return fc::variant(raw->consensus_response);
       };
+   stub_roster(*raw->inbound, raw->roster);
 
    fixture->rebuild_outpost();
+   fixture->roster.relay_address = fixture->outpost->signer_address_hex();
    return fixture;
 }
 
@@ -1973,6 +2075,79 @@ BOOST_AUTO_TEST_CASE(envelope_matches_only_the_finalized_envelope) try {
       !matches_first(published_envelope(test_wire_epoch, test_finalized_timestamp, previous, {first, second})));
 } FC_LOG_AND_RETHROW();
 
+/// A finalization event matches a record only on the same end hash, end message and timestamp; the block the epoch
+/// was published in is not part of its finalization.
+BOOST_AUTO_TEST_CASE(same_finalization_requires_the_same_end_and_timestamp) try {
+   namespace detail = sysio::outpost_ethereum_client_detail;
+   const detail::finalized_epoch_event noted{
+      .epoch_index   = test_wire_epoch,
+      .first_message = test_cursor_message_end,
+      .end = {.chain_hash = std::string(chain_after_second_sample), .message_end = test_cursor_message_end + 2},
+      .timestamp_ms  = test_finalized_timestamp,
+   };
+   const detail::finalized_outbound settled{
+      .end                 = noted.end,
+      .timestamp_ms        = test_finalized_timestamp,
+      .first_message_block = test_first_message_block,
+      .published_block     = 0,
+   };
+   BOOST_CHECK(detail::same_finalization(noted, settled));
+
+   auto published            = settled;
+   published.published_block = test_published_block;
+   BOOST_CHECK(detail::same_finalization(noted, published));
+
+   auto other_hash           = settled;
+   other_hash.end.chain_hash = std::string(chain_after_first_sample);
+   BOOST_CHECK(!detail::same_finalization(noted, other_hash));
+
+   auto other_end            = settled;
+   other_end.end.message_end = test_cursor_message_end + 1;
+   BOOST_CHECK(!detail::same_finalization(noted, other_end));
+
+   auto other_time         = settled;
+   other_time.timestamp_ms = test_finalized_timestamp + 1;
+   BOOST_CHECK(!detail::same_finalization(noted, other_time));
+} FC_LOG_AND_RETHROW();
+
+/// Turns are counted from the tip block: the finalizer's blocks first, no seat's, then each seat in order for its
+/// turn's blocks, exactly one seat at every head, and after the last seat the order starts again. A seat outside the
+/// group and an empty group are never due, and the top of the block range does not overflow.
+BOOST_AUTO_TEST_CASE(publication_turn_due_counts_turns_from_the_tip_block) try {
+   namespace detail = sysio::outpost_ethereum_client_detail;
+   constexpr uint64_t tip        = test_tip_block;
+   constexpr uint64_t first_turn = tip + detail::PUBLICATION_FINALIZER_BLOCKS;
+   constexpr uint32_t group      = test_group_size;
+   constexpr uint64_t last_block = std::numeric_limits<uint64_t>::max();
+   const auto         seat_due   = [&](uint64_t head) -> std::optional<uint32_t> {
+      std::optional<uint32_t> due;
+      for (uint32_t seat = 0; seat < group; ++seat) {
+         if (!detail::publication_turn_due(tip, seat, group, head)) continue;
+         BOOST_CHECK_MESSAGE(!due, "two seats are due at block " << head);
+         due = seat;
+      }
+      return due;
+   };
+
+   BOOST_CHECK(!seat_due(0));
+   BOOST_CHECK(!seat_due(tip - 1));
+   for (uint64_t head = tip; head < first_turn; ++head) BOOST_CHECK(!seat_due(head));
+   for (uint64_t round = 0; round < 2; ++round) {
+      for (uint32_t seat = 0; seat < group; ++seat) {
+         for (uint64_t block = 0; block < publication_turn_blocks; ++block) {
+            const uint64_t head = first_turn + (round * group + seat) * publication_turn_blocks + block;
+            BOOST_CHECK_EQUAL(seat_due(head).value_or(group), seat);
+         }
+      }
+   }
+
+   BOOST_CHECK(!detail::publication_turn_due(tip, group, group, first_turn));
+   BOOST_CHECK(!detail::publication_turn_due(tip, 0, 0, first_turn));
+   BOOST_CHECK(!detail::publication_turn_due(last_block, 0, group, last_block));
+   BOOST_CHECK(detail::publication_turn_due(last_block - detail::PUBLICATION_FINALIZER_BLOCKS, 0, group, last_block));
+   BOOST_CHECK(detail::publication_turn_due(0, 0, 1, last_block));
+} FC_LOG_AND_RETHROW();
+
 namespace {
 
 /// An outpost reading OPP's outbound side, with the typed views stubbed per epoch and the logs scripted on the
@@ -1980,32 +2155,55 @@ namespace {
 struct outbound_read_fixture : scripted_opp {
    relay_test_stack                                    stack;
    std::shared_ptr<sysio::opp_contract_client>         typed_opp;
+   std::shared_ptr<sysio::opp_inbound_contract_client> inbound;
+   scripted_roster                                     roster;
    std::unique_ptr<sysio::outpost_ethereum_client>     outpost;
 
    std::vector<char> read(uint32_t epoch) {
       return outpost->read_inbound_envelope(epoch, fc::seconds(test_rpc_deadline_seconds));
    }
+   /// Read `epoch` at `head`.
+   std::vector<char> read_at(uint32_t epoch, uint64_t head) {
+      stack.rpc->head_block = fc::uint256{head};
+      return read(epoch);
+   }
    void follow() { outpost->follow_outpost(fc::seconds(test_rpc_deadline_seconds)); }
 };
 
-std::unique_ptr<outbound_read_fixture> create_outbound_read_fixture() {
+/// An outpost reading OPP's outbound side, with OPPInbound only for its roster: seat 0 of a group of
+/// `test_group_size`, so a waiting epoch finalized in `test_tip_block` is the relay's to publish at the default head.
+/// `with_inbound` false leaves OPPInbound out, as a relay that only reads.
+std::unique_ptr<outbound_read_fixture> create_outbound_read_fixture(bool with_inbound = true) {
    auto fixture   = std::make_unique<outbound_read_fixture>();
    fixture->stack = create_relay_test_stack();
    const std::string opp_address{test_opp_address};
    auto abis = load_abi_fixture(opp_abi_fixture);
    fixture->typed_opp = fixture->stack.eth_client->get_contract<sysio::opp_contract_client>(opp_address, abis);
    stub_opp(*fixture->typed_opp, *fixture, fixture->stack.rpc, fixture->stack.entry);
+   std::string inbound_address;
+   if (with_inbound) {
+      inbound_address          = std::string(test_opp_inbound_address);
+      const auto inbound_abis  = load_abi_fixture(opp_inbound_abi_fixture);
+      fixture->inbound =
+         fixture->stack.eth_client->get_contract<sysio::opp_inbound_contract_client>(inbound_address, inbound_abis);
+      stub_roster(*fixture->inbound, fixture->roster);
+      abis.insert(abis.end(), inbound_abis.begin(), inbound_abis.end());
+   }
    fixture->outpost = std::make_unique<sysio::outpost_ethereum_client>(
-      fixture->stack.entry, opp_address, "", abis, test_outpost_chain_code, test_evm_chain_id);
+      fixture->stack.entry, opp_address, inbound_address, abis, test_outpost_chain_code, test_evm_chain_id);
+   fixture->roster.relay_address = fixture->outpost->signer_address_hex();
    return fixture;
 }
 
 /// The two-message epoch the publication cases finalize: `0x01` and `0x0203` after a zero-word cursor at message
-/// `test_cursor_message_end`, scripted on `opp` and as logs on `rpc` from `test_first_message_block` on.
+/// `test_cursor_message_end`, scripted on `opp` and as logs on `rpc` from `test_first_message_block` on, finalized
+/// in `test_tip_block`. The finalization's log comes first, so a case dropping the last log drops a message.
 void script_two_message_epoch(scripted_opp& opp, scripted_rpc& rpc, uint32_t epoch) {
    opp.cursor = encode_outbound_cursor_result(std::string(evm_abi_word_hex_chars, '0'), test_cursor_message_end);
    opp.finalize(epoch, chain_after_second_sample, test_cursor_message_end + 2);
    rpc.logs = {
+      outbound_epoch_finalized_log(test_tip_block, epoch, test_cursor_message_end, test_cursor_message_end + 2,
+                                   chain_after_second_sample),
       outbound_message_log(test_first_message_block, test_cursor_message_end, chain_after_first_sample, {0x01}),
       outbound_message_log(test_first_message_block + 1, test_cursor_message_end + 1, chain_after_second_sample,
                            {0x02, 0x03}),
@@ -2014,20 +2212,24 @@ void script_two_message_epoch(scripted_opp& opp, scripted_rpc& rpc, uint32_t epo
 
 } // namespace
 
-/// Nothing is read, and nothing published, for an epoch the outpost has not finalized at the read confirmation.
+/// Nothing is read, and nothing published, for an epoch the outpost has not finalized: its record is read at the
+/// read confirmation and at the head, and nothing else, no turns either.
 BOOST_AUTO_TEST_CASE(read_inbound_envelope_waits_for_the_finalized_epoch) try {
    auto fixture = create_outbound_read_fixture();
    BOOST_CHECK(fixture->read(test_wire_epoch).empty());
    BOOST_CHECK(fixture->publications.empty());
    BOOST_CHECK(fixture->stack.rpc->log_filters.empty());
-   BOOST_REQUIRE_EQUAL(fixture->finalized_read_blocks.size(), 1u);
+   BOOST_CHECK(fixture->stack.rpc->finalization_log_filters.empty());
+   BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 0u);
+   BOOST_REQUIRE_EQUAL(fixture->finalized_read_blocks.size(), 2u);
    BOOST_CHECK(fixture->finalized_read_blocks.front() ==
                block_number_or_tag_t{pinned_block_hex(fixture->stack.rpc->settled_block())});
+   BOOST_CHECK(fixture->finalized_read_blocks.back() == block_number_or_tag_t{pinned_block_hex(test_head_block)});
 } FC_LOG_AND_RETHROW();
 
-/// A finalized, unpublished epoch that is next in line is published from its `OutboundMessage` logs, read from
-/// the envelope's first-message block to the head (nothing was followed), re-chained against the finalized end
-/// first.
+/// A finalized, unpublished epoch that is next in line is published on the relay's turn from its `OutboundMessage`
+/// logs, read from the envelope's first-message block to the head (nothing was followed), re-chained against the
+/// finalized end first.
 BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_the_next_finalized_epoch) try {
    auto fixture = create_outbound_read_fixture();
    fixture->settled_latest_published = test_stale_wire_epoch;
@@ -2054,6 +2256,8 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_an_empty_epoch_without_read
    fixture->head_latest_published    = test_stale_wire_epoch;
    fixture->cursor = encode_outbound_cursor_result(chain_after_first_sample, test_cursor_message_end);
    fixture->finalize(test_wire_epoch, chain_after_first_sample, test_cursor_message_end);
+   fixture->stack.rpc->logs = {outbound_epoch_finalized_log(test_tip_block, test_wire_epoch, test_cursor_message_end,
+                                                            test_cursor_message_end, chain_after_first_sample)};
 
    BOOST_CHECK(fixture->read(test_wire_epoch).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
@@ -2073,9 +2277,13 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_from_the_logs_only_as_far_a
          fixture->head_latest_published    = test_stale_wire_epoch;
          script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
          auto& rpc                     = *fixture->stack.rpc;
-         rpc.head_block                = fc::uint256{test_first_message_block + stretch};
+         const uint64_t head           = test_first_message_block + stretch;
+         rpc.head_block                = fc::uint256{head};
          rpc.log_queries_before_outage = 1;
          rpc.log_outage                = outage;
+         rpc.logs.front()              = outbound_epoch_finalized_log(
+            head - sysio::outpost_ethereum_client_detail::PUBLICATION_FINALIZER_BLOCKS, test_wire_epoch,
+            test_cursor_message_end, test_cursor_message_end + 2, chain_after_second_sample);
 
          BOOST_CHECK(fixture->read(test_wire_epoch).empty());
          BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
@@ -2098,6 +2306,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       fixture->stack.rpc->logs.pop_back();
       BOOST_CHECK(fixture->read(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
+      BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 1u);   // On its turn.
    }
    {
       auto fixture = create_outbound_read_fixture();
@@ -2105,8 +2314,12 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       fixture->head_latest_published    = test_stale_wire_epoch;
       script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
       fixture->finalize(test_wire_epoch, chain_after_first_sample, test_cursor_message_end + 2);
+      fixture->stack.rpc->logs.front() =
+         outbound_epoch_finalized_log(test_tip_block, test_wire_epoch, test_cursor_message_end,
+                                      test_cursor_message_end + 2, chain_after_first_sample);
       BOOST_CHECK(fixture->read(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
+      BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 1u);   // On its turn.
    }
    {
       auto fixture = create_outbound_read_fixture();
@@ -2116,6 +2329,190 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_what_the_outpost_wou
       BOOST_CHECK(fixture->read(test_wire_epoch).empty());
       BOOST_CHECK(fixture->publications.empty());
    }
+} FC_LOG_AND_RETHROW();
+
+namespace {
+
+/// An outbound read fixture with `test_wire_epoch` finalized over two messages in `test_tip_block` and waiting for
+/// publication.
+std::unique_ptr<outbound_read_fixture> create_waiting_epoch_fixture(bool with_inbound = true) {
+   auto fixture                      = create_outbound_read_fixture(with_inbound);
+   fixture->settled_latest_published = test_stale_wire_epoch;
+   fixture->head_latest_published    = test_stale_wire_epoch;
+   script_two_message_epoch(*fixture, *fixture->stack.rpc, test_wire_epoch);
+   return fixture;
+}
+
+/// The first head of the turn after `turns` whole turns past the finalizer's blocks of an epoch finalized in
+/// `test_tip_block`.
+constexpr uint64_t turn_start(uint64_t turns) { return test_head_block + turns * publication_turn_blocks; }
+
+} // namespace
+
+/// A member publishes a waiting epoch only on its own turn, counted from the block the epoch was finalized in. Seat 1
+/// of three sends nothing, and reads no messages, from the tip block through the finalizer's blocks and seat 0's
+/// turn, and publishes once its own turn comes. The tip block and the seat are read once for the epoch, not per
+/// poll.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_only_on_its_turn) try {
+   auto fixture             = create_waiting_epoch_fixture();
+   fixture->roster.own_seat = 1;
+
+   for (uint64_t head = test_tip_block; head < turn_start(1); ++head) {
+      BOOST_CHECK(fixture->read_at(test_wire_epoch, head).empty());
+   }
+   BOOST_CHECK(fixture->publications.empty());
+   BOOST_CHECK(fixture->stack.rpc->log_filters.empty());
+
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, turn_start(1)).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_wire_epoch);
+   BOOST_CHECK_EQUAL(fixture->publications.front().second.size(), 2u);
+   BOOST_REQUIRE_EQUAL(fixture->stack.rpc->finalization_log_filters.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->stack.rpc->finalization_log_filters.front()["fromBlock"].as_string(),
+                     pinned_block_hex(test_first_message_block));
+   BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 1u);
+   BOOST_CHECK_EQUAL(fixture->roster.seat_reads, 2u);
+} FC_LOG_AND_RETHROW();
+
+/// After the last seat's turn the order starts again: a member that missed its turn publishes on its next one, a
+/// whole round of the group later, and on no other seat's turn in between.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_takes_its_turn_again_after_the_whole_group) try {
+   auto fixture = create_waiting_epoch_fixture();
+   for (uint64_t head = turn_start(1); head < turn_start(test_group_size); ++head) {
+      BOOST_CHECK(fixture->read_at(test_wire_epoch, head).empty());
+   }
+   BOOST_CHECK(fixture->publications.empty());
+
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, turn_start(test_group_size)).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_wire_epoch);
+} FC_LOG_AND_RETHROW();
+
+/// A reorg that finalizes the epoch again, in a later block, restarts the turns from that block: once the record at
+/// the head is no longer the finalization the turns were read for, the relay reads them again. The head that was
+/// seat 1's turn under the first finalization is seat 0's under the second.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_reads_the_turns_again_for_a_new_finalization) try {
+   constexpr uint64_t refinalized_later_ms = 12'000;
+   auto               fixture              = create_waiting_epoch_fixture();
+   const uint64_t     head                 = turn_start(1);
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, head).empty());
+   BOOST_CHECK(fixture->publications.empty());
+
+   fixture->head_finalized[test_wire_epoch] = encode_finalized_outbound_result(
+      chain_after_second_sample, test_cursor_message_end + 2, test_finalized_timestamp + refinalized_later_ms,
+      test_first_message_block, 0);
+   fixture->stack.rpc->logs.front() = outbound_epoch_finalized_log(
+      head - sysio::outpost_ethereum_client_detail::PUBLICATION_FINALIZER_BLOCKS, test_wire_epoch,
+      test_cursor_message_end, test_cursor_message_end + 2, chain_after_second_sample,
+      test_finalized_timestamp + refinalized_later_ms);
+
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, head).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->stack.rpc->finalization_log_filters.size(), 2u);
+   BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 2u);
+} FC_LOG_AND_RETHROW();
+
+/// A relay with no turn publishes nothing at any head of a whole round of turns: one holding no seat in the group
+/// relaying the next epoch, one whose OPPInbound maps that epoch to no group, and one without OPPInbound at all.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_nothing_without_a_seat) try {
+   const auto read_a_round = [](outbound_read_fixture& fixture) {
+      for (uint64_t head = test_tip_block; head < turn_start(test_group_size + 1); ++head) {
+         BOOST_CHECK(fixture.read_at(test_wire_epoch, head).empty());
+      }
+      BOOST_CHECK(fixture.publications.empty());
+      BOOST_CHECK(fixture.stack.rpc->log_filters.empty());
+   };
+   {
+      auto fixture             = create_waiting_epoch_fixture();
+      fixture->roster.own_seat = std::nullopt;
+      read_a_round(*fixture);
+      BOOST_CHECK_EQUAL(fixture->roster.seat_reads, test_group_size);
+   }
+   {
+      auto fixture           = create_waiting_epoch_fixture();
+      fixture->roster.mapped = false;
+      read_a_round(*fixture);
+      BOOST_CHECK_EQUAL(fixture->roster.seat_reads, 0u);
+   }
+   {
+      auto fixture = create_waiting_epoch_fixture(/*with_inbound=*/false);
+      read_a_round(*fixture);
+      BOOST_CHECK(fixture->stack.rpc->finalization_log_filters.empty());
+   }
+} FC_LOG_AND_RETHROW();
+
+/// Turns are counted only from a call found finalizing the epoch as the head's record holds it. With no such log back
+/// to the epoch's first message (a log of another finalization of the epoch does not count), nothing is published
+/// and the turns are looked for again next poll; once the log is found, the relay publishes on its turn.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_nothing_until_it_finds_the_finalizing_call) try {
+   constexpr uint64_t other_timestamp_ms = 12'000;
+   auto               fixture            = create_waiting_epoch_fixture();
+   auto&              rpc                = *fixture->stack.rpc;
+   const auto         finalizing_log     = rpc.logs.front();
+   rpc.logs.front() =
+      outbound_epoch_finalized_log(test_tip_block, test_wire_epoch, test_cursor_message_end,
+                                   test_cursor_message_end + 2, chain_after_second_sample,
+                                   test_finalized_timestamp + other_timestamp_ms);
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->publications.empty());
+   BOOST_CHECK_EQUAL(rpc.finalization_log_filters.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 0u);
+
+   rpc.logs.front() = finalizing_log;
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(rpc.finalization_log_filters.size(), 2u);
+} FC_LOG_AND_RETHROW();
+
+/// A waiting epoch is published at the head on the relay's turn before its finalization settles at the read
+/// confirmation; it is delivered only once that is settled.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_before_the_finalization_settles) try {
+   auto fixture                             = create_waiting_epoch_fixture();
+   fixture->head_finalized[test_wire_epoch] = fixture->finalized.at(test_wire_epoch);
+   fixture->finalized.erase(test_wire_epoch);
+
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_wire_epoch);
+} FC_LOG_AND_RETHROW();
+
+/// A publication decided on the relay's turn is decided again where the chain stands once the journal is settled:
+/// when settling let the chain move into another seat's turn, nothing is sent, and the relay publishes on its next
+/// turn.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_publishes_nothing_once_its_turn_ended_while_settling) try {
+   auto  fixture = create_waiting_epoch_fixture();
+   auto& rpc     = *fixture->stack.rpc;
+   rpc.on_latest_nonce_read = [&rpc]() { rpc.head_block = fc::uint256{turn_start(2)}; };
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->publications.empty());
+
+   rpc.on_latest_nonce_read = nullptr;
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, turn_start(test_group_size)).empty());
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->publications.front().first, test_wire_epoch);
+} FC_LOG_AND_RETHROW();
+
+/// A relay does not publish the epoch again behind its own earlier publication of it, sent but with its receipt not
+/// yet seen. Settling the journal on its next turn waits that publication out, and one that landed past the block the
+/// new publication was decided at has the epoch read again there: no longer waiting, nothing more is sent.
+BOOST_AUTO_TEST_CASE(read_inbound_envelope_does_not_publish_again_behind_its_own_publication) try {
+   auto fixture                      = create_waiting_epoch_fixture();
+   fixture->unconfirmed_publications = {1};
+   BOOST_CHECK_THROW(fixture->read(test_wire_epoch), sysio::chain::outpost_delivery_incomplete_exception);
+   BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
+   const auto submissions = fixture->outpost->submissions();
+   BOOST_REQUIRE_EQUAL(submissions.size(), 1u);
+   BOOST_CHECK(submissions.front().purpose == sysio::submission_purpose::publish);
+
+   // It lands in the block after the head, which the next read still finds the epoch waiting at.
+   const uint64_t landed = test_head_block + 1;
+   fixture->stack.rpc->land(submissions.front().attempts.front().tx_hash,
+                            submissions.front().transaction.nonce.convert_to<uint64_t>(), landed);
+   fixture->later_publication = std::pair{landed, test_wire_epoch};
+
+   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK_EQUAL(fixture->publications.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture->outpost->submissions().size(), 1u);
 } FC_LOG_AND_RETHROW();
 
 /// A published epoch is read from the `OPPEnvelope` logs of the block the outpost recorded, picking this epoch's
@@ -2187,7 +2584,7 @@ BOOST_AUTO_TEST_CASE(read_inbound_envelope_reads_at_the_read_confirmation) try {
       auto fixture = create_outbound_read_fixture();
       fixture->stack.entry->read_confirmation = ethereum_read_confirmation{.tag = tag};
       fixture->read(test_wire_epoch);
-      BOOST_REQUIRE_EQUAL(fixture->finalized_read_blocks.size(), 1u);
+      BOOST_REQUIRE_EQUAL(fixture->finalized_read_blocks.size(), 2u);
       BOOST_CHECK(fixture->finalized_read_blocks.front() == block_number_or_tag_t{tag});
    }
 } FC_LOG_AND_RETHROW();
@@ -2355,7 +2752,8 @@ BOOST_AUTO_TEST_CASE(follow_outpost_reads_every_block_from_the_first_unpublished
    fixture->follow();   // No new block: nothing read.
    BOOST_CHECK_EQUAL(rpc.log_filters.size(), 2u);
 
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   // On the relay's next turn, the followed messages are what it publishes.
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, turn_start(test_group_size)).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
    BOOST_REQUIRE_EQUAL(fixture->publications.front().second.size(), 2u);
    BOOST_CHECK_EQUAL(fc::to_lower(fixture->publications.front().second[0]), "01");
@@ -2383,7 +2781,7 @@ BOOST_AUTO_TEST_CASE(follow_outpost_forgets_what_the_outpost_published) try {
    BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 2u);
 
    fixture->cursor = cursor;
-   BOOST_CHECK(fixture->read(test_wire_epoch).empty());
+   BOOST_CHECK(fixture->read_at(test_wire_epoch, turn_start(test_group_size)).empty());
    BOOST_REQUIRE_EQUAL(fixture->publications.size(), 1u);
    BOOST_CHECK_EQUAL(fixture->publications.front().second.size(), 2u);
    BOOST_REQUIRE_EQUAL(rpc.log_filters.size(), 3u);
@@ -3158,8 +3556,9 @@ fc::variant outbound_epoch_finalized_receipt_log(uint32_t epoch, uint64_t first_
 /// Script a delivery whose one call tips and finalizes `test_wire_epoch`, with the relay following OPP and
 /// holding one message (`0x01`, message `test_cursor_message_end`) of the epoch's open envelope. The receipt is
 /// left to the case. Returns the envelope.
-std::vector<char> script_followed_delivery(whole_envelope_delivery_fixture& fixture) {
-   fixture.attach_opp();
+std::vector<char> script_followed_delivery(whole_envelope_delivery_fixture& fixture,
+                                           std::optional<std::string_view> left_out_abi = std::nullopt) {
+   fixture.attach_opp(left_out_abi);
    auto& opp = fixture.opp_script;
    opp.cursor = encode_outbound_cursor_result(std::string(evm_abi_word_hex_chars, '0'), test_cursor_message_end);
    opp.head_latest_published = test_stale_wire_epoch;
@@ -3188,15 +3587,25 @@ fc::variants finalizing_call_logs(whole_envelope_delivery_fixture& fixture, cons
    };
 }
 
+/// The outpost's record of `test_wire_epoch` past the read confirmation, finalized over `message_end` messages
+/// ending at `end_hash` and not yet published: what the head holds once a call finalized it.
+void finalize_at_the_head(whole_envelope_delivery_fixture& fixture, std::string_view end_hash, uint64_t message_end,
+                          uint64_t timestamp_ms = test_finalized_timestamp) {
+   fixture.opp_script.head_finalized[test_wire_epoch] =
+      encode_finalized_outbound_result(end_hash, message_end, timestamp_ms, test_first_message_block, 0);
+}
+
 /// `script_followed_delivery`, with the call emitting a second message (`0x0203`) and finalizing the epoch over
-/// both. Returns the envelope.
-std::vector<char> script_finalizing_delivery(whole_envelope_delivery_fixture& fixture) {
-   auto envelope = script_followed_delivery(fixture);
+/// both, as the record at the head then shows. Returns the envelope.
+std::vector<char> script_finalizing_delivery(whole_envelope_delivery_fixture& fixture,
+                                             std::optional<std::string_view> left_out_abi = std::nullopt) {
+   auto envelope = script_followed_delivery(fixture, left_out_abi);
    auto logs     = finalizing_call_logs(fixture, envelope);
    logs.push_back(outbound_message_receipt_log(test_cursor_message_end + 1, chain_after_second_sample, {0x02, 0x03}));
    logs.push_back(outbound_epoch_finalized_receipt_log(test_wire_epoch, test_cursor_message_end,
                                                        test_cursor_message_end + 2, chain_after_second_sample));
    fixture.receipt_logs = {std::move(logs)};
+   finalize_at_the_head(fixture, chain_after_second_sample, test_cursor_message_end + 2);
    return envelope;
 }
 
@@ -3222,22 +3631,16 @@ std::string deliver_tick(whole_envelope_delivery_fixture& fixture, const std::ve
 
 } // namespace
 
-/// The relay whose call finalized the epoch publishes the envelope that call closed once the finalization is
-/// settled: not in the call's tick, which only notes it, but in the first tick that finds the outpost's record at
-/// the read confirmation to be the one the call's receipt reported. The messages come from the follow job and
-/// the call's receipt, with no logs read, and the publication is journaled behind the call.
-BOOST_AUTO_TEST_CASE(delivery_publishes_the_envelope_its_call_finalized_once_that_settles) try {
-   auto       fixture  = create_whole_envelope_delivery_fixture();
-   const auto envelope = script_finalizing_delivery(*fixture);
+/// The relay whose call finalized the epoch publishes the envelope that call closed in the call's own tick, from the
+/// block the call landed in, without waiting for the finalization to settle. The messages come from the follow job
+/// and the call's receipt, with no logs read and no turns looked up, and the publication is journaled behind the
+/// call. A later tick sends nothing more.
+BOOST_AUTO_TEST_CASE(delivery_publishes_the_envelope_its_call_finalized_at_once) try {
+   auto        fixture      = create_whole_envelope_delivery_fixture();
+   const auto  envelope     = script_finalizing_delivery(*fixture);
    const auto& publications = fixture->opp_script.publications;
 
    BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
-   BOOST_CHECK(publications.empty());   // Finalized at the head, not settled.
-   BOOST_CHECK(deliver_tick(*fixture, envelope).empty());
-   BOOST_CHECK(publications.empty());
-
-   settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2);
-   BOOST_CHECK(deliver_tick(*fixture, envelope).empty());
 
    BOOST_REQUIRE_EQUAL(publications.size(), 1u);
    BOOST_CHECK_EQUAL(publications.front().first, test_wire_epoch);
@@ -3245,6 +3648,8 @@ BOOST_AUTO_TEST_CASE(delivery_publishes_the_envelope_its_call_finalized_once_tha
    BOOST_CHECK_EQUAL(fc::to_lower(publications.front().second[0]), "01");
    BOOST_CHECK_EQUAL(fc::to_lower(publications.front().second[1]), "0203");
    BOOST_CHECK_EQUAL(fixture->rpc->log_filters.size(), 1u);
+   BOOST_CHECK(fixture->rpc->finalization_log_filters.empty());
+   BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 0u);
 
    const auto submissions = fixture->outpost->submissions();
    BOOST_REQUIRE_EQUAL(submissions.size(), 2u);
@@ -3252,29 +3657,50 @@ BOOST_AUTO_TEST_CASE(delivery_publishes_the_envelope_its_call_finalized_once_tha
    BOOST_CHECK(submissions[1].purpose == sysio::submission_purpose::publish);
    BOOST_CHECK_EQUAL(submissions[1].epoch_index, test_wire_epoch);
 
-   // Published once: a later tick sends nothing more.
-   deliver_tick(*fixture, envelope);
+   BOOST_CHECK(deliver_tick(*fixture, envelope).empty());
    BOOST_CHECK_EQUAL(publications.size(), 1u);
 } FC_LOG_AND_RETHROW();
 
-/// A finalization that settles elsewhere than this relay's call put it (a reorg undid the call and the epoch was
-/// finalized again, in another block, with another timestamp) is not this relay's to publish: what it noted is
-/// dropped and the read path publishes the settled envelope.
-BOOST_AUTO_TEST_CASE(delivery_leaves_a_finalization_a_reorg_replaced_to_the_read_path) try {
+/// A record at the call's block that is not the finalization the call's receipt reports (one read from a node on
+/// another fork) is not published from the delivery path: the publication is left to the group's turns, and the
+/// delivery does not fail.
+BOOST_AUTO_TEST_CASE(delivery_does_not_publish_a_finalization_its_receipt_does_not_report) try {
    constexpr uint64_t refinalized_later_ms = 12'000;
-   auto       fixture  = create_whole_envelope_delivery_fixture();
-   const auto envelope = script_finalizing_delivery(*fixture);
-   deliver_tick(*fixture, envelope);
+   auto               fixture              = create_whole_envelope_delivery_fixture();
+   const auto         envelope             = script_finalizing_delivery(*fixture);
+   finalize_at_the_head(*fixture, chain_after_second_sample, test_cursor_message_end + 2,
+                        test_finalized_timestamp + refinalized_later_ms);
 
-   settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2,
-                       test_finalized_timestamp + refinalized_later_ms);
-   deliver_tick(*fixture, envelope);
+   BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
    BOOST_CHECK(fixture->opp_script.publications.empty());
+   BOOST_CHECK_EQUAL(fixture->outpost->submissions().size(), 1u);
+} FC_LOG_AND_RETHROW();
 
-   // Settling as the call reported it afterwards changes nothing: the note is gone.
-   settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2);
-   deliver_tick(*fixture, envelope);
-   BOOST_CHECK(fixture->opp_script.publications.empty());
+/// A finalizer whose own blocks pass while it settles its journal before publishing publishes only if the chain has
+/// reached its own seat's turn: there it is seat 1's, so seat 1 publishes and seat 0 leaves it to seat 1.
+BOOST_AUTO_TEST_CASE(delivery_finalizer_past_its_own_blocks_publishes_only_on_its_turn) try {
+   namespace detail = sysio::outpost_ethereum_client_detail;
+   constexpr uint64_t call_block = test_head_block + 1;
+   // Seat 1's turn, past the call's block by more than the read confirmation's depth.
+   constexpr uint64_t into_the_turns = call_block + detail::PUBLICATION_FINALIZER_BLOCKS + publication_turn_blocks;
+   for (const uint32_t own_seat : {0u, 1u}) {
+      BOOST_TEST_CONTEXT("seat " << own_seat) {
+         auto       fixture        = create_whole_envelope_delivery_fixture();
+         const auto envelope       = script_finalizing_delivery(*fixture);
+         fixture->roster.own_seat  = own_seat;
+         fixture->rpc->logs.push_back(outbound_epoch_finalized_log(call_block, test_wire_epoch, test_cursor_message_end,
+                                                                   test_cursor_message_end + 2,
+                                                                   chain_after_second_sample));
+         fixture->on_confirm = [raw = fixture.get(), into_the_turns](size_t) {
+            raw->rpc->head_block             = fc::uint256{into_the_turns};
+            raw->opp_script.latest_finalized = test_wire_epoch;
+         };
+
+         BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
+         BOOST_CHECK_EQUAL(fixture->opp_script.publications.size(), own_seat == 1 ? 1u : 0u);
+         BOOST_CHECK_EQUAL(fixture->rpc->finalization_log_filters.size(), 1u);
+      }
+   }
 } FC_LOG_AND_RETHROW();
 
 /// Only the relay whose call finalized the epoch publishes from the delivery path. One that found the epoch
@@ -3290,15 +3716,24 @@ BOOST_AUTO_TEST_CASE(delivery_does_not_publish_an_epoch_another_relay_finalized)
    BOOST_CHECK(fixture->opp_script.publications.empty());
 } FC_LOG_AND_RETHROW();
 
-/// A publication that fails never fails the delivery: the read path publishes the epoch.
+/// A publication that fails never fails the delivery: the group publishes the epoch in turn.
 BOOST_AUTO_TEST_CASE(delivery_survives_a_publication_that_fails) try {
    auto       fixture  = create_whole_envelope_delivery_fixture();
    const auto envelope = script_finalizing_delivery(*fixture);
    fixture->opp_script.publication_refusal = epoch_in_refusal(non_sequential_epoch_selector, 2);
-   deliver_tick(*fixture, envelope);
-   settle_finalization(*fixture, chain_after_second_sample, test_cursor_message_end + 2);
 
-   BOOST_CHECK_NO_THROW(deliver_tick(*fixture, envelope));
+   BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
+   BOOST_CHECK(fixture->opp_script.publications.empty());
+   BOOST_CHECK_EQUAL(fixture->outpost->submissions().size(), 1u);
+} FC_LOG_AND_RETHROW();
+
+/// Nor does a finalizing call's receipt the relay cannot read for the publication, whatever is thrown: here an ABI set
+/// without `OutboundEpochFinalized`, whose lookup throws `std::out_of_range` rather than an `fc::exception`.
+BOOST_AUTO_TEST_CASE(delivery_survives_a_receipt_it_cannot_read_for_the_publication) try {
+   auto       fixture  = create_whole_envelope_delivery_fixture();
+   const auto envelope = script_finalizing_delivery(*fixture, "OutboundEpochFinalized");
+
+   BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
    BOOST_CHECK(fixture->opp_script.publications.empty());
    BOOST_CHECK_EQUAL(fixture->outpost->submissions().size(), 1u);
 } FC_LOG_AND_RETHROW();
@@ -3334,10 +3769,9 @@ BOOST_AUTO_TEST_CASE(delivery_publishes_the_messages_the_call_finalized_whatever
    logs.push_back(outbound_message_receipt_log(c + 2, emitted_hash, emitted));
    logs.push_back(outbound_epoch_finalized_receipt_log(test_wire_epoch, c, c + 3, emitted_hash));
    fixture->receipt_logs = {std::move(logs)};
+   finalize_at_the_head(*fixture, emitted_hash, c + 3);
 
    BOOST_CHECK(!deliver_tick(*fixture, envelope).empty());
-   settle_finalization(*fixture, emitted_hash, c + 3);
-   deliver_tick(*fixture, envelope);
 
    const auto& publications = fixture->opp_script.publications;
    BOOST_REQUIRE_EQUAL(publications.size(), 1u);
@@ -3347,11 +3781,11 @@ BOOST_AUTO_TEST_CASE(delivery_publishes_the_messages_the_call_finalized_whatever
    BOOST_CHECK_EQUAL(fc::to_lower(publications.front().second[1]), "04");
    BOOST_CHECK_EQUAL(fc::to_lower(publications.front().second[2]), "05");
 
-   // The follow job's read, then the one read that filled the gap.
+   // The follow job's read, then the one read that filled the gap, up to the call's block.
    const auto& filters = fixture->rpc->log_filters;
    BOOST_REQUIRE_EQUAL(filters.size(), 2u);
    BOOST_CHECK_EQUAL(filters[1]["fromBlock"].as_string(), pinned_block_hex(test_first_message_block));
-   BOOST_CHECK_EQUAL(filters[1]["toBlock"].as_string(), pinned_block_hex(fixture->rpc->head_block.convert_to<uint64_t>()));
+   BOOST_CHECK_EQUAL(filters[1]["toBlock"].as_string(), pinned_block_hex(call_block));
 } FC_LOG_AND_RETHROW();
 
 namespace {
@@ -3368,8 +3802,8 @@ void script_previous_epoch(whole_envelope_delivery_fixture& fixture, uint32_t pu
 } // namespace
 
 /// The outpost takes in no epoch while the envelope answering the one before it waits for publication. A relay
-/// that finds it waiting publishes it first, journaled ahead of the delivery, and decides the delivery again from
-/// the block the publication landed in.
+/// that finds it waiting on its turn publishes it first, journaled ahead of the delivery, and decides the delivery
+/// again from the block the publication landed in.
 BOOST_AUTO_TEST_CASE(delivery_publishes_the_waiting_envelope_before_its_epoch_in) try {
    auto fixture  = create_whole_envelope_delivery_fixture();
    auto envelope = make_envelope(mid_envelope_bytes);
@@ -3395,6 +3829,104 @@ BOOST_AUTO_TEST_CASE(delivery_publishes_the_waiting_envelope_before_its_epoch_in
    BOOST_CHECK_EQUAL(submissions[1].epoch_index, test_wire_epoch);
 } FC_LOG_AND_RETHROW();
 
+/// Off its turn, a relay that finds the previous epoch's envelope waiting sends nothing: no publication, and no
+/// `epochIn` the outpost would refuse. The tick ends for a later one.
+BOOST_AUTO_TEST_CASE(delivery_leaves_the_waiting_envelope_to_another_members_turn) try {
+   auto fixture  = create_whole_envelope_delivery_fixture();
+   auto envelope = make_envelope(mid_envelope_bytes);
+   script_previous_epoch(*fixture, test_stale_wire_epoch - 1);
+   fixture->roster.own_seat = 1;
+
+   BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+   BOOST_CHECK(fixture->opp_script.publications.empty());
+   BOOST_CHECK(fixture->attempted_budgets.empty());
+   BOOST_CHECK(fixture->outpost->submissions().empty());
+   BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 1u);
+} FC_LOG_AND_RETHROW();
+
+namespace {
+
+/// A delivery fixture whose relay, on seat 0's turn, sent the previous epoch's publication and saw no receipt for it:
+/// the journal holds it pending. Returns that submission.
+sysio::ethereum_submission script_pending_publication(whole_envelope_delivery_fixture& fixture,
+                                                      const std::vector<char>&         envelope) {
+   script_previous_epoch(fixture, test_stale_wire_epoch - 1);
+   fixture.opp_script.unconfirmed_publications = {1};
+   BOOST_CHECK_THROW(deliver_tick(fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+   BOOST_REQUIRE_EQUAL(fixture.opp_script.publications.size(), 1u);
+   const auto published = fixture.only_submission();
+   BOOST_REQUIRE(published.purpose == sysio::submission_purpose::publish);
+   return published;
+}
+
+/// Check that what replaced `published` at its nonce is a cancel, the one transaction sent since: the publication's
+/// signing is kept apart and was not sent again.
+void check_replaced_by_a_cancel(const whole_envelope_delivery_fixture& fixture,
+                                const sysio::ethereum_submission&      published) {
+   const auto replaced = fixture.only_submission();
+   BOOST_CHECK(replaced.purpose == sysio::submission_purpose::cancel);
+   BOOST_CHECK(replaced.transaction.nonce == published.transaction.nonce);
+   BOOST_CHECK(replaced.transaction.to == fixture.entry->client->get_signer_address());
+   BOOST_CHECK(replaced.transaction.data.empty());
+   BOOST_REQUIRE_EQUAL(replaced.replaced_attempts.size(), 1u);
+   BOOST_CHECK_EQUAL(replaced.replaced_attempts.front().tx_hash, published.attempts.front().tx_hash);
+   BOOST_REQUIRE_EQUAL(replaced.attempts.size(), 1u);
+   BOOST_REQUIRE_EQUAL(fixture.rpc->sent_hashes.size(), 1u);
+   BOOST_CHECK_EQUAL(fixture.rpc->sent_hashes.front(), replaced.attempts.front().tx_hash);
+   BOOST_CHECK_NE(fixture.rpc->sent_hashes.front(), published.attempts.front().tx_hash);
+   BOOST_CHECK_EQUAL(fixture.opp_script.publications.size(), 1u);
+}
+
+} // namespace
+
+/// A publication left pending is sent again only while it is still the relay's to send. Priced out once the chain is in
+/// another seat's turn, what goes out at its nonce is a zero-value cancel, the publication's signing kept apart; still
+/// on its own turn, the publication itself is replaced at higher fees.
+BOOST_AUTO_TEST_CASE(a_pending_publication_off_its_turn_is_replaced_by_a_cancel) {
+   constexpr std::string_view priced_out_base_fee_hex = "0x100";
+   for (const bool turn_passed : {true, false}) {
+      BOOST_TEST_CONTEXT("turn passed " << turn_passed) {
+         auto       fixture   = create_whole_envelope_delivery_fixture();
+         const auto envelope  = make_envelope(mid_envelope_bytes);
+         const auto published = script_pending_publication(*fixture, envelope);
+
+         fixture->rpc->head_block   = fc::uint256{turn_passed ? test_head_block + publication_turn_blocks
+                                                              : test_head_block + publication_turn_blocks - 1};
+         fixture->rpc->base_fee_hex = std::string(priced_out_base_fee_hex);
+         BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+
+         if (turn_passed) {
+            check_replaced_by_a_cancel(*fixture, published);
+         } else {
+            const auto replaced = fixture->only_submission();
+            BOOST_CHECK(replaced.purpose == sysio::submission_purpose::publish);
+            BOOST_CHECK(replaced.transaction.gas_limit == fc::uint256{test_publication_gas});
+            BOOST_CHECK(replaced.replaced_attempts.empty());
+            BOOST_REQUIRE_EQUAL(replaced.attempts.size(), 2u);
+            BOOST_REQUIRE_EQUAL(fixture->rpc->sent_hashes.size(), 1u);
+            BOOST_CHECK_EQUAL(fixture->rpc->sent_hashes.front(), replaced.attempts.back().tx_hash);
+         }
+      }
+   }
+}
+
+/// A publication the node dropped is sent again off the relay's turn only as a cancel, even at the fees it was signed
+/// at: the publication's recorded bytes are never re-broadcast.
+BOOST_AUTO_TEST_CASE(a_dropped_publication_off_its_turn_is_sent_again_only_as_a_cancel) {
+   auto       fixture   = create_whole_envelope_delivery_fixture();
+   const auto envelope  = make_envelope(mid_envelope_bytes);
+   const auto published = script_pending_publication(*fixture, envelope);
+
+   // The node holds nothing at the nonce any more, and the market is where the publication was signed.
+   fixture->rpc->known_hashes.clear();
+   fixture->rpc->pending_nonce = fixture->rpc->latest_nonce;
+   fixture->rpc->head_block    = fc::uint256{test_head_block + publication_turn_blocks};
+   BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+
+   check_replaced_by_a_cancel(*fixture, published);
+   BOOST_CHECK(fixture->only_submission().attempts.front().fees == published.attempts.front().fees);
+}
+
 /// A waiting envelope whose messages this relay cannot yet assemble blocks the delivery: nothing is sent, no
 /// `epochIn` the outpost would refuse and no publication it would revert, and the tick ends for a later one.
 BOOST_AUTO_TEST_CASE(delivery_sends_nothing_while_the_waiting_envelope_cannot_be_published) try {
@@ -3407,6 +3939,8 @@ BOOST_AUTO_TEST_CASE(delivery_sends_nothing_while_the_waiting_envelope_cannot_be
    BOOST_CHECK(fixture->opp_script.publications.empty());
    BOOST_CHECK(fixture->attempted_budgets.empty());
    BOOST_CHECK(fixture->outpost->submissions().empty());
+   BOOST_CHECK_EQUAL(fixture->roster.consensus_reads, 1u);   // On its turn,
+   BOOST_CHECK(!fixture->rpc->log_filters.empty());          // it looked for the messages.
 } FC_LOG_AND_RETHROW();
 
 /// The publication the pinned read showed can be gone by the time the call is estimated: a reorg dropped it. The
@@ -4238,6 +4772,25 @@ BOOST_AUTO_TEST_CASE(a_reverted_epoch_in_is_settled) try {
    BOOST_REQUIRE_EQUAL(submissions.size(), 2u);
    BOOST_CHECK(submissions.front().state == sysio::submission_state::landed);
    BOOST_CHECK(submissions.back().transaction.nonce == fc::uint256{1});
+} FC_LOG_AND_RETHROW();
+
+/// A call whose nonce is used at the read confirmation is forgotten without its receipt being read again, so a
+/// receipt that would not parse does not hold the signer on it.
+BOOST_AUTO_TEST_CASE(a_settled_epoch_in_whose_late_receipt_does_not_read_is_forgotten) try {
+   constexpr auto malformed_block_quantity = "not-a-quantity";
+   auto           fixture                  = create_whole_envelope_delivery_fixture();
+   const auto     envelope                 = script_finalizing_delivery(*fixture);
+   fixture->unconfirmed_calls              = {1};
+   BOOST_CHECK_THROW(deliver_tick(*fixture, envelope), sysio::chain::outpost_delivery_incomplete_exception);
+
+   const auto hash = fixture->only_submission().attempts.front().tx_hash;
+   fixture->rpc->land(hash, 0, test_head_block + 1);
+   fixture->rpc->receipts[hash] = fc::mutable_variant_object("status", "0x1")("blockNumber", malformed_block_quantity)(
+      "logs", fixture->receipt_logs.front());
+   fixture->rpc->settled_nonce = 1;
+
+   BOOST_CHECK_NO_THROW(deliver_tick(*fixture, envelope));
+   BOOST_CHECK(fixture->outpost->submissions().empty());
 } FC_LOG_AND_RETHROW();
 
 /// A call still pending at a price the market includes is waited for, not
