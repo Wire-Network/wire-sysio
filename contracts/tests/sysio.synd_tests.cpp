@@ -97,6 +97,10 @@ constexpr std::string_view QUEUE_YIELD_HEADROOM = "-- yield exceeds the shadow's
 constexpr std::string_view QUEUE_INVALID_BURNED = "-- request ruled INVALID; the envelope is burned and INVALID";
 constexpr std::string_view QUEUE_INVALID_BURNING =
    "-- request ruled INVALID; burning the envelope's items continues next step, the pair waits";
+constexpr std::string_view QUEUE_INVALID_CLAIM =
+   "-- request ruled INVALID; the envelope's items are burned, the forfeit's claim waits for a crank, the pair waits";
+constexpr std::string_view QUEUE_SETTLING_ISSUE =
+   "-- an INVALID envelope of the pair is not settled yet; the envelope stays WAITING";
 /// Console fragments of the queue step and `linkswept` while the andon cord is pulled.
 constexpr std::string_view QUEUE_FROZEN =
    "sysio.synd::queue: the andon cord is pulled; releases, deliveries and burns wait for the clear";
@@ -3953,6 +3957,106 @@ BOOST_FIXTURE_TEST_CASE(an_invalid_ruling_burns_a_held_envelope_the_queue_moved_
    BOOST_REQUIRE_EQUAL(before - static_cast<int64_t>(HELD_AMOUNT), supply());
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>((last - 1) * UNIT), liq_balance("alice"_n));
    BOOST_REQUIRE_EQUAL(last + 1, queue_epoch());
+} FC_LOG_AND_RETHROW()
+
+// `closeenv` runs two inline levels below the action that reached consensus. Its step burns an INVALID envelope's
+// items and leaves the forfeit's `sysio.bond::claim`, whose `sysio.liq::claim` and transfer nest two levels deeper,
+// to a crank, and issues none of the pair's requests until then, so the forfeit funds the next request's bounty.
+// Lowering the depth limit by two gives a top-level `closeenv` the depth it has inside consensus.
+BOOST_FIXTURE_TEST_CASE(closeenv_leaves_an_invalid_envelopes_claim_to_crank, sysio_synd_held_tester) try {
+   constexpr uint16_t CLOSEENV_DEPTH = 2;   // deliver or chkcons, then evalcons, then closeenv
+   const auto set_inline_depth = [&](uint16_t depth) {
+      chain_config params            = control->get_global_properties().configuration;
+      params.max_inline_action_depth = depth;
+      base_tester::push_action(config::system_account_name, "setparams"_n, config::system_account_name,
+                               mvo()("params", params));
+      produce_block();
+      BOOST_REQUIRE_EQUAL(depth, control->get_global_properties().configuration.max_inline_action_depth);
+   };
+   // sysio.bond holds the bond, so its claim pulls the yield it is owed with an inline `sysio.liq::claim`.
+   BOOST_REQUIRE_EQUAL(success(), addyield("carol"_n, UNIT));
+   BOOST_REQUIRE_EQUAL(success(), rule(held_id, false));
+   const uint64_t forfeit = bond_request(held_id)["forfeit_pending"].as_uint64();
+   BOOST_REQUIRE_GT(forfeit, UNIT);
+   // The fee pot is empty, so only the forfeit can fund the next request's bounty.
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.bounty = UNIT}));
+   BOOST_REQUIRE_EQUAL(0u, feepot_balance(LIQSOL));
+   const int64_t  before = supply();
+   const uint32_t cursor = queue_epoch();
+
+   set_inline_depth(config::default_max_inline_action_depth - CLOSEENV_DEPTH);
+   syndicate_and_close(2, 2, pubkey, LIQSOL, UNIT);
+   BOOST_REQUIRE(console_has(QUEUE_INVALID_CLAIM));
+   fc::variant envelope = envelope_row(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(REQUEST_INVALID, envelope["outcome"].as_string());
+   BOOST_REQUIRE_EQUAL(STATE_HELD, envelope["state"].as_string());
+   BOOST_REQUIRE_EQUAL(HELD_AMOUNT, envelope["burned"].as_uint64());
+   BOOST_REQUIRE(item_row(1).is_null());
+   BOOST_REQUIRE_EQUAL(forfeit, bond_request(held_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(cursor, queue_epoch());
+   BOOST_REQUIRE(console_has(QUEUE_SETTLING_ISSUE));
+   BOOST_REQUIRE_EQUAL(STATE_WAITING, envelope_row(SOLANA, LIQSOL, 2)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(before + static_cast<int64_t>(UNIT) - static_cast<int64_t>(HELD_AMOUNT), supply());
+
+   set_inline_depth(config::default_max_inline_action_depth);
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_REQUIRE(console_has(QUEUE_INVALID_BURNED));
+   envelope = envelope_row(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(STATE_INVALID, envelope["state"].as_string());
+   BOOST_REQUIRE_EQUAL(HELD_AMOUNT, envelope["burned"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, bond_request(held_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(2u, queue_epoch());
+   // The same crank settles first, then issues the next request with its whole bounty out of the forfeit.
+   const fc::variant next = envelope_row(SOLANA, LIQSOL, 2);
+   BOOST_REQUIRE_EQUAL(STATE_REQUESTED, next["state"].as_string());
+   BOOST_REQUIRE_EQUAL(UNIT, bond_request(next["request_id"].as_uint64())["bounty"].as_uint64());
+   BOOST_REQUIRE_EQUAL(forfeit - UNIT, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(before + static_cast<int64_t>(UNIT) - static_cast<int64_t>(HELD_AMOUNT), supply());
+} FC_LOG_AND_RETHROW()
+
+// An INVALID envelope holds its pair's issuance until it is settled, across steps. Epoch 1 cannot release (the
+// syndication bucket is empty) and stays at the front of the queue, so a one-unit crank looks at it alone, never
+// reaches epoch 2's settlement, and must not issue epoch 3's request out of the still empty fee pot.
+BOOST_FIXTURE_TEST_CASE(an_unsettled_invalid_envelope_holds_its_pairs_issuance, sysio_synd_tester) try {
+   const auto pubkey = ed_bytes(ed_key());
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.synd_burst = 0, .synd_refill = 0, .bounty = UNIT}));
+   syndicate_and_close(1, 1, pubkey, LIQSOL, UNIT);
+   underwrite_envelope(SOLANA, LIQSOL, 1);
+   syndicate_and_close(2, 2, pubkey, LIQSOL, 10 * UNIT);
+   underwrite_envelope(SOLANA, LIQSOL, 2);
+   const uint64_t invalid_id = envelope_row(SOLANA, LIQSOL, 2)["request_id"].as_uint64();
+   // sysio.bond holds the bond, so its claim pulls the yield it is owed with an inline `sysio.liq::claim`.
+   BOOST_REQUIRE_EQUAL(success(), addyield("carol"_n, UNIT));
+   BOOST_REQUIRE_EQUAL(success(), rule(invalid_id, false));
+   const uint64_t forfeit = bond_request(invalid_id)["forfeit_pending"].as_uint64();
+   BOOST_REQUIRE_GT(forfeit, UNIT);
+   BOOST_REQUIRE_EQUAL(0u, feepot_balance(LIQSOL));
+
+   // closeenv burns epoch 2's item, leaves its claim to a crank and issues nothing.
+   syndicate_and_close(3, 3, pubkey, LIQSOL, UNIT);
+   BOOST_REQUIRE(console_has(QUEUE_INVALID_CLAIM));
+   BOOST_REQUIRE(console_has(QUEUE_SETTLING_ISSUE));
+   BOOST_REQUIRE_EQUAL(STATE_WAITING, envelope_row(SOLANA, LIQSOL, 3)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(1u, ledger_row(SOLANA, LIQSOL)["unsettled_invalid"].as<uint32_t>());
+
+   // A one-unit crank stops at epoch 1: the settlement stays owed and epoch 3 stays WAITING.
+   BOOST_REQUIRE_EQUAL(success(), crank(1));
+   BOOST_REQUIRE(console_has(QUEUE_SETTLING_ISSUE));
+   BOOST_REQUIRE_EQUAL(STATE_WAITING, envelope_row(SOLANA, LIQSOL, 3)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(forfeit, bond_request(invalid_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(1u, ledger_row(SOLANA, LIQSOL)["unsettled_invalid"].as<uint32_t>());
+
+   // A crank that reaches epoch 2 settles it, then issues epoch 3's request with the whole bounty.
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_REQUIRE_EQUAL(STATE_INVALID, envelope_row(SOLANA, LIQSOL, 2)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(0u, bond_request(invalid_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, ledger_row(SOLANA, LIQSOL)["unsettled_invalid"].as<uint32_t>());
+   const fc::variant next = envelope_row(SOLANA, LIQSOL, 3);
+   BOOST_REQUIRE_EQUAL(STATE_REQUESTED, next["state"].as_string());
+   BOOST_REQUIRE_EQUAL(UNIT, bond_request(next["request_id"].as_uint64())["bounty"].as_uint64());
+   BOOST_REQUIRE_EQUAL(forfeit - UNIT, feepot_balance(LIQSOL));
 } FC_LOG_AND_RETHROW()
 
 // Two held envelopes at once: the envelopes between and after them release, and each ruling is processed when it

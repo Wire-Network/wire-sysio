@@ -173,6 +173,10 @@ constexpr std::string_view empty_bucket_reason    = "syndication bucket is empty
 constexpr std::string_view yield_headroom_reason  = "yield exceeds the shadow's headroom; the item waits";
 constexpr std::string_view frozen_burn_reason     =
    "request ruled INVALID while the andon cord is pulled; the burn waits for the clear, the pair waits";
+constexpr std::string_view invalid_claim_reason   =
+   "request ruled INVALID; the envelope's items are burned, the forfeit's claim waits for a crank, the pair waits";
+constexpr std::string_view settling_issue_reason  =
+   "an INVALID envelope of the pair is not settled yet; the envelope stays WAITING";
 
 /// What a queue step prints once while the `sysio.andon` cord is pulled.
 constexpr std::string_view frozen_step_note =
@@ -572,9 +576,11 @@ bool synchronize(name self, synd::envelope_row& row) {
       synd::ledger_t ledger(self);
       const synd::ledger_key key{row.chain_code.value, row.token_code.value};
       auto lrow = ledger.try_get(key);
-      if (lrow && lrow->queue_epoch > row.epoch_index) {
-         lrow->queue_epoch = row.epoch_index;
-         ledger.set(ram_payer, key, *lrow);
+      if (lrow) {
+         const bool rewind = lrow->queue_epoch > row.epoch_index;
+         if (rewind) lrow->queue_epoch = row.epoch_index;
+         if (row.outcome == outcome::INVALID) ++lrow->unsettled_invalid;
+         if (rewind || row.outcome == outcome::INVALID) ledger.set(ram_payer, key, *lrow);
       }
    }
    action(active_of(self), synd::BOND_ACCOUNT, ack_action, std::make_tuple(req->id)).send();
@@ -591,6 +597,14 @@ void note(sysio::slug_name chain_code, sysio::slug_name token_code, uint32_t epo
 /// A permissionless step's `limit`, clamped to `synd::MAX_CRANK_LIMIT`.
 uint32_t bounded_limit(uint32_t limit) { return std::min(limit, synd::MAX_CRANK_LIMIT); }
 
+/// The action a queue step runs in. `closeenv` runs two inline levels below the action that reached consensus,
+/// so its step sends no `sysio.bond::claim`: the claim's `sysio.liq::claim` and that claim's transfer would
+/// nest past the chain's inline depth limit.
+enum class step_caller : uint8_t {
+   crank,
+   closeenv,
+};
+
 /// One bounded underwriting or release pass. Each owns its work/examination budget and pair cursor;
 /// underwriting also uses a separate per-pair epoch cursor so release backlogs cannot stall issuance.
 /// Both refresh reached outcomes before decisions. Only the release pass may move funds, and it waits
@@ -601,11 +615,16 @@ public:
    static constexpr uint32_t EXAMINE_FACTOR = 4;
 
    /// A step of at most `limit` work units and `EXAMINE_FACTOR * limit` examinations, run by the contract
-   /// `self`.
-   queue_step(name self, uint32_t limit, bool underwriting = false)
-      : underwriting_(underwriting), self_(self), left_(limit), looks_(static_cast<uint32_t>(std::min<uint64_t>(
-                                            uint64_t{EXAMINE_FACTOR} * limit, std::numeric_limits<uint32_t>::max()))),
-        now_(current_time_point()), frozen_(andon::pulled(andon::ANDON_ACCOUNT)) {}
+   /// `self` inside `caller`.
+   queue_step(name self, uint32_t limit, step_caller caller, bool underwriting = false)
+      : underwriting_(underwriting)
+      , caller_(caller)
+      , self_(self)
+      , left_(limit)
+      , looks_(static_cast<uint32_t>(
+           std::min<uint64_t>(uint64_t{EXAMINE_FACTOR} * limit, std::numeric_limits<uint32_t>::max())))
+      , now_(current_time_point())
+      , frozen_(andon::pulled(andon::ANDON_ACCOUNT)) {}
 
    /// Run every shadow's pair, in shadow-symbol order from the pair the last step ran out on, wrapping
    /// around, until the budget or the examination cap is spent. Every pair visited costs one examination
@@ -739,8 +758,13 @@ private:
          if (!underwriting_ && row->state == synd::envelope_state::RELEASABLE && !unbonded && !frozen_) {
             release_items(*row, config, st);
          }
-         if (underwriting_ && row->state == synd::envelope_state::WAITING && !unbonded && spend())
-            issue_request(*row, config);
+         if (underwriting_ && row->state == synd::envelope_state::WAITING && !unbonded) {
+            if (settling(lkey)) {
+               note(row->chain_code, row->token_code, row->epoch_index, settling_issue_reason);
+            } else if (spend()) {
+               issue_request(*row, config);
+            }
+         }
          // The outcome's snapshots (`forfeit`, `bounty_returned`) are only ever written with the outcome.
          if (row->state != before || row->outcome != outcome || row->request_id != request_id ||
              row->released != released || row->burned != burned) {
@@ -826,7 +850,8 @@ private:
    /// and a request row pruned since the snapshot was fully paid, so its tokens sit in this contract's
    /// row). What the envelope released is burned out of the forfeit, and the rest, with the returned
    /// bounty, goes to the fee pot. The envelope is INVALID and the pair moves on. The claimed tokens
-   /// arrive by the claim's inline transfer, which runs before the burn sent after it.
+   /// arrive by the claim's inline transfer, which runs before the burn sent after it. A step `closeenv`
+   /// runs stops before a claim it would send, and the pair waits for a `crank` to send it.
    void invalidate(synd::envelope_row& row, const liq::currency_stats& st, bool& unbonded) {
       // Burns and the claim that pulls the forfeit wait for the cord to clear; the outcome and its snapshot
       // are already recorded, so nothing is lost if sysio.bond prunes the request meanwhile.
@@ -863,13 +888,31 @@ private:
          return;
       }
 
-      if (bond::settlement_due(synd::BOND_ACCOUNT, row.request_id, self_) > 0) send_claim(row.request_id);
+      if (bond::settlement_due(synd::BOND_ACCOUNT, row.request_id, self_) > 0) {
+         if (caller_ == step_caller::closeenv) {
+            note(row.chain_code, row.token_code, row.epoch_index, invalid_claim_reason);
+            unbonded = true;
+            return;
+         }
+         send_claim(row.request_id);
+      }
       const uint64_t repaid = std::min(row.released, row.forfeit);
       burn(row, repaid);
       add_to_feepot(self_, row.token_code, code, opp::safe::add_sat_u64(row.forfeit - repaid, row.bounty_returned));
       row.state = synd::envelope_state::INVALID;
+      mark_settled(row);
       log_burn(self_, row);
       note(row.chain_code, row.token_code, row.epoch_index, invalid_burned_reason);
+   }
+
+   /// Take INVALID envelope `row`, now settled, off its pair's `unsettled_invalid`.
+   void mark_settled(const synd::envelope_row& row) {
+      synd::ledger_t         ledger(self_);
+      const synd::ledger_key key{row.chain_code.value, row.token_code.value};
+      auto                   lrow = ledger.try_get(key);
+      if (!lrow || lrow->unsettled_invalid == 0) return;
+      --lrow->unsettled_invalid;
+      ledger.set(ram_payer, key, *lrow);
    }
 
    /// Burn `amount` of `row`'s token out of this contract's `sysio.liq` row, which holds it, and count
@@ -1108,7 +1151,14 @@ private:
       return *pair_.pool;
    }
 
+   /// Whether pair `key` has an INVALID envelope not settled yet: read at issuance, after this walk's refreshes.
+   bool settling(const synd::ledger_key& key) const {
+      const auto lrow = synd::ledger_t(self_).try_get(key);
+      return lrow && lrow->unsettled_invalid > 0;
+   }
+
    bool                    underwriting_; ///< issuance pass independent of release budget and cursor
+   step_caller             caller_;            ///< the action the step runs in
    name                    self_;              ///< this contract
    uint32_t                left_;              ///< work units left
    uint32_t                looks_;             ///< examinations left
@@ -1117,6 +1167,13 @@ private:
    pair_state              pair_;              ///< the pair being walked
 
 };
+
+/// The release pass, then the underwriting pass, each of `limit` work units, run by the contract `self` inside
+/// `caller`.
+void run_passes(name self, uint32_t limit, step_caller caller) {
+   queue_step(self, limit, caller).run();
+   queue_step(self, limit, caller, true).run();
+}
 
 /// Receipt payloads are authenticated by their immediate emitter, not a user-supplied signer.
 void require_receipt_origin(name self) {
@@ -1242,7 +1299,8 @@ void synd::closeenv(sysio::slug_name chain_code, uint32_t epoch_index, checksum2
       row->state = envelope_state::WAITING;
       envelopes.set(ram_payer, key, *row);
    }
-   crank(CLOSEENV_QUEUE_LIMIT);
+   sync(CLOSEENV_QUEUE_LIMIT);
+   run_passes(get_self(), CLOSEENV_QUEUE_LIMIT, step_caller::closeenv);
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,8 +1352,7 @@ void synd::crank(uint32_t limit) {
    // does not choose the CPU this contract pays: a larger limit is clamped.
    limit = bounded_limit(limit);
    sync(limit);
-   queue_step(get_self(), limit).run();
-   queue_step(get_self(), limit, true).run();
+   run_passes(get_self(), limit, step_caller::crank);
 }
 
 void synd::syncenv(sysio::slug_name chain_code, sysio::slug_name token_code, uint32_t epoch_index) {
