@@ -1,9 +1,14 @@
 #include <cstdlib>
 #include <filesystem>
+#include <string_view>
 
 #ifdef __APPLE__
 #include <unistd.h>
 #endif
+
+/// Build-directory parent for a database in a map mode other than `mapped`: those modes refuse tmpfs, which the
+/// system temp directory may be.
+inline constexpr std::string_view disk_temp_root{CHAINBASE_TEST_DISK_TEMP_ROOT};
 
 class temp_directory {
    std::filesystem::path tmp_path;

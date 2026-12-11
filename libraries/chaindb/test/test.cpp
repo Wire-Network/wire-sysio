@@ -755,7 +755,7 @@ static bool overcommit_protection_enabled() {
 }
 
 BOOST_AUTO_TEST_CASE( mapped_big_boy ) {
-   temp_directory temp_dir;
+   temp_directory temp_dir(disk_temp_root);
    const auto& temp = temp_dir.path();
 
    //silently pass test if system not configured for overcommit protection
@@ -767,7 +767,7 @@ BOOST_AUTO_TEST_CASE( mapped_big_boy ) {
 }
 
 BOOST_AUTO_TEST_CASE( mapped_big_boy_extra ) {
-   temp_directory temp_dir;
+   temp_directory temp_dir(disk_temp_root);
    const auto& temp = temp_dir.path();
 
    //silently pass test if system not configured for overcommit protection
