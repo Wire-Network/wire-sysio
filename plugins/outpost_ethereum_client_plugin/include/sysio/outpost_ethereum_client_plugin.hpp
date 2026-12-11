@@ -460,6 +460,9 @@ inline constexpr auto epoch_deliveries             = "epochDeliveries";
 inline constexpr auto pending_epoch_hash           = "pendingEpochHash";
 inline constexpr auto pending_consensus_for_digest = "pendingConsensusForDigest";
 inline constexpr auto attestation_handlers         = "attestationHandlers";
+inline constexpr auto pending_consensus            = "pendingConsensus";
+inline constexpr auto authorized_group_index_for   = "authorizedGroupIndexFor";
+inline constexpr auto batch_op_groups              = "batchOpGroups";
 } // namespace opp_inbound_abi_name
 
 /// Typed contract client for OPPInbound.sol. Same confirmed-default
@@ -512,6 +515,19 @@ struct opp_inbound_contract_client : ethereum_contract_client {
    /// row nor operator config has to name the pool. Returns the raw `eth_call`
    /// hex, one left-padded address word.
    ethereum_contract_call_fn<fc::variant, uint16_t> attestation_handlers;
+   /// `pendingConsensus()` view — `(nextEpoch, deliveries, groupSize)`: the
+   /// epoch the outpost takes next and the size of the group authorized to
+   /// relay it. The relay reads it to find whose turn it is to publish the
+   /// outbound envelope that epoch waits on.
+   ethereum_contract_call_fn<fc::variant> pending_consensus;
+   /// `authorizedGroupIndexFor(uint32 epochIndex)` view — `(groupIndex, ok)`:
+   /// the slot of `batchOpGroups` authorized to relay the epoch, and whether
+   /// one is.
+   ethereum_contract_call_fn<fc::variant, uint32_t> authorized_group_index_for;
+   /// `batchOpGroups(uint256 group, uint256 seat)` view — `(operator, account)`:
+   /// who holds one seat of one group, the seat's position being the order the
+   /// group takes publication turns in.
+   ethereum_contract_call_fn<fc::variant, uint64_t, uint64_t> batch_op_groups;
 
    opp_inbound_contract_client(const ethereum_client_ptr& client,
                                const address_compat_type& contract_address,
@@ -548,7 +564,11 @@ struct opp_inbound_contract_client : ethereum_contract_client {
       , pending_epoch_hash(create_call<fc::variant>(get_abi(opp_inbound_abi_name::pending_epoch_hash)))
       , pending_consensus_for_digest(
            create_call<fc::variant, std::string>(get_abi(opp_inbound_abi_name::pending_consensus_for_digest)))
-      , attestation_handlers(create_call<fc::variant, uint16_t>(get_abi(opp_inbound_abi_name::attestation_handlers))) {}
+      , attestation_handlers(create_call<fc::variant, uint16_t>(get_abi(opp_inbound_abi_name::attestation_handlers)))
+      , pending_consensus(create_call<fc::variant>(get_abi(opp_inbound_abi_name::pending_consensus)))
+      , authorized_group_index_for(
+           create_call<fc::variant, uint32_t>(get_abi(opp_inbound_abi_name::authorized_group_index_for)))
+      , batch_op_groups(create_call<fc::variant, uint64_t, uint64_t>(get_abi(opp_inbound_abi_name::batch_op_groups))) {}
 };
 
 /// Typed contract client for wire-ethereum's `SyndicationPool.sol`, the liq

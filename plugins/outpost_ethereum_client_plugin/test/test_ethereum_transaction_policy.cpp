@@ -145,6 +145,26 @@ ethabi::contract uint32_argument_function(std::string name) {
    };
 }
 
+/** Build a function ABI with two uint256 arguments. */
+ethabi::contract two_uint256_argument_function(std::string name) {
+   return ethabi::contract{
+      .name = std::move(name),
+      .type = ethabi::invoke_target_type::function,
+      .inputs = {ethabi::component_type{"", ethabi::data_type::uint256},
+                 ethabi::component_type{"", ethabi::data_type::uint256}},
+      .outputs = {},
+   };
+}
+
+/** Every function ABI `opp_inbound_contract_client` binds. */
+std::vector<ethabi::contract> opp_inbound_functions() {
+   return {whole_envelope_epoch_in_function("epochIn"),       no_argument_function("nextEpochIndex"),
+           uint32_argument_function("dispatchSpill"),          epoch_deliveries_function("epochDeliveries"),
+           no_argument_function("pendingEpochHash"),           bytes32_argument_function("pendingConsensusForDigest"),
+           uint16_argument_function("attestationHandlers"),    no_argument_function("pendingConsensus"),
+           uint32_argument_function("authorizedGroupIndexFor"), two_uint256_argument_function("batchOpGroups")};
+}
+
 /** Create an Ethereum signer that records every private-key operation. */
 signature_provider_ptr make_recording_signer(std::atomic<size_t>& sign_count) {
    auto private_key = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
@@ -627,10 +647,7 @@ BOOST_AUTO_TEST_CASE(epoch_in_waits_for_its_receipt_until_the_given_deadline) {
    sysio::opp_inbound_contract_client inbound{
       client,
       std::string(contract_address),
-      {whole_envelope_epoch_in_function("epochIn"), no_argument_function("nextEpochIndex"),
-       uint32_argument_function("dispatchSpill"), epoch_deliveries_function("epochDeliveries"),
-       no_argument_function("pendingEpochHash"), bytes32_argument_function("pendingConsensusForDigest"),
-       uint16_argument_function("attestationHandlers")},
+      opp_inbound_functions(),
    };
    uint32_t                   epoch_index = 1;
    std::string                envelope    = "01";
@@ -727,10 +744,7 @@ BOOST_AUTO_TEST_CASE(epoch_in_keeps_a_first_send_the_node_refused) {
    sysio::opp_inbound_contract_client inbound{
       client,
       std::string(contract_address),
-      {whole_envelope_epoch_in_function("epochIn"), no_argument_function("nextEpochIndex"),
-       uint32_argument_function("dispatchSpill"), epoch_deliveries_function("epochDeliveries"),
-       no_argument_function("pendingEpochHash"), bytes32_argument_function("pendingConsensusForDigest"),
-       uint16_argument_function("attestationHandlers")},
+      opp_inbound_functions(),
    };
    uint32_t                   epoch_index = 1;
    std::string                envelope    = "01";
@@ -776,10 +790,7 @@ BOOST_AUTO_TEST_CASE(all_typed_write_wrappers_share_the_policy_enforced_path) {
    sysio::opp_inbound_contract_client inbound{
       client,
       std::string(contract_address),
-      {whole_envelope_epoch_in_function("epochIn"), no_argument_function("nextEpochIndex"),
-       uint32_argument_function("dispatchSpill"), epoch_deliveries_function("epochDeliveries"),
-       no_argument_function("pendingEpochHash"), bytes32_argument_function("pendingConsensusForDigest"),
-       uint16_argument_function("attestationHandlers")},
+      opp_inbound_functions(),
    };
    // OPPInbound's one write wrapper: a budget above the policy ceiling (999
    // here) is refused before signing; one at the ceiling is sent with exactly
