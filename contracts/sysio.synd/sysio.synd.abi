@@ -485,6 +485,10 @@
                 {
                     "name": "retained_from_epoch",
                     "type": "uint64"
+                },
+                {
+                    "name": "unsettled_invalid",
+                    "type": "uint32"
                 }
             ]
         },

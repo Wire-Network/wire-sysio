@@ -123,8 +123,10 @@ later envelopes the pair has.
   the envelope INVALID. Holders already paid keep what they received; supply is whole again. The step
   `closeenv` runs sends no claim: it runs two inline levels below the action that reached consensus,
   and the claim would nest past the inline depth limit. Once the items are burned, the pair waits for a
-  crank only if `sysio.bond` still owes a settlement. That step then issues none of the pair's requests,
-  so the settlement reaches the fee pot before the next request's bounty is taken from it.
+  crank only if `sysio.bond` still owes a settlement.
+- **Issuance waits for settlement.** From the time an INVALID outcome is recorded until that envelope is
+  marked INVALID, the pair issues no request (`ledger.unsettled_invalid`), whether `crank` or `closeenv`
+  runs the step: the settlement reaches the fee pot before the next request's bounty is taken from it.
 
 ### Dropping an envelope
 
@@ -504,7 +506,7 @@ clear, is [`emergency-stop-playbook.md`](emergency-stop-playbook.md).
 | While the cord is pulled | Behaviour |
 |---|---|
 | Intake (`onsynd`, `onyield`, `closeenv`) | Runs as usual; `sysio.msgch` accepts every envelope. |
-| Queue step: refresh, outcomes, requests | Runs: requests are issued and bonded, APPROVED and INVALID outcomes are recorded with their snapshots. |
+| Queue step: refresh, outcomes, requests | Runs: requests are issued and bonded, APPROVED and INVALID outcomes are recorded with their snapshots. A pair with an unsettled INVALID envelope issues no request until the clear lets the settlement run. |
 | Queue step: releases | None. The step prints `the andon cord is pulled; releases, deliveries and burns wait for the clear` once and leaves every item where it is; no bucket is ticked. |
 | An INVALID ruling | Recorded, with its forfeit snapshot; the burn and the claim of the forfeit wait (`... the burn waits for the clear, the pair waits`). |
 | A VALID ruling after a challenge | Recorded; the envelope is RELEASABLE and releases after the clear. |
@@ -526,7 +528,7 @@ Repeated freezes cannot raise capacity beyond that cap.
 | `items` | envelope, then id (arrival order) | kind, beneficiary key family and pubkey, amount, remaining, yield position |
 | `parked` | token, key family, pubkey | balance, yield position, active principal batch id and unattributed imported principal of an unlinked pubkey |
 | `buckets` | outpost, token, direction | level and the time last ticked, one per direction (SYNDICATION, DESYNDICATION) |
-| `ledger` | outpost, token | release and underwriting cursors; `retained_from_epoch` replay floor |
+| `ledger` | outpost, token | release and underwriting cursors; `retained_from_epoch` replay floor; `unsettled_invalid`, the INVALID envelopes not settled yet |
 | `returns` | request id | original holder, destination family/key, outpost, token, exact net burned amount and `sent_epoch`; erased by a later `desyndicate` once the outpost has consumed its envelope, or by `refundreturn` |
 | `feepot` | token | collected fees, with a yield position; bounties are paid from it, and its yield goes to `sysio` |
 | `yieldpool` | token | the WIRE `sysio.synd`'s holder row earned, pulled from `sysio.liq` and credited out to held, parked and fee positions |

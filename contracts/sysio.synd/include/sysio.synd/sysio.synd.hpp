@@ -27,7 +27,8 @@
  *      reports use mintyield. INVALID burns from the snapshotted settlement, which does not run while
  *      frozen. Empty item sets become DONE.
  *   3. Underwriting advances from each pair's `underwriting_epoch`, past fully bonded or ruled requests,
- *      and issues its oldest WAITING envelope. Shared bond validation protects non-throwing intake;
+ *      and issues its oldest WAITING envelope, unless an INVALID envelope of the pair is not settled yet
+ *      (`ledger.unsettled_invalid`). Shared bond validation protects non-throwing intake;
  *      requestkeep retains outcomes until acknowledged. A queued syncenv records the real assigned ID.
  * Each of phases 2 and 3 has its own `limit` work budget and `4 * limit` examination cap, with separate
  * pair cursors. Outcome consumption therefore does not require a large release budget or a polling
@@ -315,8 +316,7 @@ namespace sysio {
       /// Close the envelope of outpost `chain_code` for depot epoch `epoch_index` with canonical digest
       /// `digest`: every OPEN envelope row of that outpost and epoch, one per token, becomes WAITING,
       /// then one step of the queue runs within CLOSEENV_QUEUE_LIMIT. That step leaves an INVALID envelope's
-      /// `sysio.bond::claim`, which would nest past the inline depth limit, to `crank`, and issues none of that
-      /// pair's requests until the claim settles. Sent by `sysio.msgch` after the
+      /// `sysio.bond::claim`, which would nest past the inline depth limit, to `crank`. Sent by `sysio.msgch` after the
       /// envelope's last message, only when the envelope carried a syndication or yield report; with no
       /// row it writes nothing. Never throws. Auth=sysio.msgch.
       [[sysio::action]] void closeenv(sysio::slug_name chain_code, uint32_t epoch_index, checksum256 digest);
@@ -596,7 +596,10 @@ namespace sysio {
          uint32_t         queue_epoch      = 0;
          uint32_t         underwriting_epoch = 0; ///< oldest envelope still gating issuance, independent of release
          uint64_t retained_from_epoch = 0; ///< epochs below this floor were compacted and cannot reopen
-         SYSLIB_SERIALIZE(ledger_row, (chain_code)(token_code)(queue_epoch)(underwriting_epoch)(retained_from_epoch))
+         /// INVALID envelopes whose settlement has not finished: the pair issues no request while any is.
+         uint32_t unsettled_invalid = 0;
+         SYSLIB_SERIALIZE(ledger_row, (chain_code)(token_code)(queue_epoch)(underwriting_epoch)(retained_from_epoch)
+                          (unsettled_invalid))
       };
 
       /// Ledger rows by outpost and token.

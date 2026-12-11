@@ -176,7 +176,7 @@ constexpr std::string_view frozen_burn_reason     =
 constexpr std::string_view invalid_claim_reason   =
    "request ruled INVALID; the envelope's items are burned, the forfeit's claim waits for a crank, the pair waits";
 constexpr std::string_view settling_issue_reason  =
-   "the pair's INVALID settlement waits for a crank; the envelope stays WAITING";
+   "an INVALID envelope of the pair is not settled yet; the envelope stays WAITING";
 
 /// What a queue step prints once while the `sysio.andon` cord is pulled.
 constexpr std::string_view frozen_step_note =
@@ -576,9 +576,11 @@ bool synchronize(name self, synd::envelope_row& row) {
       synd::ledger_t ledger(self);
       const synd::ledger_key key{row.chain_code.value, row.token_code.value};
       auto lrow = ledger.try_get(key);
-      if (lrow && lrow->queue_epoch > row.epoch_index) {
-         lrow->queue_epoch = row.epoch_index;
-         ledger.set(ram_payer, key, *lrow);
+      if (lrow) {
+         const bool rewind = lrow->queue_epoch > row.epoch_index;
+         if (rewind) lrow->queue_epoch = row.epoch_index;
+         if (row.outcome == outcome::INVALID) ++lrow->unsettled_invalid;
+         if (rewind || row.outcome == outcome::INVALID) ledger.set(ram_payer, key, *lrow);
       }
    }
    action(active_of(self), synd::BOND_ACCOUNT, ack_action, std::make_tuple(req->id)).send();
@@ -613,12 +615,10 @@ public:
    static constexpr uint32_t EXAMINE_FACTOR = 4;
 
    /// A step of at most `limit` work units and `EXAMINE_FACTOR * limit` examinations, run by the contract
-   /// `self` inside `caller`. The release and underwriting passes of one step share `settling`.
-   queue_step(name self, uint32_t limit, step_caller caller, std::vector<uint64_t>& settling,
-              bool underwriting = false)
+   /// `self` inside `caller`.
+   queue_step(name self, uint32_t limit, step_caller caller, bool underwriting = false)
       : underwriting_(underwriting)
       , caller_(caller)
-      , settling_(settling)
       , self_(self)
       , left_(limit)
       , looks_(static_cast<uint32_t>(
@@ -759,7 +759,7 @@ private:
             release_items(*row, config, st);
          }
          if (underwriting_ && row->state == synd::envelope_state::WAITING && !unbonded) {
-            if (settling(st.token_code)) {
+            if (settling(lkey)) {
                note(row->chain_code, row->token_code, row->epoch_index, settling_issue_reason);
             } else if (spend()) {
                issue_request(*row, config);
@@ -891,7 +891,6 @@ private:
       if (bond::settlement_due(synd::BOND_ACCOUNT, row.request_id, self_) > 0) {
          if (caller_ == step_caller::closeenv) {
             note(row.chain_code, row.token_code, row.epoch_index, invalid_claim_reason);
-            if (!settling(row.token_code)) settling_.push_back(row.token_code.value);
             unbonded = true;
             return;
          }
@@ -901,8 +900,19 @@ private:
       burn(row, repaid);
       add_to_feepot(self_, row.token_code, code, opp::safe::add_sat_u64(row.forfeit - repaid, row.bounty_returned));
       row.state = synd::envelope_state::INVALID;
+      mark_settled(row);
       log_burn(self_, row);
       note(row.chain_code, row.token_code, row.epoch_index, invalid_burned_reason);
+   }
+
+   /// Take INVALID envelope `row`, now settled, off its pair's `unsettled_invalid`.
+   void mark_settled(const synd::envelope_row& row) {
+      synd::ledger_t         ledger(self_);
+      const synd::ledger_key key{row.chain_code.value, row.token_code.value};
+      auto                   lrow = ledger.try_get(key);
+      if (!lrow || lrow->unsettled_invalid == 0) return;
+      --lrow->unsettled_invalid;
+      ledger.set(ram_payer, key, *lrow);
    }
 
    /// Burn `amount` of `row`'s token out of this contract's `sysio.liq` row, which holds it, and count
@@ -1141,14 +1151,14 @@ private:
       return *pair_.pool;
    }
 
-   /// Whether this step's release pass left the INVALID settlement of `token_code`'s pair to a crank.
-   bool settling(sysio::slug_name token_code) const {
-      return std::find(settling_.begin(), settling_.end(), token_code.value) != settling_.end();
+   /// Whether pair `key` has an INVALID envelope not settled yet: read at issuance, after this walk's refreshes.
+   bool settling(const synd::ledger_key& key) const {
+      const auto lrow = synd::ledger_t(self_).try_get(key);
+      return lrow && lrow->unsettled_invalid > 0;
    }
 
    bool                    underwriting_; ///< issuance pass independent of release budget and cursor
    step_caller             caller_;            ///< the action the step runs in
-   std::vector<uint64_t>&  settling_;          ///< token codes of pairs whose INVALID settlement waits for a crank
    name                    self_;              ///< this contract
    uint32_t                left_;              ///< work units left
    uint32_t                looks_;             ///< examinations left
@@ -1159,12 +1169,10 @@ private:
 };
 
 /// The release pass, then the underwriting pass, each of `limit` work units, run by the contract `self` inside
-/// `caller`. A pair whose INVALID settlement the release pass leaves to a crank issues no request in the
-/// underwriting pass: the settlement credits the fee pot the next request's bounty is taken from.
+/// `caller`.
 void run_passes(name self, uint32_t limit, step_caller caller) {
-   std::vector<uint64_t> settling;
-   queue_step(self, limit, caller, settling).run();
-   queue_step(self, limit, caller, settling, true).run();
+   queue_step(self, limit, caller).run();
+   queue_step(self, limit, caller, true).run();
 }
 
 /// Receipt payloads are authenticated by their immediate emitter, not a user-supplied signer.
