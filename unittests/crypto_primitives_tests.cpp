@@ -44,9 +44,13 @@ constexpr auto wrong_return_code = "wrong return code";
 
 constexpr auto six_i32_params   = "(param i32 i32 i32 i32 i32 i32) (result i32)";
 constexpr auto eight_i32_params = "(param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)";
-constexpr auto blake2_f_params  = "(param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)";
+constexpr auto blake2_f_params  = "(param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)";
 constexpr auto blake2_f_rounds  = "(i32.const 0)";
 constexpr auto blake2_f_final   = "(i32.const 1)";
+
+/// How the size errors of the intrinsics name their output buffer.
+constexpr std::string_view result_name     = "result";
+constexpr std::string_view public_key_name = "public key";
 
 /// Hex digits of padding after the 3 bytes of the BLAKE2 message, which is 128 bytes.
 constexpr size_t blake2_f_message_zeros = 250;
@@ -55,46 +59,48 @@ constexpr size_t blake2_f_message_zeros = 250;
 struct output_size_case {
    std::string_view         intrinsic;
    std::string_view         signature;
+   bool                     returns_code;  ///< whether the intrinsic returns a code, which must then be success
    std::string_view         before_inputs; ///< wast arguments ahead of the inputs
    std::vector<std::string> inputs;        ///< hex, each passed as a pointer and a size
    std::string_view         after_inputs;  ///< wast arguments between the inputs and the output
+   std::string_view         output_name;   ///< what the intrinsic's size error calls the output
    std::string              output;        ///< hex of the result, whose size is the only one a call may pass
 };
 
 /// The vectors come from the tests below. The mod_exp modulus is wider than its value, so the size asked for is the
-/// modulus's and not the result's.
+/// modulus's and not the result's. blake2_f returns nothing; k1_recover takes the digest ahead of the signature.
 std::vector<output_size_case> output_size_cases() {
    return {
-      {"alt_bn128_add", six_i32_params, "",
+      {"alt_bn128_add", six_i32_params, true, "",
        {"222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2",
         "1bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f53322a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce4649844"},
-       "",
+       "", result_name,
        "16c7c4042e3a725ddbacf197c519c3dcad2bc87dfd9ac7e1e1631154ee0b7d9c19cd640dd28c9811ebaaa095a16b16190d08d6906c4f926fce581985fe35be0e"},
-      {"alt_bn128_mul", six_i32_params, "",
+      {"alt_bn128_mul", six_i32_params, true, "",
        {"007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be",
         "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b"},
-       "",
+       "", result_name,
        "2d66cdeca5e1715896a5a924c50a149be87ddd2347b862150fbb0fd7d0b1833c11c76319ebefc5379f7aa6d85d40169a612597637242a4bbb39e5cd3b844becd"},
-      {"mod_exp", eight_i32_params, "", {"03", "02", "00000005"}, "", "00000004"},
-      {"blake2_f", blake2_f_params, blake2_f_rounds,
+      {"mod_exp", eight_i32_params, true, "", {"03", "02", "00000005"}, "", result_name, "00000004"},
+      {"blake2_f", blake2_f_params, false, blake2_f_rounds,
        {"48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b",
         "616263" + std::string(blake2_f_message_zeros, '0'),
         "0300000000000000", "0000000000000000"},
-       blake2_f_final,
+       blake2_f_final, result_name,
        "08c9bcf367e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d282e6ad7f520e511f6c3e2b8c68059b9442be0454267ce079217e1319cde05b"},
-      {"k1_recover", six_i32_params, "",
-       {"1b174de755b55bd29026d626f7313a5560353dc5175f29c78d79d961b81a0c04360d833ca789bc16d4ee714a6d1a19461d890966e0ec5c074f67be67e631d33aa7",
-        "45fd65f6dd062fe7020f11d19fe5c35dc4d425e1479c0968c8e932c208f25399"},
-       "",
+      {"k1_recover", six_i32_params, true, "",
+       {"45fd65f6dd062fe7020f11d19fe5c35dc4d425e1479c0968c8e932c208f25399",
+        "1b174de755b55bd29026d626f7313a5560353dc5175f29c78d79d961b81a0c04360d833ca789bc16d4ee714a6d1a19461d890966e0ec5c074f67be67e631d33aa7"},
+       "", public_key_name,
        "0407521b8289ec7b603bd60b1d7efc5f7ad91cda280a6bebbe6d95d0ac96ef93fb12f99b751dba9238cd35e3c43b44b11474d2a6561afe331ec48c77cd287e438b"},
    };
 }
 
 /**
- * A contract that calls the intrinsic with an output buffer of `output_size` bytes, aborts unless the call returns
- * `expected`, and returns the buffer as its action return value, so that a test sees what was written.
+ * A contract that calls the intrinsic with an output buffer of `output_size` bytes, aborts if the intrinsic returns a
+ * code other than success, and returns the buffer as its action return value, so that a test sees what was written.
  */
-std::string wast_with_output_size(const output_size_case& call, uint32_t output_size, int32_t expected) {
+std::string wast_with_output_size(const output_size_case& call, uint32_t output_size) {
    bytes       input;
    std::string arguments{call.before_inputs};
    for (const auto& hex : call.inputs) {
@@ -104,18 +110,30 @@ std::string wast_with_output_size(const output_size_case& call, uint32_t output_
    }
    arguments += ' ';
    arguments += call.after_inputs;
+   const std::string invocation =
+      fmt::format("(call $f {} (i32.const {}) (i32.const {}))", arguments, output_offset, output_size);
+   const std::string checked_invocation =
+      call.returns_code ? fmt::format("(call $assert (i32.eq {} (i32.const {})) (i32.const {}))", invocation,
+                                      int32_t{return_code::success}, message_offset)
+                        : invocation;
    return fmt::format(R"=====(
 (module
- (import "env" "sysio_assert" (func $assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $assert_message (param i32 i32)))
  (import "env" "set_action_return_value" (func $return_value (param i32 i32)))
  (import "env" "{intrinsic}" (func $f {signature}))
+ (func $assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $assert_message (get_local $msg) (get_local $len)))))
  (memory $0 1)
  (data (i32.const {message}) "{wrong}\00")
  (data (i32.const {input_at}) "{input}")
  (export "apply" (func $apply))
  (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
-  (call $assert (i32.eq (call $f {arguments} (i32.const {output}) (i32.const {size})) (i32.const {expected}))
-                (i32.const {message}))
+  {invocation}
   (call $return_value (i32.const {output}) (i32.const {size}))
  )
 )
@@ -123,9 +141,14 @@ std::string wast_with_output_size(const output_size_case& call, uint32_t output_
                       fmt::arg("intrinsic", call.intrinsic), fmt::arg("signature", call.signature),
                       fmt::arg("message", message_offset), fmt::arg("wrong", wrong_return_code),
                       fmt::arg("input_at", input_offset),
-                      fmt::arg("input", sysio::test_utils::to_wast_string(input)), fmt::arg("arguments", arguments),
-                      fmt::arg("output", output_offset), fmt::arg("size", output_size), fmt::arg("expected", expected));
+                      fmt::arg("input", sysio::test_utils::to_wast_string(input)),
+                      fmt::arg("invocation", checked_invocation), fmt::arg("output", output_offset),
+                      fmt::arg("size", output_size));
 }
+
+/// What alt_bn128_pair returns for valid points: whether the product of their pairings is one.
+constexpr int32_t pairing_holds = 1;
+constexpr int32_t pairing_fails = 0;
 
 /// The account the mod_exp tests deploy crypto_primitives_test to.
 constexpr account_name modexp_account = "tester1"_n;
@@ -178,6 +201,16 @@ BOOST_AUTO_TEST_CASE( alt_bn128_add_test ) { try {
    c.set_abi( tester1_account, test_contracts::crypto_primitives_test_abi() );
    c.produce_block();
 
+   const auto push_add = [&]( const std::string& op1, const std::string& op2, int32_t expected_error,
+                              const std::string& expected_result ) {
+      c.push_action( tester1_account, "testadd"_n, tester1_account, mutable_variant_object()
+         ("op1", h2bin(op1))
+         ("op2", h2bin(op2))
+         ("expected_error", expected_error)
+         ("expected_result", h2bin(expected_result))
+      );
+   };
+
    using test_add = std::tuple<std::string, std::string, int32_t, std::string>;
    const std::vector<test_add> tests = {
         //test (2 valid points, both on curve)
@@ -192,14 +225,6 @@ BOOST_AUTO_TEST_CASE( alt_bn128_add_test ) { try {
         {
             "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2",
             "2a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce46498441bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f5332",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-        },
-
-        //test (invalid P1 length)
-        {
-            "2a",
-            "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2",
             return_code::failure,
             "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
         },
@@ -220,60 +245,68 @@ BOOST_AUTO_TEST_CASE( alt_bn128_add_test ) { try {
             return_code::success,
             "1bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f53322a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce4649844"
         },
+   };
+
+   for(const auto& test : tests) {
+      push_add( std::get<0>(test), std::get<1>(test), std::get<2>(test), std::get<3>(test) );
+   }
+
+   // A buffer of the wrong size aborts the transaction, so the call never returns its code. The third hex string only
+   // sizes the result buffer; the fourth is the size error expected.
+   using size_test = std::tuple<std::string, std::string, std::string, std::string>;
+   const std::vector<size_test> size_tests = {
+        //test (invalid P1 length)
+        {
+            "2a",
+            "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_add: first operand must be 64 bytes, got 1"
+        },
 
         // test bigger P1 length
         {
             "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae200",
             "1bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f53322a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce4649844",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_add: first operand must be 64 bytes, got 65"
         },
 
         // test bigger P2 length
         {
             "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2",
             "1bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f53322a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce464984400",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_add: second operand must be 64 bytes, got 65"
         },
 
         // test smaller P2 length
         {
             "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2",
             "1bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f53322a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce46498",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_add: second operand must be 64 bytes, got 63"
         },
 
         // test smaller result length
         {
             "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2",
             "1bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f53322a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce4649844",
-            return_code::failure,
-            "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_add: result must be 64 bytes, got 63"
         },
 
         // test bigger result length, refused like a smaller one
         {
             "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8ae2",
             "1bd20beca3d8d28e536d2b5bd3bf36d76af68af5e6c96ca6e5519ba9ff8f53322a53edf6b48bcf5cb1c0b4ad1d36dfce06a79dcd6526f1c386a14d8ce4649844",
-            return_code::failure,
-            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_add: result must be 64 bytes, got 65"
         },
    };
 
-   for(const auto& test : tests) {
-      auto op1 = h2bin(std::get<0>(test));
-      auto op2 = h2bin(std::get<1>(test));
-      auto expected_error = std::get<2>(test);
-      auto expected_result = h2bin(std::get<3>(test));
-
-      c.push_action( tester1_account, "testadd"_n, tester1_account, mutable_variant_object()
-         ("op1", op1)
-         ("op2", op2)
-         ("expected_error", expected_error)
-         ("expected_result", expected_result)
-      );
+   for(const auto& test : size_tests) {
+      BOOST_CHECK_EXCEPTION( push_add( std::get<0>(test), std::get<1>(test), return_code::failure, std::get<2>(test) ),
+                             wasm_execution_error, fc_exception_message_contains(std::get<3>(test)) );
    }
 
 } FC_LOG_AND_RETHROW() }
@@ -289,6 +322,16 @@ BOOST_AUTO_TEST_CASE( alt_bn128_mul_test ) { try {
    c.set_abi( tester1_account, test_contracts::crypto_primitives_test_abi() );
    c.produce_block();
 
+   const auto push_mul = [&]( const std::string& point, const std::string& scalar, int32_t expected_error,
+                              const std::string& expected_result ) {
+      c.push_action( tester1_account, "testmul"_n, tester1_account, mutable_variant_object()
+         ("point", h2bin(point))
+         ("scalar", h2bin(scalar))
+         ("expected_error", expected_error)
+         ("expected_result", h2bin(expected_result))
+      );
+   };
+
    using test_mul = std::tuple<std::string, std::string, int32_t, std::string>;
    const std::vector<test_mul> tests = {
         //test (valid point on curve, scalar size = 256 bits)
@@ -299,25 +342,9 @@ BOOST_AUTO_TEST_CASE( alt_bn128_mul_test ) { try {
             "2d66cdeca5e1715896a5a924c50a149be87ddd2347b862150fbb0fd7d0b1833c11c76319ebefc5379f7aa6d85d40169a612597637242a4bbb39e5cd3b844becd"
         },
 
-        //test (scalar size < 256 bits)
-        {
-            "007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be",
-            "01",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-        },
-
         //test (P1 not on curve)
         {
             "0db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f9136",
-            "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-        },
-
-        //test (invalid P1 length)
-        {
-            "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8a",
             "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b",
             return_code::failure,
             "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -339,62 +366,77 @@ BOOST_AUTO_TEST_CASE( alt_bn128_mul_test ) { try {
             return_code::success,
             "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
         },
+   };
+
+   for(const auto& test : tests) {
+      push_mul( std::get<0>(test), std::get<1>(test), std::get<2>(test), std::get<3>(test) );
+   }
+
+   // A buffer of the wrong size aborts the transaction, so the call never returns its code. The third hex string only
+   // sizes the result buffer; the fourth is the size error expected.
+   using size_test = std::tuple<std::string, std::string, std::string, std::string>;
+   const std::vector<size_test> size_tests = {
+        //test (scalar size < 256 bits)
+        {
+            "007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be",
+            "01",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_mul: scalar must be 32 bytes, got 1"
+        },
+
+        //test (invalid P1 length)
+        {
+            "222480c9f95409bfa4ac6ae890b9c150bc88542b87b352e92950c340458b0c092976efd698cf23b414ea622b3f720dd9080d679042482ff3668cb2e32cad8a",
+            "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b",
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_mul: point must be 64 bytes, got 63"
+        },
 
         //test bigger P1 length
         {
             "007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be00",
             "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_mul: point must be 64 bytes, got 65"
         },
 
         //test bigger scalar length
         {
             "007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be",
             "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b00",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_mul: scalar must be 32 bytes, got 33"
         },
 
         //test smaller scalar length
         {
             "007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be",
             "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c",
-            return_code::failure,
-            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_mul: scalar must be 32 bytes, got 31"
         },
 
         //test smaller result length
         {
             "007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be",
             "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b",
-            return_code::failure,
-            "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_mul: result must be 64 bytes, got 63"
         },
 
         //test bigger result length, refused like a smaller one
         {
             "007c43fcd125b2b13e2521e395a81727710a46b34fe279adbf1b94c72f7f91360db2f980370fb8962751c6ff064f4516a6a93d563388518bb77ab9a6b30755be",
             "0312ed43559cf8ecbab5221256a56e567aac5035308e3f1d54954d8b97cd1c9b",
-            return_code::failure,
-            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "alt_bn128_mul: result must be 64 bytes, got 65"
         },
    };
 
-   for(const auto& test : tests) {
-      auto point = h2bin(std::get<0>(test));
-      auto scalar = h2bin(std::get<1>(test));
-      auto expected_error = std::get<2>(test);
-      auto expected_result = h2bin(std::get<3>(test));
-
-      c.push_action( tester1_account, "testmul"_n, tester1_account, mutable_variant_object()
-         ("point", point)
-         ("scalar", scalar)
-         ("expected_error", expected_error)
-         ("expected_result", expected_result)
-      );
+   for(const auto& test : size_tests) {
+      BOOST_CHECK_EXCEPTION( push_mul( std::get<0>(test), std::get<1>(test), return_code::failure, std::get<2>(test) ),
+                             wasm_execution_error, fc_exception_message_contains(std::get<3>(test)) );
    }
-
 
 } FC_LOG_AND_RETHROW() }
 
@@ -435,7 +477,22 @@ BOOST_AUTO_TEST_CASE( alt_bn128_pair_test ) { try {
                   "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa",
                }
          },
-         0 // With these input pairs, alt_bn128_pair should return 0 indicating a pair result of true.
+         pairing_holds
+      },
+
+      //test1b: 1 pair => (G1_a,G2_a) of test1 alone; both points are valid, but their pairing is not one
+      {
+         {
+               { //G1_a G2_a
+                  "0f25929bcb43d5a57391564615c9e70a992b10eafa4db109709649cf48c50dd2", //G1_a.x
+                  "16da2f5cb6be7a0aa72c440c53c9bbdfec6c36c7d515536431b3a865468acbba", //G1_a.y
+                  "2e89718ad33c8bed92e210e81d1853435399a271913a6520736a4729cf0d51eb", //G2_a.x
+                  "01a9e2ffa2e92599b68e44de5bcf354fa2642bd4f26b259daa6f7ce3ed57aeb3",
+                  "14a9a87b789a58af499b314e13c3d65bede56c07ea2d418d6874857b70763713", //G2_a.y
+                  "178fb49a2d6cd347dc58973ff49613a20757d0fcc22079f9abd10c3baee24590",
+               },
+         },
+         pairing_fails
       },
 
       //test2: 1 pair => (G1_a,G2_a) G1_a not on curve
@@ -444,22 +501,6 @@ BOOST_AUTO_TEST_CASE( alt_bn128_pair_test ) { try {
                { //G1_a G2_a
                   "16da2f5cb6be7a0aa72c440c53c9bbdfec6c36c7d515536431b3a865468acbba", //G1_a.x
                   "0f25929bcb43d5a57391564615c9e70a992b10eafa4db109709649cf48c50dd2", //G1_a.y
-                  "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2", //G2_b.x
-                  "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed",
-                  "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b", //G2_b.y
-                  "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
-               },
-
-         },
-         return_code::failure
-      },
-
-      //test3: 1 pair => (G1_a,G2_a) ; G1_a.x wrong length
-      {
-         {
-               { //G1_a G2_a
-                  "000000000000000000000000000000000000000000000000000000000000001",  //G1_a.x
-                  "0000000000000000000000000000000000000000000000000000000000000002", //G1_a.y
                   "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2", //G2_b.x
                   "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed",
                   "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b", //G2_b.y
@@ -483,7 +524,7 @@ BOOST_AUTO_TEST_CASE( alt_bn128_pair_test ) { try {
                },
 
          },
-         0 // With these input pairs, alt_bn128_pair should return 0 indicating a pair result of true.
+         pairing_holds // G1_a is the point at infinity, whose pairing with any point is one.
       },
 
       //test5: 1 pair => (G1_a,G2_a) ; G1_a.x == |Fp|
@@ -500,34 +541,51 @@ BOOST_AUTO_TEST_CASE( alt_bn128_pair_test ) { try {
 
          },
          return_code::failure
-      }
+      },
+
+      //test6: no pairs; the empty product is one
+      {
+         {},
+         pairing_holds
+      },
    };
 
-   auto concat = [&](const std::string& s, bytes& buffer) {
-      auto res = h2bin(s);
-      buffer.insert( buffer.end(), res.begin(), res.end());
-   };
-
-   for(const auto& test : tests) {
-      const auto& pairs           = std::get<0>(test);
-      const auto& expected_error  = std::get<1>(test);
-
+   const auto concat_pairs = [](const std::vector<g1g2_pair>& pairs) {
       bytes g1_g2_pairs;
       for(const auto& pair : pairs) {
          BOOST_REQUIRE(pair.size() == 6);
-         concat(pair[0], g1_g2_pairs);
-         concat(pair[1], g1_g2_pairs);
-         concat(pair[2], g1_g2_pairs);
-         concat(pair[3], g1_g2_pairs);
-         concat(pair[4], g1_g2_pairs);
-         concat(pair[5], g1_g2_pairs);
+         for(const auto& coordinate : pair) {
+            const bytes res = h2bin(coordinate);
+            g1_g2_pairs.insert( g1_g2_pairs.end(), res.begin(), res.end());
+         }
       }
-
+      return g1_g2_pairs;
+   };
+   const auto push_pair = [&](const bytes& g1_g2_pairs, int32_t expected) {
       c.push_action( tester1_account, "testpair"_n, tester1_account, mutable_variant_object()
          ("g1_g2_pairs", g1_g2_pairs)
-         ("expected_error", expected_error)
+         ("expected_error", expected)
       );
+   };
+
+   for(const auto& test : tests) {
+      push_pair( concat_pairs(std::get<0>(test)), std::get<1>(test) );
    }
+
+   //test3: 1 pair => (G1_a,G2_a) ; G1_a.x wrong length, so the input is not a whole number of pairs and aborts
+   const std::vector<g1g2_pair> short_pair = {
+      { //G1_a G2_a
+         "000000000000000000000000000000000000000000000000000000000000001",  //G1_a.x
+         "0000000000000000000000000000000000000000000000000000000000000002", //G1_a.y
+         "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2", //G2_b.x
+         "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed",
+         "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b", //G2_b.y
+         "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+      },
+   };
+   BOOST_CHECK_EXCEPTION(
+      push_pair( concat_pairs(short_pair), return_code::failure ), wasm_execution_error,
+      fc_exception_message_contains("alt_bn128_pair: input must be a multiple of 192 bytes, got 191") );
 
 } FC_LOG_AND_RETHROW() }
 
@@ -600,8 +658,9 @@ BOOST_AUTO_TEST_CASE( modexp_test ) { try {
 } FC_LOG_AND_RETHROW() }
 
 
-/// A producing node and a validating node applying its block return the same codes at and past the operand size limit;
-/// a zero byte in front of an operand at the limit fails although its value is unchanged.
+/// Operands at the size limit are computed, and a producing node and a validating node applying its block agree. A base
+/// or modulus past the limit aborts the transaction, even when the extra byte is a leading zero that leaves its value
+/// unchanged; the base is checked first.
 BOOST_AUTO_TEST_CASE( modexp_operand_size_limit_test ) { try {
    validating_tester c;
 
@@ -622,13 +681,23 @@ BOOST_AUTO_TEST_CASE( modexp_operand_size_limit_test ) { try {
 
    const bytes padded_base    = zero_prefixed(base);
    const bytes padded_modulus = zero_prefixed(modulus);
+   const std::string base_too_large = fmt::format("mod_exp: base must be at most {} bytes, got {}",
+                                                  mod_exp_operand_limit, padded_base.size());
+   const std::string modulus_too_large = fmt::format("mod_exp: modulus must be at most {} bytes, got {}",
+                                                     mod_exp_operand_limit, padded_modulus.size());
 
    push_testmodexp(c, base, exponent, modulus, return_code::success, at_limit_result);
-   push_testmodexp(c, padded_base, exponent, modulus, return_code::failure, bytes(modulus.size(), '\0'));
-   push_testmodexp(c, base, exponent, padded_modulus, return_code::failure, bytes(padded_modulus.size(), '\0'));
-   push_testmodexp(c, padded_base, exponent, padded_modulus, return_code::failure,
-                   bytes(padded_modulus.size(), '\0'));
-   push_testmodexp(c, padded_base, exponent, h2bin("0f"), return_code::failure, h2bin("00"));
+   BOOST_CHECK_EXCEPTION( push_testmodexp(c, padded_base, exponent, modulus, return_code::failure,
+                                          bytes(modulus.size(), '\0')),
+                          wasm_execution_error, fc_exception_message_contains(base_too_large) );
+   BOOST_CHECK_EXCEPTION( push_testmodexp(c, base, exponent, padded_modulus, return_code::failure,
+                                          bytes(padded_modulus.size(), '\0')),
+                          wasm_execution_error, fc_exception_message_contains(modulus_too_large) );
+   BOOST_CHECK_EXCEPTION( push_testmodexp(c, padded_base, exponent, padded_modulus, return_code::failure,
+                                          bytes(padded_modulus.size(), '\0')),
+                          wasm_execution_error, fc_exception_message_contains(base_too_large) );
+   BOOST_CHECK_EXCEPTION( push_testmodexp(c, padded_base, exponent, h2bin("0f"), return_code::failure, h2bin("00")),
+                          wasm_execution_error, fc_exception_message_contains(base_too_large) );
 
    c.produce_block();
    BOOST_CHECK_EQUAL( c.validating_node->head().id(), c.control->head().id() );
@@ -707,7 +776,25 @@ BOOST_AUTO_TEST_CASE( blake2f_test ) { try {
    c.set_abi( tester1_account, test_contracts::crypto_primitives_test_abi() );
    c.produce_block();
 
-   using compress_test = std::tuple<std::vector<string>, int32_t, std::string>;
+   const auto to_uint32 = [](const std::string& s) -> uint32_t{
+      size_t l = s.size();
+      return (uint32_t)std::stoul(s.c_str(), &l, 16);
+   };
+
+   const auto push_blake2f = [&]( const std::vector<std::string>& params, const std::string& expected_result ) {
+      BOOST_REQUIRE(params.size() == 6);
+      c.push_action( tester1_account, "testblake2f"_n, tester1_account, mutable_variant_object()
+         ("rounds", to_uint32(params[0]))
+         ("state", h2bin(params[1]))
+         ("message", h2bin(params[2]))
+         ("t0", h2bin(params[3]))
+         ("t1", h2bin(params[4]))
+         ("final", params[5] != "00")
+         ("expected_result", h2bin(expected_result))
+      );
+   };
+
+   using compress_test = std::tuple<std::vector<string>, std::string>;
    const std::vector<compress_test> tests {
       //test1
       {
@@ -719,7 +806,6 @@ BOOST_AUTO_TEST_CASE( blake2f_test ) { try {
                "00000000000000000",
                "01",
          },
-         return_code::success,
          "08c9bcf367e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d282e6ad7f520e511f6c3e2b8c68059b9442be0454267ce079217e1319cde05b",
       },
 
@@ -733,8 +819,7 @@ BOOST_AUTO_TEST_CASE( blake2f_test ) { try {
                "00000000000000000",
                "01",
          },
-         return_code::success,
-         "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+         "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
       },
 
       //test3
@@ -747,8 +832,7 @@ BOOST_AUTO_TEST_CASE( blake2f_test ) { try {
                "00000000000000000",
                "00",
          },
-         return_code::success,
-         "75ab69d3190a562c51aef8d88f1c2775876944407270c42c9844252c26d2875298743e7f6d5ea2f2d3e8d226039cd31b4e426ac4f2d3d666a610c2116fde4735"
+         "75ab69d3190a562c51aef8d88f1c2775876944407270c42c9844252c26d2875298743e7f6d5ea2f2d3e8d226039cd31b4e426ac4f2d3d666a610c2116fde4735",
       },
 
       //test4
@@ -761,11 +845,18 @@ BOOST_AUTO_TEST_CASE( blake2f_test ) { try {
                "00000000000000000",
                "01",
          },
-         return_code::success,
-         "b63a380cb2897d521994a85234ee2c181b5f844d2c624c002677e9703449d2fba551b3a8333bcdf5f2f7e08993d53923de3d64fcc68c034e717b9293fed7a421"
+         "b63a380cb2897d521994a85234ee2c181b5f844d2c624c002677e9703449d2fba551b3a8333bcdf5f2f7e08993d53923de3d64fcc68c034e717b9293fed7a421",
       },
+   };
 
-      //test5
+   for(const auto& test : tests) {
+      push_blake2f( std::get<0>(test), std::get<1>(test) );
+   }
+
+   // An input of the wrong size aborts the transaction. The second string is the size error expected.
+   using size_test = std::tuple<std::vector<string>, std::string>;
+   const std::vector<size_test> size_tests {
+      //test5 (state length 63)
       {
          {
                "00000000",
@@ -775,42 +866,53 @@ BOOST_AUTO_TEST_CASE( blake2f_test ) { try {
                "00000000000000000",
                "01",
          },
-         return_code::failure,
-         "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-      }
+         "blake2_f: state must be 64 bytes, got 63",
+      },
+
+      //test (message length 127)
+      {
+         {
+               "00000000",
+               "48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b6",
+               "61626300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+               "03000000000000000",
+               "00000000000000000",
+               "01",
+         },
+         "blake2_f: message must be 128 bytes, got 127",
+      },
+
+      //test (t0 offset length 7)
+      {
+         {
+               "00000000",
+               "48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b6",
+               "61626300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+               "03000000000000",
+               "00000000000000000",
+               "01",
+         },
+         "blake2_f: t0 offset must be 8 bytes, got 7",
+      },
+
+      //test (t1 offset length 9)
+      {
+         {
+               "00000000",
+               "48c9bdf267e6096a3ba7ca8485ae67bb2bf894fe72f36e3cf1361d5f3af54fa5d182e6ad7f520e511f6c3e2b8c68059b6bbd41fbabd9831f79217e1319cde05b6",
+               "61626300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+               "03000000000000000",
+               "000000000000000000",
+               "01",
+         },
+         "blake2_f: t1 offset must be 8 bytes, got 9",
+      },
    };
 
-   auto to_uint32 = [](const std::string& s) -> uint32_t{
-      size_t l = s.size();
-      return (uint32_t)std::stoul(s.c_str(), &l, 16);
-   };
-
-   for(const auto& test : tests) {
-
-      const auto& params          = std::get<0>(test);
-      const auto& expected_error  = std::get<1>(test);
-      const auto& expected_result = std::get<2>(test);
-
-      BOOST_REQUIRE(params.size() == 6);
-
-      uint32_t rounds  = to_uint32(params[0] );
-      bytes    state   = h2bin( params[1] );
-      bytes    message = h2bin( params[2] );
-      bytes    t0      = h2bin( params[3] );
-      bytes    t1      = h2bin( params[4] );
-      bool     final   = params[5] == "00" ? false : true;
-
-      c.push_action( tester1_account, "testblake2f"_n, tester1_account, mutable_variant_object()
-         ("rounds", rounds)
-         ("state", state)
-         ("message", message)
-         ("t0", t0)
-         ("t1", t1)
-         ("final", final)
-         ("expected_error", expected_error)
-         ("expected_result", expected_result)
-      );
-
+   const std::string zero_result(128, '0');
+   for(const auto& test : size_tests) {
+      BOOST_CHECK_EXCEPTION( push_blake2f( std::get<0>(test), zero_result ), wasm_execution_error,
+                             fc_exception_message_contains(std::get<1>(test)) );
    }
 
 } FC_LOG_AND_RETHROW() }
@@ -932,43 +1034,50 @@ BOOST_AUTO_TEST_CASE( k1_recover_test ) { try {
          return_code::failure,
          "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
       },
+   };
 
+   const auto push_ecrec = [&]( const std::string& signature, const std::string& digest, int32_t expected_error,
+                                const std::string& expected_result ) {
+      c.push_action( tester1_account, "testecrec"_n, tester1_account, mutable_variant_object()
+         ("signature", h2bin(signature))
+         ("digest", h2bin(digest))
+         ("expected_error", expected_error)
+         ("expected_result", h2bin(expected_result))
+      );
+   };
+
+   for(const auto& test : tests) {
+      push_ecrec( std::get<0>(test), std::get<1>(test), std::get<2>(test), std::get<3>(test) );
+   }
+
+   // An input of the wrong size aborts the transaction. The third string is the size error expected.
+   using size_test = std::tuple<std::string, std::string, std::string>;
+   const std::vector<size_test> size_tests {
       //test (invalid signature len)
       {
          "174de755b55bd29026d626f7313a5560353dc5175f29c78d79d961b81a0c04360d833ca789bc16d4ee714a6d1a19461d890966e0ec5c074f67be67e631d33aa7",
          "45fd65f6dd062fe7020f11d19fe5c35dc4d425e1479c0968c8e932c208f25399",
-         return_code::failure,
-         "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+         "k1_recover: signature must be 65 bytes, got 64",
       },
 
       //test (invalid digest len)
       {
          "00174de755b55bd29026d626f7313a5560353dc5175f29c78d79d961b81a0c04360d833ca789bc16d4ee714a6d1a19461d890966e0ec5c074f67be67e631d33aa7",
          "fd65f6dd062fe7020f11d19fe5c35dc4d425e1479c0968c8e932c208f25399",
-         return_code::failure,
-         "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+         "k1_recover: digest must be 32 bytes, got 31",
       },
-
    };
 
-   for(const auto& test : tests) {
-      const auto& signature       = h2bin(std::get<0>(test));
-      const auto& digest          = h2bin(std::get<1>(test));
-      const auto& expected_error  = std::get<2>(test);
-      const auto& expected_result = h2bin(std::get<3>(test));
-
-      c.push_action( tester1_account, "testecrec"_n, tester1_account, mutable_variant_object()
-         ("signature", signature)
-         ("digest", digest)
-         ("expected_error", expected_error)
-         ("expected_result", expected_result)
-      );
+   const std::string zero_public_key(130, '0');
+   for(const auto& test : size_tests) {
+      BOOST_CHECK_EXCEPTION( push_ecrec( std::get<0>(test), std::get<1>(test), return_code::failure, zero_public_key ),
+                             wasm_execution_error, fc_exception_message_contains(std::get<2>(test)) );
    }
 
 } FC_LOG_AND_RETHROW() }
 
-// A buffer of any size but the result's fails the call, and nothing is written to it. A larger buffer is refused too, so
-// that no contract comes to rely on one. These contracts are hand-written wast so that they can pass any size.
+// An output buffer of any size but the result's aborts the transaction. A larger buffer is refused too, so that no
+// contract comes to rely on one. These contracts are hand-written wast so that they can pass any size.
 BOOST_AUTO_TEST_CASE( output_size_is_exact_test ) { try {
    tester c( setup_policy::full );
 
@@ -976,9 +1085,8 @@ BOOST_AUTO_TEST_CASE( output_size_is_exact_test ) { try {
    c.create_accounts( {tester1_account} );
    c.produce_block();
 
-   const auto buffer_after_call = [&]( const output_size_case& call, uint32_t output_size,
-                                       int32_t expected ) -> std::string {
-      c.set_code( tester1_account, wast_with_output_size(call, output_size, expected).c_str() );
+   const auto buffer_after_call = [&]( const output_size_case& call, uint32_t output_size ) -> std::string {
+      c.set_code( tester1_account, wast_with_output_size(call, output_size).c_str() );
       c.produce_block();
 
       signed_transaction trx;
@@ -993,14 +1101,17 @@ BOOST_AUTO_TEST_CASE( output_size_is_exact_test ) { try {
          return wrong_return_code;
       }
    };
-   const auto zeros = []( size_t size ) { return std::string(size * 2, '0'); };
 
    for( const auto& call : output_size_cases() ) {
       BOOST_TEST_CONTEXT( call.intrinsic ) {
-         const size_t exact = call.output.size() / 2;
-         BOOST_TEST( buffer_after_call(call, exact - 1, return_code::failure) == zeros(exact - 1) );
-         BOOST_TEST( buffer_after_call(call, exact, return_code::success) == call.output );
-         BOOST_TEST( buffer_after_call(call, exact + 1, return_code::failure) == zeros(exact + 1) );
+         const uint32_t exact = call.output.size() / 2;
+         BOOST_TEST( buffer_after_call(call, exact) == call.output );
+         for( const uint32_t wrong : {exact - 1, exact + 1} ) {
+            const std::string size_error =
+               fmt::format("{}: {} must be {} bytes, got {}", call.intrinsic, call.output_name, exact, wrong);
+            BOOST_CHECK_EXCEPTION( buffer_after_call(call, wrong), wasm_execution_error,
+                                   fc_exception_message_contains(size_error) );
+         }
       }
    }
 

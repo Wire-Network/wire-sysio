@@ -3,7 +3,14 @@
 static const char f32_test_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (data (i32.const 20) "1")
@@ -5053,7 +5060,14 @@ static const char f32_test_wast[] = R"=====(
 static const char f32_cmp_test_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (data (i32.const 20) "1")
@@ -9879,7 +9893,14 @@ static const char f32_cmp_test_wast[] = R"=====(
 static const char f32_bitwise_test_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (data (i32.const 20) "1")
@@ -10632,7 +10653,14 @@ static const char f32_bitwise_test_wast[] = R"=====(
 static const char f64_test_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (data (i32.const 20) "1")
@@ -15681,7 +15709,14 @@ static const char f64_test_wast[] = R"=====(
 static const char f64_bitwise_test_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (data (i32.const 20) "1")
@@ -16421,7 +16456,14 @@ static const char f64_bitwise_test_wast[] = R"=====(
 static const char f64_cmp_test_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (data (i32.const 20) "1")
@@ -21247,7 +21289,14 @@ static const char f64_cmp_test_wast[] = R"=====(
 static const char f32_f64_conv_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (data (i32.const 20) "1")
@@ -21336,7 +21385,6 @@ static const char f32_f64_conv_wast[] = R"=====(
    (export "f32_convert_u_i64" (func $f32_convert_u_i64))
    (export "f64_convert_s_i64" (func $f64_convert_s_i64))
    (export "f64_convert_u_i64" (func $f64_convert_u_i64))
-
    (export "is_nan64" (func $is_nan64))
    (export "is_nan32" (func $is_nan32))
    (export "apply" (func $apply))
@@ -21364,7 +21412,6 @@ static const char f32_f64_conv_wast[] = R"=====(
    (func $f32_convert_u_i64 (param $0 i64) (result f32) (f32.convert_u/i64 (get_local $0)))
    (func $f64_convert_s_i64 (param $0 i64) (result f64) (f64.convert_s/i64 (get_local $0)))
    (func $f64_convert_u_i64 (param $0 i64) (result f64) (f64.convert_u/i64 (get_local $0)))
-
    (func $assert_returni32 (param $0 i32) (param $1 i32 ) (param $2 i32) (call $sysio_assert(i32.eq (get_local $0)(get_local $1)) (get_local $2)))
    (func $assert_returni64 (param $0 i64) (param $1 i64 ) (param $2 i32) (call $sysio_assert(i64.eq (get_local $0)(get_local $1)) (get_local $2)))
    (func $assert_returnf32 (param $0 f32) (param $1 f32 ) (param $2 i32) (call $sysio_assert(i32.eq (i32.reinterpret/f32 (get_local $0)) (i32.reinterpret/f32 (get_local $1))) (get_local $2)))
@@ -21680,7 +21727,14 @@ static const char f32_f64_conv_wast[] = R"=====(
 static const char i32_overflow_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (export "apply" (func $apply))
@@ -21697,7 +21751,14 @@ static const char i32_overflow_wast[] = R"=====(
 static const char i64_overflow_wast[] = R"=====(
 (module
   (import "env" "require_auth" (func $require_auth (param i64)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
    (table 0 anyfunc)
    (memory $0 1)
    (export "apply" (func $apply))

@@ -3,15 +3,14 @@
 // the crypto, compiler_builtins, privileged, resource/auth/producer, and
 // console/IO host intrinsics with inputs CDT wrappers would never emit but a
 // malicious contract can: zero-length spans, wasm-boundary-crossing pointers,
-// unaligned aligned_ptr targets, corrupt-but-well-formed signatures, and so on.
+// unaligned pointers, corrupt-but-well-formed signatures, and so on.
 //
 // Shared fixture mirrors PR #308's pattern: one validating_tester constructed
 // once per process, both a non-privileged and a privileged account host the
 // same probe WASM so the driver can select which account pushes each action.
 // Privilege is required for get_resource_limits / set_resource_limits /
-// get_blockchain_parameters_packed / set_blockchain_parameters_packed /
-// preactivate_feature per their REGISTER_ALIGNED_HOST_FUNCTION(_, privileged_check)
-// registration in runtimes/sys-vm.cpp.
+// get_parameters_packed / set_parameters_packed / preactivate_feature per their
+// privileged_check registration in runtimes/sys-vm.cpp.
 
 #include <boost/test/unit_test.hpp>
 
@@ -456,10 +455,9 @@ BOOST_FIXTURE_TEST_CASE(preactivate_bogus_digest, intrinsic_probe_fixture) {
 // =============================================================================
 // G. resource / auth / producer / blockchain-parameters (P2)
 //
-// get_resource_limits, get_blockchain_parameters_packed, set_resource_limits,
-// set_proposed_producers[_ex], set_blockchain_parameters_packed are all
-// REGISTER_ALIGNED_HOST_FUNCTION(..., privileged_check) -- their accept paths
-// must run from the privileged account.
+// get_resource_limits, set_resource_limits, set_proposed_producers,
+// get_parameters_packed and set_parameters_packed are all registered with
+// privileged_check -- their accept paths must run from the privileged account.
 // get_active_producers and check_transaction_authorization are NOT priv-gated.
 // =============================================================================
 
@@ -484,13 +482,13 @@ BOOST_FIXTURE_TEST_CASE(set_proposed_producers_nonpriv, intrinsic_probe_fixture)
 }
 
 BOOST_FIXTURE_TEST_CASE(bc_params_get_size, intrinsic_probe_fixture) {
-   BOOST_CHECK_NO_THROW(t.run_priv("bcpgetsm"_n));
+   BOOST_CHECK_NO_THROW(t.run_priv("prmgetsm"_n));
 }
 BOOST_FIXTURE_TEST_CASE(bc_params_get_ok, intrinsic_probe_fixture) {
-   BOOST_CHECK_NO_THROW(t.run_priv("bcpgetok"_n));
+   BOOST_CHECK_NO_THROW(t.run_priv("prmgetok"_n));
 }
 BOOST_FIXTURE_TEST_CASE(bc_params_set_nonpriv, intrinsic_probe_fixture) {
-   BOOST_CHECK_THROW(t.run("bcpsetnp"_n), unaccessible_api);
+   BOOST_CHECK_THROW(t.run("prmsetnp"_n), unaccessible_api);
 }
 
 BOOST_FIXTURE_TEST_CASE(check_trx_auth_empty, intrinsic_probe_fixture) {
@@ -500,23 +498,19 @@ BOOST_FIXTURE_TEST_CASE(check_trx_auth_empty, intrinsic_probe_fixture) {
 // =============================================================================
 // H. Console / IO (P3)
 //
-// sysio_assert / sysio_assert_message throw sysio_assert_message_exception
-// on test == 0. send_inline with empty data fails during fc::raw::unpack of
-// the action header (fc::exception).
+// sysio_assert_message always throws sysio_assert_message_exception.
+// send_inline with empty data fails during fc::raw::unpack of the action
+// header (fc::exception).
 // =============================================================================
 
-BOOST_FIXTURE_TEST_CASE(prints_ok,        intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("printok"_n));  }
-BOOST_FIXTURE_TEST_CASE(prints_l_empty,   intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("printlem"_n)); }
-BOOST_FIXTURE_TEST_CASE(printhex_ok,      intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("phxok"_n));    }
+BOOST_FIXTURE_TEST_CASE(print_fmt_text,        intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("printok"_n));  }
+BOOST_FIXTURE_TEST_CASE(print_fmt_string_arg,  intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("printlem"_n)); }
+// A malformed argument prints a marker on the console node and never aborts, so the validating node agrees.
+BOOST_FIXTURE_TEST_CASE(print_fmt_bad_tag,     intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("phxok"_n));    }
 
-BOOST_FIXTURE_TEST_CASE(sysio_assert_ok, intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("sasok"_n)); }
-BOOST_FIXTURE_TEST_CASE(sysio_assert_fires, intrinsic_probe_fixture) {
-   BOOST_CHECK_THROW(t.run("sasng"_n), sysio_assert_message_exception);
-}
-
-BOOST_FIXTURE_TEST_CASE(sysio_assert_message_ok, intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("samok"_n)); }
 BOOST_FIXTURE_TEST_CASE(sysio_assert_message_fires, intrinsic_probe_fixture) {
-   BOOST_CHECK_THROW(t.run("samng"_n), sysio_assert_message_exception);
+   BOOST_CHECK_EXCEPTION(t.run("samng"_n), sysio_assert_message_exception,
+                         fc_exception_message_contains("probe-assert-message-should-throw"));
 }
 BOOST_FIXTURE_TEST_CASE(sysio_assert_message_empty, intrinsic_probe_fixture) {
    BOOST_CHECK_THROW(t.run("samngem"_n), sysio_assert_message_exception);
@@ -526,11 +520,8 @@ BOOST_FIXTURE_TEST_CASE(read_action_data_ok,   intrinsic_probe_fixture) { BOOST_
 BOOST_FIXTURE_TEST_CASE(read_action_data_zero, intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("radsm"_n)); }
 
 BOOST_FIXTURE_TEST_CASE(get_action_ok,  intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("gacok"_n));  }
-BOOST_FIXTURE_TEST_CASE(get_action_bad, intrinsic_probe_fixture) {
-   // Invalid type (99) triggers SYS_ASSERT(act_ptr) in apply_context; the -1
-   // sentinel path is only for valid-type / out-of-range-index.
-   BOOST_CHECK_THROW(t.run("gacbad"_n), action_not_found_exception);
-}
+// An index past the transaction's actions returns -1 rather than aborting.
+BOOST_FIXTURE_TEST_CASE(get_action_out_of_range, intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("gacbad"_n)); }
 
 BOOST_FIXTURE_TEST_CASE(read_transaction_ok,   intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("rtxok"_n)); }
 BOOST_FIXTURE_TEST_CASE(read_transaction_zero, intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("rtxsm"_n)); }

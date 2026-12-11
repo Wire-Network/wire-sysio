@@ -33,15 +33,14 @@ void bls_primitives_test::testg2add(const std::vector<uint8_t>& op1, const std::
     check(0 == std::memcmp(r, res.data(), sizeof(bls_g2)), "bls_g2_add: Result does not match");
 }
 
-void bls_primitives_test::testg1wsum(const std::vector<uint8_t>& points, const std::vector<uint8_t>& scalars, const uint32_t num, const std::vector<uint8_t>& res, int32_t expected_error)
+void bls_primitives_test::testg1wsum(const std::vector<uint8_t>& points, const std::vector<uint8_t>& scalars, const std::vector<uint8_t>& res, int32_t expected_error)
 {
     bls_g1 r{};
     int32_t error = internal_use_do_not_use::bls_g1_weighted_sum(
         reinterpret_cast<const char*>(points.data()),
-        num * sizeof(bls_g1),
+        points.size(),
         reinterpret_cast<const char*>(scalars.data()),
-        num * sizeof(bls_scalar),
-        num,
+        scalars.size(),
         reinterpret_cast<char*>(r),
         sizeof(bls_g1)
     );
@@ -49,15 +48,14 @@ void bls_primitives_test::testg1wsum(const std::vector<uint8_t>& points, const s
     check(0 == std::memcmp(r, res.data(), sizeof(bls_g1)), "bls_g1_exp: Result does not match");
 }
 
-void bls_primitives_test::testg2wsum(const std::vector<uint8_t>& points, const std::vector<uint8_t>& scalars, const uint32_t num, const std::vector<uint8_t>& res, int32_t expected_error)
+void bls_primitives_test::testg2wsum(const std::vector<uint8_t>& points, const std::vector<uint8_t>& scalars, const std::vector<uint8_t>& res, int32_t expected_error)
 {
     bls_g2 r{};
     int32_t error = internal_use_do_not_use::bls_g2_weighted_sum(
         reinterpret_cast<const char*>(points.data()),
-        num * sizeof(bls_g2),
+        points.size(),
         reinterpret_cast<const char*>(scalars.data()),
-        num * sizeof(bls_scalar),
-        num,
+        scalars.size(),
         reinterpret_cast<char*>(r),
         sizeof(bls_g2)
     );
@@ -65,15 +63,14 @@ void bls_primitives_test::testg2wsum(const std::vector<uint8_t>& points, const s
     check(0 == std::memcmp(r, res.data(), sizeof(bls_g2)), "bls_g2_exp: Result does not match");
 }
 
-void bls_primitives_test::testpairing(const std::vector<uint8_t>& g1_points, const std::vector<uint8_t>& g2_points, const uint32_t num, const std::vector<uint8_t>& res, int32_t expected_error)
+void bls_primitives_test::testpairing(const std::vector<uint8_t>& g1_points, const std::vector<uint8_t>& g2_points, const std::vector<uint8_t>& res, int32_t expected_error)
 {
     bls_gt r{};
     int32_t error = internal_use_do_not_use::bls_pairing(
         reinterpret_cast<const char*>(g1_points.data()),
-        num * sizeof(bls_g1),
+        g1_points.size(),
         reinterpret_cast<const char*>(g2_points.data()),
-        num * sizeof(bls_g2),
-        num,
+        g2_points.size(),
         reinterpret_cast<char*>(r),
         sizeof(bls_gt)
     );
@@ -138,15 +135,14 @@ void bls_primitives_test::testfpexp(const std::vector<uint8_t>& base, const std:
 }
 
 
-void bls_primitives_test::testfpmod(const std::vector<uint8_t>& s, const std::vector<uint8_t>& res, int32_t expected_error)
+void bls_primitives_test::testfpmod(const std::vector<uint8_t>& s, const std::vector<uint8_t>& res)
 {
     bls_fp r{};
-    int32_t error = internal_use_do_not_use::bls_fp_mod(
+    internal_use_do_not_use::bls_fp_mod(
         reinterpret_cast<const char*>(s.data()),
         sizeof(bls_scalar_large),
         reinterpret_cast<char*>(r),
         sizeof(bls_fp)
     );
-    check(error == expected_error, "bls_fp_mod: Error does not match");
     check(0 == std::memcmp(r, res.data(), sizeof(bls_fp)), "bls_fp_mod: Result does not match");
 }

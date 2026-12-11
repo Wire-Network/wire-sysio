@@ -155,8 +155,6 @@ namespace sysio::chain {
    {
       assert(!is_initialized);
 
-      published = control.pending_block_time();
-
       const auto& cfg = control.get_global_properties().configuration;
       auto& rl = control.get_mutable_resource_limits_manager();
 
@@ -1291,18 +1289,10 @@ namespace sysio::chain {
       }
    }
 
-   int64_t transaction_context::set_proposed_producers(vector<producer_authority> producers) {
-      if (producers.empty())
-         return -1; // SAVANNA depends on DISALLOW_EMPTY_PRODUCER_SCHEDULE
-
-      SYS_ASSERT(producers.size() <= config::max_proposers, wasm_execution_error,
-                 "Producer schedule exceeds the maximum proposer count for this chain");
-
+   void transaction_context::set_proposed_producers(vector<producer_authority> producers) {
       trx_blk_context.proposed_schedule_block_num = control.head().block_num() + 1;
       // proposed_schedule.version is set in assemble_block
       trx_blk_context.proposed_schedule.producers = std::move(producers);
-
-      return std::numeric_limits<uint32_t>::max();
    }
 
    void transaction_context::set_proposed_finalizers(finalizer_policy&& fin_pol) {

@@ -108,10 +108,6 @@ namespace sysio { namespace chain { namespace webassembly {
       fc::raw::pack( ds, itr->last_updated );
       fc::raw::pack( ds, auth );
 
-      auto copy_size = std::min( static_cast<size_t>(buffer.size()), data_size );
-      if( copy_size > 0 )
-         std::memcpy( buffer.data(), data.data(), copy_size );
-
-      return static_cast<int32_t>( data_size );
+      return static_cast<int32_t>( copy_to_buffer( data, buffer ) );
    }
 }}} // ns sysio::chain::webassembly

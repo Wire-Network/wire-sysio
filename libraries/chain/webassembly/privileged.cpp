@@ -16,9 +16,12 @@
 
 namespace sysio { namespace chain { namespace webassembly {
 
-   void interface::preactivate_feature( aligned_ptr<const digest_type> feature_digest ) {
+   void interface::preactivate_feature( span<const char> feature_digest ) {
       SYS_ASSERT(!context.trx_context.is_read_only(), wasm_execution_error, "preactivate_feature not allowed in a readonly transaction");
-      context.control.preactivate_feature( *feature_digest, context.trx_context.is_transient() );
+      assert_buffer_size( feature_digest.size(), sizeof(digest_type), "preactivate_feature", "feature digest" );
+      digest_type digest;
+      std::memcpy( digest.data(), feature_digest.data(), sizeof(digest_type) );
+      context.control.preactivate_feature( digest, context.trx_context.is_transient() );
    }
 
    void interface::set_resource_limits( account_name account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight ) {
@@ -31,7 +34,8 @@ namespace sysio { namespace chain { namespace webassembly {
       }
    }
 
-   void interface::get_resource_limits( account_name account, aligned_ptr<int64_t> ram_bytes, aligned_ptr<int64_t> net_weight, aligned_ptr<int64_t> cpu_weight ) const {
+   void interface::get_resource_limits( account_name account, value_ptr<int64_t> ram_bytes, value_ptr<int64_t> net_weight,
+                                        value_ptr<int64_t> cpu_weight ) const {
       if( context.is_released_account( account ) ) {
          *ram_bytes  = 0;
          *net_weight = 0;
@@ -40,12 +44,10 @@ namespace sysio { namespace chain { namespace webassembly {
          context.control.get_resource_limits_manager().get_account_limits( account, *ram_bytes, *net_weight,
                                                                            *cpu_weight );
       }
-      (void)aligned_ptr<int64_t>(std::move(ram_bytes));
-      (void)aligned_ptr<int64_t>(std::move(net_weight));
-      (void)aligned_ptr<int64_t>(std::move(cpu_weight));
    }
 
-   int64_t set_proposed_producers_common( apply_context& context, vector<producer_authority>&& producers ) {
+   /// Validates a proposed schedule and hands it to the controller.
+   static void set_proposed_producers_common( apply_context& context, vector<producer_authority>&& producers ) {
       // Structural validation (bounds, uniqueness, per-authority key/threshold sanity)
       // lives on proposer_policy::validate() so the snapshot-load path and this
       // intrinsic enforce identical invariants. Move the producers into a policy
@@ -75,8 +77,7 @@ namespace sysio { namespace chain { namespace webassembly {
                     "producer schedule includes a nonexisting account");
       }
 
-      return context.control.set_proposed_producers( context.trx_context,
-                                                     std::move(candidate.proposer_schedule.producers) );
+      context.control.set_proposed_producers( context.trx_context, std::move(candidate.proposer_schedule.producers) );
    }
 
    /// The one wasm parameters layout the host reads and writes.
@@ -88,16 +89,15 @@ namespace sysio { namespace chain { namespace webassembly {
       auto& gpo = context.control.get_global_properties();
       auto& params = gpo.wasm_configuration;
 
-      auto s = fc::raw::pack_size( wasm_parameters_version ) + fc::raw::pack_size( params );
+      const auto s = fc::raw::pack_size( wasm_parameters_version ) + fc::raw::pack_size( params );
       if ( packed_parameters.size() == 0 )
          return s;
 
-      if ( s <= packed_parameters.size() ) {
-         fc::datastream<char*> ds( packed_parameters.data(), s );
-         fc::raw::pack(ds, wasm_parameters_version);
-         fc::raw::pack(ds, params);
-      }
-      return s;
+      bytes packed( s );
+      fc::datastream<char*> ds( packed.data(), packed.size() );
+      fc::raw::pack(ds, wasm_parameters_version);
+      fc::raw::pack(ds, params);
+      return copy_to_buffer( packed, packed_parameters );
    }
    void interface::set_wasm_parameters_packed( span<const char> packed_parameters ) {
       SYS_ASSERT(!context.trx_context.is_read_only(), wasm_execution_error, "set_wasm_parameters_packed not allowed in a readonly transaction");
@@ -116,38 +116,13 @@ namespace sysio { namespace chain { namespace webassembly {
          }
       );
    }
-   int64_t interface::set_proposed_producers( span<const char> packed_producer_schedule) {
+   void interface::set_proposed_producers( span<const char> packed_producer_schedule ) {
       SYS_ASSERT(!context.trx_context.is_read_only(), wasm_execution_error, "set_proposed_producers not allowed in a readonly transaction");
       fc::datastream<const char*> ds( packed_producer_schedule.data(), packed_producer_schedule.size() );
-      std::vector<producer_authority> producers;
-      std::vector<legacy::producer_key> old_version;
-      fc::raw::unpack(ds, old_version);
+      vector<producer_authority> producers;
+      fc::raw::unpack(ds, producers);
       assert_all_unpacked(ds, "set_proposed_producers");
-
-      /*
-       * Up-convert the producers
-       */
-      for ( const auto& p : old_version ) {
-         producers.emplace_back( producer_authority{ p.producer_name, block_signing_authority_v0{ 1, {{p.block_signing_key, 1}} } } );
-      }
-
-      return set_proposed_producers_common( context, std::move(producers) );
-   }
-
-   int64_t interface::set_proposed_producers_ex( uint64_t packed_producer_format, span<const char> packed_producer_schedule) {
-      SYS_ASSERT(!context.trx_context.is_read_only(), wasm_execution_error, "set_proposed_producers_ex not allowed in a readonly transaction");
-      if (packed_producer_format == 0) {
-         return set_proposed_producers(std::move(packed_producer_schedule));
-      } else if (packed_producer_format == 1) {
-         fc::datastream<const char*> ds( packed_producer_schedule.data(), packed_producer_schedule.size() );
-         vector<producer_authority> producers;
-
-         fc::raw::unpack(ds, producers);
-         assert_all_unpacked(ds, "set_proposed_producers_ex");
-         return set_proposed_producers_common( context, std::move(producers) );
-      } else {
-         SYS_THROW(wasm_execution_error, "Producer schedule is in an unknown format!");
-      }
+      set_proposed_producers_common( context, std::move(producers) );
    }
 
    // format for packed_finalizer_policy
@@ -206,34 +181,6 @@ namespace sysio { namespace chain { namespace webassembly {
       context.trx_context.set_proposed_finalizers( std::move(finpol) );
    }
 
-   uint32_t interface::get_blockchain_parameters_packed( span<char> packed_blockchain_parameters ) const {
-      auto& gpo = context.control.get_global_properties();
-
-      const chain::chain_config_v0& cfg = gpo.configuration;
-      auto s = fc::raw::pack_size( cfg );
-      if( packed_blockchain_parameters.size() == 0 ) return s;
-
-      if ( s <= packed_blockchain_parameters.size() ) {
-         fc::datastream<char*> ds( packed_blockchain_parameters.data(), s );
-         fc::raw::pack(ds, cfg);
-         return s;
-      }
-      return 0;
-   }
-
-   void interface::set_blockchain_parameters_packed( span<const char> packed_blockchain_parameters ) {
-      SYS_ASSERT(!context.trx_context.is_read_only(), wasm_execution_error, "set_blockchain_parameters_packed not allowed in a readonly transaction");
-      fc::datastream<const char*> ds( packed_blockchain_parameters.data(), packed_blockchain_parameters.size() );
-      chain::chain_config_v0 cfg;
-      fc::raw::unpack(ds, cfg);
-      assert_all_unpacked(ds, "set_blockchain_parameters_packed");
-      cfg.validate();
-      context.db.modify( context.control.get_global_properties(),
-         [&]( auto& gprops ) {
-              gprops.configuration = cfg;
-      });
-   }
-   
    uint32_t interface::get_parameters_packed( span<const char> packed_parameter_ids, span<char> packed_parameters) const{
       fc::datastream<const char*> ds_ids( packed_parameter_ids.data(), packed_parameter_ids.size() );
 
@@ -243,16 +190,13 @@ namespace sysio { namespace chain { namespace webassembly {
       assert_all_unpacked(ds_ids, "get_parameters_packed");
       const config_range config_range(cfg, std::move(ids), {context.control});
       
-      auto size = fc::raw::pack_size( config_range );
+      const auto size = fc::raw::pack_size( config_range );
       if( packed_parameters.size() == 0 ) return size;
 
-      SYS_ASSERT(size <= packed_parameters.size(),
-                 chain::config_parse_error,
-                 "get_parameters_packed: buffer size is smaller than {}", size);
-      
-      fc::datastream<char*> ds( packed_parameters.data(), size );
+      bytes packed( size );
+      fc::datastream<char*> ds( packed.data(), packed.size() );
       fc::raw::pack( ds, config_range );
-      return size;
+      return copy_to_buffer( packed, packed_parameters );
    }
 
    void interface::set_parameters_packed( span<const char> packed_parameters ){

@@ -21,7 +21,7 @@ extern "C" {
    void apply( uint64_t receiver, uint64_t code, uint64_t action ) {
 
       if ( action != WASM_TEST_ACTION("test_checktime", "checktime_no_auth_failure") )
-         require_auth(code);
+         require_auth(name{code});
 
       //test_types
       WASM_TEST_HANDLER( test_types, types_size     );
@@ -102,7 +102,6 @@ extern "C" {
       WASM_TEST_HANDLER   ( test_action, test_current_time          );
       WASM_TEST_HANDLER   ( test_action, test_abort                 );
       WASM_TEST_HANDLER_EX( test_action, test_current_receiver      );
-      WASM_TEST_HANDLER   ( test_action, test_publication_time      );
       WASM_TEST_HANDLER   ( test_action, test_assert_code           );
       WASM_TEST_HANDLER_EX( test_action, test_ram_billing_in_notify );
       WASM_TEST_HANDLER_EX( test_action, test_action_ordinal1       );
@@ -129,6 +128,7 @@ extern "C" {
       WASM_TEST_HANDLER( test_print, test_printsf    );
       WASM_TEST_HANDLER( test_print, test_printdf    );
       WASM_TEST_HANDLER( test_print, test_printqf    );
+      WASM_TEST_HANDLER( test_print, test_print_fmt  );
 
       //test crypto
       WASM_TEST_HANDLER( test_crypto, test_recover_key              );

@@ -40,50 +40,13 @@ namespace sysiosystem {
       });
    }
 
-#ifdef SYSTEM_BLOCKCHAIN_PARAMETERS
-   extern "C" [[sysio::wasm_import]] void set_parameters_packed(const void*, size_t);
-#endif
-
    void system_contract::setparams( const blockchain_parameters_t& params ) {
       require_auth( get_self() );
       _global.modify( get_self(), [&]( auto& g ) {
          (sysio::blockchain_parameters&)(g) = params;
          check( 3 <= g.max_authority_depth, "max_authority_depth should be at least 3" );
       });
-#ifndef SYSTEM_BLOCKCHAIN_PARAMETERS
       set_blockchain_parameters( params );
-#else
-      constexpr size_t param_count = 18;
-      // an upper bound on the serialized size
-      char buf[1 + sizeof(params) + param_count];
-      datastream<char*> stream(buf, sizeof(buf));
-
-      stream << uint8_t(param_count);
-      stream << uint8_t(0) << params.max_block_net_usage
-             << uint8_t(1) << params.target_block_net_usage_pct
-             << uint8_t(2) << params.max_transaction_net_usage
-             << uint8_t(3) << params.net_usage_leeway
-
-             << uint8_t(4) << params.max_block_cpu_usage
-             << uint8_t(5) << params.target_block_cpu_usage_pct
-             << uint8_t(6) << params.max_transaction_cpu_usage
-             << uint8_t(7) << params.min_transaction_cpu_usage
-
-             << uint8_t(8) << params.max_transaction_lifetime
-             << uint8_t(9) << params.max_transaction_delay
-             << uint8_t(10) << params.max_inline_action_size
-             << uint8_t(11) << params.max_inline_action_depth
-             << uint8_t(12) << params.max_authority_depth
-
-             << uint8_t(13) << params.max_action_return_value_size
-             << uint8_t(14) << params.max_kv_key_size
-             << uint8_t(15) << params.max_kv_value_size
-             << uint8_t(16) << params.max_kv_secondary_key_size
-
-             << uint8_t(17) << params.notify_cpu_stipend;
-
-      set_parameters_packed(buf, stream.tellp());
-#endif
    }
 
    // The limits on contract WebAssembly modules
@@ -187,7 +150,7 @@ namespace sysiosystem {
 
    void system_contract::setprodkeys( const std::vector<sysio::producer_key>& schedule ) {
       require_auth( get_self() );
-      set_proposed_producers( schedule );
+      set_proposed_producers( sysio::to_producer_authorities( schedule ) );
    }
 
    void system_contract::setacctnet( const name& account, const std::optional<int64_t>& net_weight ) {

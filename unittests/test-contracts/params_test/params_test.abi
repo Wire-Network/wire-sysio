@@ -4,17 +4,17 @@
     "types": [],
     "structs": [
         {
+            "name": "getshort",
+            "base": "",
+            "fields": []
+        },
+        {
             "name": "getthrow1",
             "base": "",
             "fields": []
         },
         {
             "name": "getthrow2",
-            "base": "",
-            "fields": []
-        },
-        {
-            "name": "getthrow3",
             "base": "",
             "fields": []
         },
@@ -66,6 +66,11 @@
     ],
     "actions": [
         {
+            "name": "getshort",
+            "type": "getshort",
+            "ricardian_contract": ""
+        },
+        {
             "name": "getthrow1",
             "type": "getthrow1",
             "ricardian_contract": ""
@@ -73,11 +78,6 @@
         {
             "name": "getthrow2",
             "type": "getthrow2",
-            "ricardian_contract": ""
-        },
-        {
-            "name": "getthrow3",
-            "type": "getthrow3",
             "ricardian_contract": ""
         },
         {

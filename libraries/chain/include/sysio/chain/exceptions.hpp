@@ -291,14 +291,10 @@ namespace sysio { namespace chain {
                                     3050003, "sysio_assert_message assertion failure" )
       FC_DECLARE_DERIVED_EXCEPTION( sysio_assert_code_exception, action_validate_exception,
                                     3050004, "sysio_assert_code assertion failure" )
-      FC_DECLARE_DERIVED_EXCEPTION( action_not_found_exception, action_validate_exception,
-                                    3050005, "Action can not be found" )
       FC_DECLARE_DERIVED_EXCEPTION( action_data_and_struct_mismatch, action_validate_exception,
                                     3050006, "Mismatch between action data and its struct" )
       FC_DECLARE_DERIVED_EXCEPTION( unaccessible_api, action_validate_exception,
                                     3050007, "Attempt to use unaccessible API" )
-      FC_DECLARE_DERIVED_EXCEPTION( abort_called, action_validate_exception,
-                                    3050008, "Abort Called" )
       FC_DECLARE_DERIVED_EXCEPTION( inline_action_too_big, action_validate_exception,
                                     3050009, "Inline Action exceeds maximum size limit" )
       FC_DECLARE_DERIVED_EXCEPTION( unauthorized_ram_usage_increase, action_validate_exception,

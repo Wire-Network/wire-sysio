@@ -153,7 +153,9 @@ void test_max_mutable_global_bytes(T& chain, int32_t n_globals, int32_t oversize
    std::string code = [&] {
       std::ostringstream ss;
       ss << "(module ";
-      ss << " (func $sysio_assert (import \"env\" \"sysio_assert\") (param i32 i32))";
+      ss << " (func $sysio_assert_message (import \"env\" \"sysio_assert_message\") (param i32 i32))";
+      ss << " (func $sysio_assert (param $cond i32) (param $msg i32)"
+            " (if (i32.eqz (get_local $cond)) (then (call $sysio_assert_message (get_local $msg) (i32.const 0)))))";
       ss << " (memory 1)";
       for(int i = 0; i < n_globals + oversize; i += 4)
          ss << "(global (mut i32) (i32.const " << i << "))";
@@ -203,7 +205,7 @@ static const char many_imports_wast[] = R"=====(
   (func (export "apply") (param i64 i64 i64))
 )
 )=====";
-static const char one_import[] =  "(func (import \"env\" \"abort\"))";
+static const char one_import[] =  "(func (import \"env\" \"action_data_size\") (result i32))";
 
 static const char many_globals_wast[] = R"=====(
 (module
@@ -413,7 +415,14 @@ BOOST_DATA_TEST_CASE_F(wasm_config_tester<savanna_validating_tester>, max_sectio
 
 static const char max_linear_memory_wast[] = R"=====(
 (module
-  (import "env" "sysio_assert" (func $$sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $$sysio_assert_message (param i32 i32)))
+  (func $$sysio_assert (param $$cond i32) (param $$msg i32) (local $$len i32)
+   (if (i32.eqz (get_local $$cond)) (then
+    (block $$done (loop $$scan
+     (br_if $$done (i32.eqz (i32.load8_u (i32.add (get_local $$msg) (get_local $$len)))))
+     (set_local $$len (i32.add (get_local $$len) (i32.const 1)))
+     (br $$scan)))
+    (call $$sysio_assert_message (get_local $$msg) (get_local $$len)))))
   (memory 4)
   (data (i32.const ${OFFSET}) "\11\22\33\44")
   (func (export "apply") (param i64 i64 i64)
@@ -576,7 +585,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       auto name_const = [](name n) { return std::to_string(static_cast<int64_t>(n.to_uint64_t())); };
       std::stringstream ss;
       ss << "(module "
-         << " (import \"env\" \"sysio_assert\" (func $assert (param i32 i32)))"
+         << " (import \"env\" \"sysio_assert_message\" (func $assert (param i32 i32)))"
          << " (import \"env\" \"sysio_exit\" (func $exit (param i32)))"
          << " (memory 1)"
          << " (func (export \"apply\") (param i64 i64 i64)"
@@ -809,19 +818,7 @@ BOOST_DATA_TEST_CASE_F( wasm_config_tester<savanna_validating_tester>, max_symbo
    test_max_symbol_bytes_export(*this, n_symbol, oversize, wast);
 }
 
-static const char max_symbol_import_wast[] = R"=====(
-(module
-  (func (import "env" "set_blockchain_parameters_packed") (param i32 i32))
-  (func (export "apply") (param i64 i64 i64))
-)
-)=====";
-
-// Skipped: No KV intrinsic name exceeds 32 chars (the minimum max_symbol_bytes).
-// Legacy db_idx_long_double_find_secondary (37 chars) was removed with DB->KV migration.
-BOOST_AUTO_TEST_CASE_TEMPLATE( max_symbol_bytes_import, T, wasm_config_testers ) {
-   (void)max_symbol_import_wast; // suppress unused
-   // Test is not feasible after KV migration: all KV import names are <= 32 chars.
-}
+// max_symbol_bytes on imports has no test: no intrinsic name is longer than 32 chars, the smallest max_symbol_bytes.
 
 static const std::vector<uint8_t> small_contract_wasm{
    0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00,
@@ -1187,10 +1184,25 @@ static const char check_get_wasm_parameters_wast[] = R"======(
   (import "env" "get_wasm_parameters_packed" (func $get_wasm_parameters_packed (param i32 i32 i32) (result i32)))
   (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
   (import "env" "action_data_size" (func $action_data_size (result i32)))
-  (import "env" "memcmp" (func $memcmp (param i32 i32 i32) (result i32)))
   (import "env" "memset" (func $memset (param i32 i32 i32) (result i32)))
-  (import "env" "printhex" (func $printhex (param i32 i32)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
+  (func $memcmp (param $a i32) (param $b i32) (param $n i32) (result i32) (local $i i32) (local $x i32) (local $y i32)
+   (block $done (loop $scan
+    (br_if $done (i32.ge_u (get_local $i) (get_local $n)))
+    (set_local $x (i32.load8_u (i32.add (get_local $a) (get_local $i))))
+    (set_local $y (i32.load8_u (i32.add (get_local $b) (get_local $i))))
+    (if (i32.lt_u (get_local $x) (get_local $y)) (then (return (i32.const -1))))
+    (if (i32.gt_u (get_local $x) (get_local $y)) (then (return (i32.const 1))))
+    (set_local $i (i32.add (get_local $i) (i32.const 1)))
+    (br $scan)))
+   (i32.const 0))
   (memory 1)
   (func (export "apply") (param i64 i64 i64)
      (drop (call $read_action_data (i32.const 0) (call $action_data_size)))
@@ -1198,7 +1210,6 @@ static const char check_get_wasm_parameters_wast[] = R"======(
      (drop (call $get_wasm_parameters_packed (i32.const 256) (call $action_data_size) (i32.const 0)))
      (if (call $memcmp (i32.const 0) (i32.const 256) (call $action_data_size))
         (then
-          (call $printhex (i32.const 256) (call $action_data_size))
           (call $sysio_assert (i32.const 0) (i32.const 512))
         )
      )
@@ -1249,8 +1260,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( get_wasm_parameters_test, T, validating_testers )
    check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config(original_params)));
    // Extra space is left unmodified
    check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config(original_params), static_cast<unsigned char>(0xFF)));
-   // Does nothing if the buffer is too small
-   check_wasm_params(std::vector<char>(fc::raw::pack_size(uint32_t{0}) + fc::raw::pack_size(original_params) - 1, '\xFF'));
+   // A buffer one byte short gets the prefix
+   std::vector<char> short_by_one = fc::raw::pack(uint32_t{0}, wasm_config(original_params));
+   short_by_one.pop_back();
+   check_wasm_params(short_by_one);
 
    // Test case sanity check
    BOOST_CHECK_THROW(check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config{ 0,0,0,0,0,0,0,0,0,0,0 })), fc::exception);

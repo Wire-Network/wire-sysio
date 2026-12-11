@@ -19,8 +19,6 @@
 using namespace sysio::chain;
 using sysio::chain::webassembly::native_module::native_context_stack;
 
-// Helper: construct aligned_span from pointer + size
-// aligned_span<const char> = argument_proxy<span<const char>> with constructor (void*, uint32_t)
 // For native code, memory is already in host address space - no WASM bounds checking needed.
 
 // ============================================================================
@@ -28,19 +26,15 @@ using sysio::chain::webassembly::native_module::native_context_stack;
 // ============================================================================
 
 INTRINSIC_EXPORT
-void sysio_assert(uint32_t test, const char* msg) {
-   native_context_stack::current()->sysio_assert(checked_bool(test), null_terminated_ptr{msg});
+[[noreturn]] void sysio_assert_message(const char* msg, uint32_t msg_len) {
+   native_context_stack::current()->sysio_assert_message(span<const char>{msg, msg_len});
+   __builtin_unreachable(); // sysio_assert_message throws
 }
 
 INTRINSIC_EXPORT
-void sysio_assert_message(uint32_t test, const char* msg, uint32_t msg_len) {
-   native_context_stack::current()->sysio_assert_message(checked_bool(test),
-                                                         aligned_span<const char>{(void*)msg, msg_len});
-}
-
-INTRINSIC_EXPORT
-void sysio_assert_code(uint32_t test, uint64_t code) {
-   native_context_stack::current()->sysio_assert_code(checked_bool(test), code);
+[[noreturn]] void sysio_assert_code(uint64_t code) {
+   native_context_stack::current()->sysio_assert_code(code);
+   __builtin_unreachable(); // sysio_assert_code throws
 }
 
 INTRINSIC_EXPORT
@@ -60,8 +54,8 @@ uint32_t get_block_num() {
 }
 
 INTRINSIC_EXPORT
-bool is_feature_activated(const void* feature_digest) {
-   return native_context_stack::current()->is_feature_activated(aligned_ptr<const digest_type>{(void*)feature_digest});
+bool is_feature_activated(const char* feature_digest, uint32_t len) {
+   return native_context_stack::current()->is_feature_activated(span<const char>{feature_digest, len});
 }
 
 INTRINSIC_EXPORT
@@ -80,7 +74,7 @@ int64_t get_ram_usage(uint64_t account) {
 
 INTRINSIC_EXPORT
 uint32_t read_action_data(void* msg, uint32_t len) {
-   return native_context_stack::current()->read_action_data(aligned_span<char>{msg, len});
+   return native_context_stack::current()->read_action_data(span<char>{static_cast<char*>(msg), len});
 }
 
 INTRINSIC_EXPORT
@@ -91,11 +85,6 @@ uint32_t action_data_size() {
 INTRINSIC_EXPORT
 uint64_t current_receiver() {
    return native_context_stack::current()->current_receiver().to_uint64_t();
-}
-
-INTRINSIC_EXPORT
-uint64_t publication_time() {
-   return native_context_stack::current()->publication_time();
 }
 
 INTRINSIC_EXPORT
@@ -145,75 +134,57 @@ uint32_t get_code_hash(uint64_t account, uint32_t struct_version, char* result_b
 // ============================================================================
 
 INTRINSIC_EXPORT
-void assert_sha256(const char* data, uint32_t datalen, const void* hash_val) {
-   native_context_stack::current()->assert_sha256(
-      aligned_span<const char>{(void*)data, datalen},
-      aligned_ptr<const fc::sha256>{(void*)hash_val});
+void assert_sha256(const char* data, uint32_t datalen, const char* hash, uint32_t hash_len) {
+   native_context_stack::current()->assert_sha256(span<const char>{data, datalen}, span<const char>{hash, hash_len});
 }
 
 INTRINSIC_EXPORT
-void assert_sha1(const char* data, uint32_t datalen, const void* hash_val) {
-   native_context_stack::current()->assert_sha1(
-      aligned_span<const char>{(void*)data, datalen},
-      aligned_ptr<const fc::sha1>{(void*)hash_val});
+void assert_sha1(const char* data, uint32_t datalen, const char* hash, uint32_t hash_len) {
+   native_context_stack::current()->assert_sha1(span<const char>{data, datalen}, span<const char>{hash, hash_len});
 }
 
 INTRINSIC_EXPORT
-void assert_sha512(const char* data, uint32_t datalen, const void* hash_val) {
-   native_context_stack::current()->assert_sha512(
-      aligned_span<const char>{(void*)data, datalen},
-      aligned_ptr<const fc::sha512>{(void*)hash_val});
+void assert_sha512(const char* data, uint32_t datalen, const char* hash, uint32_t hash_len) {
+   native_context_stack::current()->assert_sha512(span<const char>{data, datalen}, span<const char>{hash, hash_len});
 }
 
 INTRINSIC_EXPORT
-void assert_ripemd160(const char* data, uint32_t datalen, const void* hash_val) {
-   native_context_stack::current()->assert_ripemd160(
-      aligned_span<const char>{(void*)data, datalen},
-      aligned_ptr<const fc::ripemd160>{(void*)hash_val});
+void assert_ripemd160(const char* data, uint32_t datalen, const char* hash, uint32_t hash_len) {
+   native_context_stack::current()->assert_ripemd160(span<const char>{data, datalen}, span<const char>{hash, hash_len});
 }
 
 INTRINSIC_EXPORT
-void sha256(const char* data, uint32_t datalen, void* hash_val) {
-   native_context_stack::current()->sha256(
-      aligned_span<const char>{(void*)data, datalen},
-      aligned_ptr<fc::sha256>{hash_val});
+void sha256(const char* data, uint32_t datalen, char* hash, uint32_t hash_len) {
+   native_context_stack::current()->sha256(span<const char>{data, datalen}, span<char>{hash, hash_len});
 }
 
 INTRINSIC_EXPORT
-void sha1(const char* data, uint32_t datalen, void* hash_val) {
-   native_context_stack::current()->sha1(
-      aligned_span<const char>{(void*)data, datalen},
-      aligned_ptr<fc::sha1>{hash_val});
+void sha1(const char* data, uint32_t datalen, char* hash, uint32_t hash_len) {
+   native_context_stack::current()->sha1(span<const char>{data, datalen}, span<char>{hash, hash_len});
 }
 
 INTRINSIC_EXPORT
-void sha512(const char* data, uint32_t datalen, void* hash_val) {
-   native_context_stack::current()->sha512(
-      aligned_span<const char>{(void*)data, datalen},
-      aligned_ptr<fc::sha512>{hash_val});
+void sha512(const char* data, uint32_t datalen, char* hash, uint32_t hash_len) {
+   native_context_stack::current()->sha512(span<const char>{data, datalen}, span<char>{hash, hash_len});
 }
 
 INTRINSIC_EXPORT
-void ripemd160(const char* data, uint32_t datalen, void* hash_val) {
-   native_context_stack::current()->ripemd160(
-      aligned_span<const char>{(void*)data, datalen},
-      aligned_ptr<fc::ripemd160>{hash_val});
+void ripemd160(const char* data, uint32_t datalen, char* hash, uint32_t hash_len) {
+   native_context_stack::current()->ripemd160(span<const char>{data, datalen}, span<char>{hash, hash_len});
 }
 
 INTRINSIC_EXPORT
-int32_t recover_key(const void* digest, const char* sig, size_t siglen, char* pub, size_t publen) {
-   return native_context_stack::current()->recover_key(
-      aligned_ptr<const fc::sha256>{(void*)digest},
-      aligned_span<const char>{(void*)sig, (uint32_t)siglen},
-      aligned_span<char>{(void*)pub, (uint32_t)publen});
+int32_t recover_key(const char* digest, uint32_t digest_len, const char* sig, uint32_t siglen, char* pub,
+                    uint32_t publen) {
+   return native_context_stack::current()->recover_key(span<const char>{digest, digest_len},
+                                                       span<const char>{sig, siglen}, span<char>{pub, publen});
 }
 
 INTRINSIC_EXPORT
-void assert_recover_key(const void* digest, const char* sig, size_t siglen, const char* pub, size_t publen) {
-   native_context_stack::current()->assert_recover_key(
-      aligned_ptr<const fc::sha256>{(void*)digest},
-      aligned_span<const char>{(void*)sig, (uint32_t)siglen},
-      aligned_span<const char>{(void*)pub, (uint32_t)publen});
+void assert_recover_key(const char* digest, uint32_t digest_len, const char* sig, uint32_t siglen, const char* pub,
+                        uint32_t publen) {
+   native_context_stack::current()->assert_recover_key(span<const char>{digest, digest_len},
+                                                       span<const char>{sig, siglen}, span<const char>{pub, publen});
 }
 
 // ============================================================================
@@ -221,58 +192,8 @@ void assert_recover_key(const void* digest, const char* sig, size_t siglen, cons
 // ============================================================================
 
 INTRINSIC_EXPORT
-void prints(const char* str) {
-   native_context_stack::current()->prints(null_terminated_ptr{str});
-}
-
-INTRINSIC_EXPORT
-void prints_l(const char* str, uint32_t len) {
-   native_context_stack::current()->prints_l(aligned_span<const char>{(void*)str, len});
-}
-
-INTRINSIC_EXPORT
-void printi(int64_t val) {
-   native_context_stack::current()->printi(val);
-}
-
-INTRINSIC_EXPORT
-void printui(uint64_t val) {
-   native_context_stack::current()->printui(val);
-}
-
-INTRINSIC_EXPORT
-void printi128(const void* val) {
-   native_context_stack::current()->printi128(aligned_ptr<const __int128>{(void*)val});
-}
-
-INTRINSIC_EXPORT
-void printui128(const void* val) {
-   native_context_stack::current()->printui128(aligned_ptr<const unsigned __int128>{(void*)val});
-}
-
-INTRINSIC_EXPORT
-void printsf(float val) {
-   native_context_stack::current()->printsf(::to_softfloat32(val));
-}
-
-INTRINSIC_EXPORT
-void printdf(double val) {
-   native_context_stack::current()->printdf(::to_softfloat64(val));
-}
-
-INTRINSIC_EXPORT
-void printqf(const void* val) {
-   native_context_stack::current()->printqf(aligned_ptr<const softfloat128_t>{(void*)val});
-}
-
-INTRINSIC_EXPORT
-void printn(uint64_t name_val) {
-   native_context_stack::current()->printn(name{name_val});
-}
-
-INTRINSIC_EXPORT
-void printhex(const void* data, uint32_t datalen) {
-   native_context_stack::current()->printhex(aligned_span<const char>{(void*)data, datalen});
+void print_fmt(const char* fmt, uint32_t fmt_len, const char* args, uint32_t args_len) {
+   native_context_stack::current()->print_fmt(span<const char>{fmt, fmt_len}, span<const char>{args, args_len});
 }
 
 // ============================================================================
@@ -316,22 +237,22 @@ int32_t kv_it_create(uint32_t table_id, uint64_t code, const char* prefix, uint3
 
 INTRINSIC_EXPORT
 int32_t kv_it_next(int32_t handle, char* key, uint32_t key_len, char* value, uint32_t value_len, uint32_t* key_size, uint32_t* value_size) {
-   return native_context_stack::current()->kv_it_next(handle, span<char>{key, key_len}, span<char>{value, value_len}, aligned_ptr<uint32_t>{key_size}, aligned_ptr<uint32_t>{value_size});
+   return native_context_stack::current()->kv_it_next(handle, span<char>{key, key_len}, span<char>{value, value_len}, value_ptr<uint32_t>{key_size}, value_ptr<uint32_t>{value_size});
 }
 
 INTRINSIC_EXPORT
 int32_t kv_it_prev(int32_t handle, char* key, uint32_t key_len, char* value, uint32_t value_len, uint32_t* key_size, uint32_t* value_size) {
-   return native_context_stack::current()->kv_it_prev(handle, span<char>{key, key_len}, span<char>{value, value_len}, aligned_ptr<uint32_t>{key_size}, aligned_ptr<uint32_t>{value_size});
+   return native_context_stack::current()->kv_it_prev(handle, span<char>{key, key_len}, span<char>{value, value_len}, value_ptr<uint32_t>{key_size}, value_ptr<uint32_t>{value_size});
 }
 
 INTRINSIC_EXPORT
 int32_t kv_it_lower_bound(int32_t handle, const char* seek, uint32_t seek_len, char* key, uint32_t key_len, char* value, uint32_t value_len, uint32_t* key_size, uint32_t* value_size) {
-   return native_context_stack::current()->kv_it_lower_bound(handle, span<const char>{seek, seek_len}, span<char>{key, key_len}, span<char>{value, value_len}, aligned_ptr<uint32_t>{key_size}, aligned_ptr<uint32_t>{value_size});
+   return native_context_stack::current()->kv_it_lower_bound(handle, span<const char>{seek, seek_len}, span<char>{key, key_len}, span<char>{value, value_len}, value_ptr<uint32_t>{key_size}, value_ptr<uint32_t>{value_size});
 }
 
 INTRINSIC_EXPORT
 int32_t kv_it_read(int32_t handle, uint32_t offset, char* key, uint32_t key_len, char* value, uint32_t value_len, uint32_t* key_size, uint32_t* value_size) {
-   return native_context_stack::current()->kv_it_read(handle, offset, span<char>{key, key_len}, span<char>{value, value_len}, aligned_ptr<uint32_t>{key_size}, aligned_ptr<uint32_t>{value_size});
+   return native_context_stack::current()->kv_it_read(handle, offset, span<char>{key, key_len}, span<char>{value, value_len}, value_ptr<uint32_t>{key_size}, value_ptr<uint32_t>{value_size});
 }
 
 INTRINSIC_EXPORT
@@ -346,22 +267,22 @@ int32_t kv_idx_create(uint32_t table_id, uint64_t code, const char* prefix, uint
 
 INTRINSIC_EXPORT
 int32_t kv_idx_next(int32_t handle, char* sec_key, uint32_t sec_key_len, char* pri_key, uint32_t pri_key_len, uint32_t* sec_size, uint32_t* pri_size) {
-   return native_context_stack::current()->kv_idx_next(handle, span<char>{sec_key, sec_key_len}, span<char>{pri_key, pri_key_len}, aligned_ptr<uint32_t>{sec_size}, aligned_ptr<uint32_t>{pri_size});
+   return native_context_stack::current()->kv_idx_next(handle, span<char>{sec_key, sec_key_len}, span<char>{pri_key, pri_key_len}, value_ptr<uint32_t>{sec_size}, value_ptr<uint32_t>{pri_size});
 }
 
 INTRINSIC_EXPORT
 int32_t kv_idx_prev(int32_t handle, char* sec_key, uint32_t sec_key_len, char* pri_key, uint32_t pri_key_len, uint32_t* sec_size, uint32_t* pri_size) {
-   return native_context_stack::current()->kv_idx_prev(handle, span<char>{sec_key, sec_key_len}, span<char>{pri_key, pri_key_len}, aligned_ptr<uint32_t>{sec_size}, aligned_ptr<uint32_t>{pri_size});
+   return native_context_stack::current()->kv_idx_prev(handle, span<char>{sec_key, sec_key_len}, span<char>{pri_key, pri_key_len}, value_ptr<uint32_t>{sec_size}, value_ptr<uint32_t>{pri_size});
 }
 
 INTRINSIC_EXPORT
 int32_t kv_idx_lower_bound(int32_t handle, const char* seek, uint32_t seek_len, char* sec_key, uint32_t sec_key_len, char* pri_key, uint32_t pri_key_len, uint32_t* sec_size, uint32_t* pri_size) {
-   return native_context_stack::current()->kv_idx_lower_bound(handle, span<const char>{seek, seek_len}, span<char>{sec_key, sec_key_len}, span<char>{pri_key, pri_key_len}, aligned_ptr<uint32_t>{sec_size}, aligned_ptr<uint32_t>{pri_size});
+   return native_context_stack::current()->kv_idx_lower_bound(handle, span<const char>{seek, seek_len}, span<char>{sec_key, sec_key_len}, span<char>{pri_key, pri_key_len}, value_ptr<uint32_t>{sec_size}, value_ptr<uint32_t>{pri_size});
 }
 
 INTRINSIC_EXPORT
 int32_t kv_idx_read(int32_t handle, char* sec_key, uint32_t sec_key_len, char* pri_key, uint32_t pri_key_len, uint32_t* sec_size, uint32_t* pri_size) {
-   return native_context_stack::current()->kv_idx_read(handle, span<char>{sec_key, sec_key_len}, span<char>{pri_key, pri_key_len}, aligned_ptr<uint32_t>{sec_size}, aligned_ptr<uint32_t>{pri_size});
+   return native_context_stack::current()->kv_idx_read(handle, span<char>{sec_key, sec_key_len}, span<char>{pri_key, pri_key_len}, value_ptr<uint32_t>{sec_size}, value_ptr<uint32_t>{pri_size});
 }
 
 INTRINSIC_EXPORT
@@ -380,38 +301,17 @@ int32_t kv_idx_find(uint32_t table_id, uint64_t code, const char* prefix, uint32
 
 INTRINSIC_EXPORT
 void send_inline(char* serialized_action, size_t size) {
-   native_context_stack::current()->send_inline(aligned_span<const char>{(void*)serialized_action, (uint32_t)size});
+   native_context_stack::current()->send_inline(span<const char>{serialized_action, size});
 }
 
 INTRINSIC_EXPORT
 int32_t read_transaction(char* buffer, size_t buffer_size) {
-   return native_context_stack::current()->read_transaction(aligned_span<char>{(void*)buffer, (uint32_t)buffer_size});
+   return native_context_stack::current()->read_transaction(span<char>{buffer, buffer_size});
 }
 
 INTRINSIC_EXPORT
-int32_t transaction_size() {
-   return native_context_stack::current()->transaction_size();
-}
-
-INTRINSIC_EXPORT
-int32_t expiration() {
-   return native_context_stack::current()->expiration();
-}
-
-INTRINSIC_EXPORT
-int32_t tapos_block_num() {
-   return native_context_stack::current()->tapos_block_num();
-}
-
-INTRINSIC_EXPORT
-int32_t tapos_block_prefix() {
-   return native_context_stack::current()->tapos_block_prefix();
-}
-
-INTRINSIC_EXPORT
-int32_t get_action(uint32_t type, uint32_t index, char* buffer, size_t buffer_size) {
-   return native_context_stack::current()->get_action(type, index,
-      aligned_span<char>{(void*)buffer, (uint32_t)buffer_size});
+int32_t get_action(uint32_t index, char* buffer, size_t buffer_size) {
+   return native_context_stack::current()->get_action(index, span<char>{buffer, buffer_size});
 }
 
 // ============================================================================
@@ -425,22 +325,8 @@ void set_resource_limits(uint64_t account, int64_t ram_bytes, int64_t net_weight
 
 INTRINSIC_EXPORT
 void get_resource_limits(uint64_t account, int64_t* ram_bytes, int64_t* net_weight, int64_t* cpu_weight) {
-   native_context_stack::current()->get_resource_limits(name{account},
-      aligned_ptr<int64_t, 8>{(void*)ram_bytes},
-      aligned_ptr<int64_t, 8>{(void*)net_weight},
-      aligned_ptr<int64_t, 8>{(void*)cpu_weight});
-}
-
-INTRINSIC_EXPORT
-uint32_t get_blockchain_parameters_packed(char* data, uint32_t datalen) {
-   return native_context_stack::current()->get_blockchain_parameters_packed(
-      aligned_span<char>{(void*)data, datalen});
-}
-
-INTRINSIC_EXPORT
-void set_blockchain_parameters_packed(const char* data, uint32_t datalen) {
-   native_context_stack::current()->set_blockchain_parameters_packed(
-      aligned_span<const char>{(void*)data, datalen});
+   native_context_stack::current()->get_resource_limits(name{account}, value_ptr<int64_t>{ram_bytes},
+                                                        value_ptr<int64_t>{net_weight}, value_ptr<int64_t>{cpu_weight});
 }
 
 INTRINSIC_EXPORT
@@ -458,14 +344,12 @@ void set_parameters_packed(const char* params, uint32_t params_len) {
 
 INTRINSIC_EXPORT
 uint32_t get_wasm_parameters_packed(char* data, uint32_t datalen, uint32_t max_version) {
-   return native_context_stack::current()->get_wasm_parameters_packed(
-      aligned_span<char>{(void*)data, datalen}, max_version);
+   return native_context_stack::current()->get_wasm_parameters_packed(span<char>{data, datalen}, max_version);
 }
 
 INTRINSIC_EXPORT
 void set_wasm_parameters_packed(const char* data, uint32_t datalen) {
-   native_context_stack::current()->set_wasm_parameters_packed(
-      aligned_span<const char>{(void*)data, datalen});
+   native_context_stack::current()->set_wasm_parameters_packed(span<const char>{data, datalen});
 }
 
 INTRINSIC_EXPORT
@@ -479,20 +363,13 @@ void set_privileged(uint64_t account, bool is_priv) {
 }
 
 INTRINSIC_EXPORT
-void preactivate_feature(const void* feature_digest) {
-   native_context_stack::current()->preactivate_feature(aligned_ptr<const digest_type>{(void*)feature_digest});
+void preactivate_feature(const char* feature_digest, uint32_t len) {
+   native_context_stack::current()->preactivate_feature(span<const char>{feature_digest, len});
 }
 
 INTRINSIC_EXPORT
-int64_t set_proposed_producers(const char* data, size_t datalen) {
-   return native_context_stack::current()->set_proposed_producers(
-      aligned_span<const char>{(void*)data, (uint32_t)datalen});
-}
-
-INTRINSIC_EXPORT
-int64_t set_proposed_producers_ex(uint64_t format, const char* data, size_t datalen) {
-   return native_context_stack::current()->set_proposed_producers_ex(format,
-      aligned_span<const char>{(void*)data, (uint32_t)datalen});
+void set_proposed_producers(const char* data, uint32_t datalen) {
+   native_context_stack::current()->set_proposed_producers(span<const char>{data, datalen});
 }
 
 INTRINSIC_EXPORT
@@ -517,9 +394,9 @@ int32_t check_transaction_authorization(const char* trx_data, uint32_t trx_size,
                                         const char* pubkeys_data, uint32_t pubkeys_size,
                                         const char* perms_data, uint32_t perms_size) {
    return native_context_stack::current()->check_transaction_authorization(
-      aligned_span<const char>{(void*)trx_data, trx_size},
-      aligned_span<const char>{(void*)pubkeys_data, pubkeys_size},
-      aligned_span<const char>{(void*)perms_data, perms_size});
+      span<const char>{trx_data, trx_size},
+      span<const char>{pubkeys_data, pubkeys_size},
+      span<const char>{perms_data, perms_size});
 }
 
 INTRINSIC_EXPORT
@@ -528,8 +405,8 @@ int32_t check_permission_authorization(uint64_t account, uint64_t permission,
                                        const char* perms_data, uint32_t perms_size) {
    return native_context_stack::current()->check_permission_authorization(
       name{account}, name{permission},
-      aligned_span<const char>{(void*)pubkeys_data, pubkeys_size},
-      aligned_span<const char>{(void*)perms_data, perms_size});
+      span<const char>{pubkeys_data, pubkeys_size},
+      span<const char>{perms_data, perms_size});
 }
 
 INTRINSIC_EXPORT
@@ -543,10 +420,10 @@ int32_t get_permission_lower_bound(uint64_t account, uint64_t permission, char* 
 
 /// Dispatch one detached Ed25519 verification through the active native contract context.
 INTRINSIC_EXPORT
-int32_t ed25519_verify(const char* sig, uint32_t sig_len, const char* pub, uint32_t pub_len,
-                       const char* msg, uint32_t msg_len) {
+int32_t ed25519_verify(const char* msg, uint32_t msg_len, const char* sig, uint32_t sig_len,
+                       const char* pub, uint32_t pub_len) {
    return native_context_stack::current()->ed25519_verify(
-      span<const char>{sig, sig_len}, span<const char>{pub, pub_len}, span<const char>{msg, msg_len});
+      span<const char>{msg, msg_len}, span<const char>{sig, sig_len}, span<const char>{pub, pub_len});
 }
 
 INTRINSIC_EXPORT
@@ -581,8 +458,8 @@ int32_t mod_exp(const char* base, uint32_t base_len, const char* exp, uint32_t e
 }
 
 INTRINSIC_EXPORT
-int32_t blake2_f(uint32_t rounds, const char* state, uint32_t state_len, const char* msg, uint32_t msg_len, const char* t0_offset, uint32_t t0_len, const char* t1_offset, uint32_t t1_len, int32_t final, char* result, uint32_t result_len) {
-   return native_context_stack::current()->blake2_f(rounds,
+void blake2_f(uint32_t rounds, const char* state, uint32_t state_len, const char* msg, uint32_t msg_len, const char* t0_offset, uint32_t t0_len, const char* t1_offset, uint32_t t1_len, int32_t final, char* result, uint32_t result_len) {
+   native_context_stack::current()->blake2_f(rounds,
       sysio::vm::span<const char>{state, state_len},
       sysio::vm::span<const char>{msg, msg_len},
       sysio::vm::span<const char>{t0_offset, t0_len},
@@ -600,16 +477,16 @@ void sha3(const char* data, uint32_t data_len, char* hash, uint32_t hash_len, in
 }
 
 INTRINSIC_EXPORT
-int32_t k1_recover(const char* sig, uint32_t sig_len, const char* dig, uint32_t dig_len, char* pub, uint32_t pub_len) {
+int32_t k1_recover(const char* dig, uint32_t dig_len, const char* sig, uint32_t sig_len, char* pub, uint32_t pub_len) {
    return native_context_stack::current()->k1_recover(
-      sysio::vm::span<const char>{sig, sig_len},
       sysio::vm::span<const char>{dig, dig_len},
+      sysio::vm::span<const char>{sig, sig_len},
       sysio::vm::span<char>{pub, pub_len});
 }
 
 INTRINSIC_EXPORT
-int32_t blake2b_256(const char* data, uint32_t data_len, char* hash, uint32_t hash_len) {
-   return native_context_stack::current()->blake2b_256(
+void blake2b_256(const char* data, uint32_t data_len, char* hash, uint32_t hash_len) {
+   native_context_stack::current()->blake2b_256(
       sysio::vm::span<const char>{data, data_len},
       sysio::vm::span<char>{hash, hash_len});
 }
@@ -635,29 +512,26 @@ int32_t bls_g2_add(const char* op1, uint32_t op1_len, const char* op2, uint32_t 
 }
 
 INTRINSIC_EXPORT
-int32_t bls_g1_weighted_sum(const char* points, uint32_t points_len, const char* scalars, uint32_t scalars_len, uint32_t n, char* result, uint32_t result_len) {
+int32_t bls_g1_weighted_sum(const char* points, uint32_t points_len, const char* scalars, uint32_t scalars_len, char* result, uint32_t result_len) {
    return native_context_stack::current()->bls_g1_weighted_sum(
       sysio::vm::span<const char>{points, points_len},
       sysio::vm::span<const char>{scalars, scalars_len},
-      n,
       sysio::vm::span<char>{result, result_len});
 }
 
 INTRINSIC_EXPORT
-int32_t bls_g2_weighted_sum(const char* points, uint32_t points_len, const char* scalars, uint32_t scalars_len, uint32_t n, char* result, uint32_t result_len) {
+int32_t bls_g2_weighted_sum(const char* points, uint32_t points_len, const char* scalars, uint32_t scalars_len, char* result, uint32_t result_len) {
    return native_context_stack::current()->bls_g2_weighted_sum(
       sysio::vm::span<const char>{points, points_len},
       sysio::vm::span<const char>{scalars, scalars_len},
-      n,
       sysio::vm::span<char>{result, result_len});
 }
 
 INTRINSIC_EXPORT
-int32_t bls_pairing(const char* g1_points, uint32_t g1_len, const char* g2_points, uint32_t g2_len, uint32_t n, char* result, uint32_t result_len) {
+int32_t bls_pairing(const char* g1_points, uint32_t g1_len, const char* g2_points, uint32_t g2_len, char* result, uint32_t result_len) {
    return native_context_stack::current()->bls_pairing(
       sysio::vm::span<const char>{g1_points, g1_len},
       sysio::vm::span<const char>{g2_points, g2_len},
-      n,
       sysio::vm::span<char>{result, result_len});
 }
 
@@ -676,8 +550,8 @@ int32_t bls_g2_map(const char* e, uint32_t e_len, char* result, uint32_t result_
 }
 
 INTRINSIC_EXPORT
-int32_t bls_fp_mod(const char* s, uint32_t s_len, char* result, uint32_t result_len) {
-   return native_context_stack::current()->bls_fp_mod(
+void bls_fp_mod(const char* s, uint32_t s_len, char* result, uint32_t result_len) {
+   native_context_stack::current()->bls_fp_mod(
       sysio::vm::span<const char>{s, s_len},
       sysio::vm::span<char>{result, result_len});
 }

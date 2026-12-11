@@ -13,6 +13,9 @@
 
 #include "fork_test_utilities.hpp"
 #include "kv_write_driver.hpp"
+#include "test_utils.hpp"
+
+#include <fmt/format.h>
 
 using namespace sysio::chain;
 using namespace sysio::testing;
@@ -1526,13 +1529,14 @@ BOOST_AUTO_TEST_CASE( webauthn_update_account_auth ) { try {
 
 static const char webauthn_recover_key_wast[] = R"=====(
 (module
- (import "env" "recover_key" (func $recover_key (param i32 i32 i32 i32 i32) (result i32)))
+ (import "env" "recover_key" (func $recover_key (param i32 i32 i32 i32 i32 i32) (result i32)))
  (memory $0 1)
  (export "apply" (func $apply))
  (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
    (if (i32.lt_s
       (call $recover_key
          (i32.const 8)
+         (i32.const 32)
          (i32.const 40)
          (i32.const 220)
          (i32.const 1024)
@@ -1568,12 +1572,13 @@ BOOST_AUTO_TEST_CASE( webauthn_recover_key ) { try {
 
 static const char webauthn_assert_recover_key_wast[] = R"=====(
 (module
- (import "env" "assert_recover_key" (func $assert_recover_key (param i32 i32 i32 i32 i32)))
+ (import "env" "assert_recover_key" (func $assert_recover_key (param i32 i32 i32 i32 i32 i32)))
  (memory $0 1)
  (export "apply" (func $apply))
  (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
    (call $assert_recover_key
       (i32.const 8)
+      (i32.const 32)
       (i32.const 40)
       (i32.const 220)
       (i32.const 1024)
@@ -1606,33 +1611,34 @@ BOOST_AUTO_TEST_CASE( webauthn_assert_recover_key ) { try {
 
 } FC_LOG_AND_RETHROW() }
 
-static const char import_set_proposed_producer_ex_wast[] = R"=====(
+/// Calls set_proposed_producers with a packed vector<producer_authority> placed at address 8.
+static std::string set_proposed_producers_wast(const bytes& packed_producers) {
+   return fmt::format(R"=====(
 (module
- (import "env" "set_proposed_producers_ex" (func $set_proposed_producers_ex (param i64 i32 i32) (result i64)))
+ (import "env" "set_proposed_producers" (func $set_proposed_producers (param i32 i32)))
  (memory $0 1)
  (export "apply" (func $apply))
  (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
-   (drop
-     (call $set_proposed_producers_ex
-       (i64.const 0)
-       (i32.const 8) ;; use data below
-       (i32.const 43)
-     )
-   )
+   (call $set_proposed_producers (i32.const 8) (i32.const {}))
  )
- (data (i32.const 8) "\01\00\00\00\00\00\85\5C\34\00\03\EB\CF\44\B4\5A\71\D4\F2\25\76\8F\60\2D\1E\2E\2B\25\EF\77\9E\E9\89\7F\E7\44\BF\1A\16\E8\54\23\D5")
+ (data (i32.const 8) "{}")
 )
-)=====";
+)=====", packed_producers.size(), sysio::test_utils::to_wast_string(packed_producers));
+}
 
-BOOST_AUTO_TEST_CASE( set_proposed_producers_ex_test ) { try {
+BOOST_AUTO_TEST_CASE( set_proposed_producers_test ) { try {
    tester c( setup_policy::preactivate_feature_and_new_bios );
 
    const auto& alice_account = account_name("alice");
    c.create_accounts( {alice_account} );
    c.produce_block();
 
-   // ensure set_proposed_producers_ex resolves
-   c.set_code( alice_account, import_set_proposed_producer_ex_wast );
+   const std::vector<producer_authority> producers{
+      producer_authority{alice_account, block_signing_authority_v0{1, {{c.get_public_key(alice_account, "active"), 1}}}}};
+   const std::string wast = set_proposed_producers_wast(fc::raw::pack(producers));
+
+   // ensure set_proposed_producers resolves
+   c.set_code( alice_account, wast.c_str() );
 
    // ensure it requires privilege
    BOOST_REQUIRE_EQUAL(

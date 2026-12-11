@@ -12,6 +12,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -21,8 +23,8 @@
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
    #include <sysio/chain/webassembly/native-module/native_context_stack.hpp>
 /// Exercise the actual native export through the active context stack.
-extern "C" int32_t ed25519_verify(const char* sig, uint32_t sig_len, const char* pub, uint32_t pub_len,
-                                   const char* msg, uint32_t msg_len);
+extern "C" int32_t ed25519_verify(const char* msg, uint32_t msg_len, const char* sig, uint32_t sig_len,
+                                   const char* pub, uint32_t pub_len);
 #endif
 
 using namespace sysio::chain;
@@ -176,12 +178,17 @@ BOOST_FIXTURE_TEST_CASE(raw_messages, ed25519_tester) {
    verify(hex_message, verification_failure);
 }
 
-/// Consensus acceptance goldens also run through a deployed contract, including wrong-sized signatures.
+/// Consensus acceptance goldens also run through a deployed contract. A wrong-sized signature or key aborts.
 BOOST_FIXTURE_TEST_CASE(frozen_verification_rules, ed25519_tester) {
    for (const auto& vector : ed25519_test_vectors::cases) {
       BOOST_TEST_CONTEXT(vector.name) {
-         verify({decode(vector.signature), decode(vector.public_key), decode(vector.message)},
-                vector.valid ? verification_success : verification_failure);
+         const ed25519_input input{decode(vector.signature), decode(vector.public_key), decode(vector.message)};
+         if (input.signature.size() != signature_size || input.public_key.size() != key_size) {
+            BOOST_REQUIRE(!vector.valid);
+            BOOST_CHECK_THROW(verify(input, verification_failure), wasm_execution_error);
+         } else {
+            verify(input, vector.valid ? verification_success : verification_failure);
+         }
       }
    }
 }
@@ -234,19 +241,28 @@ BOOST_FIXTURE_TEST_CASE(batches_and_timings, ed25519_tester) {
    }
 }
 
-/// Every short signature/key and a trailing byte are rejected without assertion-based decoding.
+/// Every short signature or key, and one with a trailing byte, aborts and names the buffer.
 BOOST_FIXTURE_TEST_CASE(invalid_lengths, ed25519_tester) {
-   for (auto member : {&ed25519_input::signature, &ed25519_input::public_key}) {
-      const auto good = known_input();
-      for (size_t size = 0; size <= (good.*member).size() + 1; ++size) {
+   const auto good = known_input();
+   for (const auto& [member, what] : {std::pair{&ed25519_input::signature, "signature"},
+                                      std::pair{&ed25519_input::public_key, "public key"}}) {
+      const size_t exact = (good.*member).size();
+      for (size_t size = 0; size <= exact + 1; ++size) {
          auto input = good;
          (input.*member).resize(size);
-         verify(input, size == (good.*member).size() ? verification_success : verification_failure);
+         if (size == exact) {
+            verify(input, verification_success);
+            continue;
+         }
+         BOOST_CHECK_EXCEPTION(verify(input, verification_failure), wasm_execution_error,
+                               fc_exception_message_contains(
+                                  fmt::format("ed25519_verify: {} must be {} bytes, got {}", what, exact, size)));
       }
    }
 }
 
-/// Correct signatures on both sides of the consensus message-size boundary isolate the size policy.
+/// Correct signatures on both sides of the consensus message-size boundary isolate the size policy: a message past it
+/// aborts.
 BOOST_FIXTURE_TEST_CASE(message_size_limit, ed25519_tester) {
    constexpr uint32_t maximum = config::max_ed25519_message_size;
    static_assert(maximum == 65'536);
@@ -254,13 +270,22 @@ BOOST_FIXTURE_TEST_CASE(message_size_limit, ed25519_tester) {
       bytes message(size, '\0');
       message.back() = 1;
       auto entry = signed_input(message);
-      const auto expected = size <= maximum ? verification_success : verification_failure;
-      verify(entry, expected);
-      run(batch_action, fc::raw::pack(std::make_tuple(std::vector<ed25519_input>{known_input(), entry}, expected)));
+      const bytes batch = fc::raw::pack(std::make_tuple(std::vector<ed25519_input>{known_input(), entry},
+                                                        verification_success));
+      if (size <= maximum) {
+         verify(entry, verification_success);
+         run(batch_action, batch);
+         continue;
+      }
+      const std::string too_long =
+         fmt::format("ed25519_verify: message must be at most {} bytes, got {}", maximum, size);
+      BOOST_CHECK_EXCEPTION(verify(entry, verification_failure), wasm_execution_error,
+                            fc_exception_message_contains(too_long));
+      BOOST_CHECK_EXCEPTION(run(batch_action, batch), wasm_execution_error, fc_exception_message_contains(too_long));
    }
 }
 
-/// Each span is validated in full before host entry, even when its length would otherwise return -1.
+/// Each span is bounds-checked in full before host entry, ahead of the host's size checks.
 BOOST_FIXTURE_TEST_CASE(wasm_memory_bounds, ed25519_tester) {
    for (uint32_t buffer = 0; buffer < buffer_count; ++buffer) {
       run(boundary_action, fc::raw::pack(std::make_tuple(known_input(2), buffer, false)));
@@ -281,12 +306,20 @@ BOOST_FIXTURE_TEST_CASE(native_export, ed25519_tester) {
       const span<const char> sig{input.signature.data(), input.signature.size()};
       const span<const char> pub{input.public_key.data(), input.public_key.size()};
       const span<const char> msg{input.message.data(), input.message.size()};
-      BOOST_CHECK_EQUAL(host.ed25519_verify(sig, pub, msg), verification_success);
-      BOOST_CHECK_EQUAL(host.ed25519_verify({}, pub, msg), verification_failure);
+      auto bad_signature = input.signature;
+      bad_signature.front() ^= 1;
+      const span<const char> bad_sig{bad_signature.data(), bad_signature.size()};
+      BOOST_CHECK_EQUAL(host.ed25519_verify(msg, sig, pub), verification_success);
+      BOOST_CHECK_EQUAL(host.ed25519_verify(msg, bad_sig, pub), verification_failure);
+      BOOST_CHECK_THROW(host.ed25519_verify(msg, {}, pub), wasm_execution_error);
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
       webassembly::native_module::native_context_stack::guard guard(&host);
-      BOOST_CHECK_EQUAL(::ed25519_verify(sig.data(), sig.size(), pub.data(), pub.size(), msg.data(), msg.size()), verification_success);
-      BOOST_CHECK_EQUAL(::ed25519_verify(sig.data(), 0, pub.data(), pub.size(), msg.data(), msg.size()), verification_failure);
+      BOOST_CHECK_EQUAL(::ed25519_verify(msg.data(), msg.size(), sig.data(), sig.size(), pub.data(), pub.size()),
+                        verification_success);
+      BOOST_CHECK_EQUAL(::ed25519_verify(msg.data(), msg.size(), bad_sig.data(), bad_sig.size(), pub.data(), pub.size()),
+                        verification_failure);
+      BOOST_CHECK_THROW(::ed25519_verify(msg.data(), msg.size(), sig.data(), 0, pub.data(), pub.size()),
+                        wasm_execution_error);
 #endif
    });
 }
@@ -307,7 +340,7 @@ BOOST_FIXTURE_TEST_CASE(already_expired_execution, ed25519_tester) {
    for (const bool valid : {true, false}) {
       auto entry = known_input();
       if (!valid)
-         entry.signature.clear();
+         entry.signature.front() ^= 1;
       auto trx = transaction(verify_action, fc::raw::pack(std::make_tuple(entry, valid ? verification_success : verification_failure, false)));
       entered = false;
       BOOST_CHECK_THROW(push_transaction(trx), deadline_exception);

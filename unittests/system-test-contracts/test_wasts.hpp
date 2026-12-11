@@ -3,7 +3,7 @@
 
 static const char huge_tables_wast[] = R"=====(
 (module
- (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
+ (import "env" "sha256" (func $sha256 (param i32 i32 i32 i32)))
  (table 0 anyfunc)
  (memory $0 32)
  (data (i32.const 4) "hello")
@@ -13,6 +13,7 @@ static const char huge_tables_wast[] = R"=====(
    (i32.const 4)
    (i32.const 5)
    (i32.const 16)
+   (i32.const 32)
   )
  )
 )
@@ -20,7 +21,7 @@ static const char huge_tables_wast[] = R"=====(
 
 static const char aligned_ref_wast[] = R"=====(
 (module
- (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
+ (import "env" "sha256" (func $sha256 (param i32 i32 i32 i32)))
  (table 0 anyfunc)
  (memory $0 32)
  (data (i32.const 4) "hello")
@@ -30,6 +31,7 @@ static const char aligned_ref_wast[] = R"=====(
    (i32.const 4)
    (i32.const 5)
    (i32.const 16)
+   (i32.const 32)
   )
  )
 )
@@ -37,8 +39,8 @@ static const char aligned_ref_wast[] = R"=====(
 
 static const char aligned_const_ref_wast[] = R"=====(
 (module
- (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
- (import "env" "assert_sha256" (func $assert_sha256 (param i32 i32 i32)))
+ (import "env" "sha256" (func $sha256 (param i32 i32 i32 i32)))
+ (import "env" "assert_sha256" (func $assert_sha256 (param i32 i32 i32 i32)))
  (table 0 anyfunc)
  (memory $0 32)
  (data (i32.const 4) "hello")
@@ -49,11 +51,13 @@ static const char aligned_const_ref_wast[] = R"=====(
    (i32.const 4)
    (i32.const 5)
    (i32.const 16)
+   (i32.const 32)
   )
   (call $assert_sha256
    (i32.const 4)
    (i32.const 5)
    (i32.const 16)
+   (i32.const 32)
   )
  )
 )
@@ -61,7 +65,7 @@ static const char aligned_const_ref_wast[] = R"=====(
 
 static const char misaligned_ref_wast[] = R"=====(
 (module
- (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
+ (import "env" "sha256" (func $sha256 (param i32 i32 i32 i32)))
  (table 0 anyfunc)
  (memory $0 32)
  (data (i32.const 4) "hello")
@@ -70,7 +74,8 @@ static const char misaligned_ref_wast[] = R"=====(
   (call $sha256
    (i32.const 4)
    (i32.const 5)
-   (i32.const 5)
+   (i32.const 37)
+   (i32.const 32)
   )
  )
 )
@@ -78,8 +83,8 @@ static const char misaligned_ref_wast[] = R"=====(
 
 static const char misaligned_const_ref_wast[] = R"=====(
 (module
- (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
- (import "env" "assert_sha256" (func $assert_sha256 (param i32 i32 i32)))
+ (import "env" "sha256" (func $sha256 (param i32 i32 i32 i32)))
+ (import "env" "assert_sha256" (func $assert_sha256 (param i32 i32 i32 i32)))
  (import "env" "memmove" (func $memmove (param i32 i32 i32) (result i32)))
  (table 0 anyfunc)
  (memory $0 32)
@@ -91,6 +96,7 @@ static const char misaligned_const_ref_wast[] = R"=====(
    (i32.const 4)
    (i32.const 5)
    (i32.const 16)
+   (i32.const 32)
   )
   (set_local $3
    (call $memmove
@@ -103,6 +109,7 @@ static const char misaligned_const_ref_wast[] = R"=====(
    (i32.const 4)
    (i32.const 5)
    (i32.const 17)
+   (i32.const 32)
   )
  )
 )
@@ -111,8 +118,15 @@ static const char misaligned_const_ref_wast[] = R"=====(
 static const char entry_wast[] = R"=====(
 (module
  (import "env" "require_auth" (func $require_auth (param i64)))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
  (import "env" "current_time" (func $current_time (result i64)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (table 0 anyfunc)
  (memory $0 1)
  (export "memory" (memory $0))
@@ -147,8 +161,15 @@ static const char entry_wast[] = R"=====(
 static const char entry_wast_2[] = R"=====(
 (module
  (import "env" "require_auth" (func $require_auth (param i64)))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
  (import "env" "current_time" (func $current_time (result i64)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (table 0 anyfunc)
  (memory $0 1)
  (export "memory" (memory $0))
@@ -176,15 +197,6 @@ static const char entry_wast_2[] = R"=====(
    )
   )
  )
-)
-)=====";
-
-static const char entry_import_wast[] = R"=====(
-(module
- (import "env" "abort" (func $abort))
- (export "apply" (func $apply))
- (start $abort)
- (func $apply (param $0 i64) (param $1 i64) (param $2 i64))
 )
 )=====";
 
@@ -226,7 +238,14 @@ static const char simple_no_memory_wast[] = R"=====(
 static const char mutable_global_wast[] = R"=====(
 (module
  (import "env" "require_auth" (func $require_auth (param i64)))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (table 0 anyfunc)
  (memory $0 1)
  (export "memory" (memory $0))
@@ -249,8 +268,15 @@ static const char mutable_global_wast[] = R"=====(
 
 static const char biggest_memory_wast[] = R"=====(
 (module
- (import "env" "sysio_assert" (func $$sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $$sysio_assert_message (param i32 i32)))
  (import "env" "require_auth" (func $$require_auth (param i64)))
+ (func $$sysio_assert (param $$cond i32) (param $$msg i32) (local $$len i32)
+  (if (i32.eqz (get_local $$cond)) (then
+   (block $$done (loop $$scan
+    (br_if $$done (i32.eqz (i32.load8_u (i32.add (get_local $$msg) (get_local $$len)))))
+    (set_local $$len (i32.add (get_local $$len) (i32.const 1)))
+    (br $$scan)))
+   (call $$sysio_assert_message (get_local $$msg) (get_local $$len)))))
  (table 0 anyfunc)
  (memory $$0 ${MAX_WASM_PAGES})
  (export "memory" (memory $$0))
@@ -270,8 +296,15 @@ static const char biggest_memory_wast[] = R"=====(
 
 static const char biggest_memory_variable_wast[] = R"=====(
 (module
- (import "env" "sysio_assert" (func $$sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $$sysio_assert_message (param i32 i32)))
  (import "env" "require_auth" (func $$require_auth (param i64)))
+ (func $$sysio_assert (param $$cond i32) (param $$msg i32) (local $$len i32)
+  (if (i32.eqz (get_local $$cond)) (then
+   (block $$done (loop $$scan
+    (br_if $$done (i32.eqz (i32.load8_u (i32.add (get_local $$msg) (get_local $$len)))))
+    (set_local $$len (i32.add (get_local $$len) (i32.const 1)))
+    (br $$scan)))
+   (call $$sysio_assert_message (get_local $$msg) (get_local $$len)))))
  (table 0 anyfunc)
  (memory $$0 ${MAX_WASM_PAGES})
  (export "memory" (memory $$0))
@@ -309,8 +342,15 @@ static const char too_big_memory_wast[] = R"=====(
 
 static const char max_memory_wast[] = R"=====(
 (module
- (import "env" "sysio_assert" (func $$sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $$sysio_assert_message (param i32 i32)))
  (import "env" "require_auth" (func $$require_auth (param i64)))
+ (func $$sysio_assert (param $$cond i32) (param $$msg i32) (local $$len i32)
+  (if (i32.eqz (get_local $$cond)) (then
+   (block $$done (loop $$scan
+    (br_if $$done (i32.eqz (i32.load8_u (i32.add (get_local $$msg) (get_local $$len)))))
+    (set_local $$len (i32.add (get_local $$len) (i32.const 1)))
+    (br $$scan)))
+   (call $$sysio_assert_message (get_local $$msg) (get_local $$len)))))
  (table 0 anyfunc)
  (memory $$0 ${INIT_WASM_PAGES} ${MAX_WASM_PAGES})
  (export "memory" (memory $$0))
@@ -404,7 +444,14 @@ static const char memory_table_import[] = R"=====(
 static const char table_checker_wast[] = R"=====(
 (module
  (import "env" "require_auth" (func $require_auth (param i64)))
- (import "env" "sysio_assert" (func $assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $assert_message (param i32 i32)))
+ (func $assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $assert_message (get_local $msg) (get_local $len)))))
  (type $SIG$vj (func (param i64)))
  (table 1024 anyfunc)
  (memory $0 1)
@@ -447,8 +494,14 @@ static const char table_checker_wast[] = R"=====(
 static const char table_checker_proper_syntax_wast[] = R"=====(
 (module
  (import "env" "require_auth" (func $require_auth (param i64)))
- (import "env" "sysio_assert" (func $assert (param i32 i32)))
- (import "env" "printi" (func $printi (param i64)))
+ (import "env" "sysio_assert_message" (func $assert_message (param i32 i32)))
+ (func $assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $assert_message (get_local $msg) (get_local $len)))))
  (type $SIG$vj (func (param i64)))
  (table 1024 anyfunc)
  (memory $0 1)
@@ -491,8 +544,14 @@ static const char table_checker_proper_syntax_wast[] = R"=====(
 static const char table_checker_small_wast[] = R"=====(
 (module
  (import "env" "require_auth" (func $require_auth (param i64)))
- (import "env" "sysio_assert" (func $assert (param i32 i32)))
- (import "env" "printi" (func $printi (param i64)))
+ (import "env" "sysio_assert_message" (func $assert_message (param i32 i32)))
+ (func $assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $assert_message (get_local $msg) (get_local $len)))))
  (type $SIG$vj (func (param i64)))
  (table 128 anyfunc)
  (memory $0 1)
@@ -734,7 +793,7 @@ static const char import_injected_wast[] =                                      
 
 static const char import_wrong_signature_wast[] = R"=====(
 (module
- (import "env" "sysio_assert" (func (param i32 i64)))
+ (import "env" "sysio_assert_message" (func (param i32 i64)))
  (func (export "apply") (param i64 i64 i64))
 )
 )=====";
@@ -754,7 +813,14 @@ static const char memory_growth_memset_store[] = R"=====(
 static const char memory_growth_memset_test[] = R"=====(
 (module
  (export "apply" (func $apply))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (memory $0 1)
  (func $apply (param $0 i64)(param $1 i64)(param $2 i64)
    (drop (grow_memory (i32.const 2)))
@@ -931,15 +997,16 @@ static const char zero_memory_grow_hi[] = R"=====(
 
 static const char exit_in_start_wast[] = R"=====(
 (module
- (import "env" "abort" (func $abort))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
  (import "env" "sysio_exit" (func $sysio_exit (param i32)))
+ (memory 1)
  (export "apply" (func $apply))
  (start $dothedew)
  (func $dothedew
    (call $sysio_exit (i32.const 0))
  )
  (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
-   (call $abort)
+   (call $sysio_assert_message (i32.const 0) (i32.const 0))
  )
 )
 )=====";
@@ -995,7 +1062,16 @@ static const char negative_memory_grow_trap_wast[] = R"=====(
 static const char small_memcpy_const_dstsrc_wastfmt[] = R"=====(
 (module
    (import "env" "memcpy" (func $$memcpy (param i32 i32 i32) (result i32)))
-   (import "env" "memcmp" (func $$memcmp (param i32 i32 i32) (result i32)))
+   (func $$memcmp (param $$a i32) (param $$b i32) (param $$n i32) (result i32) (local $$i i32) (local $$x i32) (local $$y i32)
+    (block $$done (loop $$scan
+     (br_if $$done (i32.ge_u (get_local $$i) (get_local $$n)))
+     (set_local $$x (i32.load8_u (i32.add (get_local $$a) (get_local $$i))))
+     (set_local $$y (i32.load8_u (i32.add (get_local $$b) (get_local $$i))))
+     (if (i32.lt_u (get_local $$x) (get_local $$y)) (then (return (i32.const -1))))
+     (if (i32.gt_u (get_local $$x) (get_local $$y)) (then (return (i32.const 1))))
+     (set_local $$i (i32.add (get_local $$i) (i32.const 1)))
+     (br $$scan)))
+    (i32.const 0))
    (export "apply" (func $$apply))
    (memory 1)
    (func $$apply (param i64) (param i64) (param i64)
@@ -1016,7 +1092,16 @@ static const char small_memcpy_const_dstsrc_wastfmt[] = R"=====(
 static const char small_memcpy_var_dstsrc_wastfmt[] = R"=====(
 (module
    (import "env" "memcpy" (func $$memcpy (param i32 i32 i32) (result i32)))
-   (import "env" "memcmp" (func $$memcmp (param i32 i32 i32) (result i32)))
+   (func $$memcmp (param $$a i32) (param $$b i32) (param $$n i32) (result i32) (local $$i i32) (local $$x i32) (local $$y i32)
+    (block $$done (loop $$scan
+     (br_if $$done (i32.ge_u (get_local $$i) (get_local $$n)))
+     (set_local $$x (i32.load8_u (i32.add (get_local $$a) (get_local $$i))))
+     (set_local $$y (i32.load8_u (i32.add (get_local $$b) (get_local $$i))))
+     (if (i32.lt_u (get_local $$x) (get_local $$y)) (then (return (i32.const -1))))
+     (if (i32.gt_u (get_local $$x) (get_local $$y)) (then (return (i32.const 1))))
+     (set_local $$i (i32.add (get_local $$i) (i32.const 1)))
+     (br $$scan)))
+    (i32.const 0))
    (export "apply" (func $$apply))
    (memory 1)
    (func $$doit (param $$dst i32) (param $$src i32)

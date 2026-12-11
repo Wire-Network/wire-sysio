@@ -10,16 +10,17 @@ existing buffers. The host has no batch parser, loop, or batch-sized allocation.
 ```cpp
 extern "C" {
 __attribute__((sysio_wasm_import))
-int32_t ed25519_verify(const char* sig, uint32_t sig_len,
-                       const char* pub, uint32_t pub_len,
-                       const char* msg, uint32_t msg_len);
+int32_t ed25519_verify(const char* msg, uint32_t msg_len,
+                       const char* sig, uint32_t sig_len,
+                       const char* pub, uint32_t pub_len);
 }
 ```
 
 `env.ed25519_verify` has type `(i32, i32, i32, i32, i32, i32) -> i32`.
 It returns **0 on success and -1 on failure**; do not interpret it as a boolean.
 Pass exactly 64 signature bytes, exactly 32 public-key bytes, and a message of
-0 through **65,536 bytes**, inclusive. Inputs may be unaligned. There are no type
+0 through **65,536 bytes**, inclusive; any other size aborts the transaction.
+Inputs may be unaligned. There are no type
 tags, embedded public keys, packed records, or encoded message lengths.
 
 The message is neither hex-encoded nor prehashed. This is plain Ed25519, not
@@ -54,8 +55,8 @@ insufficient. A mixed-order `R` with prime-order `A` fails; some inputs with bot
 mixed-order `A` and `R` satisfy the full equation and are accepted. Frozen vectors
 pin these distinctions rather than relying on the broad label “strict Ed25519.”
 
-Invalid sizes, signatures, or keys return -1. Correctly signed empty messages
-are supported. No assertion-based signature deserialization occurs.
+Invalid signatures or keys return -1; invalid sizes abort. Correctly signed empty
+messages are supported. No assertion-based signature deserialization occurs.
 
 ## Batches and resource limits
 
@@ -76,8 +77,8 @@ wall-clock overshoot. Normal transaction resource limits bound total batch work.
 Deadline, CPU exhaustion, interruption, and invalid WASM memory abort the
 transaction normally. They are never converted into a verification result.
 Infrastructure failures such as libsodium initialization failure also remain
-exceptions. All three input spans are validated by the runtime before host entry,
-even when an input length would otherwise produce -1.
+exceptions. All three input spans are bounds-checked by the runtime before host entry,
+ahead of the host's size checks.
 
 Repeated messages, keys, and signatures are permitted. A successful result proves
 only signature validity under these rules. Light-client contracts remain
@@ -101,7 +102,7 @@ constexpr int32_t verification_success = 0;
 bool verify_message(const char* message, uint32_t message_size,
                     const std::array<char, signature_size>& signature,
                     const std::array<char, public_key_size>& public_key) {
-   return sysio::ed25519_verify(signature, public_key, {message, message_size}) == verification_success;
+   return sysio::ed25519_verify({message, message_size}, signature, public_key) == verification_success;
 }
 ```
 

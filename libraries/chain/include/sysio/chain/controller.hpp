@@ -454,8 +454,8 @@ namespace sysio::chain {
 
          void record_transaction( const transaction_id_type& id, fc::time_point_sec expire );
 
-         // called by host function
-         int64_t set_proposed_producers( transaction_context& trx_context, vector<producer_authority> producers );
+         /// Called by the set_proposed_producers host function with a schedule proposer_policy::validate() accepted.
+         void set_proposed_producers( transaction_context& trx_context, vector<producer_authority> producers );
 
          void apply_trx_block_context( trx_block_context& trx_blk_context );
 

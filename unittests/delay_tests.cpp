@@ -850,8 +850,7 @@ BOOST_AUTO_TEST_CASE( link_delay_link_change_heirarchy_test ) { try {
 
 } FC_LOG_AND_RETHROW() } /// link_delay_link_change_heirarchy_test
 
-BOOST_AUTO_TEST_CASE( max_transaction_delay_execute ) { try {
-   //assuming max transaction delay is 45 days (default in config.hpp)
+BOOST_AUTO_TEST_CASE( msig_delay_execute ) { try {
    validating_tester chain;
    const auto& tester_account = "tester"_n;
 
@@ -889,14 +888,7 @@ BOOST_AUTO_TEST_CASE( max_transaction_delay_execute ) { try {
 
    chain.produce_block();
 
-   //change max_transaction_delay to 60 sec
-   auto params = chain.control->get_global_properties().configuration;
-   params.max_transaction_delay = 60;
-   chain.push_action( config::system_account_name, "setparams"_n, config::system_account_name, mutable_variant_object()
-                        ("params", params) );
-
-   chain.produce_block();
-   //should be able to create a msig transaction with delay 60 sec, despite permission delay being 30 days, because max_transaction_delay is 60 sec
+   //create a msig transaction with a delay of 60 sec
    constexpr name proposal_name = "prop1"_n;
    propose_approve_msig_token_transfer_trx(chain, proposal_name, "tester"_n, 60, "9.0000 CUR");
 
@@ -909,22 +901,22 @@ BOOST_AUTO_TEST_CASE( max_transaction_delay_execute ) { try {
    auto liquid_balance = get_currency_balance(chain, "tester"_n);
    BOOST_REQUIRE_EQUAL(asset::from_string("91.0000 CUR"), liquid_balance);
 
-} FC_LOG_AND_RETHROW() } /// max_transaction_delay_execute
+} FC_LOG_AND_RETHROW() } /// msig_delay_execute
 
 BOOST_AUTO_TEST_CASE( test_blockchain_params_enabled ) { try {
-   //since validation_tester activates all features here we will test how setparams works without
-   //blockchain_parameters enabled
+   // setparams on a chain with only the preactivate feature and the new bios
    tester chain( setup_policy::preactivate_feature_and_new_bios );
 
-   //change max_transaction_delay to 60 sec
+   //change max_transaction_lifetime to one hour
+   constexpr uint32_t one_hour = 60 * 60;
    auto params = chain.control->get_global_properties().configuration;
-   params.max_transaction_delay = 60;
+   params.max_transaction_lifetime = one_hour;
    chain.push_action(config::system_account_name,
                      "setparams"_n,
                      config::system_account_name,
                      mutable_variant_object()("params", params) );
 
-   BOOST_CHECK_EQUAL(chain.control->get_global_properties().configuration.max_transaction_delay, 60u);
+   BOOST_CHECK_EQUAL(chain.control->get_global_properties().configuration.max_transaction_lifetime, one_hour);
 
    chain.produce_block();
 

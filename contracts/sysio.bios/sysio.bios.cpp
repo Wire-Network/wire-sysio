@@ -93,7 +93,7 @@ void bios::setprods( const std::vector<sysio::producer_authority>& schedule ) {
 
 void bios::setprodkeys( const std::vector<sysio::producer_key>& schedule ) {
    require_auth( get_self() );
-   set_proposed_producers( schedule );
+   set_proposed_producers( sysio::to_producer_authorities( schedule ) );
 }
 
 void bios::setparams( const sysio::blockchain_parameters& params ) {

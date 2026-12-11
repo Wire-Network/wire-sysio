@@ -2,8 +2,8 @@
 // Companion to unittests/test-contracts/kv_intrinsic_probe/ which covers the
 // 22 kv_* intrinsics. This contract exercises the remaining host ABI with
 // inputs that CDT's wrappers would never emit -- zero-length spans,
-// wasm-boundary-crossing pointers, misaligned pointers for the
-// aligned_ptr<fc::sha*>-style aligned-proxy intrinsics, pointer-aliased
+// wasm-boundary-crossing pointers, misaligned pointers for the fixed-size
+// buffer and value_ptr intrinsics, pointer-aliased
 // arguments, null pointer + non-zero size, and the specific edge values
 // that the 128-bit compiler_builtins and softfloat entry points are
 // expected to handle.
@@ -33,31 +33,31 @@
 // -----------------------------------------------------------------------------
 extern "C" {
 
-// --- Hash intrinsics (aligned_span<const char> data, aligned_ptr<[const] fc::sha*> hash) ---
+// --- Hash intrinsics (span<const char> data, exact-size span<[const] char> digest) ---
 __attribute__((sysio_wasm_import))
-void sha256( const char* data, uint32_t length, void* hash );
+void sha256( const char* data, uint32_t length, char* hash, uint32_t hash_len );
 __attribute__((sysio_wasm_import))
-void sha1( const char* data, uint32_t length, void* hash );
+void sha1( const char* data, uint32_t length, char* hash, uint32_t hash_len );
 __attribute__((sysio_wasm_import))
-void sha512( const char* data, uint32_t length, void* hash );
+void sha512( const char* data, uint32_t length, char* hash, uint32_t hash_len );
 __attribute__((sysio_wasm_import))
-void ripemd160( const char* data, uint32_t length, void* hash );
+void ripemd160( const char* data, uint32_t length, char* hash, uint32_t hash_len );
 
 __attribute__((sysio_wasm_import))
-void assert_sha256( const char* data, uint32_t length, const void* hash );
+void assert_sha256( const char* data, uint32_t length, const char* hash, uint32_t hash_len );
 __attribute__((sysio_wasm_import))
-void assert_sha1( const char* data, uint32_t length, const void* hash );
+void assert_sha1( const char* data, uint32_t length, const char* hash, uint32_t hash_len );
 __attribute__((sysio_wasm_import))
-void assert_sha512( const char* data, uint32_t length, const void* hash );
+void assert_sha512( const char* data, uint32_t length, const char* hash, uint32_t hash_len );
 __attribute__((sysio_wasm_import))
-void assert_ripemd160( const char* data, uint32_t length, const void* hash );
+void assert_ripemd160( const char* data, uint32_t length, const char* hash, uint32_t hash_len );
 
-// --- Signature recovery (aligned_ptr<const fc::sha256> digest, aligned_span<[const] char>) ---
+// --- Signature recovery (exact-size digest span, span<[const] char> signature and key) ---
 __attribute__((sysio_wasm_import))
-int32_t recover_key( const void* digest, const char* sig, uint32_t siglen,
+int32_t recover_key( const char* digest, uint32_t digest_len, const char* sig, uint32_t siglen,
                      char* pub, uint32_t publen );
 __attribute__((sysio_wasm_import))
-void    assert_recover_key( const void* digest, const char* sig, uint32_t siglen,
+void    assert_recover_key( const char* digest, uint32_t digest_len, const char* sig, uint32_t siglen,
                             const char* pub, uint32_t publen );
 
 // --- Privileged intrinsics registered with privileged_check precondition
@@ -66,15 +66,14 @@ void    assert_recover_key( const void* digest, const char* sig, uint32_t siglen
 //     runs; the body itself may have further guards (digest validity,
 //     read-only tx, range checks on resource limits, etc.). ---
 __attribute__((sysio_wasm_import))
-void preactivate_feature( const void* feature_digest );  // aligned_ptr<const digest_type>
+void preactivate_feature( const char* feature_digest, uint32_t feature_digest_len );  // exact 32-byte span
 
 // --- P2 -- resource/auth/producer intrinsics ---
-//  get_resource_limits: 3 x aligned_ptr<int64_t, 8> out-params
+//  get_resource_limits: 3 x value_ptr<int64_t> out-params
 //  set_resource_limits: priv-gated, plain scalar args
-//  check_transaction_authorization: aligned_span<const char> x 3
-//  get_active_producers: aligned_span<account_name> out (uint64_t[])
-//  set_proposed_producers[_ex]: priv-gated, aligned_span<const char>
-//  get/set_blockchain_parameters_packed: aligned_span<[const] char>
+//  check_transaction_authorization: span<const char> x 3
+//  get_active_producers: span<char> out (8-byte names)
+//  set_proposed_producers: priv-gated, span<const char> of packed producer_authority
 __attribute__((sysio_wasm_import))
 void get_resource_limits( uint64_t account, void* ram_bytes,
                           void* net_weight, void* cpu_weight );
@@ -87,7 +86,7 @@ int32_t check_transaction_authorization( const char* trx_data,  uint32_t trx_len
                                          const char* pubs_data, uint32_t pubs_len,
                                          const char* perms_data, uint32_t perms_len );
 
-// get_permission_lower_bound: aligned_span<char> out-param (buffer). Wire-specific intrinsic
+// get_permission_lower_bound: span<char> out-param (buffer). Wire-specific intrinsic
 // (libraries/chain/webassembly/permission.cpp) backing CDT's sysio::get_permission wrapper
 // for reading an account's authority. by_owner lower_bound on
 // (account, permission); returns -1 when no permission for `account` exists at/after the key, else the full
@@ -100,62 +99,19 @@ int32_t get_permission_lower_bound( uint64_t account, uint64_t permission,
 __attribute__((sysio_wasm_import))
 int32_t get_active_producers( void* producers, uint32_t datalen );
 __attribute__((sysio_wasm_import))
-int64_t set_proposed_producers( const char* data, uint32_t datalen );
+void set_proposed_producers( const char* data, uint32_t datalen );
 
 __attribute__((sysio_wasm_import))
-uint32_t get_blockchain_parameters_packed( char* data, uint32_t datalen );
+uint32_t get_parameters_packed( const char* packed_parameter_ids, uint32_t packed_parameter_ids_size,
+                                char* packed_parameters, uint32_t packed_parameters_size );
 __attribute__((sysio_wasm_import))
-void     set_blockchain_parameters_packed( const char* data, uint32_t datalen );
+void     set_parameters_packed( const char* packed_parameters, uint32_t packed_parameters_size );
 
 // set_action_return_value lives only in capi/sysio/action.h (no
 // sysio::internal_use_do_not_use wrapper in contracts/sysio/action.hpp),
 // so it is declared here directly. Signature matches the capi header.
 __attribute__((sysio_wasm_import))
 void set_action_return_value( void* return_value, uint32_t size );
-
-// --- 128-bit integer compiler builtins (aligned_ptr<[u]int128_t> ret) ---
-// Declaring the output as void* (rather than __int128*/&) lets the unaligned
-// probes pass an intentionally misaligned address without triggering C++
-// alignment UB on the caller side; the WASM import ABI is untyped pointers
-// and the host's argument_proxy<__int128_t*, 16> handles alignment via
-// memcpy on entry / exit.
-__attribute__((sysio_wasm_import))
-void __multi3 ( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __divti3 ( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __udivti3( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __modti3 ( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __umodti3( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __ashlti3( void* ret, uint64_t low, uint64_t high, uint32_t shift );
-__attribute__((sysio_wasm_import))
-void __ashrti3( void* ret, uint64_t low, uint64_t high, uint32_t shift );
-__attribute__((sysio_wasm_import))
-void __lshlti3( void* ret, uint64_t low, uint64_t high, uint32_t shift );
-__attribute__((sysio_wasm_import))
-void __lshrti3( void* ret, uint64_t low, uint64_t high, uint32_t shift );
-
-// --- float128 (quad) compiler builtins (aligned_ptr<float128_t> ret) ---
-__attribute__((sysio_wasm_import))
-void __addtf3 ( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __subtf3 ( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __multf3 ( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __divtf3 ( void* ret, uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-void __fixtfti( void* ret, uint64_t la, uint64_t ha );
-// __cmptf2 has no aligned_ptr -- uint64_t quad-pairs in, int32_t out; no
-// alignment concerns. Used by the probes below to verify float128 results
-// without having to hand-compute the exact destination bit pattern.
-__attribute__((sysio_wasm_import))
-int32_t __cmptf2( uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
-__attribute__((sysio_wasm_import))
-int32_t __unordtf2( uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
 
 } // extern "C"
 
@@ -167,7 +123,7 @@ int32_t __unordtf2( uint64_t la, uint64_t ha, uint64_t lb, uint64_t hb );
 
 using namespace sysio;
 
-// CDT buries several host intrinsics (raw::prints / raw::sysio_assert / raw::send_inline /
+// CDT buries several host intrinsics (raw::print_fmt / raw::sysio_assert_message / raw::send_inline /
 // raw::get_action / raw::read_transaction / set_action_return_value / ...) in
 // `sysio::internal_use_do_not_use`. Intentional: CDT wants contract authors
 // to go through the C++ wrappers. The probe contract IS the "do not use"
@@ -188,6 +144,7 @@ constexpr uint32_t SHA1_SIZE   = 20;
 constexpr uint32_t SHA256_SIZE = 32;
 constexpr uint32_t SHA512_SIZE = 64;
 constexpr uint32_t RIPE_SIZE   = 20;
+constexpr uint32_t DIGEST_SIZE = 32;  ///< the sha256 digest a signature or a feature digest is
 
 // -----------------------------------------------------------------------------
 // FIPS / SYSIO-canonical hash test vectors. Identical to the vectors in
@@ -250,8 +207,7 @@ constexpr unsigned char EMPTY_RIPE[RIPE_SIZE] = {
 // -----------------------------------------------------------------------------
 // Padding used by the unaligned-pointer probes. Size picks up +3 past any
 // plausible natural alignment so that offsetting into the buffer lands the
-// hash pointer on an address that no aligned_ptr alignment requirement will
-// accept without the argument_proxy copy path engaging.
+// hash pointer on an address that no natural alignment would produce.
 // -----------------------------------------------------------------------------
 constexpr uint32_t UNALIGNED_OFFSET = 3;
 constexpr uint32_t BIG_INPUT_LEN    = 1024;
@@ -387,24 +343,24 @@ public:
    [[sysio::action]]
    void sha2ok() {
       unsigned char out[SHA256_SIZE] = {};
-      sha256( TEST_ABC, TEST_ABC_LEN, out );
+      sha256( TEST_ABC, TEST_ABC_LEN, (char*)out, SHA256_SIZE );
       check( std::memcmp(out, ABC_SHA256, SHA256_SIZE) == 0, "sha256('abc') mismatch" );
    }
 
-   // Zero-length input. aligned_span<const char> with size 0 must be accepted
+   // Zero-length input. span<const char> with size 0 must be accepted
    // and must produce the FIPS empty-string hash, regardless of whether data
    // is nullptr or a valid pointer.
    [[sysio::action]]
    void sha2em() {
       unsigned char out[SHA256_SIZE] = {};
-      sha256( nullptr, 0, out );
+      sha256( nullptr, 0, (char*)out, SHA256_SIZE );
       check( std::memcmp(out, EMPTY_SHA256, SHA256_SIZE) == 0,
              "sha256(empty) mismatch when data=nullptr" );
 
       // Non-null data pointer with length=0 must be treated identically.
       char placeholder = 'x';
       std::memset(out, 0, SHA256_SIZE);
-      sha256( &placeholder, 0, out );
+      sha256( &placeholder, 0, (char*)out, SHA256_SIZE );
       check( std::memcmp(out, EMPTY_SHA256, SHA256_SIZE) == 0,
              "sha256(empty) mismatch when data=&x but length=0" );
    }
@@ -415,7 +371,7 @@ public:
    void sha2big() {
       char buf[BIG_INPUT_LEN] = {};
       unsigned char out[SHA256_SIZE] = {};
-      sha256( buf, BIG_INPUT_LEN, out );
+      sha256( buf, BIG_INPUT_LEN, (char*)out, SHA256_SIZE );
       // SHA-256 over 10K of zeros is deterministic; we don't hardcode the
       // exact bytes (golden vectors above cover correctness) but pin that
       // the output is not simply uninitialized / still-zero, which would
@@ -425,17 +381,16 @@ public:
       check( acc != 0, "sha256 over 10K zeros produced an all-zero output" );
    }
 
-   // Unaligned hash-output pointer. argument_proxy<fc::sha256*, 8> copies the
-   // pointee into an aligned stack temporary, runs the intrinsic, then copies
-   // back on destructor. Offsetting by UNALIGNED_OFFSET from a 16-aligned base
-   // guarantees the pointer is not 8-aligned, forcing the copy-out path.
+   // Unaligned hash-output pointer. The digest is a span of char, which has no
+   // alignment requirement; offsetting by UNALIGNED_OFFSET from a 16-aligned
+   // base pins that a misaligned output is written correctly.
    [[sysio::action]]
    void sha2ual() {
       alignas(16) unsigned char buf[SHA256_SIZE + UNALIGNED_OFFSET + 8] = {};
       unsigned char* out = buf + UNALIGNED_OFFSET;
-      sha256( TEST_ABC, TEST_ABC_LEN, out );
+      sha256( TEST_ABC, TEST_ABC_LEN, (char*)out, SHA256_SIZE );
       check( std::memcmp(out, ABC_SHA256, SHA256_SIZE) == 0,
-             "sha256('abc') via unaligned out-ptr mismatch -- copy-out path regression" );
+             "sha256('abc') via unaligned out-ptr mismatch" );
    }
 
    // =============================================================================
@@ -445,14 +400,14 @@ public:
    [[sysio::action]]
    void sha1ok() {
       unsigned char out[SHA1_SIZE] = {};
-      sha1( TEST_ABC, TEST_ABC_LEN, out );
+      sha1( TEST_ABC, TEST_ABC_LEN, (char*)out, SHA1_SIZE );
       check( std::memcmp(out, ABC_SHA1, SHA1_SIZE) == 0, "sha1('abc') mismatch" );
    }
 
    [[sysio::action]]
    void sha1em() {
       unsigned char out[SHA1_SIZE] = {};
-      sha1( nullptr, 0, out );
+      sha1( nullptr, 0, (char*)out, SHA1_SIZE );
       check( std::memcmp(out, EMPTY_SHA1, SHA1_SIZE) == 0,
              "sha1(empty) mismatch when data=nullptr" );
    }
@@ -461,7 +416,7 @@ public:
    void sha1big() {
       char buf[BIG_INPUT_LEN] = {};
       unsigned char out[SHA1_SIZE] = {};
-      sha1( buf, BIG_INPUT_LEN, out );
+      sha1( buf, BIG_INPUT_LEN, (char*)out, SHA1_SIZE );
       unsigned char acc = 0;
       for ( unsigned char c : out ) acc = acc | c;
       check( acc != 0, "sha1 over 10K zeros produced an all-zero output" );
@@ -471,7 +426,7 @@ public:
    void sha1ual() {
       alignas(16) unsigned char buf[SHA1_SIZE + UNALIGNED_OFFSET + 8] = {};
       unsigned char* out = buf + UNALIGNED_OFFSET;
-      sha1( TEST_ABC, TEST_ABC_LEN, out );
+      sha1( TEST_ABC, TEST_ABC_LEN, (char*)out, SHA1_SIZE );
       check( std::memcmp(out, ABC_SHA1, SHA1_SIZE) == 0,
              "sha1('abc') via unaligned out-ptr mismatch" );
    }
@@ -483,14 +438,14 @@ public:
    [[sysio::action]]
    void sha5ok() {
       unsigned char out[SHA512_SIZE] = {};
-      sha512( TEST_ABC, TEST_ABC_LEN, out );
+      sha512( TEST_ABC, TEST_ABC_LEN, (char*)out, SHA512_SIZE );
       check( std::memcmp(out, ABC_SHA512, SHA512_SIZE) == 0, "sha512('abc') mismatch" );
    }
 
    [[sysio::action]]
    void sha5em() {
       unsigned char out[SHA512_SIZE] = {};
-      sha512( nullptr, 0, out );
+      sha512( nullptr, 0, (char*)out, SHA512_SIZE );
       check( std::memcmp(out, EMPTY_SHA512, SHA512_SIZE) == 0,
              "sha512(empty) mismatch when data=nullptr" );
    }
@@ -499,7 +454,7 @@ public:
    void sha5big() {
       char buf[BIG_INPUT_LEN] = {};
       unsigned char out[SHA512_SIZE] = {};
-      sha512( buf, BIG_INPUT_LEN, out );
+      sha512( buf, BIG_INPUT_LEN, (char*)out, SHA512_SIZE );
       unsigned char acc = 0;
       for ( unsigned char c : out ) acc = acc | c;
       check( acc != 0, "sha512 over 10K zeros produced an all-zero output" );
@@ -509,7 +464,7 @@ public:
    void sha5ual() {
       alignas(16) unsigned char buf[SHA512_SIZE + UNALIGNED_OFFSET + 8] = {};
       unsigned char* out = buf + UNALIGNED_OFFSET;
-      sha512( TEST_ABC, TEST_ABC_LEN, out );
+      sha512( TEST_ABC, TEST_ABC_LEN, (char*)out, SHA512_SIZE );
       check( std::memcmp(out, ABC_SHA512, SHA512_SIZE) == 0,
              "sha512('abc') via unaligned out-ptr mismatch" );
    }
@@ -521,14 +476,14 @@ public:
    [[sysio::action]]
    void ripeok() {
       unsigned char out[RIPE_SIZE] = {};
-      ripemd160( TEST_ABC, TEST_ABC_LEN, out );
+      ripemd160( TEST_ABC, TEST_ABC_LEN, (char*)out, RIPE_SIZE );
       check( std::memcmp(out, ABC_RIPE, RIPE_SIZE) == 0, "ripemd160('abc') mismatch" );
    }
 
    [[sysio::action]]
    void ripeem() {
       unsigned char out[RIPE_SIZE] = {};
-      ripemd160( nullptr, 0, out );
+      ripemd160( nullptr, 0, (char*)out, RIPE_SIZE );
       check( std::memcmp(out, EMPTY_RIPE, RIPE_SIZE) == 0,
              "ripemd160(empty) mismatch when data=nullptr" );
    }
@@ -537,7 +492,7 @@ public:
    void ripebig() {
       char buf[BIG_INPUT_LEN] = {};
       unsigned char out[RIPE_SIZE] = {};
-      ripemd160( buf, BIG_INPUT_LEN, out );
+      ripemd160( buf, BIG_INPUT_LEN, (char*)out, RIPE_SIZE );
       unsigned char acc = 0;
       for ( unsigned char c : out ) acc = acc | c;
       check( acc != 0, "ripemd160 over 10K zeros produced an all-zero output" );
@@ -547,7 +502,7 @@ public:
    void ripeual() {
       alignas(16) unsigned char buf[RIPE_SIZE + UNALIGNED_OFFSET + 8] = {};
       unsigned char* out = buf + UNALIGNED_OFFSET;
-      ripemd160( TEST_ABC, TEST_ABC_LEN, out );
+      ripemd160( TEST_ABC, TEST_ABC_LEN, (char*)out, RIPE_SIZE );
       check( std::memcmp(out, ABC_RIPE, RIPE_SIZE) == 0,
              "ripemd160('abc') via unaligned out-ptr mismatch" );
    }
@@ -557,36 +512,36 @@ public:
    //
    // Host throws crypto_api_exception "hash mismatch" if the computed digest
    // does not equal the provided digest. Both the accepted and rejection
-   // paths exercise the aligned_ptr<const fc::sha256> copy-in path.
+   // paths pin that a misaligned digest is read correctly.
    // =============================================================================
 
    // Correct hash: no throw.
    [[sysio::action]]
    void asha2ok() {
-      assert_sha256( TEST_ABC, TEST_ABC_LEN, ABC_SHA256 );
+      assert_sha256( TEST_ABC, TEST_ABC_LEN, (const char*)ABC_SHA256, SHA256_SIZE );
    }
 
    // Wrong hash: host must throw. If we reach check() below the host's
    // precondition silently accepted a mismatch -- regression.
    [[sysio::action]]
    void asha2ng() {
-      assert_sha256( TEST_ABC, TEST_ABC_LEN, ZERO_HASH64 );
+      assert_sha256( TEST_ABC, TEST_ABC_LEN, (const char*)ZERO_HASH64, SHA256_SIZE );
       check( false, "assert_sha256 with all-zero hash should have thrown" );
    }
 
    // Empty input with correct empty-string hash.
    [[sysio::action]]
    void asha2em() {
-      assert_sha256( nullptr, 0, EMPTY_SHA256 );
+      assert_sha256( nullptr, 0, (const char*)EMPTY_SHA256, SHA256_SIZE );
    }
 
-   // Unaligned const-hash pointer: copy-in path for const argument_proxy.
+   // Unaligned const-hash pointer: a span of char has no alignment requirement.
    [[sysio::action]]
    void asha2ua() {
       alignas(16) unsigned char buf[SHA256_SIZE + UNALIGNED_OFFSET + 8] = {};
       unsigned char* unaligned = buf + UNALIGNED_OFFSET;
       std::memcpy( unaligned, ABC_SHA256, SHA256_SIZE );
-      assert_sha256( TEST_ABC, TEST_ABC_LEN, unaligned );
+      assert_sha256( TEST_ABC, TEST_ABC_LEN, (const char*)unaligned, SHA256_SIZE );
    }
 
    // =============================================================================
@@ -594,54 +549,54 @@ public:
    // =============================================================================
 
    [[sysio::action]] void asha1ok() {
-      assert_sha1( TEST_ABC, TEST_ABC_LEN, ABC_SHA1 );
+      assert_sha1( TEST_ABC, TEST_ABC_LEN, (const char*)ABC_SHA1, SHA1_SIZE );
    }
    [[sysio::action]] void asha1ng() {
-      assert_sha1( TEST_ABC, TEST_ABC_LEN, ZERO_HASH64 );
+      assert_sha1( TEST_ABC, TEST_ABC_LEN, (const char*)ZERO_HASH64, SHA1_SIZE );
       check( false, "assert_sha1 with all-zero hash should have thrown" );
    }
    [[sysio::action]] void asha1em() {
-      assert_sha1( nullptr, 0, EMPTY_SHA1 );
+      assert_sha1( nullptr, 0, (const char*)EMPTY_SHA1, SHA1_SIZE );
    }
    [[sysio::action]] void asha1ua() {
       alignas(16) unsigned char buf[SHA1_SIZE + UNALIGNED_OFFSET + 8] = {};
       unsigned char* unaligned = buf + UNALIGNED_OFFSET;
       std::memcpy( unaligned, ABC_SHA1, SHA1_SIZE );
-      assert_sha1( TEST_ABC, TEST_ABC_LEN, unaligned );
+      assert_sha1( TEST_ABC, TEST_ABC_LEN, (const char*)unaligned, SHA1_SIZE );
    }
 
    [[sysio::action]] void asha5ok() {
-      assert_sha512( TEST_ABC, TEST_ABC_LEN, ABC_SHA512 );
+      assert_sha512( TEST_ABC, TEST_ABC_LEN, (const char*)ABC_SHA512, SHA512_SIZE );
    }
    [[sysio::action]] void asha5ng() {
-      assert_sha512( TEST_ABC, TEST_ABC_LEN, ZERO_HASH64 );
+      assert_sha512( TEST_ABC, TEST_ABC_LEN, (const char*)ZERO_HASH64, SHA512_SIZE );
       check( false, "assert_sha512 with all-zero hash should have thrown" );
    }
    [[sysio::action]] void asha5em() {
-      assert_sha512( nullptr, 0, EMPTY_SHA512 );
+      assert_sha512( nullptr, 0, (const char*)EMPTY_SHA512, SHA512_SIZE );
    }
    [[sysio::action]] void asha5ua() {
       alignas(16) unsigned char buf[SHA512_SIZE + UNALIGNED_OFFSET + 8] = {};
       unsigned char* unaligned = buf + UNALIGNED_OFFSET;
       std::memcpy( unaligned, ABC_SHA512, SHA512_SIZE );
-      assert_sha512( TEST_ABC, TEST_ABC_LEN, unaligned );
+      assert_sha512( TEST_ABC, TEST_ABC_LEN, (const char*)unaligned, SHA512_SIZE );
    }
 
    [[sysio::action]] void aripeok() {
-      assert_ripemd160( TEST_ABC, TEST_ABC_LEN, ABC_RIPE );
+      assert_ripemd160( TEST_ABC, TEST_ABC_LEN, (const char*)ABC_RIPE, RIPE_SIZE );
    }
    [[sysio::action]] void aripeng() {
-      assert_ripemd160( TEST_ABC, TEST_ABC_LEN, ZERO_HASH64 );
+      assert_ripemd160( TEST_ABC, TEST_ABC_LEN, (const char*)ZERO_HASH64, RIPE_SIZE );
       check( false, "assert_ripemd160 with all-zero hash should have thrown" );
    }
    [[sysio::action]] void aripeem() {
-      assert_ripemd160( nullptr, 0, EMPTY_RIPE );
+      assert_ripemd160( nullptr, 0, (const char*)EMPTY_RIPE, RIPE_SIZE );
    }
    [[sysio::action]] void aripeua() {
       alignas(16) unsigned char buf[RIPE_SIZE + UNALIGNED_OFFSET + 8] = {};
       unsigned char* unaligned = buf + UNALIGNED_OFFSET;
       std::memcpy( unaligned, ABC_RIPE, RIPE_SIZE );
-      assert_ripemd160( TEST_ABC, TEST_ABC_LEN, unaligned );
+      assert_ripemd160( TEST_ABC, TEST_ABC_LEN, (const char*)unaligned, RIPE_SIZE );
    }
 
    // =============================================================================
@@ -657,7 +612,7 @@ public:
    //   - secp256k1 recovery math failures: bad recovery byte / out-of-curve r,s.
    //   - Mathematically-valid-but-wrong sig: recovery succeeds, pub differs.
    //   - Small dest buffer: fixed-size (K1) asserts, variable-size truncates.
-   //   - argument_proxy copy-in on the aligned_ptr<const fc::sha256> digest.
+   //   - An unaligned digest pointer.
    // =============================================================================
 
    // Golden: host recovers the exact pub the driver embedded.
@@ -676,7 +631,7 @@ public:
              "recover_key action data length does not match header" );
 
       char recovered[MAX_RECOVERED_PUB] = {};
-      int32_t rc = recover_key( hdr->hash, sig_ptr, hdr->sig_len,
+      int32_t rc = recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len,
                                 recovered, sizeof(recovered) );
       check( rc == static_cast<int32_t>(hdr->pk_len),
              "recover_key returned unexpected size" );
@@ -708,7 +663,7 @@ public:
       char* small_pub = reinterpret_cast<char*>(canary + 8);
       constexpr uint32_t small_pub_len = 4;
 
-      int32_t rc = recover_key( hdr->hash, sig_ptr, hdr->sig_len, small_pub, small_pub_len );
+      int32_t rc = recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len, small_pub, small_pub_len );
       check( rc == static_cast<int32_t>(hdr->pk_len),
              "recover_key with small pub buffer must return the full required key size, not throw" );
       // Partial-write contract: host writes min(buffer_size, pub_len) bytes of the packed K1 key into the window. The
@@ -723,8 +678,7 @@ public:
          check( canary[i] == 0xaa, "recover_key wrote past pub buffer end -- canary after window corrupted" );
    }
 
-   // Unaligned digest pointer. aligned_ptr<const fc::sha256, 8> forces the
-   // argument_proxy copy-in path when the wasm pointer is not 8-aligned.
+   // Unaligned digest pointer: the digest is a byte span, so any address works.
    [[sysio::action]]
    void recuald( raw_action_data payload ) {
       unsigned char buf[RECOVER_BUF_CAPACITY] = {};
@@ -741,7 +695,7 @@ public:
       std::memcpy( unaligned_digest, hdr->hash, SHA256_SIZE );
 
       char recovered[MAX_RECOVERED_PUB] = {};
-      int32_t rc = recover_key( unaligned_digest, sig_ptr, hdr->sig_len,
+      int32_t rc = recover_key( (const char*)unaligned_digest, DIGEST_SIZE, sig_ptr, hdr->sig_len,
                                 recovered, sizeof(recovered) );
       check( rc == static_cast<int32_t>(hdr->pk_len),
              "recover_key(unaligned digest) returned unexpected size" );
@@ -766,7 +720,7 @@ public:
       sig_ptr[0] = static_cast<char>(0x7F);
 
       char recovered[MAX_RECOVERED_PUB] = {};
-      int32_t rc = recover_key( hdr->hash, sig_ptr, hdr->sig_len, recovered, sizeof(recovered) );
+      int32_t rc = recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len, recovered, sizeof(recovered) );
       check( rc == -1, "recover_key with invalid variant tag (0x7F) must return -1, not throw" );
    }
 
@@ -786,7 +740,7 @@ public:
       sig_ptr[1] = static_cast<char>(0x00);  // out of [27, 35)
 
       char recovered[MAX_RECOVERED_PUB] = {};
-      int32_t rc = recover_key( hdr->hash, sig_ptr, hdr->sig_len, recovered, sizeof(recovered) );
+      int32_t rc = recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len, recovered, sizeof(recovered) );
       check( rc == -1, "recover_key with out-of-range recovery byte must return -1" );
    }
 
@@ -814,7 +768,7 @@ public:
       sig_ptr[9] = sig_ptr[9] ^ 0x01;
 
       char recovered[MAX_RECOVERED_PUB] = {};
-      int32_t rc = recover_key( hdr->hash, sig_ptr, hdr->sig_len, recovered, sizeof(recovered) );
+      int32_t rc = recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len, recovered, sizeof(recovered) );
       if ( rc == -1 ) return;  // math rejected the corrupted curve point; acceptable.
       check( rc == static_cast<int32_t>(hdr->pk_len),
              "recover_key(corrupt r) must return -1 on math failure or full pub size on success -- got neither" );
@@ -835,7 +789,7 @@ public:
       const char* sig_ptr = reinterpret_cast<const char*>(buf) + sizeof(*hdr);
 
       char recovered[MAX_RECOVERED_PUB] = {};
-      int32_t rc = recover_key( hdr->hash, sig_ptr, 1, recovered, sizeof(recovered) );
+      int32_t rc = recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, 1, recovered, sizeof(recovered) );
       check( rc == -1, "recover_key with truncated sig (1 byte) must return -1, not throw" );
    }
 
@@ -844,7 +798,7 @@ public:
    void recempsig( raw_action_data payload ) {
       unsigned char dig[SHA256_SIZE] = {};
       char recovered[MAX_RECOVERED_PUB] = {};
-      int32_t rc = recover_key( dig, nullptr, 0, recovered, sizeof(recovered) );
+      int32_t rc = recover_key( (const char*)dig, DIGEST_SIZE, nullptr, 0, recovered, sizeof(recovered) );
       check( rc == -1, "recover_key with empty signature must return -1, not throw" );
    }
 
@@ -861,7 +815,7 @@ public:
       const auto* hdr = reinterpret_cast<const sig_hash_key_header*>(buf);
       const char* sig_ptr = reinterpret_cast<const char*>(buf) + sizeof(*hdr);
 
-      int32_t rc = recover_key( hdr->hash, sig_ptr, hdr->sig_len, nullptr, 0 );
+      int32_t rc = recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len, nullptr, 0 );
       check( rc == static_cast<int32_t>(hdr->pk_len),
              "recover_key with zero-size pub buffer must return the full required key size" );
    }
@@ -880,7 +834,7 @@ public:
 
       unsigned char dig[SHA256_SIZE] = {};
       char recovered[MAX_RECOVERED_PUB] = {};
-      int32_t rc = recover_key( dig, reinterpret_cast<const char*>(big_wa_buf), n,
+      int32_t rc = recover_key( (const char*)dig, DIGEST_SIZE, reinterpret_cast<const char*>(big_wa_buf), n,
                                 recovered, sizeof(recovered) );
       (void) rc;
       check( false, "recover_key with WA sig exceeding subjective variable-size limit must throw "
@@ -899,7 +853,7 @@ public:
       const char* sig_ptr = reinterpret_cast<const char*>(buf) + sizeof(*hdr);
       const char* pub_ptr = sig_ptr + hdr->sig_len;
 
-      assert_recover_key( hdr->hash, sig_ptr, hdr->sig_len, pub_ptr, hdr->pk_len );
+      assert_recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len, pub_ptr, hdr->pk_len );
    }
 
    // assert_recover_key: recovery succeeds but recovered pub != supplied pub
@@ -922,7 +876,7 @@ public:
       // matches the sig's (preventing the earlier SYS_ASSERT on type match)
       // and the mismatch surfaces specifically as a pub-equality failure.
       if ( hdr->pk_len > 1 ) wrong_pub[1] = wrong_pub[1] ^ 0x01;
-      assert_recover_key( hdr->hash, sig_ptr, hdr->sig_len,
+      assert_recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len,
                           reinterpret_cast<const char*>(wrong_pub), hdr->pk_len );
       check( false, "assert_recover_key with altered pub should have thrown "
                     "\"Error expected key different than recovered key\"" );
@@ -944,7 +898,7 @@ public:
       check( hdr->sig_len >= 2, "sig too short to corrupt" );
       sig_ptr[1] = static_cast<char>(0x00);
 
-      assert_recover_key( hdr->hash, sig_ptr, hdr->sig_len,
+      assert_recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len,
                           pub_ptr, hdr->pk_len );
       check( false, "assert_recover_key with out-of-range recovery byte must throw" );
    }
@@ -968,7 +922,7 @@ public:
       check( hdr->pk_len <= sizeof(forged), "pub too large for forged buffer" );
       std::memcpy(forged, pub_ptr, hdr->pk_len);
       forged[0] = 0x01;  // R1 variant tag; driver vector is K1 (tag 0)
-      assert_recover_key( hdr->hash, sig_ptr, hdr->sig_len,
+      assert_recover_key( (const char*)hdr->hash, DIGEST_SIZE, sig_ptr, hdr->sig_len,
                           reinterpret_cast<const char*>(forged), hdr->pk_len );
       check( false, "assert_recover_key with pub variant mismatched to sig "
                     "variant must throw \"Public key type does not match signature type\"" );
@@ -979,16 +933,16 @@ public:
    void arecempsig( raw_action_data payload ) {
       unsigned char dig[SHA256_SIZE] = {};
       const char* pub_placeholder = "\x00";
-      assert_recover_key( dig, nullptr, 0, pub_placeholder, 0 );
+      assert_recover_key( (const char*)dig, DIGEST_SIZE, nullptr, 0, pub_placeholder, 0 );
       check( false, "assert_recover_key with empty signature must throw" );
    }
 
    // =============================================================================
    // P1 -- preactivate_feature
    //
-   // Registered with privileged_check in runtimes/sys-vm.cpp line 359. The
-   // priv gate fires BEFORE the aligned_ptr<const digest_type> copy-in, so the
-   // non-privileged probe never reaches the digest read. The priv body then
+   // Registered with privileged_check in runtimes/sys-vm.cpp. The priv gate
+   // fires BEFORE the digest is read, so the non-privileged probe never
+   // reaches it. The priv body then
    // dispatches into controller::preactivate_feature which validates the
    // digest against known features.
    //
@@ -1007,7 +961,7 @@ public:
       uint32_t n = sysio::action_data_size();
       check( n == SHA256_SIZE, "preactok action data must be exactly 32 bytes" );
       sysio::read_action_data( digest, n );
-      preactivate_feature( digest );
+      preactivate_feature( (const char*)digest, DIGEST_SIZE );
    }
 
    // Non-privileged account -> privileged_check SYS_ASSERT fires with
@@ -1015,7 +969,7 @@ public:
    [[sysio::action]]
    void preactnp() {
       unsigned char dummy_digest[SHA256_SIZE] = {};
-      preactivate_feature( dummy_digest );
+      preactivate_feature( (const char*)dummy_digest, DIGEST_SIZE );
       check( false, "preactivate_feature from non-priv account must throw "
                     "unaccessible_api" );
    }
@@ -1026,18 +980,17 @@ public:
    [[sysio::action]]
    void preactbog() {
       unsigned char zeros[SHA256_SIZE] = {};
-      preactivate_feature( zeros );
+      preactivate_feature( (const char*)zeros, DIGEST_SIZE );
       check( false, "preactivate_feature with all-zero digest must throw" );
    }
 
    // =============================================================================
    // P2 -- resource / auth / producer / blockchain-parameters intrinsics
    //
-   // Covers the aligned_ptr<int64_t, 8> out-param path (get_resource_limits),
-   // the aligned_span<const char> and aligned_span<account_name> producer
-   // paths, and the privileged_check gating on each set_* op. Small-buffer
-   // probes pin the "returns required size, does not overflow caller" contract
-   // that get_blockchain_parameters_packed documents.
+   // Covers the value_ptr<int64_t> out-param path (get_resource_limits), the
+   // span<const char> producer paths, and the privileged_check gating on each
+   // set_* op. Small-buffer probes pin the "returns the full size, does not
+   // overflow the caller" rule every variable-size reader follows.
    // =============================================================================
 
    // get_resource_limits with 3 aligned out-pointers -> host writes 3 int64_t
@@ -1055,8 +1008,8 @@ public:
 
    // get_resource_limits with 3 intentionally-misaligned out-pointers.
    // Offset +1, +3, +5 bytes into a 16-aligned buffer guarantees none of
-   // the pointers is 8-aligned, forcing argument_proxy<int64_t*, 8>'s
-   // copy-in + copy-back memcpy paths for each of the three out-params.
+   // the pointers is 8-aligned. value_ptr copies every value in and back,
+   // whatever its alignment.
    [[sysio::action]]
    void reslimua() {
       alignas(16) unsigned char buf[64] = {};
@@ -1128,45 +1081,41 @@ public:
    [[sysio::action]]
    void sprodnp() {
       unsigned char dummy[1] = {0};
-      (void) set_proposed_producers(
-         reinterpret_cast<const char*>(dummy), sizeof(dummy) );
+      set_proposed_producers( reinterpret_cast<const char*>(dummy), sizeof(dummy) );
       check( false, "set_proposed_producers from non-priv account must throw "
                     "unaccessible_api" );
    }
 
-   // get_blockchain_parameters_packed with size=0 -> host returns the
-   // required byte count without touching the (null) buffer. Pins the
-   // conventional "query size first, then allocate" pattern.
+   // get_parameters_packed for one id (0: max_block_net_usage) with size=0 -> host returns the required byte count
+   // without touching the (null) buffer. Pins the "query size first, then allocate" pattern.
    [[sysio::action]]
-   void bcpgetsm() {
-      uint32_t rc = get_blockchain_parameters_packed( nullptr, 0 );
-      check( rc > 0, "get_blockchain_parameters_packed(nullptr, 0) must "
-                     "return non-zero required size" );
+   void prmgetsm() {
+      const char ids[] = { 1, 0 };  // varuint32 count 1, then id 0
+      uint32_t rc = get_parameters_packed( ids, sizeof(ids), nullptr, 0 );
+      check( rc > 0, "get_parameters_packed(ids, nullptr, 0) must return non-zero required size" );
    }
 
-   // get_blockchain_parameters_packed with a generous buffer -> host packs
-   // the parameters and returns bytes written.
+   // get_parameters_packed with a generous buffer -> the host packs the parameter and returns the full size, and a
+   // short buffer still returns the full size.
    [[sysio::action]]
-   void bcpgetok() {
-      char buf[512] = {};
-      uint32_t required = get_blockchain_parameters_packed( nullptr, 0 );
-      check( required <= sizeof(buf),
-             "blockchain parameters size exceeds probe buffer" );
-      uint32_t rc = get_blockchain_parameters_packed( buf, sizeof(buf) );
-      check( rc == required,
-             "get_blockchain_parameters_packed byte count mismatch between "
-             "size-query and actual-read" );
+   void prmgetok() {
+      const char ids[] = { 1, 0 };
+      char buf[64] = {};
+      uint32_t required = get_parameters_packed( ids, sizeof(ids), nullptr, 0 );
+      check( required <= sizeof(buf), "parameter size exceeds probe buffer" );
+      uint32_t rc = get_parameters_packed( ids, sizeof(ids), buf, sizeof(buf) );
+      check( rc == required, "get_parameters_packed byte count mismatch between size-query and actual-read" );
+      char small[2] = {};
+      check( get_parameters_packed( ids, sizeof(ids), small, sizeof(small) ) == required,
+             "get_parameters_packed with a short buffer must return the full size" );
    }
 
-   // set_blockchain_parameters_packed from a non-privileged account ->
-   // throws unaccessible_api.
+   // set_parameters_packed from a non-privileged account -> throws unaccessible_api.
    [[sysio::action]]
-   void bcpsetnp() {
-      unsigned char dummy[1] = {0};
-      set_blockchain_parameters_packed(
-         reinterpret_cast<const char*>(dummy), sizeof(dummy) );
-      check( false, "set_blockchain_parameters_packed from non-priv account "
-                    "must throw unaccessible_api" );
+   void prmsetnp() {
+      const char empty_list[] = { 0 };
+      set_parameters_packed( empty_list, sizeof(empty_list) );
+      check( false, "set_parameters_packed from non-priv account must throw unaccessible_api" );
    }
 
    // check_transaction_authorization with all-empty spans. The host tries to
@@ -1187,82 +1136,48 @@ public:
    // =============================================================================
    // P3 -- console / IO / action-data intrinsics
    //
-   // Covers the remaining aligned_span / null_terminated_ptr surface. raw::prints /
-   // raw::sysio_assert take null_terminated_ptr (host walks memory for \0), so the
-   // validator cost is per-call proportional to the string length. The *_l /
-   // *_message variants use aligned_span<const char> with explicit size and
-   // are the path the cleanup PR will keep. Remaining aligned_span<char>
-   // readers (read_action_data, raw::get_action,
-   // raw::read_transaction) document a "size=0 returns required size" contract
-   // that the small-buffer probes here pin in place.
-   //
-   // CDT's capi/sysio/{print,system,action,transaction}.h declares all these
-   // intrinsics globally with __attribute__((sysio_wasm_import)), so we call
-   // them directly rather than re-declaring in this file's extern "C" block.
+   // raw::print_fmt takes a format span and a packed-arguments span; the asserts take no condition and always abort.
+   // The variable-size readers (read_action_data, raw::get_action, raw::read_transaction) follow the one output rule:
+   // a zero-size buffer skips the copy, a short buffer gets the prefix, and the full size is returned.
    // =============================================================================
 
-   // raw::prints: null_terminated_ptr. Host walks memory until \0 -- probe with
-   // a normal C string and an empty C string (single \0 byte).
+   // raw::print_fmt with plain text and with an empty format: no arguments, nothing to decode.
    [[sysio::action]]
    void printok() {
-      raw::prints( "probe-print-test" );
-      raw::prints( "" );  // empty C string
+      const char msg[] = "probe-print-test";
+      raw::print_fmt( msg, sizeof(msg) - 1, nullptr, 0 );
+      raw::print_fmt( nullptr, 0, nullptr, 0 );
    }
 
-   // raw::prints_l: aligned_span<const char>. Zero-length legal (no bytes printed).
-   // Non-null data with length 0 also legal and must behave identically.
+   // raw::print_fmt with one packed string argument ("{}", tag 9, varuint32 length 3, "xyz").
    [[sysio::action]]
    void printlem() {
-      raw::prints_l( nullptr, 0 );
-      const char msg[] = "xyz";
-      raw::prints_l( msg, 3 );
+      const char fmt[]  = "{}";
+      const char args[] = { 9, 3, 'x', 'y', 'z' };
+      raw::print_fmt( fmt, sizeof(fmt) - 1, args, sizeof(args) );
    }
 
-   // printhex: aligned_span<const char> of raw bytes. Zero-length legal.
+   // raw::print_fmt with malformed packed arguments: an unknown tag prints a marker on a console node and never
+   // aborts, so the action succeeds on every node.
    [[sysio::action]]
    void phxok() {
-      const unsigned char data[] = { 0xde, 0xad, 0xbe, 0xef };
-      printhex( data, sizeof(data) );
-      printhex( nullptr, 0 );
+      const char fmt[]  = "{}";
+      const char args[] = { 127 };
+      raw::print_fmt( fmt, sizeof(fmt) - 1, args, sizeof(args) );
    }
 
-   // raw::sysio_assert with test != 0: no-op. Pins that the null_terminated_ptr
-   // msg is NOT walked when test is truthy (host short-circuits).
-   [[sysio::action]]
-   void sasok() {
-      raw::sysio_assert( 1, "should not throw" );
-   }
-
-   // raw::sysio_assert with test == 0: host walks the null_terminated_ptr msg,
-   // wraps in sysio_assert_message_exception, throws.
-   [[sysio::action]]
-   void sasng() {
-      raw::sysio_assert( 0, "probe-sysio-assert-should-throw" );
-      check( false, "raw::sysio_assert(0, ...) did not throw" );
-   }
-
-   // raw::sysio_assert_message with test != 0: no-op.
-   [[sysio::action]]
-   void samok() {
-      const char msg[] = "ok";
-      raw::sysio_assert_message( 1, msg, sizeof(msg) - 1 );
-   }
-
-   // raw::sysio_assert_message with test == 0: throws with msg included in the
-   // exception string.
+   // raw::sysio_assert_message aborts, with msg included in the exception string.
    [[sysio::action]]
    void samng() {
       const char msg[] = "probe-assert-message-should-throw";
-      raw::sysio_assert_message( 0, msg, sizeof(msg) - 1 );
-      check( false, "raw::sysio_assert_message(0, ...) did not throw" );
+      raw::sysio_assert_message( msg, sizeof(msg) - 1 );
    }
 
-   // raw::sysio_assert_message with test == 0 AND empty msg span. Pins that an
-   // empty-message rejection does not crash on a zero-length aligned_span.
+   // raw::sysio_assert_message with an empty msg span. Pins that an empty-message abort does not crash on a zero-length
+   // span.
    [[sysio::action]]
    void samngem() {
-      raw::sysio_assert_message( 0, nullptr, 0 );
-      check( false, "raw::sysio_assert_message(0, nullptr, 0) did not throw" );
+      raw::sysio_assert_message( nullptr, 0 );
    }
 
    // read_action_data with buffer >= action_data_size. Pins the identity
@@ -1276,44 +1191,37 @@ public:
       check( rc == sz, "read_action_data rc mismatches action_data_size" );
    }
 
-   // read_action_data with size=0: returns 0 (empty-buffer identity). Legacy
-   // span<char> with size 0 must be accepted.
+   // read_action_data with size=0 returns the full size without touching the null buffer.
    [[sysio::action]]
    void radsm() {
       uint32_t rc = read_action_data( nullptr, 0 );
-      check( rc == 0, "read_action_data(nullptr, 0) should return 0" );
+      check( rc == action_data_size(), "read_action_data(nullptr, 0) should return action_data_size()" );
    }
 
-   // raw::get_action with type=1 (action) index=0 -> current action serialized
-   // size. Positive on success.
+   // raw::get_action index=0 -> the current action's full serialized size.
    [[sysio::action]]
    void gacok() {
       char buf[512] = {};
-      int rc = raw::get_action( 1, 0, buf, sizeof(buf) );
-      check( rc > 0, "raw::get_action(type=1, index=0) should return positive size" );
+      int rc = raw::get_action( 0, buf, sizeof(buf) );
+      check( rc > 0, "raw::get_action(index=0) should return positive size" );
+      check( raw::get_action( 0, nullptr, 0 ) == rc, "raw::get_action size query must match the full size" );
    }
 
-   // raw::get_action with invalid type. apply_context::get_action asserts
-   // act_ptr != nullptr AFTER the type-vs-0/1 branches, so type=99 (neither
-   // context-free nor action) reaches the SYS_ASSERT and throws
-   // action_not_found_exception. The -1 sentinel is only for valid-type,
-   // out-of-range INDEX.
+   // raw::get_action with an index past the transaction's actions returns -1 and does not abort.
    [[sysio::action]]
    void gacbad() {
       char buf[64] = {};
-      int rc = raw::get_action( 99, 0, buf, sizeof(buf) );
-      (void)rc;
-      check( false, "raw::get_action(type=99) must throw action_not_found_exception" );
+      check( raw::get_action( 99, buf, sizeof(buf) ) == -1, "raw::get_action(index=99) must return -1" );
    }
 
    // raw::read_transaction with adequate buffer. The host returns bytes written.
    [[sysio::action]]
    void rtxok() {
       char buf[2048] = {};
-      size_t needed = raw::read_transaction( nullptr, 0 );
+      uint32_t needed = raw::read_transaction( nullptr, 0 );
       check( needed > 0,            "raw::read_transaction(nullptr, 0) returned 0" );
       check( needed <= sizeof(buf), "transaction larger than probe buffer" );
-      size_t rc = raw::read_transaction( buf, sizeof(buf) );
+      uint32_t rc = raw::read_transaction( buf, sizeof(buf) );
       check( rc == needed, "raw::read_transaction bytes written != size query" );
    }
 
@@ -1321,13 +1229,12 @@ public:
    // the null buffer.
    [[sysio::action]]
    void rtxsm() {
-      size_t rc = raw::read_transaction( nullptr, 0 );
+      uint32_t rc = raw::read_transaction( nullptr, 0 );
       check( rc > 0, "raw::read_transaction(nullptr, 0) should return required size" );
    }
 
    // raw::send_inline with empty span -> host tries to unpack and fails. Pins
-   // that a zero-length aligned_span is NOT silently converted to a default
-   // action.
+   // that a zero-length span is NOT silently converted to a default action.
    [[sysio::action]]
    void sinlem() {
       raw::send_inline( nullptr, 0 );

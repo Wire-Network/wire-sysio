@@ -21,9 +21,9 @@ namespace webassembly {
           * Allows a privileged smart contract, e.g. the system contract, to pre-activate a consensus protocol upgrade feature.
           *
           * @ingroup privileged
-          * @param feature_digest - 256-bit digest representing the feature to pre-activate.
+          * @param feature_digest - 256-bit digest representing the feature to pre-activate. Must be 32 bytes.
          */
-         void preactivate_feature(aligned_ptr<const digest_type> feature_digest);
+         void preactivate_feature(span<const char> feature_digest);
 
          /**
           * Set the resource limits of an account.
@@ -48,7 +48,8 @@ namespace webassembly {
           * @param[out] net_weight - output to hold net weight.
           * @param[out] cpu_weight - output to hold cpu weight.
          */
-         void get_resource_limits(account_name account, aligned_ptr<int64_t, 8> ram_bytes, aligned_ptr<int64_t, 8> net_weight, aligned_ptr<int64_t, 8> cpu_weight) const;
+         void get_resource_limits(account_name account, value_ptr<int64_t> ram_bytes, value_ptr<int64_t> net_weight,
+                                  value_ptr<int64_t> cpu_weight) const;
 
           /**
            * Get the current wasm limits configuration.
@@ -95,10 +96,11 @@ namespace webassembly {
            *
            * @ingroup privileged
            *
-           * @param[out] packed_parameters the ouput for the parameters.
+           * @param[out] packed_parameters the output for the parameters: the version, then the parameters. A short
+           *    buffer receives the prefix.
            * @param max_version must be 0. Any other value aborts with wasm_config_unknown_version.
            *
-           * @return the size of the packed parameters if packed_parameters is empty, otherwise it returns the amount of data written in packed_parameters.
+           * @return the full size of the packed parameters.
          */
          uint32_t get_wasm_parameters_packed( span<char> packed_parameters, uint32_t max_version ) const;
 
@@ -114,34 +116,13 @@ namespace webassembly {
          void set_wasm_parameters_packed( span<const char> packed_parameters );
 
          /**
-          * Proposes a schedule change using the legacy producer key format.
+          * Proposes a producer schedule. An invalid schedule aborts.
           *
           * @ingroup privileged
           *
-          * @param packed_producer_schedule - vector of producer keys. Trailing bytes abort.
-          *
-          * @return pre-savanna:  -1 if proposing a new producer schedule was unsuccessful, otherwise returns the version of the new proposed schedule.
-          *         post-savanna: -1 if proposing a new producer schedule was unsuccessful, otherwise returns max uint32_t
+          * @param packed_producer_schedule - a packed vector of producer_authority. Trailing bytes abort.
          */
-         int64_t set_proposed_producers(span<const char> packed_producer_schedule);
-
-         /**
-          * Proposes a schedule change with extended features.
-          *
-          * Valid formats:
-          * 0 : serialized array of producer_keys. Using this format is exactly equivalent to set_proposed_producers.
-          * 1 : serialized array of producer_authority's.
-          *
-          * @ingroup privileged
-          *
-          * @param packed_producer_format - format of the producer data blob. Any other value aborts.
-          * @param packed_producer_schedule - packed data of representing the producer schedule in the format indicated.
-          *                                   Trailing bytes abort.
-          *
-          * @return pre-savanna:  -1 if proposing a new producer schedule was unsuccessful, otherwise returns the version of the new proposed schedule.
-          *         post-savanna: -1 if proposing a new producer schedule was unsuccessful, otherwise returns max uint32_t
-         */
-         int64_t set_proposed_producers_ex(uint64_t packed_producer_format, span<const char> packed_producer_schedule);
+         void set_proposed_producers(span<const char> packed_producer_schedule);
 
          /**
           * Submits a finalizer set change.
@@ -169,27 +150,6 @@ namespace webassembly {
 
          /**
           * Retrieve the blockchain config parameters.
-          *
-          * @ingroup privileged
-          *
-          * @param[out] packed_blockchain_parameters - output buffer of the blockchain parameters.
-          *
-          * return the number of bytes copied to the buffer, or number of bytes required if the buffer is empty.
-         */
-         uint32_t get_blockchain_parameters_packed(span<char> packed_blockchain_parameters) const;
-
-         /**
-          * Set the blockchain parameters.
-          *
-          * @ingroup privileged
-          *
-          * @param packed_blockchain_parameters - a span containing the packed blockchain config parameters. Trailing
-          *                                       bytes abort.
-         */
-         void set_blockchain_parameters_packed(span<const char> packed_blockchain_parameters);
-
-         /**
-          * Retrieve the blockchain config parameters.
           * The input buffer is a packed data stream which represents an encoded sequence of parameter_id pairs with the following format:
           * |varuint32:sequence_length | varuint32:parameter_id | ...
           * The output buffer is a packed data stream which represents an encoded sequence of parameter_id:paramter_value pairs with the following format:
@@ -202,7 +162,10 @@ namespace webassembly {
           * @ingroup privileged
           *
           * @param packed_parameter_ids - the input buffer with the format as described above. Trailing bytes abort.
-          * @param[out] packed_parameters - the output buffer with the format as described above.
+          * @param[out] packed_parameters - the output buffer with the format as described above. A short buffer
+          *    receives the prefix.
+          *
+          * @return the full size of the packed parameters.
          */
          uint32_t get_parameters_packed( span<const char> packed_parameter_ids, span<char> packed_parameters) const;
 
@@ -309,13 +272,10 @@ namespace webassembly {
           * Get the list of active producer names.
           *
           * @ingroup producer
-          * @param[out] producers - output byte buffer receiving the packed names of the
-          *    current active producers. The CDT-side ABI passes the buffer length in
-          *    bytes, so the parameter is a byte span; declaring it as a span of
-          *    account_name would validate (and bound the copy by) the raw length
-          *    multiplied by sizeof(account_name).
+          * @param[out] producers - output byte buffer receiving the 8-byte names of the current active producers. A
+          *    short buffer receives the prefix.
           *
-          * @return number of bytes required (if the buffer is empty), or the number of bytes written to the buffer.
+          * @return the full size of the names in bytes.
          */
          int32_t get_active_producers(span<char> producers) const;
 
@@ -323,116 +283,118 @@ namespace webassembly {
           * Tests a given public key with the recovered public key from digest and signature.
           *
           * @ingroup crypto
-          * @param digest - digest of the message that was signed.
+          * @param digest - digest of the message that was signed. Must be 32 bytes.
           * @param sig - signature. Trailing bytes abort, as does a variable-size component larger than
           *    config::max_signature_variable_size (sig_variable_size_limit_exception).
           * @param pub - public key. Trailing bytes abort.
          */
-         void assert_recover_key(aligned_ptr<const fc::sha256> digest, span<const char> sig, span<const char> pub) const;
+         void assert_recover_key(span<const char> digest, span<const char> sig, span<const char> pub) const;
 
          /**
           * Calculates the public key used for a given signature on a given digest.
           *
           * @ingroup crypto
-          * @param digest - digest of the message that was signed.
+          * @param digest - digest of the message that was signed. Must be 32 bytes.
           * @param sig - signature. Trailing bytes are a malformed signature and return -1, as does a variable-size
           *    component larger than config::max_signature_variable_size.
-          * @param[out] pub - output buffer for the public key result.
+          * @param[out] pub - output buffer for the packed public key. A short buffer receives the prefix.
           *
-          * @return the packed size of the public key, or -1 if no key could be recovered.
+          * @return the full packed size of the public key, or -1 if no key could be recovered.
          */
-         int32_t recover_key(aligned_ptr<const fc::sha256> digest, span<const char> sig, span<char> pub) const;
+         int32_t recover_key(span<const char> digest, span<const char> sig, span<char> pub) const;
 
          /**
           * Verify one detached Ed25519 signature over unchanged message bytes.
-          * @param sig Exactly 64 signature bytes, without an embedded public key.
-          * @param pub Exactly 32 public-key bytes.
-          * @param msg Raw message, at most config::max_ed25519_message_size bytes; may be empty.
-          * @return return_code::success (0) on success, return_code::failure (-1) for invalid sizes,
-          *         signatures, or keys. WASM memory and resource exceptions still abort the transaction.
+          * @param msg Raw message, at most config::max_ed25519_message_size bytes; may be empty. A longer message
+          *        aborts.
+          * @param sig Signature: must be 64 bytes, without an embedded public key.
+          * @param pub Public key: must be 32 bytes.
+          * @return return_code::success (0) for a valid signature, return_code::failure (-1) for an invalid signature
+          *         or key.
           * @note A single size-limited verification bounds uninterrupted host work. The runtime enforces
           *       deadlines when WASM resumes; callers perform independent verifications in a WASM loop.
           * @ingroup crypto
           */
-         int32_t ed25519_verify(span<const char> sig, span<const char> pub, span<const char> msg) const;
+         int32_t ed25519_verify(span<const char> msg, span<const char> sig, span<const char> pub) const;
 
          /**
           * Tests if the sha256 hash generated from data matches the provided digest.
           *
           * @ingroup crypto
           * @param data - a span containing the data you want to hash.
-          * @param hash_val - digest to compare to.
+          * @param hash_val - digest to compare to. Must be 32 bytes.
          */
-         void assert_sha256(span<const char> data, aligned_ptr<const fc::sha256> hash_val) const;
+         void assert_sha256(span<const char> data, span<const char> hash_val) const;
 
          /**
           * Tests if the sha1 hash generated from data matches the provided digest.
           *
           * @ingroup crypto
           * @param data - a span containing the data you want to hash.
-          * @param hash_val - digest to compare to.
+          * @param hash_val - digest to compare to. Must be 20 bytes.
          */
-         void assert_sha1(span<const char> data, aligned_ptr<const fc::sha1> hash_val) const;
+         void assert_sha1(span<const char> data, span<const char> hash_val) const;
 
          /**
           * Tests if the sha512 hash generated from data matches the provided digest.
           *
           * @ingroup crypto
           * @param data - a span containing the data you want to hash.
-          * @param hash_val - digest to compare to.
+          * @param hash_val - digest to compare to. Must be 64 bytes.
          */
-         void assert_sha512(span<const char> data, aligned_ptr<const fc::sha512> hash_val) const;
+         void assert_sha512(span<const char> data, span<const char> hash_val) const;
 
          /**
           * Tests if the ripemd160 hash generated from data matches the provided digest.
           *
           * @ingroup crypto
           * @param data - a span containing the data you want to hash.
-          * @param hash_val - digest to compare to.
+          * @param hash_val - digest to compare to. Must be 20 bytes.
          */
-         void assert_ripemd160(span<const char> data, aligned_ptr<const fc::ripemd160> hash_val) const;
+         void assert_ripemd160(span<const char> data, span<const char> hash_val) const;
 
          /**
           * Hashes data using SHA256.
           *
           * @ingroup crypto
           * @param data - a span containing the data.
-          * @param[out] hash_val - the resulting digest.
+          * @param[out] hash_val - the resulting digest. Must be 32 bytes.
          */
-         void sha256(span<const char> data, aligned_ptr<fc::sha256> hash_val) const;
+         void sha256(span<const char> data, span<char> hash_val) const;
 
          /**
           * Hashes data using SHA1.
           *
           * @ingroup crypto
           * @param data - a span containing the data.
-          * @param[out] hash_val - the resulting digest.
+          * @param[out] hash_val - the resulting digest. Must be 20 bytes.
          */
-         void sha1(span<const char> data, aligned_ptr<fc::sha1> hash_val) const;
+         void sha1(span<const char> data, span<char> hash_val) const;
 
          /**
           * Hashes data using SHA512.
           *
           * @ingroup crypto
           * @param data - a span containing the data.
-          * @param[out] hash_val - the hash
+          * @param[out] hash_val - the resulting digest. Must be 64 bytes.
          */
-         void sha512(span<const char> data, aligned_ptr<fc::sha512> hash_val) const;
+         void sha512(span<const char> data, span<char> hash_val) const;
 
          /**
           * Hashes data using RIPEMD160.
           *
           * @ingroup crypto
           * @param data - a span containing the data.
-          * @param[out] hash_val - computed digest.
+          * @param[out] hash_val - the resulting digest. Must be 20 bytes.
          */
-         void ripemd160(span<const char> data, aligned_ptr<fc::ripemd160> hash_val) const;
+         void ripemd160(span<const char> data, span<char> hash_val) const;
 
          /**
           * Checks if a transaction is authorized by a provided set of keys and permissions.
           *
           * @ingroup permission
-          * @param trx_data - serialized transaction. Trailing bytes and transaction extensions abort.
+          * @param trx_data - serialized transaction. Trailing bytes, transaction extensions and context-free actions
+          *                   abort. A delay is accepted: sysio.msig proposes delayed transactions.
           * @param pubkeys_data - serialized vector of provided public keys. Trailing bytes abort.
           * @param perms_data - serialized vector of provided permissions (empty permission name acts as wildcard).
           *                     Trailing bytes abort.
@@ -534,9 +496,9 @@ namespace webassembly {
           * @ingroup authorization
           * @param account - name of the account to check.
           * @param struct_version - must be 0. Any other value aborts.
-          * @param packed_result - receives the packed result.
+          * @param packed_result - receives the packed result. A short buffer receives the prefix.
           *
-          * @return the size of the packed result.
+          * @return the full size of the packed result.
          */
          uint32_t get_code_hash(
             account_name account,
@@ -562,24 +524,15 @@ namespace webassembly {
          uint32_t get_block_num() const;
 
          /**
-          * Returns the transaction's publication time.
-          *
-          * @ingroup system
-          *
-          * @return time in microseconds from 1970 of the publication_time.
-         */
-         uint64_t publication_time() const;
-
-         /**
           * Check if specified protocol feature has been activated.
           *
           * @ingroup system
-          * @param feature_digest - digest of the protocol feature.
+          * @param feature_digest - digest of the protocol feature. Must be 32 bytes.
           *
           * @retval true if the specified protocol feature has been activated.
           * @retval false otherwise.
          */
-         bool is_feature_activated(aligned_ptr<const digest_type> feature_digest) const;
+         bool is_feature_activated(span<const char> feature_digest) const;
 
          /**
           * Return the name of the account that sent the current inline action.
@@ -599,40 +552,22 @@ namespace webassembly {
         int64_t get_ram_usage(account_name account) const;
 
          /**
-          * Aborts processing of this action and unwinds all pending changes.
+          * Aborts processing of this action with a message and unwinds all pending changes. The contract tests its own
+          * condition first.
           *
           * @ingroup system
-         */
-         void abort() const;
-
-         /**
-          * Aborts processing of this action if the test condition is false.
-          *
-          * @ingroup system
-          * @param condition - test condition: 1 or 0. Any other value aborts.
-          * @param msg - string explaining the reason for failure.
-         */
-         void sysio_assert(bool condition, null_terminated_ptr msg) const;
-
-         /**
-          * Aborts processing of this action if the test condition is false.
-          *
-          * @ingroup system
-          * @param condition - test condition: 1 or 0. Any other value aborts.
-          * @param msg - string explaining the reason for failure.
+          * @param msg - string explaining the reason for failure, truncated to 1024 bytes.
           */
-         void sysio_assert_message(bool condition, span<const char> msg) const;
+         void sysio_assert_message(span<const char> msg) const;
 
          /**
-          * Aborts processing of this action if the test condition is false.
-          * It can be used to provide an error code rather than a message string on assertion checks.
-          * If the assertion fails, the provided error code will be made available through the exception message.
+          * Aborts processing of this action with an error code and unwinds all pending changes. The code is made
+          * available through the exception.
           *
           * @ingroup system
-          * @param condition - test condition: 1 or 0. Any other value aborts.
-          * @param error_code - the error code associated. A reserved code aborts whatever the condition is.
+          * @param error_code - the error code. A reserved code aborts with restricted_error_code_exception instead.
          */
-         void sysio_assert_code(bool condition, uint64_t error_code) const;
+         void sysio_assert_code(uint64_t error_code) const;
 
          /**
           * This method will abort execution of wasm without failing the contract.
@@ -646,9 +581,9 @@ namespace webassembly {
           * Copy up to length bytes of the current action data to the specified location.
           *
           * @ingroup action
-          * @param memory - a pointer where up to length bytes of the current action data will be copied.
+          * @param memory - receives the action data. A short buffer receives the prefix.
           *
-          * @return the number of bytes copied to msg, or number of bytes that can be copied if an empty span is passed.
+          * @return the full size of the action data.
          */
          int32_t read_action_data(span<char> memory) const;
 
@@ -677,92 +612,15 @@ namespace webassembly {
          void set_action_return_value(span<const char> packed_blob);
 
          /**
-          * Print a string.
+          * Prints a std::format-style format string with packed arguments to the console. Nothing is parsed or
+          * formatted unless the node runs with contracts_console; malformed content never aborts, it prints a marker.
+          * The limits per call are in print_args.hpp.
           *
           * @ingroup console
-          * @param str - the string to print
-         */
-         void prints(null_terminated_ptr str);
-
-         /**
-          * Prints string up to given length.
-          *
-          * @ingroup console
-          * @param str - the string to print.
+          * @param fmt - the format string, in std::format syntax.
+          * @param args - the arguments, each a one-byte print_arg_type tag followed by its value.
           */
-         void prints_l(span<const char> str);
-
-         /**
-          * Prints value as a 64 bit signed integer.
-          *
-          * @ingroup console
-          * @param val - 64 bit signed integer to be printed.
-          */
-         void printi(int64_t val);
-
-         /**
-          * Prints value as a 64 bit unsigned integer.
-          *
-          * @ingroup console
-          * @param val - 64 bit unsigned integer to be printed.
-          */
-         void printui(uint64_t val);
-
-         /**
-          * Prints value as a 128 bit signed integer.
-          *
-          * @ingroup console
-          * @param val - 128 bit signed integer to be printed.
-          */
-         void printi128(aligned_ptr<const __int128> val);
-
-         /**
-          * Prints value as a 128 bit unsigned integer.
-          *
-          * @ingroup console
-          * @param val - 128 bit unsigned integer to be printed.
-          */
-         void printui128(aligned_ptr<const unsigned __int128> val);
-
-         /**
-          * Prints value as single-precision floating point number.
-          *
-          * @ingroup console
-          * @param val - single-precision floating point number to be printed.
-          */
-         void printsf(softfloat32_t val);
-
-         /**
-          * Prints value as double-precision floating point number.
-          *
-          * @ingroup console
-          * @param val - double-precision floating point number to be printed
-          */
-         void printdf(softfloat64_t val);
-
-         /**
-          * Prints value as quadruple-precision floating point number.
-          *
-          * @ingroup console
-          * @param val - a pointer to the quadruple-precision floating point number to be printed
-          */
-         void printqf(aligned_ptr<const softfloat128_t> val);
-
-         /**
-          * Prints a 64 bit names as base32 encoded string.
-          *
-          * @ingroup console
-          * @param value - 64 bit name to be printed
-          */
-         void printn(name value);
-
-         /**
-          * Prints a 64 bit names as base32 encoded string
-          *
-          * @ingroup console
-          * @param data - Hex name to be printed.
-          */
-         void printhex(span<const char> data);
+         void print_fmt(span<const char> fmt, span<const char> args);
 
          // ---- KV Database API ----
          //
@@ -904,7 +762,7 @@ namespace webassembly {
           * @return kv_status: ok or end
           */
          int32_t  kv_it_next(int32_t handle, span<char> key, span<char> value,
-                             aligned_ptr<uint32_t> key_size, aligned_ptr<uint32_t> value_size);
+                             value_ptr<uint32_t> key_size, value_ptr<uint32_t> value_size);
 
          /**
           * Move to the previous key and read the row there.
@@ -917,7 +775,7 @@ namespace webassembly {
           * @return kv_status: ok or end
           */
          int32_t  kv_it_prev(int32_t handle, span<char> key, span<char> value,
-                             aligned_ptr<uint32_t> key_size, aligned_ptr<uint32_t> value_size);
+                             value_ptr<uint32_t> key_size, value_ptr<uint32_t> value_size);
 
          /**
           * Move to the first key at or above `seek` and read the row there.
@@ -931,7 +789,7 @@ namespace webassembly {
           * @return kv_status: ok or end
           */
          int32_t  kv_it_lower_bound(int32_t handle, span<const char> seek, span<char> key, span<char> value,
-                                    aligned_ptr<uint32_t> key_size, aligned_ptr<uint32_t> value_size);
+                                    value_ptr<uint32_t> key_size, value_ptr<uint32_t> value_size);
 
          /**
           * Read the row stored at the iterator's current key.
@@ -945,7 +803,7 @@ namespace webassembly {
           * @return kv_status: ok; end; no_row if no row is stored at the current key
           */
          int32_t  kv_it_read(int32_t handle, uint32_t offset, span<char> key, span<char> value,
-                             aligned_ptr<uint32_t> key_size, aligned_ptr<uint32_t> value_size);
+                             value_ptr<uint32_t> key_size, value_ptr<uint32_t> value_size);
 
          /**
           * Release an iterator handle back to the pool. -1 is not a handle and throws kv_invalid_iterator.
@@ -983,7 +841,7 @@ namespace webassembly {
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_next(int32_t handle, span<char> sec_key, span<char> pri_key,
-                              aligned_ptr<uint32_t> sec_size, aligned_ptr<uint32_t> pri_size);
+                              value_ptr<uint32_t> sec_size, value_ptr<uint32_t> pri_size);
 
          /**
           * Move to the previous entry and read it.
@@ -996,7 +854,7 @@ namespace webassembly {
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_prev(int32_t handle, span<char> sec_key, span<char> pri_key,
-                              aligned_ptr<uint32_t> sec_size, aligned_ptr<uint32_t> pri_size);
+                              value_ptr<uint32_t> sec_size, value_ptr<uint32_t> pri_size);
 
          /**
           * Move to the first entry whose secondary key is at or above `seek`, and read it.
@@ -1010,7 +868,7 @@ namespace webassembly {
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_lower_bound(int32_t handle, span<const char> seek, span<char> sec_key, span<char> pri_key,
-                                     aligned_ptr<uint32_t> sec_size, aligned_ptr<uint32_t> pri_size);
+                                     value_ptr<uint32_t> sec_size, value_ptr<uint32_t> pri_size);
 
          /**
           * Read the entry stored at the iterator's current position.
@@ -1023,7 +881,7 @@ namespace webassembly {
           * @return kv_status: ok; end; no_row if no entry is stored at the current position
           */
          int32_t  kv_idx_read(int32_t handle, span<char> sec_key, span<char> pri_key,
-                              aligned_ptr<uint32_t> sec_size, aligned_ptr<uint32_t> pri_size);
+                              value_ptr<uint32_t> sec_size, value_ptr<uint32_t> pri_size);
 
          /**
           * Release a secondary iterator handle back to the pool. -1 is not a handle and throws kv_invalid_iterator.
@@ -1048,14 +906,13 @@ namespace webassembly {
          // memory api
          void* memcpy(memcpy_params) const;
          void* memmove(memcpy_params) const;
-         int32_t memcmp(memcmp_params) const;
          void* memset(memset_params) const;
 
          /**
           * Send an inline action in the context of the parent transaction of this operation.
           *
           * @ingroup transaction
-          * @param data - the inline action to be sent. Trailing bytes abort.
+          * @param data - the inline action to be sent, at most max_inline_action_size bytes. Trailing bytes abort.
          */
          void send_inline(span<const char> data);
 
@@ -1063,70 +920,32 @@ namespace webassembly {
           * Access a copy of the currently executing transaction.
           *
           * @ingroup transaction
-          * @param[out] data - the currently executing transaction (packed).
+          * @param[out] data - receives the packed transaction. A short buffer receives the prefix.
           *
-          * @retval false if transaction was not found.
-          * @retval true if transaction was canceled.
+          * @return the full packed size of the transaction.
          */
          int32_t read_transaction(span<char> data) const;
-
-         /**
-          * Gets the size of the currently executing transaction.
-          *
-          * @ingroup transaction
-          *
-          * @return size of the currently executing transaction.
-         */
-         int32_t transaction_size() const;
-
-         /**
-          * Gets the expiration of the currently executing transaction.
-          *
-          * @ingroup transaction
-          *
-          * @return expiration of the currently executing transaction in seconds since Unix epoch.
-         */
-         int32_t expiration() const;
-
-         /**
-          * Gets the block number used for TAPOS on the currently executing transaction.
-          *
-          * @ingroup transaction
-          *
-          * @return block number used for TAPOS on the currently executing transaction.
-         */
-         int32_t tapos_block_num() const;
-
-         /**
-          * Gets the block prefix used for TAPOS on the currently executing transaction.
-          *
-          * @ingroup transaction
-          *
-          * @return block prefix used for TAPOS on the currently executing transaction.
-         */
-         int32_t tapos_block_prefix() const;
 
          /**
           * Retrieve the indicated action from the active transaction.
           *
           * @ingroup transaction
           *
-          * @param type - 0 for a context-free action, of which a transaction has none, 1 for an action.
           * @param index - the index of the requested action.
-          * @param[out] buffer - the action we want (packed).
+          * @param[out] buffer - receives the packed action. A short buffer receives the prefix.
           *
-          * @return the number of bytes written on the buffer or -1 if there was an error.
+          * @return the full packed size of the action, or -1 if the transaction has no action at index.
          */
-         int32_t get_action(uint32_t type, uint32_t index, span<char> buffer) const;
+         int32_t get_action(uint32_t index, span<char> buffer) const;
 
          /**
           * Host function for addition on the elliptic curve alt_bn128
           *
           * @ingroup crypto
-          * @param op1 - a span containing the first operand G1 point.
-          * @param op2 - a span containing the second operand G1 point.
-          * @param[out] result - the result op1 + op2. Must be exactly 64 bytes.
-          * @return -1 if there was an error, 0 otherwise
+          * @param op1 - the first operand G1 point. Must be 64 bytes.
+          * @param op2 - the second operand G1 point. Must be 64 bytes.
+          * @param[out] result - the result op1 + op2. Must be 64 bytes.
+          * @return -1 if an operand is not a valid point, 0 otherwise
          */
          int32_t alt_bn128_add(span<const char> op1, span<const char> op2, span<char> result) const;
 
@@ -1134,10 +953,10 @@ namespace webassembly {
           * Host function for scalar multiplication on the elliptic curve alt_bn128
           *
           * @ingroup crypto
-          * @param g1_point - a span containing G1 point.
-          * @param scalar   - a span containing the scalar.
-          * @param[out] result - g1 * scalar. Must be exactly 64 bytes.
-          * @return -1 if there was an error, 0 otherwise
+          * @param g1_point - the G1 point. Must be 64 bytes.
+          * @param scalar   - the scalar. Must be 32 bytes.
+          * @param[out] result - g1 * scalar. Must be 64 bytes.
+          * @return -1 if the point is not valid, 0 otherwise
          */
          int32_t alt_bn128_mul(span<const char> g1_point, span<const char> scalar, span<char> result) const;
 
@@ -1145,8 +964,9 @@ namespace webassembly {
           * Host function for optimal ate pairing check on the elliptic curve alt_bn128
           *
           * @ingroup crypto
-          * @param g1_g2_pairs - a span containing pairs of G1,G2 points. (2 * 32 bytes) + (2 * 64 bytes)
-          * @return -1 if there was an error, 1 if false and 0 if true
+          * @param g1_g2_pairs - pairs of G1,G2 points, (2 * 32 bytes) + (2 * 64 bytes) each. The size must be a
+          *    multiple of 192 bytes.
+          * @return 1 if the pairing check holds, 0 if it does not, -1 if a point is not valid
          */
          int32_t alt_bn128_pair(span<const char> g1_g2_pairs) const;
 
@@ -1157,11 +977,11 @@ namespace webassembly {
           * returns an output (BASE**EXPONENT) % MODULUS as a byte array {{{{ with the same length as the modulus }}}}
           *
           * @ingroup crypto
-          * @param base        - a span containing BASE, at most config::max_mod_exp_operand_size bytes.
-          * @param exp         - a span containing EXPONENT.
-          * @param modulus     - a span containing MODULUS, at most config::max_mod_exp_operand_size bytes.
-          * @param[out] out    - the result (BASE**EXPONENT) % MODULUS. Must be exactly the size of modulus.
-          * @return              -1 if there was an error, 0 otherwise
+          * @param base        - BASE, at most config::max_mod_exp_operand_size bytes; larger aborts.
+          * @param exp         - EXPONENT.
+          * @param modulus     - MODULUS, at most config::max_mod_exp_operand_size bytes; larger aborts.
+          * @param[out] out    - the result (BASE**EXPONENT) % MODULUS. Must be the size of modulus.
+          * @return              -1 for a zero-length modulus, 0 otherwise
           * @note The computation calls checktime between steps, so the transaction deadline bounds the exponent.
          */
          int32_t mod_exp(span<const char> base, span<const char> exp, span<const char> modulus, span<char> out) const;
@@ -1173,32 +993,30 @@ namespace webassembly {
           *
           * @ingroup crypto
           * @param rounds        - the number of rounds - 32-bit unsigned big-endian word
-          * @param state         - a span containing the state vector - 8 unsigned 64-bit little-endian words
-          * @param message       - a span containing the message block vector - 16 unsigned 64-bit little-endian words
-          * @param t0_offset     - offset counters - unsigned 64-bit little-endian word
-          * @param t1_offset     - offset counters - unsigned 64-bit little-endian word
+          * @param state         - the state vector - 8 unsigned 64-bit little-endian words. Must be 64 bytes.
+          * @param message       - the message block vector - 16 unsigned 64-bit little-endian words. Must be 128 bytes.
+          * @param t0_offset     - offset counter - unsigned 64-bit little-endian word. Must be 8 bytes.
+          * @param t1_offset     - offset counter - unsigned 64-bit little-endian word. Must be 8 bytes.
           * @param final         - the final block indicator flag: 1 or 0. Any other value aborts.
-          * @param[out] result   - the result. Must be exactly 64 bytes.
-          * @return                -1 if there was an error, 0 otherwise
+          * @param[out] result   - the result. Must be 64 bytes.
          */
-         int32_t blake2_f( uint32_t rounds, span<const char> state, span<const char> message, span<const char> t0_offset, span<const char> t1_offset, bool final, span<char> result) const;
+         void blake2_f( uint32_t rounds, span<const char> state, span<const char> message, span<const char> t0_offset, span<const char> t1_offset, bool final, span<char> result) const;
 
          /**
           * BLAKE2b-256 hash
           *
           * @ingroup crypto
-          * @param data    - a span pointing at the input bytes to hash
-          * @param result  - a span pointing at 32 bytes of output space
-          * @return        -1 on error (e.g. wrong span sizes), 0 on success
+          * @param data    - the input bytes to hash
+          * @param result  - the digest. Must be 32 bytes.
           */
-         int32_t blake2b_256( span<const char> data, span<char> result ) const;
+         void blake2b_256( span<const char> data, span<char> result ) const;
 
          /**
           * Hashes data using SHA3.
           *
           * @ingroup crypto
-          * @param data - a span containing the data.
-          * @param[out] hash_val - the resulting digest. Must be exactly 32 bytes.
+          * @param data - the data.
+          * @param[out] hash_val - the resulting digest. Must be 32 bytes.
           * @param keccak - use keccak version: 1 or 0. Any other value aborts.
          */
          void sha3( span<const char> data, span<char> hash_val, bool keccak) const;
@@ -1207,13 +1025,13 @@ namespace webassembly {
           * Calculates the uncompressed public key used for a given signature on a given digest.
           *
           * @ingroup crypto
-          * @param signatue - signature.
-          * @param digest - digest of the message that was signed.
-          * @param[out] pub - output buffer for the public key result. Must be exactly 65 bytes.
+          * @param digest - digest of the message that was signed. Must be 32 bytes.
+          * @param signature - signature. Must be 65 bytes.
+          * @param[out] pub - the uncompressed public key. Must be 65 bytes.
           *
-          * @return -1 if there was an error, 0 otherwise.
+          * @return -1 if no key could be recovered, 0 otherwise.
          */
-         int32_t k1_recover( span<const char> signature, span<const char> digest, span<char> pub) const;
+         int32_t k1_recover( span<const char> digest, span<const char> signature, span<char> pub) const;
 
          /**
           * Host function for G1 addition on the elliptic curve bls12-381
@@ -1222,7 +1040,7 @@ namespace webassembly {
           * @param op1 - a span containing the affine coordinates of the first operand G1 point - 96 bytes little-endian.
           * @param op2 - a span containing the affine coordinates of the second operand G1 point - 96 bytes little-endian.
           * @param[out] result - the result op1 + op2 - affine coordinates 96 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if an operand is not a valid point, 0 otherwise. Wrong sizes abort.
          */
          int32_t bls_g1_add(span<const char> op1, span<const char> op2, span<char> result) const;
 
@@ -1233,7 +1051,7 @@ namespace webassembly {
           * @param op1 - a span containing the affine coordinates of the first operand G2 point - 192 bytes little-endian.
           * @param op2 - a span containing the affine coordinates of the second operand G2 point - 192 bytes little-endian.
           * @param[out] result - the result op1 + op2 - affine coordinates 192 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if an operand is not a valid point, 0 otherwise. Wrong sizes abort.
          */
          int32_t bls_g2_add(span<const char> op1, span<const char> op2, span<char> result) const;
 
@@ -1241,37 +1059,34 @@ namespace webassembly {
           * Host function for G1 weighted sum on the elliptic curve bls12-381
           *
           * @ingroup crypto
-          * @param points - a span containing a list of G1 points (P0, P1, P2... Pn) - affine coordinates 96*n bytes little-endian.
-          * @param scalars - a span containing a list of 32 byte scalars (s0, s1, s2... sn) - 32*n bytes little-endian.
-          * @param n - the number of elements in the lists.
+          * @param points - a list of n >= 1 G1 points (P0, P1, P2... Pn) - affine coordinates 96*n bytes little-endian.
+          * @param scalars - a list of n 32 byte scalars (s0, s1, s2... sn) - 32*n bytes little-endian.
           * @param[out] result - the result s0 * P0 + s1 * P1 + ... + sn * Pn. - affine coordinates 96 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if a point is not valid, 0 otherwise. Sizes that do not describe n >= 1 elements abort.
          */
-         int32_t bls_g1_weighted_sum(span<const char> points, span<const char> scalars, const uint32_t n, span<char> result) const;
+         int32_t bls_g1_weighted_sum(span<const char> points, span<const char> scalars, span<char> result) const;
 
          /**
           * Host function for G2 weighted sum on the elliptic curve bls12-381
           *
           * @ingroup crypto
-          * @param points - a span containing a list of G2 points (P0, P1, P2... Pn) - affine coordinates 192*n bytes little-endian.
-          * @param scalars - a span containing a list of 32 byte scalars (s0, s1, s2... sn) - 32*n bytes little-endian.
-          * @param n - the number of elements in the lists.
+          * @param points - a list of n >= 1 G2 points (P0, P1, P2... Pn) - affine coordinates 192*n bytes little-endian.
+          * @param scalars - a list of n 32 byte scalars (s0, s1, s2... sn) - 32*n bytes little-endian.
           * @param[out] result - the result s0 * P0 + s1 * P1 + ... + sn * Pn - affine coordinates 192 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if a point is not valid, 0 otherwise. Sizes that do not describe n >= 1 elements abort.
          */
-         int32_t bls_g2_weighted_sum(span<const char> points, span<const char> scalars, const uint32_t n, span<char> result) const;
+         int32_t bls_g2_weighted_sum(span<const char> points, span<const char> scalars, span<char> result) const;
 
          /**
           * Host function to calculate the pairing of (G1, G2) pairs on the elliptic curve bls12-381
           *
           * @ingroup crypto
-          * @param g1_points - a span containing a list of G1 points (P0, P1, P2... Pn) - affine coordinates 96*n bytes little-endian.
-          * @param g2_points - a span containing a list of G2 points (P0, P1, P2... Pn) - affine coordinates 192*n bytes little-endian..
-          * @param n - the number of elements in the lists.
+          * @param g1_points - a list of n >= 1 G1 points (P0, P1, P2... Pn) - affine coordinates 96*n bytes little-endian.
+          * @param g2_points - a list of n G2 points (P0, P1, P2... Pn) - affine coordinates 192*n bytes little-endian.
           * @param[out] result - the result e(g1_0, g2_0) * e(g1_1, g2_1) * ... * e(g1_n, g2_n) - 576 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if a point is not valid, 0 otherwise. Sizes that do not describe n >= 1 pairs abort.
          */
-         int32_t bls_pairing(span<const char> g1_points, span<const char> g2_points, const uint32_t n, span<char> result) const;
+         int32_t bls_pairing(span<const char> g1_points, span<const char> g2_points, span<char> result) const;
 
          /**
           * Host function for mapping fp to G1 on the elliptic curve bls12-381
@@ -1279,7 +1094,7 @@ namespace webassembly {
           * @ingroup crypto
           * @param e - a span containing the field element fp to be mapped - 48 bytes little-endian.
           * @param[out] result - the resulting element in G1 - affine coordinates 96 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if an input is not a valid field element, 0 otherwise. Wrong sizes abort.
          */
          int32_t bls_g1_map(span<const char> e, span<char> result) const;
 
@@ -1289,7 +1104,7 @@ namespace webassembly {
           * @ingroup crypto
           * @param e - a span containing the field element fp2 to be mapped - 96 bytes little-endian.
           * @param[out] result - the resulting element in G2 - affine coordinates 192 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if an input is not a valid field element, 0 otherwise. Wrong sizes abort.
          */
          int32_t bls_g2_map(span<const char> e, span<char> result) const;
 
@@ -1297,11 +1112,10 @@ namespace webassembly {
           * Host function for modular reduction of 64 bytes wide scalar to a field element (fp, 48 bytes) of the elliptic curve bls12-381
           *
           * @ingroup crypto
-          * @param s - a span containing the 64 bytes little-endian wide scalar to be reduced.
-          * @param[out] result - the resulting field element fp - 48 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @param s - the 64 bytes little-endian wide scalar to be reduced. Must be 64 bytes.
+          * @param[out] result - the resulting field element fp - 48 bytes little-endian. Must be 48 bytes.
          */
-         int32_t bls_fp_mod(span<const char> s, span<char> result) const;
+         void bls_fp_mod(span<const char> s, span<char> result) const;
 
          /**
           * Host function for multiplication of field elements (fp, 48 bytes) of the elliptic curve bls12-381
@@ -1310,7 +1124,7 @@ namespace webassembly {
           * @param op1 - a span containing the first operand fp point - 48 bytes little-endian.
           * @param op2 - a span containing the second operand fp point - 48 bytes little-endian.
           * @param[out] result - the result op1 * op2 - 48 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if an input is not a valid field element, 0 otherwise. Wrong sizes abort.
          */
          int32_t bls_fp_mul(span<const char> op1, span<const char> op2, span<char> result) const;
 
@@ -1321,7 +1135,7 @@ namespace webassembly {
           * @param base - a span containing the base fp point - 48 bytes little-endian.
           * @param exp - a span containing the 64 bytes little-endian wide scalar as exponent.
           * @param[out] result - the result of base to the power of exp - 48 bytes little-endian.
-          * @return -1 if there was an error, 0 otherwise
+          * @return -1 if an input is not a valid field element, 0 otherwise. Wrong sizes abort.
          */
          int32_t bls_fp_exp(span<const char> base, span<const char> exp, span<char> result) const;
 

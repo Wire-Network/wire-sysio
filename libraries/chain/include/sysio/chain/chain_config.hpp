@@ -26,7 +26,6 @@ struct chain_config_v0 {
       max_transaction_cpu_usage_id,
       min_transaction_cpu_usage_id,
       max_transaction_lifetime_id,
-      max_transaction_delay_id,
       max_inline_action_size_id,
       max_inline_action_depth_id,
       max_authority_depth_id,
@@ -49,7 +48,6 @@ struct chain_config_v0 {
    uint32_t   min_transaction_cpu_usage;           ///< the minimum billable cpu usage (in microseconds) that the chain requires
 
    uint32_t   max_transaction_lifetime;            ///< the maximum number of seconds that an input transaction's expiration can be ahead of the time of the block in which it is first included
-   uint32_t   max_transaction_delay;               ///< the maximum number of seconds that can be imposed as a delay requirement by authorization checks
    uint32_t   max_inline_action_size;              ///< maximum allowed size (in bytes) of an inline action
    uint16_t   max_inline_action_depth;             ///< recursion depth limit on sending inline actions
    uint16_t   max_authority_depth;                 ///< recursion depth limit for checking if an authority is satisfied
@@ -85,7 +83,6 @@ struct chain_config_v0 {
                            lhs.max_transaction_cpu_usage,
                            lhs.min_transaction_cpu_usage,
                            lhs.max_transaction_lifetime,
-                           lhs.max_transaction_delay,
                            lhs.max_inline_action_size,
                            lhs.max_inline_action_depth,
                            lhs.max_authority_depth,
@@ -105,7 +102,6 @@ struct chain_config_v0 {
                            rhs.max_transaction_cpu_usage,
                            rhs.min_transaction_cpu_usage,
                            rhs.max_transaction_lifetime,
-                           rhs.max_transaction_delay,
                            rhs.max_inline_action_size,
                            rhs.max_inline_action_depth,
                            rhs.max_authority_depth,
@@ -133,7 +129,6 @@ protected:
                      << "Min Transaction CPU Usage: " << min_transaction_cpu_usage << ", "
 
                      << "Max Transaction Lifetime: " << max_transaction_lifetime << ", "
-                     << "Max Transaction Delay: " << max_transaction_delay << ", "
                      << "Max Inline Action Size: " << max_inline_action_size << ", "
                      << "Max Inline Action Depth: " << max_inline_action_depth << ", "
                      << "Max Authority Depth: " << max_authority_depth << ", "
@@ -167,7 +162,7 @@ FC_REFLECT(sysio::chain::chain_config_v0,
            (max_block_cpu_usage)(target_block_cpu_usage_pct)
            (max_transaction_cpu_usage)(min_transaction_cpu_usage)
 
-           (max_transaction_lifetime)(max_transaction_delay)
+           (max_transaction_lifetime)
            (max_inline_action_size)(max_inline_action_depth)(max_authority_depth)
 
            (max_action_return_value_size)
@@ -219,9 +214,6 @@ inline DataStream &operator<<(DataStream &s, const sysio::chain::data_entry<sysi
       break;
       case chain_config_v0::max_transaction_lifetime_id:
       fc::raw::pack(s, entry.config.max_transaction_lifetime);
-      break;
-      case chain_config_v0::max_transaction_delay_id:
-      fc::raw::pack(s, entry.config.max_transaction_delay);
       break;
       case chain_config_v0::max_inline_action_size_id:
       fc::raw::pack(s, entry.config.max_inline_action_size);
@@ -293,9 +285,6 @@ inline DataStream &operator>>(DataStream &s, sysio::chain::data_entry<sysio::cha
       break;
       case chain_config_v0::max_transaction_lifetime_id:
       fc::raw::unpack(s, entry.config.max_transaction_lifetime);
-      break;
-      case chain_config_v0::max_transaction_delay_id:
-      fc::raw::unpack(s, entry.config.max_transaction_delay);
       break;
       case chain_config_v0::max_inline_action_size_id:
       fc::raw::unpack(s, entry.config.max_inline_action_size);

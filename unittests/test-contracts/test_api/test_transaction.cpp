@@ -4,6 +4,9 @@
 
 #include "test_api.hpp"
 
+#include <cstring>
+#include <vector>
+
 #pragma pack(push, 1)
 template <uint64_t ACCOUNT, uint64_t NAME>
 struct test_action_action {
@@ -84,15 +87,22 @@ void test_transaction::send_action_empty() {
 }
 
 /**
- * cause failure due to a large action payload, larger than max_inline_action_size of 512K
+ * cause failure with an inline action one byte past max_inline_action_size of 512K
+ * the limit includes the size of the action
  */
 void test_transaction::send_action_large() {
    using namespace sysio;
    test_action_action<"testapi"_n.value, WASM_TEST_ACTION( "test_action", "read_action" )> test_action;
-   test_action.data.resize(512*1024+1);
 
+   test_action.data.resize(1);
    std::vector<permission_level> permissions = { {"testapi"_n, "active"_n} };
+   action temp_act( permissions, name{"testapi"}, name{WASM_TEST_ACTION("test_action", "read_action")}, test_action );
+
+   // temp_act holds 1 data byte behind a 1-byte size prefix; the resized data has a 3-byte prefix.
+   constexpr size_t target = 512*1024+1;
+   test_action.data.resize(target-(pack_size(temp_act)-2)-3);
    action act( permissions, name{"testapi"}, name{WASM_TEST_ACTION("test_action", "read_action")}, test_action );
+   sysio_assert( pack_size(act) == target, "send_action_large action size is not 512K+1" );
    act.send();
    sysio_assert( false, "send_message_large() should've thrown an error" );
 }
@@ -112,7 +122,7 @@ void test_transaction::send_action_4k() {
 }
 
 /**
- * send an inline action that is 512K (limit is < 512K)
+ * send an inline action of exactly 512K, the limit
  * the limit includes the size of the action
  */
 void test_transaction::send_action_512k() {
@@ -123,14 +133,15 @@ void test_transaction::send_action_512k() {
    std::vector<permission_level> permissions = { {"testapi"_n, "active"_n} };
    action temp_act( permissions, name{"testapi"}, name{WASM_TEST_ACTION("test_action", "read_action")}, test_action );
 
-   size_t action_size = pack_size(temp_act);
-   test_action.data.resize(512*1024-action_size-2); // check is < 512K
+   // temp_act holds 1 data byte behind a 1-byte size prefix; the resized data has a 3-byte prefix.
+   constexpr size_t target = 512*1024;
+   test_action.data.resize(target-(pack_size(temp_act)-2)-3);
 
-   // send at limit (512K - 1)
+   // send at the limit
    action act( permissions, name{"testapi"}, name{WASM_TEST_ACTION("test_action", "read_action")}, test_action );
 
-   if (pack_size(act) != 512*1024-1) {
-      std::string err = "send_action_512k action size is: " + std::to_string(action_size) + " not 512K-1";
+   if (pack_size(act) != target) {
+      std::string err = "send_action_512k action size is: " + std::to_string(pack_size(act)) + " not 512K";
       sysio_assert(false, err.c_str());
    }
 
@@ -138,7 +149,7 @@ void test_transaction::send_action_512k() {
 }
 
 /**
- * send many inline actions that are 512K (limit is < 512K)
+ * send many inline actions that are 512K, the limit
  * the limit includes the size of the action
  */
 void test_transaction::send_many_actions_512k() {
@@ -185,37 +196,47 @@ void test_transaction::send_action_inline_fail() {
    act.send();
 }
 
+/// The executing transaction's header, read through read_transaction.
+static sysio::transaction_header read_transaction_header() {
+   const uint32_t size = sysio::read_transaction( nullptr, 0 );
+   std::vector<char> buf( size );
+   const uint32_t read = sysio::read_transaction( buf.data(), size );
+   sysio_assert( read == size, "read_transaction reported a different size" );
+   return sysio::unpack<sysio::transaction_header>( buf.data(), buf.size() );
+}
+
 void test_transaction::test_tapos_block_prefix() {
-   using namespace sysio;
-   int tbp;
-   sysio::read_action_data( (char*)&tbp, sizeof(int) );
-   sysio_assert( tbp == sysio::tapos_block_prefix(), "tapos_block_prefix does not match" );
+   uint32_t tbp;
+   sysio::read_action_data( (char*)&tbp, sizeof(tbp) );
+   sysio_assert( tbp == read_transaction_header().ref_block_prefix, "tapos_block_prefix does not match" );
 }
 
 void test_transaction::test_tapos_block_num() {
-   using namespace sysio;
-   int tbn;
-   sysio::read_action_data( (char*)&tbn, sizeof(int) );
-   sysio_assert( tbn == sysio::tapos_block_num(), "tapos_block_num does not match" );
+   uint16_t tbn;
+   sysio::read_action_data( (char*)&tbn, sizeof(tbn) );
+   sysio_assert( tbn == read_transaction_header().ref_block_num, "tapos_block_num does not match" );
 }
 
 void test_transaction::test_read_transaction() {
    using namespace sysio;
-   checksum256 h;
-   auto size = sysio::transaction_size();
-   char buf[size];
-   uint32_t read = sysio::read_transaction( buf, size );
+   const uint32_t size = sysio::read_transaction( nullptr, 0 );
+   std::vector<char> buf( size );
+   const uint32_t read = sysio::read_transaction( buf.data(), size );
    sysio_assert( size == read, "read_transaction failed");
-   h = sysio::sha256(buf, read);
-   print(h);
+   // A short buffer receives the prefix, and the full size is still returned.
+   char prefix[4];
+   sysio_assert( sysio::read_transaction( prefix, sizeof(prefix) ) == size, "short read must return the full size" );
+   sysio_assert( std::memcmp( prefix, buf.data(), sizeof(prefix) ) == 0, "short read must copy the prefix" );
+   print( sysio::sha256( buf.data(), read ) );
 }
 
 void test_transaction::test_transaction_size() {
    using namespace sysio;
    uint32_t trans_size = 0;
    sysio::read_action_data( (char*)&trans_size, sizeof(uint32_t) );
-   print( "size: ", sysio::transaction_size() );
-   sysio_assert( trans_size == sysio::transaction_size(), "transaction size does not match" );
+   const uint32_t size = sysio::read_transaction( nullptr, 0 );
+   print( "size: ", size );
+   sysio_assert( trans_size == size, "transaction size does not match" );
 }
 
 void test_transaction::assert_false_error_handler( const sysio::transaction& dtrx ) {

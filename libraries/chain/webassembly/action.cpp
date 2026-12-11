@@ -4,12 +4,7 @@
 
 namespace sysio { namespace chain { namespace webassembly {
    int32_t interface::read_action_data(span<char> memory) const {
-      auto s = context.get_action().data.size();
-      auto copy_size = std::min( static_cast<size_t>(memory.size()), s );
-      if( copy_size == 0 ) return s;
-      std::memcpy( memory.data(), context.get_action().data.data(), copy_size );
-
-      return copy_size;
+      return copy_to_buffer( context.get_action().data, memory );
    }
 
    int32_t interface::action_data_size() const {

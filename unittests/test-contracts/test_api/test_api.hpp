@@ -31,17 +31,17 @@ extern "C" {
     __attribute__((sysio_wasm_import))
     void set_action_return_value(const char*, size_t);
 
-    __attribute__((sysio_wasm_import))
-    void  sysio_assert( bool test, const char* msg );
+    __attribute__((sysio_wasm_import, noreturn))
+    void  sysio_assert_message( const char* msg, uint32_t msg_len );
 
-    __attribute__((sysio_wasm_import))
-    void  sysio_assert_code( bool test, uint64_t code );
+    __attribute__((sysio_wasm_import, noreturn))
+    void  sysio_assert_code( uint64_t code );
 
     __attribute__((sysio_wasm_import))
     uint64_t  current_time();
 
     __attribute__((sysio_wasm_import))
-    int get_action( uint32_t type, uint32_t index, char* buff, size_t size );
+    int32_t get_action( uint32_t index, char* buff, uint32_t size );
 
     //kv.h — replacements for legacy db_* intrinsics
     __attribute__((sysio_wasm_import))
@@ -65,6 +65,11 @@ extern "C" {
     // chain.h
     __attribute__((sysio_wasm_import))
     uint32_t get_active_producers( capi_name* producers, uint32_t datalen );
+}
+
+/// The test contracts' assert: aborts with msg unless test holds. The host's assert takes no condition.
+inline void sysio_assert( bool test, const char* msg ) {
+   if( !test ) sysio_assert_message( msg, __builtin_strlen( msg ) );
 }
 
 static constexpr uint32_t kv_upsert = 0;
@@ -162,6 +167,7 @@ struct test_print {
    static void test_printdf();
    static void test_printqf();
    static void test_print_simple();
+   static void test_print_fmt();
 };
 
 struct test_action {
@@ -178,7 +184,6 @@ struct test_action {
    static void test_current_time();
    static void test_abort() __attribute__ ((noreturn)) ;
    static void test_current_receiver(uint64_t receiver, uint64_t code, uint64_t action);
-   static void test_publication_time();
    static void test_assert_code();
    static void test_ram_billing_in_notify(uint64_t receiver, uint64_t code, uint64_t action);
    static void test_action_ordinal1(uint64_t receiver, uint64_t code, uint64_t action);

@@ -24,8 +24,11 @@ void test_action::read_action_normal() {
    total = read_action_data( buffer, 100 );
    sysio_assert(total == sizeof(dummy_action) , "read_action(100)" );
 
+   // A short buffer gets the prefix, and the full size comes back.
+   memset( buffer, 0xff, sizeof(buffer) );
    total = read_action_data(buffer, 5);
-   sysio_assert( total == 5 , "read_action(5)" );
+   sysio_assert( total == sizeof(dummy_action) , "read_action(5)" );
+   sysio_assert( static_cast<unsigned char>(buffer[5]) == 0xff, "read_action(5) copies 5 bytes" );
 
    total = read_action_data(buffer, sizeof(dummy_action) );
    sysio_assert( total == sizeof(dummy_action), "read_action(sizeof(dummy_action))" );
@@ -42,10 +45,10 @@ void test_action::test_dummy_action() {
    int total = 0;
 
    // get_action
-   total = get_action( 1, 0, buffer, 0 );
-   total = get_action( 1, 0, buffer, static_cast<size_t>(total) );
+   total = get_action( 0, buffer, 0 );
+   total = get_action( 0, buffer, static_cast<uint32_t>(total) );
    sysio_assert( total > 0, "get_action failed" );
-   sysio::action act = sysio::get_action( 1, 0 );
+   sysio::action act = sysio::get_action( 0 );
    sysio_assert( act.authorization.back().actor == "testapi"_n, "incorrect permission actor" );
    sysio_assert( act.authorization.back().permission == "active"_n, "incorrect permission name" );
    sysio_assert( sysio::pack_size(act) == static_cast<size_t>(total), "pack_size does not match get_action size" );
@@ -115,14 +118,6 @@ void test_action::test_abort() {
    sysio_assert( false, "should've aborted" );
 }
 
-void test_action::test_publication_time() {
-   uint64_t pub_time = 0;
-   uint32_t total = read_action_data( &pub_time, sizeof(uint64_t) );
-   sysio_assert( total == sizeof(uint64_t), "total == sizeof(uint64_t)" );
-   time_point msec{ microseconds{static_cast<int64_t>(pub_time)}};
-   sysio_assert( msec == publication_time(), "pub_time == publication_time()" );
-}
-
 void test_action::test_current_receiver( uint64_t receiver, uint64_t code, uint64_t action ) {
    (void)code;(void)action;
    name cur_rec;
@@ -142,7 +137,7 @@ void test_action::test_assert_code() {
    uint64_t code = 0;
    uint32_t total = read_action_data(&code, sizeof(uint64_t));
    sysio_assert( total == sizeof(uint64_t), "total == sizeof(uint64_t)" );
-   sysio_assert_code( false, code );
+   sysio_assert_code( code );
 }
 
 void test_action::test_ram_billing_in_notify( uint64_t receiver, uint64_t code, uint64_t action ) {
