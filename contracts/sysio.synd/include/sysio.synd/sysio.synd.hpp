@@ -314,7 +314,8 @@ namespace sysio {
 
       /// Close the envelope of outpost `chain_code` for depot epoch `epoch_index` with canonical digest
       /// `digest`: every OPEN envelope row of that outpost and epoch, one per token, becomes WAITING,
-      /// then one step of the queue runs within CLOSEENV_QUEUE_LIMIT. Sent by `sysio.msgch` after the
+      /// then one step of the queue runs within CLOSEENV_QUEUE_LIMIT. That step leaves an INVALID envelope's
+      /// `sysio.bond::claim` to `crank`: it would nest past the inline depth limit. Sent by `sysio.msgch` after the
       /// envelope's last message, only when the envelope carried a syndication or yield report; with no
       /// row it writes nothing. Never throws. Auth=sysio.msgch.
       [[sysio::action]] void closeenv(sysio::slug_name chain_code, uint32_t epoch_index, checksum256 digest);

@@ -120,7 +120,10 @@ later envelopes the pair has.
   step that finishes pulls what `sysio.bond` still owes with `sysio.bond::claim` (anyone may have
   claimed it for `sysio.synd` already, and a request pruned since was fully paid), burns the amount
   already released out of the forfeit, puts the rest and the returned bounty in the fee pot, and marks
-  the envelope INVALID. Holders already paid keep what they received; supply is whole again.
+  the envelope INVALID. Holders already paid keep what they received; supply is whole again. The step
+  `closeenv` runs sends no claim: it runs two inline levels below the action that reached consensus,
+  and the claim would nest past the inline depth limit. It burns the items, and the pair waits for a
+  `crank` to send the claim.
 
 ### Dropping an envelope
 

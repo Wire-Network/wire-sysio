@@ -97,6 +97,8 @@ constexpr std::string_view QUEUE_YIELD_HEADROOM = "-- yield exceeds the shadow's
 constexpr std::string_view QUEUE_INVALID_BURNED = "-- request ruled INVALID; the envelope is burned and INVALID";
 constexpr std::string_view QUEUE_INVALID_BURNING =
    "-- request ruled INVALID; burning the envelope's items continues next step, the pair waits";
+constexpr std::string_view QUEUE_INVALID_CLAIM =
+   "-- request ruled INVALID; the envelope's items are burned, the forfeit's claim waits for a crank, the pair waits";
 /// Console fragments of the queue step and `linkswept` while the andon cord is pulled.
 constexpr std::string_view QUEUE_FROZEN =
    "sysio.synd::queue: the andon cord is pulled; releases, deliveries and burns wait for the clear";
@@ -3953,6 +3955,53 @@ BOOST_FIXTURE_TEST_CASE(an_invalid_ruling_burns_a_held_envelope_the_queue_moved_
    BOOST_REQUIRE_EQUAL(before - static_cast<int64_t>(HELD_AMOUNT), supply());
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>((last - 1) * UNIT), liq_balance("alice"_n));
    BOOST_REQUIRE_EQUAL(last + 1, queue_epoch());
+} FC_LOG_AND_RETHROW()
+
+// `closeenv` runs two inline levels below the action that reached consensus. Its step burns an INVALID envelope's
+// items and leaves the forfeit's `sysio.bond::claim`, whose `sysio.liq::claim` and transfer nest two levels deeper,
+// to a crank. Lowering the depth limit by two gives a top-level `closeenv` the depth it has inside consensus.
+BOOST_FIXTURE_TEST_CASE(closeenv_leaves_an_invalid_envelopes_claim_to_crank, sysio_synd_held_tester) try {
+   constexpr uint16_t CLOSEENV_DEPTH = 2;   // deliver or chkcons, then evalcons, then closeenv
+   const auto set_inline_depth = [&](uint16_t depth) {
+      chain_config params            = control->get_global_properties().configuration;
+      params.max_inline_action_depth = depth;
+      base_tester::push_action(config::system_account_name, "setparams"_n, config::system_account_name,
+                               mvo()("params", params));
+      produce_block();
+      BOOST_REQUIRE_EQUAL(depth, control->get_global_properties().configuration.max_inline_action_depth);
+   };
+   // sysio.bond holds the bond, so its claim pulls the yield it is owed with an inline `sysio.liq::claim`.
+   BOOST_REQUIRE_EQUAL(success(), addyield("carol"_n, UNIT));
+   BOOST_REQUIRE_EQUAL(success(), rule(held_id, false));
+   const uint64_t forfeit = bond_request(held_id)["forfeit_pending"].as_uint64();
+   BOOST_REQUIRE_GT(forfeit, 0u);
+   const uint64_t pot    = feepot_balance(LIQSOL);
+   const int64_t  before = supply();
+   const uint32_t cursor = queue_epoch();
+
+   set_inline_depth(config::default_max_inline_action_depth - CLOSEENV_DEPTH);
+   syndicate_and_close(2, 2, pubkey, LIQSOL, UNIT);
+   BOOST_REQUIRE(console_has(QUEUE_INVALID_CLAIM));
+   fc::variant envelope = envelope_row(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(REQUEST_INVALID, envelope["outcome"].as_string());
+   BOOST_REQUIRE_EQUAL(STATE_HELD, envelope["state"].as_string());
+   BOOST_REQUIRE_EQUAL(HELD_AMOUNT, envelope["burned"].as_uint64());
+   BOOST_REQUIRE(item_row(1).is_null());
+   BOOST_REQUIRE_EQUAL(forfeit, bond_request(held_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(pot, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(cursor, queue_epoch());
+   BOOST_REQUIRE_EQUAL(before + static_cast<int64_t>(UNIT) - static_cast<int64_t>(HELD_AMOUNT), supply());
+
+   set_inline_depth(config::default_max_inline_action_depth);
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_REQUIRE(console_has(QUEUE_INVALID_BURNED));
+   envelope = envelope_row(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(STATE_INVALID, envelope["state"].as_string());
+   BOOST_REQUIRE_EQUAL(HELD_AMOUNT, envelope["burned"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, bond_request(held_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(pot + forfeit, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(2u, queue_epoch());
+   BOOST_REQUIRE_EQUAL(before + static_cast<int64_t>(UNIT) - static_cast<int64_t>(HELD_AMOUNT), supply());
 } FC_LOG_AND_RETHROW()
 
 // Two held envelopes at once: the envelopes between and after them release, and each ruling is processed when it
