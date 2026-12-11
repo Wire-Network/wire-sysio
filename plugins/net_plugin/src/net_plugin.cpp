@@ -14,6 +14,7 @@
 #include <sysio/net_plugin/message_rate_limiter.hpp>
 #include <sysio/net_plugin/peer_auth.hpp>
 #include <sysio/net_plugin/peer_scoring.hpp>
+#include <sysio/net_plugin/sync_ahead.hpp>
 #include <sysio/chain/types.hpp>
 #include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/controller.hpp>
@@ -187,7 +188,10 @@ namespace sysio {
       constexpr static auto stage_str( stages s );
       bool set_state( stages newstate );
       bool is_sync_required( uint32_t fork_db_head_block_num ) const REQUIRES(sync_mtx);
-      bool is_sync_request_ahead_allowed(block_num_type blk_num) const REQUIRES(sync_mtx);
+      /// Whether a refused sync-ahead check also posts the controller to apply the blocks it holds.
+      enum class kick_controller_t { no, yes };
+      bool is_sync_request_ahead_allowed(block_num_type blk_num, kick_controller_t kick = kick_controller_t::yes) const
+         REQUIRES(sync_mtx);
       void request_next_chunk( const connection_ptr& conn = connection_ptr() ) REQUIRES(sync_mtx);
       connection_ptr find_next_sync_node(); // call with locked mutex
       void start_sync( const connection_ptr& c, uint32_t target ); // locks mutex
@@ -212,6 +216,11 @@ namespace sysio {
       void rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode );
       void sync_recv_block( const connection_ptr& c, const block_id_type& blk_id, uint32_t blk_num,
                             const fc::microseconds& blk_latency );
+      /// Called on the dispatcher strand after a block is added to the fork database, outside irreversible mode.
+      /// Applied-block notices reach the sync manager through that strand, behind the accept work already queued on it,
+      /// so a range is usually accepted in full before they arrive; checking here requests the next range while one is
+      /// still buffered.
+      void sync_block_accepted();
       void recv_handshake( const connection_ptr& c, const handshake_message& msg, uint32_t nblk_combined_latency );
       void sync_recv_status( const connection_ptr& c, const peer_status_notice& msg );
       void send_handshakes_if_synced(const fc::microseconds& blk_latency);
@@ -2258,13 +2267,13 @@ namespace sysio {
    }
 
    // called from c's connection strand
-   bool sync_manager::is_sync_request_ahead_allowed(block_num_type blk_num) const REQUIRES(sync_mtx) {
+   bool sync_manager::is_sync_request_ahead_allowed(block_num_type blk_num, kick_controller_t kick) const
+      REQUIRES(sync_mtx) {
       if (blk_num >= sync_last_requested_num && sync_last_requested_num < sync_known_fork_db_root_num) {
          // do not allow to get too far ahead (sync_fetch_span) of chain head
          // use chain head instead of fork head so we do not get too far ahead of applied blocks
          uint32_t head_num = my_impl->get_chain_head_num();
-         block_num_type num_blocks_not_applied = blk_num > head_num ? blk_num - head_num : 0;
-         if (num_blocks_not_applied < sync_fetch_span) {
+         if (sync_ahead_within_span(blk_num, head_num, sync_fetch_span)) {
             fc_dlog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} head {} fork_db size {}",
                     sync_fetch_span, blk_num, head_num, my_impl->chain_plug->chain().fork_db_size());
             return true;
@@ -2289,9 +2298,11 @@ namespace sysio {
                  blk_num, head_num, cc.fork_db_head().block_num(), cc.fork_db_head().irreversible_blocknum(),
                  sync_fetch_span, cc.fork_db_size());
 
-         // make sure controller is processing blocks, might have been interrupted and need a kick
-         fc_dlog(p2p_blk_log, "sync post process_incoming_block to app thread, block {}", blk_num);
-         my_impl->producer_plug->process_blocks();
+         if (kick == kick_controller_t::yes) {
+            // make sure controller is processing blocks, might have been interrupted and need a kick
+            fc_dlog(p2p_blk_log, "sync post process_incoming_block to app thread, block {}", blk_num);
+            my_impl->producer_plug->process_blocks();
+         }
       }
 
       fc_dlog(p2p_blk_log, "sync ahead not allowed. block {}, sync_last_requested_num {}, sync-fetch-span {}",
@@ -2735,6 +2746,25 @@ namespace sysio {
          if (blk_applied) {
             send_handshakes_if_synced(blk_latency);
          }
+      }
+   }
+
+   // called from the dispatcher strand
+   void sync_manager::sync_block_accepted() {
+      if (sync_state != lib_catchup)
+         return;
+      fc::lock_guard g_sync( sync_mtx );
+      // a connection strand may have completed lib catchup, clearing the last request, since the check above
+      if (sync_state != lib_catchup || sync_last_requested_num == 0)
+         return;
+      // as start_sync does, from the newest block received; a refusal needs no kick, since the caller posts the
+      // controller whenever an accepted block extends the best branch
+      if (is_sync_request_ahead_allowed(sync_next_expected_num - 1, kick_controller_t::no)) {
+         fc_dlog(p2p_blk_log, "Requesting blocks after accepting a block, head: {} fhead {} sync_next_expected_num {} "
+                              "sync_last_requested_num: {}",
+                 my_impl->get_chain_head_num(), my_impl->get_fork_db_head_num(), sync_next_expected_num,
+                 sync_last_requested_num);
+         request_next_chunk();
       }
    }
 
@@ -4398,6 +4428,8 @@ namespace sysio {
             // non-irreversible notifies sync_manager when block is applied, call on dispatcher strand
             const fc::microseconds age(fc::time_point::now() - obh->timestamp());
             my_impl->sync_master->sync_recv_block(connection_ptr{}, obh->id(), obh->block_num(), age);
+         } else {
+            my_impl->sync_master->sync_block_accepted();
          }
 
          if (fork_db_add_result == fork_db_add_t::appended_to_head || fork_db_add_result == fork_db_add_t::fork_switch) {
@@ -4727,7 +4759,8 @@ namespace sysio {
          ( "net-threads", bpo::value<uint16_t>()->default_value(my->thread_pool_size),
            "Number of worker threads in net_plugin thread pool" )
          ( "sync-fetch-span", bpo::value<uint32_t>()->default_value(def_sync_fetch_span),
-           "Number of blocks to retrieve in a chunk from any individual peer during synchronization")
+           "Number of blocks to retrieve in a chunk from any individual peer during synchronization. Sync holds at "
+           "most two chunks, except in irreversible read mode while finality pauses")
          ( "sync-peer-limit", bpo::value<uint32_t>()->default_value(3),
            "Number of peers to sync from")
          ( "peer-log-format", bpo::value<string>()->default_value( "[\"${_peer} - ${_sid}\" - ${_cid} ${_ip}:${_port}] " ),
