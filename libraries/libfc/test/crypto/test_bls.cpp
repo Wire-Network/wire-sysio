@@ -1,6 +1,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <bls12-381/bls12-381.hpp>
+#include <fc/crypto/bls_utils.hpp>
 #include <fc/exception/exception.hpp>
 
 #include <random>
@@ -28,6 +29,58 @@ vector<tuple<g1, g2>> random_pairs(size_t count, mt19937_64& rng) {
       pairing::add_pair(pairs, g1::one().scale(s1), g2::one().scale(s2));
    }
    return pairs;
+}
+
+/// Seed of the generator the batch verification tests draw their keys and messages from.
+constexpr uint64_t batch_seed = 0xba7c4;
+
+/// Batch sizes the batch verification tests run with, up to the 64 a QC batch holds and past it.
+constexpr array<size_t, 6> batch_sizes = {1, 2, 3, 7, 64, 65};
+
+/// Bytes in each message the batch verification tests sign, the size of a finality digest.
+constexpr size_t batch_message_size = 32;
+
+/// Signatures by one key over distinct random messages, as the batch verification tests check them.
+struct signed_batch {
+   array<uint64_t, 4>      sk;
+   g1                      pk;
+   vector<vector<uint8_t>> messages;
+   vector<g2>              signatures;
+
+   signed_batch(size_t count, mt19937_64& rng) {
+      vector<uint8_t> seed(batch_message_size);
+      for (auto& b : seed)
+         b = static_cast<uint8_t>(rng());
+      sk = secret_key(seed);
+      pk = public_key(sk);
+      for (size_t i = 0; i < count; ++i) {
+         vector<uint8_t> message(batch_message_size);
+         for (auto& b : message)
+            b = static_cast<uint8_t>(rng());
+         signatures.push_back(sign(sk, message));
+         messages.push_back(std::move(message));
+      }
+   }
+
+   /// The messages as the spans batch_verify_same_key takes.
+   vector<span<const uint8_t>> message_spans() const {
+      return {messages.begin(), messages.end()};
+   }
+
+   bool verify_batch() const {
+      const vector<span<const uint8_t>> spans = message_spans();
+      return fc::crypto::bls::batch_verify_same_key(pk, spans, signatures);
+   }
+};
+
+/// A point on the G2 curve outside the r-order subgroup: half of hashing to G2 (the simplified SWU map and the
+/// isogeny), before fromMessage clears the cofactor.
+g2 point_outside_subgroup() {
+   const auto [x, y] = g2::swuMapG2(fp2::one());
+   const g2 p = g2({x, y, fp2::one()}).isogenyMap();
+   BOOST_REQUIRE(p.isOnCurve());
+   BOOST_REQUIRE(!p.inCorrectSubgroup());
+   return p;
 }
 
 } // anonymous namespace
@@ -194,6 +247,100 @@ BOOST_AUTO_TEST_CASE(pairing_yield_exception_propagates) try {
          }
       }
    }
+} FC_LOG_AND_RETHROW();
+
+/// A batch of valid signatures by one key over distinct messages verifies, at every batch size.
+BOOST_AUTO_TEST_CASE(batch_verify_same_key_valid) try {
+   mt19937_64 rng(batch_seed);
+   for (const size_t size : batch_sizes) {
+      BOOST_TEST_CONTEXT("batch " << size) {
+         const signed_batch batch(size, rng);
+         BOOST_CHECK(batch.verify_batch());
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
+/// One wrong signature anywhere in a batch fails the batch: a signature over another message, and one by another key.
+BOOST_AUTO_TEST_CASE(batch_verify_same_key_one_bad_signature) try {
+   mt19937_64 rng(batch_seed);
+   for (const size_t size : batch_sizes) {
+      const signed_batch batch(size, rng);
+      const signed_batch other_key(1, rng);
+      for (const size_t bad : {size_t{0}, size / 2, size - 1}) {
+         BOOST_TEST_CONTEXT("batch " << size << ", bad signature at " << bad) {
+            signed_batch wrong_message = batch;
+            wrong_message.signatures[bad] = sign(batch.sk, other_key.messages.front());
+            BOOST_CHECK(!wrong_message.verify_batch());
+
+            signed_batch wrong_key = batch;
+            wrong_key.signatures[bad] = sign(other_key.sk, batch.messages[bad]);
+            BOOST_CHECK(!wrong_key.verify_batch());
+         }
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
+/// Valid signatures paired with the wrong messages fail, though their sum equals the sum of the right pairing.
+BOOST_AUTO_TEST_CASE(batch_verify_same_key_swapped_signatures) try {
+   mt19937_64 rng(batch_seed);
+   signed_batch batch(2, rng);
+   std::swap(batch.signatures[0], batch.signatures[1]);
+   BOOST_CHECK(!batch.verify_batch());
+} FC_LOG_AND_RETHROW();
+
+/// Two invalid signatures whose errors cancel in a plain sum fail the batch. The aggregate of the batch, checked
+/// against the sum of the message hashes without random weights, passes: the random scalars are what catch them.
+BOOST_AUTO_TEST_CASE(batch_verify_same_key_cancelling_errors) try {
+   mt19937_64 rng(batch_seed);
+   signed_batch batch(3, rng);
+   const g2 error = g2::one().scale(array<uint64_t, 4>{rng(), rng(), 0, 0});
+   batch.signatures[0] = batch.signatures[0].add(error);
+   batch.signatures[2] = batch.signatures[2].subtract(error);
+
+   g2 hash_sum = g2::zero();
+   for (const auto& message : batch.messages)
+      hash_sum = hash_sum.add(fromMessage(message, CIPHERSUITE_ID));
+   vector<tuple<g1, g2>> pairs;
+   pairing::add_pair(pairs, g1::one().negate(), aggregate_signatures(batch.signatures));
+   pairing::add_pair(pairs, batch.pk, hash_sum);
+   BOOST_REQUIRE(fp12::one().equal(pairing::calculate(pairs)));
+
+   BOOST_CHECK(!batch.verify_batch());
+} FC_LOG_AND_RETHROW();
+
+/// A signature outside the r-order subgroup fails the batch before it enters the sums, as aggregate_verify rejects it.
+BOOST_AUTO_TEST_CASE(batch_verify_same_key_signature_outside_subgroup) try {
+   mt19937_64 rng(batch_seed);
+   const g2 outside = point_outside_subgroup();
+   for (const size_t size : {size_t{1}, size_t{2}, size_t{7}}) {
+      BOOST_TEST_CONTEXT("batch " << size) {
+         signed_batch batch(size, rng);
+         batch.signatures.back() = batch.signatures.back().add(outside);
+         BOOST_REQUIRE(batch.signatures.back().isOnCurve());
+         BOOST_CHECK(!batch.verify_batch());
+         BOOST_CHECK(!aggregate_verify(vector<g1>{batch.pk}, vector<vector<uint8_t>>{batch.messages.back()},
+                                       batch.signatures.back()));
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
+/// Valid signatures over one message repeated in a batch verify, as QCs on one block would.
+BOOST_AUTO_TEST_CASE(batch_verify_same_key_repeated_message) try {
+   mt19937_64 rng(batch_seed);
+   signed_batch batch(4, rng);
+   batch.messages[3]   = batch.messages[1];
+   batch.signatures[3] = batch.signatures[1];
+   BOOST_CHECK(batch.verify_batch());
+} FC_LOG_AND_RETHROW();
+
+/// An empty batch, and spans that differ in size, fail.
+BOOST_AUTO_TEST_CASE(batch_verify_same_key_malformed) try {
+   mt19937_64 rng(batch_seed);
+   const signed_batch batch(3, rng);
+   const vector<span<const uint8_t>> spans = batch.message_spans();
+   BOOST_CHECK(!fc::crypto::bls::batch_verify_same_key(batch.pk, {}, {}));
+   BOOST_CHECK(!fc::crypto::bls::batch_verify_same_key(batch.pk, span(spans).first(2), batch.signatures));
+   BOOST_CHECK(!fc::crypto::bls::batch_verify_same_key(batch.pk, spans, span(batch.signatures).first(2)));
 } FC_LOG_AND_RETHROW();
 
 /// The Miller loop and the pairing of no pairs are one, and call no yield.

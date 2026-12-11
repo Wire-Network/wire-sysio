@@ -157,40 +157,36 @@ void qc_sig_t::verify_weights(const finalizer_policy_ptr& fin_policy) const {
    }
 }
 
+bls12_381::g1 aggregate_voter_public_keys(const finalizer_policy& policy, const vote_bitset_t& votes) {
+   const auto& finalizers = policy.finalizers;
+   const auto  n          = std::min(finalizers.size(), votes.size());
+   std::vector<bls12_381::g1> pubkeys_to_aggregate;
+   pubkeys_to_aggregate.reserve(n);
+   for (auto i = 0u; i < n; ++i) {
+      if (votes[i]) { // ith finalizer voted
+         pubkeys_to_aggregate.emplace_back(finalizers[i].public_key.jacobian_montgomery_le());
+      }
+   }
+   return bls12_381::aggregate_public_keys(pubkeys_to_aggregate);
+}
+
 void qc_sig_t::verify_signatures(const finalizer_policy_ptr& fin_policy,
                                  const digest_type& strong_digest,
                                  const weak_digest_t& weak_digest) const {
-   const auto& finalizers = fin_policy->finalizers;
-   auto num_finalizers = finalizers.size();
-
    // no reason to use bls_public_key wrapper
    std::vector<bls12_381::g1> pubkeys;
    pubkeys.reserve(2);
    std::vector<std::vector<uint8_t>> digests;
    digests.reserve(2);
 
-   // utility to aggregate public keys for verification
-   auto aggregate_pubkeys = [&](const auto& votes_bitset) -> bls12_381::g1 {
-      const auto n = std::min(num_finalizers, votes_bitset.size());
-      std::vector<bls12_381::g1> pubkeys_to_aggregate;
-      pubkeys_to_aggregate.reserve(n);
-      for(auto i = 0u; i < n; ++i) {
-         if (votes_bitset[i]) { // ith finalizer voted
-            pubkeys_to_aggregate.emplace_back(finalizers[i].public_key.jacobian_montgomery_le());
-         }
-      }
-
-      return bls12_381::aggregate_public_keys(pubkeys_to_aggregate);
-   };
-
    // aggregate public keys and digests for strong and weak votes
    if( strong_votes ) {
-      pubkeys.emplace_back(aggregate_pubkeys(*strong_votes));
+      pubkeys.emplace_back(aggregate_voter_public_keys(*fin_policy, *strong_votes));
       digests.emplace_back(std::vector<uint8_t>{strong_digest.data(), strong_digest.data() + strong_digest.data_size()});
    }
 
    if( weak_votes ) {
-      pubkeys.emplace_back(aggregate_pubkeys(*weak_votes));
+      pubkeys.emplace_back(aggregate_voter_public_keys(*fin_policy, *weak_votes));
       digests.emplace_back(std::vector<uint8_t>{weak_digest.begin(), weak_digest.end()});
    }
 

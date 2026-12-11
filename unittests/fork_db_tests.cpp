@@ -578,4 +578,70 @@ BOOST_AUTO_TEST_CASE(locks_out_branch_of_lib_advanced_past_shared_ancestor) try 
 
 } FC_LOG_AND_RETHROW();
 
+// reset_pending_savanna_lib_to_head() sets the pending savanna LIB from the best head's finality core once blocks
+// whose QC claims moved it have left the fork database: lower than before, to the root when the head makes nothing
+// past the root final or when only the root remains, and it requires a root.
+BOOST_AUTO_TEST_CASE(reset_pending_savanna_lib_to_head_test) try {
+   nonce = 0;
+
+   // A block claiming `qc` in its header, which the fork database reads, and in its finality core.
+   auto make_block_with_qc = [](block_num_type block_num, const block_state_ptr& prev, const qc_claim_t& qc) {
+      auto bsp = test_block_state_accessor::make_unique_block_state(block_num, prev);
+      bsp->header.qc_claim = qc;
+      bsp->core = prev->core.next(prev->make_block_ref(), qc);
+      return bsp;
+   };
+
+   //   root (block 10) - bsp11 - bsp12 (strong QC on 11) - bsp13 (on 12) - bsp14 (on 13) - bsp15 (on 14)
+   //                   \ bsp11a - bsp12a                   (no QC claims past the root)
+   block_state_ptr root   = test_block_state_accessor::make_genesis_block_state();
+   block_state_ptr bsp11  = test_block_state_accessor::make_unique_block_state(11, root);
+   block_state_ptr bsp12  = make_block_with_qc(12, bsp11, {.block_num = 11, .is_strong_qc = true});
+   block_state_ptr bsp13  = make_block_with_qc(13, bsp12, {.block_num = 12, .is_strong_qc = true});
+   block_state_ptr bsp14  = make_block_with_qc(14, bsp13, {.block_num = 13, .is_strong_qc = true});
+   block_state_ptr bsp15  = make_block_with_qc(15, bsp14, {.block_num = 14, .is_strong_qc = true});
+   block_state_ptr bsp11a = test_block_state_accessor::make_unique_block_state(11, root);
+   block_state_ptr bsp12a = test_block_state_accessor::make_unique_block_state(12, bsp11a);
+   BOOST_REQUIRE_EQUAL(bsp15->core.last_final_block_num(), 13u);
+   BOOST_REQUIRE_EQUAL(bsp13->core.last_final_block_num(), 11u);
+   // the test genesis has no previous block, so its number is the one its id carries
+   BOOST_REQUIRE_EQUAL(bsp12a->core.last_final_block_num(), block_header::num_from_id(root->id()));
+
+   fc::temp_directory tmpdir;
+   fork_database_t fork_db{tmpdir.path() / "fork_db"};
+   BOOST_CHECK_THROW(fork_db.reset_pending_savanna_lib_to_head(), fork_database_exception); // no root
+
+   fork_db.reset_root(root);
+   for (const auto& bsp : {bsp11, bsp12, bsp13, bsp14, bsp15, bsp11a, bsp12a})
+      fork_db.add(bsp, ignore_duplicate_t::no);
+   BOOST_REQUIRE(fork_db.pending_savanna_lib().first == bsp13->id()); // moved by bsp15's claim
+
+   // with nothing removed it stays where the claims moved it
+   fork_db.reset_pending_savanna_lib_to_head();
+   BOOST_CHECK(fork_db.pending_savanna_lib().first == bsp13->id());
+   BOOST_CHECK(fork_db.pending_savanna_lib().second == bsp13->timestamp());
+
+   // bsp14 and bsp15 leave: the new head bsp13 makes bsp11 final, lower than before
+   fork_db.remove(bsp14->id());
+   BOOST_REQUIRE(fork_db.head()->id() == bsp13->id());
+   fork_db.reset_pending_savanna_lib_to_head();
+   BOOST_CHECK(fork_db.pending_savanna_lib().first == bsp11->id());
+   BOOST_CHECK(fork_db.pending_savanna_lib().second == bsp11->timestamp());
+
+   // the strong-QC branch leaves: the new head bsp12a makes nothing past the root final
+   fork_db.remove(bsp12->id());
+   BOOST_REQUIRE(fork_db.head()->id() == bsp12a->id());
+   fork_db.reset_pending_savanna_lib_to_head();
+   BOOST_CHECK(fork_db.pending_savanna_lib().first == root->id());
+   BOOST_CHECK(fork_db.pending_savanna_lib().second == root->timestamp());
+
+   // only the root remains, with the pending savanna LIB on a block that left
+   BOOST_REQUIRE(fork_db.set_pending_savanna_lib(bsp12a->id(), bsp12a->timestamp()));
+   fork_db.remove(bsp11->id());
+   fork_db.remove(bsp11a->id());
+   BOOST_REQUIRE_EQUAL(fork_db.size(), 0u);
+   fork_db.reset_pending_savanna_lib_to_head();
+   BOOST_CHECK(fork_db.pending_savanna_lib().first == root->id());
+} FC_LOG_AND_RETHROW();
+
 BOOST_AUTO_TEST_SUITE_END()

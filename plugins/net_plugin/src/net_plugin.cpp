@@ -130,6 +130,11 @@ namespace sysio {
    struct peer_block_state {
       block_id_type      id;
       connection_id_t    connection_id = 0;
+      /// The connection sent the block, which is being accepted or was accepted with its QC check deferred, and the
+      /// check has not failed: the connection to reject if it does (dispatch_manager::unverified_block_senders).
+      /// have_block() does not count the entry, so if the check fails a copy of the block from another peer, which has
+      /// the same id, is not skipped as received.
+      bool               qc_unverified = false;
 
       block_num_type block_num() const { return block_header::num_from_id(id); }
    };
@@ -259,10 +264,34 @@ namespace sysio {
 
       void expire_blocks( uint32_t fork_db_root_num );
 
+      /// Records that connection `connection_id` has block `blkid`, a block whose QC check is not deferred: an entry
+      /// add_unverified_peer_block() recorded for them becomes an ordinary one.
+      /// @return whether there was no entry for them
       bool add_peer_block( const block_id_type& blkid, connection_id_t connection_id );
       bool peer_has_block(const block_id_type& blkid, connection_id_t connection_id) const;
       bool have_block(const block_id_type& blkid) const;
       void rm_block(const block_id_type& blkid);
+      /// Forgets every block numbered `first_block_num` or higher as received, from any peer, so copies of them are
+      /// accepted again: after a branch failing a deferred QC check is removed, the honest blocks have the same ids.
+      /// The senders of blocks accepted with their QC check deferred stay recorded (have_block() does not count them),
+      /// for when another of those blocks fails its check; they expire with the other entries.
+      void rm_blocks_from( block_num_type first_block_num );
+
+      /** \name Senders of blocks accepted with their QC check deferred
+       *  The QC check of a block can be deferred, and can fail, before accepting it returns, so its sender is recorded
+       *  before it is accepted (peer_block_state::qc_unverified), kept while the block stays in the fork database with
+       *  its check deferred, and expired with the other entries once the block is irreversible.
+       *  @{
+       */
+      /// Records connection `connection_id` as a sender of block `blkid` before the block is accepted.
+      /// @return whether it was recorded: false if an entry for them exists already
+      bool add_unverified_peer_block( const block_id_type& blkid, connection_id_t connection_id );
+      /// Removes the entry of connection `connection_id` for block `blkid`: the block was not accepted from them.
+      void rm_peer_block( const block_id_type& blkid, connection_id_t connection_id );
+      /// The connections recorded by add_unverified_peer_block() as senders of block `blkid` and still kept: the one
+      /// whose copy the fork database kept, and any other whose copy of the block is being accepted at the same time.
+      std::vector<connection_id_t> unverified_block_senders( const block_id_type& blkid ) const;
+      /** @} */
 
       // returns the number of tracked ids of connection, returns 0 if already have trx on any connection
       struct add_peer_txn_info {
@@ -491,6 +520,9 @@ namespace sysio {
       std::function<void()> increment_dropped_trxs;
 
    private:
+      /// Whether startup gave the controller a deferred QC failure handler, which shutdown clears. Main thread.
+      bool                          deferred_qc_failure_handler_set = false;
+
       alignas(hardware_destructive_interference_sz)
       mutable fc::mutex             chain_info_mtx; // protects chain_info_t (block IDs)
       chain_info_t                  chain_info GUARDED_BY(chain_info_mtx);
@@ -513,6 +545,12 @@ namespace sysio {
       void on_accepted_block_header( const signed_block_ptr& block, const block_id_type& id );
       void on_accepted_block( const signed_block_ptr& block, const block_id_type& id );
       void on_irreversible_block( const signed_block_ptr& block, const block_id_type& id );
+
+      /// Called on a deferred QC verification thread when block `id` fails its QC check, deferred by the controller
+      /// for a block far behind the wall clock until after accepting it: has the controller remove its branch, then
+      /// rejects and drops the peers that sent it.
+      void on_deferred_qc_failure( const block_id_type& id );
+
       void broadcast_vote_message( connection_id_t connection_id, vote_result_t status,
                                    const vote_message_ptr& vote,
                                    const finalizer_authority_ptr& active_auth,
@@ -2754,12 +2792,40 @@ namespace sysio {
    bool dispatch_manager::add_peer_block( const block_id_type& blkid, connection_id_t connection_id) {
       block_num_type block_num = block_header::num_from_id(blkid);
       fc::lock_guard g( blk_state_mtx );
-      auto bptr = blk_state.get<by_connection_id>().find( std::forward_as_tuple(block_num, blkid, connection_id) );
-      bool added = (bptr == blk_state.end());
+      auto& index = blk_state.get<by_connection_id>();
+      auto bptr = index.find( std::forward_as_tuple(block_num, blkid, connection_id) );
+      bool added = (bptr == index.end());
       if( added ) {
          blk_state.insert( {blkid, connection_id} );
+      } else if( bptr->qc_unverified ) {
+         index.modify( bptr, []( peer_block_state& e ) { e.qc_unverified = false; } );
       }
       return added;
+   }
+
+   bool dispatch_manager::add_unverified_peer_block( const block_id_type& blkid, connection_id_t connection_id ) {
+      fc::lock_guard g( blk_state_mtx );
+      return blk_state.insert( {blkid, connection_id, true} ).second;
+   }
+
+   void dispatch_manager::rm_peer_block( const block_id_type& blkid, connection_id_t connection_id ) {
+      block_num_type block_num = block_header::num_from_id(blkid);
+      fc::lock_guard g( blk_state_mtx );
+      auto& index = blk_state.get<by_connection_id>();
+      if( auto it = index.find( std::forward_as_tuple(block_num, blkid, connection_id) ); it != index.end() )
+         index.erase( it );
+   }
+
+   std::vector<connection_id_t> dispatch_manager::unverified_block_senders( const block_id_type& blkid ) const {
+      block_num_type block_num = block_header::num_from_id(blkid);
+      std::vector<connection_id_t> senders;
+      fc::lock_guard g( blk_state_mtx );
+      const auto& index = blk_state.get<by_connection_id>();
+      for( auto [it, end] = index.equal_range( std::forward_as_tuple(block_num, blkid) ); it != end; ++it ) {
+         if( it->qc_unverified )
+            senders.push_back( it->connection_id );
+      }
+      return senders;
    }
 
    bool dispatch_manager::peer_has_block( const block_id_type& blkid, connection_id_t connection_id ) const {
@@ -2773,8 +2839,8 @@ namespace sysio {
       block_num_type block_num = block_header::num_from_id(blkid);
       fc::lock_guard g(blk_state_mtx);
       const auto& index = blk_state.get<by_connection_id>();
-      auto blk_itr = index.find( std::forward_as_tuple(block_num, blkid) );
-      return blk_itr != index.end();
+      auto [it, end] = index.equal_range( std::forward_as_tuple(block_num, blkid) );
+      return std::any_of( it, end, []( const peer_block_state& e ) { return !e.qc_unverified; } );
    }
 
    void dispatch_manager::rm_block( const block_id_type& blkid ) {
@@ -2869,6 +2935,14 @@ namespace sysio {
       }
 
       fc_dlog( p2p_trx_log, "expire_local_txns size {} removed {} in {}us", start_size, start_size - end_size, fc::time_point::now() - now );
+   }
+
+   void dispatch_manager::rm_blocks_from( block_num_type first_block_num ) {
+      fc::lock_guard g( blk_state_mtx );
+      auto& index = blk_state.get<by_connection_id>();
+      for( auto it = index.lower_bound( first_block_num ); it != index.end(); ) {
+         it = it->qc_unverified ? std::next( it ) : index.erase( it );
+      }
    }
 
    void dispatch_manager::expire_blocks( uint32_t fork_db_root_num ) {
@@ -3590,6 +3664,9 @@ namespace sysio {
    }
 
    void net_plugin_impl::plugin_shutdown() {
+      // the controller outlives this plugin: stop it calling in once its QC checks fail
+      if (deferred_qc_failure_handler_set)
+         chain_plug->chain().set_deferred_qc_failure_handler({});
       thread_pool.stop();
    }
 
@@ -4336,6 +4413,10 @@ namespace sysio {
          fork_db_add_t fork_db_add_result = fork_db_add_t::failure;
          bool unlinkable = false;
          sync_manager::closing_mode close_mode = sync_manager::closing_mode::immediately;
+         // The sender is recorded before the block is accepted: a deferred QC check can fail before accept_block
+         // returns. It is kept only while the block is in the fork database with its QC check deferred.
+         const bool sender_recorded = my_impl->dispatcher.add_unverified_peer_block( id, cid );
+         bool qc_check_deferred = false;
          try {
             const bool from_the_future = net_utils::rejects_block_from_the_future(
                cc.is_producer_node(), cc.is_finalizer_node(), *ptr, fc::time_point::now());
@@ -4347,6 +4428,9 @@ namespace sysio {
             obh = std::move(abh.block);
             unlinkable = fork_db_add_result == fork_db_add_t::failure;
             close_mode = sync_manager::closing_mode::handshake;
+            // Asked by age rather than of the block: its deferred check can fail, and its branch be removed, before
+            // accept_block returns. A block accepted with its check deferred stays old enough to say so.
+            qc_check_deferred = !unlinkable && cc.is_qc_check_deferred( ptr->timestamp );
          } catch( const invalid_qc_claim& ex) {
             exception = true;
             fc_wlog( p2p_blk_log, "invalid QC claim exception, connection - {}: #{} {}...: {}",
@@ -4361,6 +4445,8 @@ namespace sysio {
                      cid, ptr->block_num(), id.short_id());
          }
          if( exception || unlinkable) {
+            if( sender_recorded )
+               my_impl->dispatcher.rm_peer_block( id, cid );
             if (unlinkable) {
                // A block below the fork database root is unlinkable because its parent has left the fork database.
                // When it is this node's block at that number, the peer sent irreversible history, not a bad or
@@ -4390,7 +4476,12 @@ namespace sysio {
          uint32_t block_num = obh->block_num();
          fc_dlog( p2p_blk_log, "validated block header, forkdb add {}, broadcasting immediately, connection - {}, blk num = {}, id = {}",
                   fork_db_add_result, cid, block_num, obh->id() );
-         my_impl->dispatcher.add_peer_block( obh->id(), cid ); // no need to send back to sender
+         if( !qc_check_deferred ) {
+            my_impl->dispatcher.add_peer_block( obh->id(), cid ); // no need to send back to sender
+         } else if( sender_recorded && fork_db_add_result == fork_db_add_t::duplicate ) {
+            // the fork database kept another copy, which another peer sent
+            my_impl->dispatcher.rm_peer_block( id, cid );
+         }
          c->block_status_monitor_.accepted();
          c->adjust_peer_score(peer_scoring::block_accepted);
 
@@ -4411,7 +4502,9 @@ namespace sysio {
             fc_dlog(p2p_blk_log, "post process_incoming_block to app thread, block {}", ptr->block_num());
             my_impl->producer_plug->process_blocks();
          }
-         my_impl->dispatcher.bcast_block( obh->block(), obh->id() );
+         // a block past the deferred QC verified point is not relayed
+         if( !qc_check_deferred )
+            my_impl->dispatcher.bcast_block( obh->block(), obh->id() );
       });
    }
 
@@ -4471,6 +4564,10 @@ namespace sysio {
       fc_dlog(p2p_blk_log, "on_accepted_block_header {} {}", block->block_num(), id);
       update_chain_info();
 
+      // a block whose QC check is deferred, as it is old enough, is not relayed
+      if (chain_plug->chain().is_qc_check_deferred(block->timestamp))
+         return;
+
       boost::asio::post( thread_pool.get_executor(), [block, id, this]() {
          fc_dlog(p2p_blk_log, "signaled accepted_block_header, blk num = {}, id = {}", block->block_num(), id);
          dispatcher.bcast_block(block, id);
@@ -4508,6 +4605,37 @@ namespace sysio {
             }
          });
       }
+   }
+
+   // called from a deferred QC verification thread
+   void net_plugin_impl::on_deferred_qc_failure( const block_id_type& id ) {
+      // read now: the entries of the removed blocks are dropped below
+      const std::vector<connection_id_t> senders = dispatcher.unverified_block_senders( id );
+      const uint32_t blk_num = block_header::num_from_id( id );
+      std::string sender_list;
+      for( connection_id_t cid : senders )
+         sender_list += (sender_list.empty() ? "" : ", ") + std::to_string( cid );
+      fc_wlog( p2p_blk_log, "block {} {} failed its deferred QC check, sent by connection {}",
+               blk_num, id, sender_list.empty() ? std::string("unknown") : sender_list );
+
+      // apply_blocks() removes the failed branch before applying anything. What follows is posted after it, at the
+      // same priority: the chain info peers are told (handshakes, sync) no longer counts the removed blocks, the
+      // removed blocks are no longer taken as received (their honest copies have the same ids), and rejecting the
+      // senders resets sync to request the blocks again from the fork database root, so a copy of the failed block
+      // from another peer does not find the bad one still in the fork database.
+      producer_plug->process_blocks();
+      app().executor().post( priority::medium, exec_queue::read_write, [this, senders, blk_num, id]() {
+         update_chain_info();
+         dispatcher.rm_blocks_from( blk_num );
+         connections.for_each_connection( [&senders, blk_num, &id]( const connection_ptr& c ) {
+            if (std::find( senders.begin(), senders.end(), c->connection_id ) == senders.end())
+               return;
+            boost::asio::post( c->strand, [c, blk_num, id]() {
+               peer_wlog( p2p_blk_log, c, "rejecting block {} {}, which failed its deferred QC check", blk_num, id );
+               my_impl->sync_master->rejected_block( c, blk_num, sync_manager::closing_mode::immediately );
+            } );
+         } );
+      } );
    }
 
    // called from application thread
@@ -4987,6 +5115,11 @@ namespace sysio {
 
          cc.aggregated_vote().connect( broadcast_vote );
          cc.voted_block().connect( broadcast_vote );
+
+         cc.set_deferred_qc_failure_handler( [my = shared_from_this()]( const block_id_type& id ) {
+            my->on_deferred_qc_failure( id );
+         } );
+         deferred_qc_failure_handler_set = true;
 
          if (bp_gossip_enabled()) {
             cc.set_peer_keys_retrieval_active(my_bp_gossip_accounts());

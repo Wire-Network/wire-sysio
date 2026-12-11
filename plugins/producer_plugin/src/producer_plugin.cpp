@@ -1098,8 +1098,9 @@ public:
                  fhead.block_num(), fhead.id());
       }
 
-      // no reason to abort_block if we have nothing ready to process
-      if (chain.head().id() == fhead.id()) {
+      // no reason to abort_block if we have nothing ready to process, unless a failed deferred QC check awaits
+      // apply_blocks() to remove its branch
+      if (chain.head().id() == fhead.id() && !chain.has_deferred_qc_failures()) {
          return {}; // nothing to do
       }
 

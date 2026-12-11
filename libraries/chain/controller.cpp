@@ -32,6 +32,7 @@
 #include <sysio/chain/finalizer.hpp>
 #include <sysio/chain/finalizer_policy.hpp>
 #include <sysio/chain/qc.hpp>
+#include <sysio/chain/deferred_qc_verifier.hpp>
 #include <sysio/chain/vote_message.hpp>
 #include <sysio/chain/vote_processor.hpp>
 #include <sysio/chain/peer_keys_db.hpp>
@@ -818,6 +819,26 @@ struct controller_impl {
                                       return fork_db_.get_block(id);
                                    }};
 
+   /// Logs the integrity hash of the state at shutdown (conf.integrity_hash_on_stop), once deferred_qc, destroyed
+   /// before this, has popped the blocks past the deferred QC verified point.
+   fc::scoped_exit<std::function<void()>> log_integrity_hash_on_stop = [this]() {
+      // only if configured to, and if initialization got as far as logging the startup hash
+      if (okay_to_print_integrity_hash_on_stop && conf.integrity_hash_on_stop)
+         ilog("chain database stopped with hash: {}", calculate_integrity_hash().str());
+   };
+
+   /// Checks the QC signatures of blocks accepted during sync off the accept path (conf.deferred_qc), on the chain
+   /// thread pool, and releases each verified block to process_verified_block_qc. The last member: its destructor
+   /// finishes the outstanding checks, the thread pool stopped by then (controller::~controller), and removes the
+   /// branches still past the verified point while the fork database, chain head and state are alive, before they
+   /// are persisted.
+   deferred_qc_verifier deferred_qc{conf.deferred_qc, thread_pool.get_executor(),
+                                    deferred_qc_config::workers_for(conf.chain_thread_pool_size),
+                                    [this](const block_state_ptr& bsp) { process_verified_block_qc(bsp, async_t::no); },
+                                    [this](const std::vector<block_state_ptr>& unverified) {
+                                       remove_unverified_at_shutdown(unverified);
+                                    }};
+
    protocol_feature_activation_set_ptr head_activated_protocol_features() const {
       return chain_head.internal()->get_activated_protocol_features();
    }
@@ -1116,7 +1137,12 @@ struct controller_impl {
                      lib_num, fork_db_root_block_num() );
       }
 
-      const block_id_type new_lib_id = fork_db_.pending_savanna_lib().first;
+      // while blocks are past the deferred QC verified point, only the finality of the verified blocks counts
+      const std::optional<block_id_type> lib_target =
+         deferred_qc.lib_target(lib_num, fork_db_.pending_savanna_lib().first);
+      if( !lib_target )
+         return controller::apply_blocks_result_t{};
+      const block_id_type new_lib_id = *lib_target;
       const block_num_type new_lib_num = block_header::num_from_id(new_lib_id);
 
       if( new_lib_num <= lib_num )
@@ -1143,7 +1169,8 @@ struct controller_impl {
             // irreversible. Instead, this moves irreversible as much as possible and allows the next maybe_switch_forks call to apply these
             // non-validated blocks. After the maybe_switch_forks call (before next produced block or on next received block), irreversible
             // can then move forward on the then validated blocks.
-            return irreversible_mode() || bsp->is_valid();
+            // Nor past the deferred QC verified point (checked above too, through the finality it establishes).
+            return (irreversible_mode() || bsp->is_valid()) && !deferred_qc.is_unverified(bsp->id());
          };
 
          for( auto bitr = branch.rbegin(); bitr != branch.rend() && should_process(*bitr); ++bitr ) {
@@ -1606,9 +1633,8 @@ struct controller_impl {
          }
       }
 
-      //only log this not just if configured to, but also if initialization made it to the point we'd log the startup too
-      if(okay_to_print_integrity_hash_on_stop && conf.integrity_hash_on_stop)
-         ilog( "chain database stopped with hash: {}", calculate_integrity_hash().str() );
+      // deferred_qc's destructor then removes the blocks past the deferred QC verified point, and
+      // log_integrity_hash_on_stop logs the state they leave
    }
 
    void add_indices() {
@@ -2442,7 +2468,8 @@ struct controller_impl {
                log_irreversible();
             }
 
-            if (!my_finalizers.empty()) {
+            // a block past the deferred QC verified point gets its vote when it is released
+            if (!my_finalizers.empty() && !deferred_qc.is_unverified(chain_head.id())) {
                if (chain_head.internal()->is_recent() || testing_allow_voting) {
                   if (async_voting == async_t::no) {
                      create_and_send_vote_msg(chain_head.internal());
@@ -2664,8 +2691,9 @@ struct controller_impl {
                // it before it was validated. Maintain behavior that we emit accepte_block_header on replay.
                emit( accepted_block_header, std::tie(bsp->block, bsp->id()), __FILE__, __LINE__ );
             }
-            if (!already_valid && !replaying) {
-               // Only need to consider voting if not already validated, if already validated then we have already voted
+            if (!already_valid && !replaying && !deferred_qc.is_unverified(bsp->id())) {
+               // Only need to consider voting if not already validated, if already validated then we have already voted.
+               // A block past the deferred QC verified point is considered when it is released.
                consider_voting(bsp, use_thread_pool_t::yes);
             }
 
@@ -2963,19 +2991,10 @@ struct controller_impl {
       return verify_basic_proper_block_invariants(id, b, prev);
    }
 
-   // thread safe, expected to be called from thread other than the main thread
-   // tuple<bool best_head, block_handle new_block_handle>
-   controller::accepted_block_result create_block_state_i( const block_id_type& id, const signed_block_ptr& b, const block_state& prev,
-                                                           fc::time_point received_time ) {
-      std::optional<qc_t> qc = verify_basic_block_invariants(id, b, prev);
-      fc::log_and_drop_future<void> verify_qc_future;
-      if (qc) {
-         verify_qc_future = fc::post_async_task(thread_pool.get_executor(), [&qc, &prev] {
-            // do both signature verification and basic checks in the async task
-            prev.verify_qc(*qc);
-         });
-      }
-
+   /// Checks the transaction merkle root and builds the block state, which checks the producer signature and the
+   /// protocol features. Thread safe.
+   block_state_ptr make_block_state( const block_id_type& id, const signed_block_ptr& b, const block_state& prev,
+                                     fc::time_point received_time ) {
       auto trx_mroot = calculate_trx_merkle( b->transactions );
       SYS_ASSERT( b->transaction_mroot == trx_mroot,
                   block_validate_exception,
@@ -2998,14 +3017,15 @@ struct controller_impl {
                   "provided id {} does not match block id {}", id, bsp->id() );
 
       bsp->received_time = received_time;
+      return bsp;
+   }
 
-      assert(!!qc == verify_qc_future.valid());
-      if (qc) {
-         verify_qc_future.get();
-      }
+   /// The side effects of a block whose QC, and every earlier QC on its branch, has been checked: records its QC as
+   /// received by the claimed block and considers voting on it, on the chain thread pool if `async`. Thread safe.
+   void process_verified_block_qc( const block_state_ptr& bsp, async_t async ) {
       integrate_received_qc_to_block(bsp); // Save the received QC as soon as possible, no matter whether the block itself is valid or not
 
-      if (async_voting == async_t::yes) {
+      if (async == async_t::yes) {
          boost::asio::post(thread_pool.get_executor(), [this, bsp=bsp]() {
             try {
                consider_voting(bsp, use_thread_pool_t::no);
@@ -3014,6 +3034,39 @@ struct controller_impl {
       } else {
          consider_voting(bsp, use_thread_pool_t::no);
       }
+   }
+
+   // thread safe, expected to be called from thread other than the main thread
+   // tuple<bool best_head, block_handle new_block_handle>
+   controller::accepted_block_result create_block_state_i( const block_id_type& id, const signed_block_ptr& b, const block_state& prev,
+                                                           fc::time_point received_time ) {
+      if (deferred_qc.should_defer(b->timestamp, fc::time_point::now()))
+         return create_block_state_deferred_qc(id, b, prev, received_time);
+      // Near the head every QC is checked before its block is accepted. The deferred checks still outstanding finish
+      // first, so this block is never past the verified point.
+      SYS_ASSERT( deferred_qc.wait_until_drained(check_shutdown), interrupt_exception,
+                  "stopped waiting for deferred QC checks to finish before accepting block {} {}",
+                  b->block_num(), id );
+      if (deferred_qc.is_rejected(prev.id()))
+         return controller::accepted_block_result{.add_result = fork_db_add_t::failure, .block{}};
+
+      std::optional<qc_t> qc = verify_basic_block_invariants(id, b, prev);
+      fc::log_and_drop_future<void> verify_qc_future;
+      if (qc) {
+         verify_qc_future = fc::post_async_task(thread_pool.get_executor(), [&qc, &prev] {
+            // do both signature verification and basic checks in the async task
+            prev.verify_qc(*qc);
+         });
+      }
+
+      auto bsp = make_block_state(id, b, prev, received_time);
+
+      assert(!!qc == verify_qc_future.valid());
+      if (qc) {
+         verify_qc_future.get();
+      }
+      process_verified_block_qc(bsp, async_voting);
+      deferred_qc.record_verified(bsp);
 
       fork_db_add_t add_result = fork_db_.add(bsp, ignore_duplicate_t::yes);
       // When the fork database already holds this block id, bsp is a second copy that it did not keep; the call that
@@ -3022,6 +3075,124 @@ struct controller_impl {
          vote_processor.notify_new_block(bsp, async_aggregation);
 
       return controller::accepted_block_result{add_result, block_handle{std::move(bsp)}};
+   }
+
+   /// create_block_state_i for a block far enough behind the wall clock that its QC signature check is deferred to
+   /// the deferred QC verifier. Every other check runs here, as without deferral, and verify_qc_basic (vote format and
+   /// quorum weight) runs in place of verify_qc. The block enters the fork database past the verified point: it stays
+   /// reversible, and recording its QC and voting wait until the verifier releases it. Thread safe.
+   controller::accepted_block_result create_block_state_deferred_qc( const block_id_type& id,
+                                                                    const signed_block_ptr& b,
+                                                                    const block_state& prev,
+                                                                    fc::time_point received_time ) {
+      SYS_ASSERT( deferred_qc.wait_for_capacity(check_shutdown), interrupt_exception,
+                  "stopped waiting for room past the deferred QC verified point to accept block {} {}",
+                  b->block_num(), id );
+
+      std::optional<deferred_qc_verifier::qc_check_t> check;
+      if (std::optional<qc_t> qc = verify_basic_block_invariants(id, b, prev)) {
+         finalizer_policies_t policies = prev.get_finalizer_policies(qc->block_num); // policies at the claimed block
+         qc->verify_basic(policies);
+         check.emplace(deferred_qc_verifier::qc_check_t{.qc = std::move(*qc), .policies = std::move(policies)});
+      }
+
+      auto bsp = make_block_state(id, b, prev, received_time);
+
+      const deferred_qc_verifier::track_result_t tracked = deferred_qc.track(bsp, std::move(check));
+      switch (tracked) {
+      case deferred_qc_verifier::track_result_t::rejected:
+         // Its branch is failing a deferred QC check and is about to leave the fork database: the block cannot link.
+         dlog("block {} {} is on a branch that failed its deferred QC check", b->block_num(), id);
+         return controller::accepted_block_result{.add_result = fork_db_add_t::failure, .block{}};
+      case deferred_qc_verifier::track_result_t::already_tracked:
+         // another accept of this block id is adding it
+         return controller::accepted_block_result{fork_db_add_t::duplicate, block_handle{std::move(bsp)}};
+      case deferred_qc_verifier::track_result_t::held:
+      case deferred_qc_verifier::track_result_t::released:
+         break;
+      }
+      const bool held = tracked == deferred_qc_verifier::track_result_t::held;
+
+      fork_db_add_t add_result = fork_db_add_t::failure;
+      try {
+         add_result = fork_db_.add(bsp, ignore_duplicate_t::yes);
+      } catch (...) {
+         if (held)
+            deferred_qc.untrack(id);
+         throw;
+      }
+      if (add_result == fork_db_add_t::duplicate) {
+         if (held)
+            deferred_qc.untrack(id);
+         return controller::accepted_block_result{add_result, block_handle{std::move(bsp)}};
+      }
+      if (held) {
+         deferred_qc.submit(id);
+      } else { // no QC and nothing unverified before it: verified already
+         process_verified_block_qc(bsp, async_voting);
+         deferred_qc.record_verified(bsp);
+      }
+      vote_processor.notify_new_block(bsp, async_aggregation);
+
+      return controller::accepted_block_result{add_result, block_handle{std::move(bsp)}};
+   }
+
+   /// Pops the applied blocks from `first` onward if the head is on its branch, then removes `first` and its
+   /// descendants from the fork database. Main thread, with no pending block.
+   void remove_branch_from( const block_state_ptr& first, std::string_view why ) {
+      const block_id_type& id = first->id();
+      if (!fork_db_.block_exists(id))
+         return;
+      if (!irreversible_mode() && chain_head.block_num() >= first->block_num()) {
+         const block_state_ptr on_head_branch = fork_db_.search_on_branch(chain_head.id(), first->block_num());
+         if (on_head_branch && on_head_branch->id() == id) {
+            wlog("popping applied blocks {} to {} built on block {} {}, which {}",
+                 first->block_num(), chain_head.block_num(), first->block_num(), id, why);
+            while (chain_head.id() != first->previous())
+               pop_block();
+         }
+      }
+      fork_db_.remove(id);
+      wlog("removed block {} {}, which {}, and its descendants from the fork database", first->block_num(), id, why);
+   }
+
+   /// After tracked blocks left the fork database without passing their QC checks: their QC claims may have moved the
+   /// pending savanna LIB, perhaps onto a removed branch, so the claims of the blocks that remain decide it again; and
+   /// the verified tip, if removed with them, is forgotten. Main thread.
+   void after_tracked_blocks_removed() {
+      fork_db_.reset_pending_savanna_lib_to_head();
+      if (const block_state_ptr tip = deferred_qc.verified_tip(); tip && !fork_db_.block_exists(tip->id()))
+         deferred_qc.reset_verified_tip();
+   }
+
+   /// Pops the applied blocks from each block whose deferred QC check failed onward and removes the failed block's
+   /// branch from the fork database, as maybe_apply_blocks() removes a block that throws. The verified point never
+   /// passes a failed block, so neither do LIB, the block log or committed state. Main thread, with no pending block.
+   void remove_failed_qc_branches() {
+      if (!deferred_qc.has_failures())
+         return;
+      assert(!pending);
+      for (const block_state_ptr& failed : deferred_qc.failed_blocks()) {
+         remove_branch_from(failed, "failed its deferred QC check");
+         deferred_qc.forget_branch(failed->id());
+      }
+      after_tracked_blocks_removed();
+   }
+
+   /// Called by deferred_qc's destructor with the first block of each branch still past the verified point once the
+   /// outstanding checks finished or ran out of time: pops the applied blocks from each and removes its branch from the
+   /// fork database, so the fork database persisted for the next start holds only blocks whose QCs passed (nothing on
+   /// restart checks them again). The QC claims of the blocks that remain decide the pending savanna LIB. With no
+   /// pending block (~controller_impl reset it).
+   void remove_unverified_at_shutdown( const std::vector<block_state_ptr>& unverified ) {
+      assert(!pending);
+      for (const block_state_ptr& first : unverified) {
+         try {
+            remove_branch_from(first, "did not pass its deferred QC checks before shutdown");
+         } FC_LOG_AND_DROP("removing block {} {} past the deferred QC verified point at shutdown",
+                           first->block_num(), first->id())
+      }
+      fork_db_.reset_pending_savanna_lib_to_head();
    }
 
    // thread safe, expected to be called from thread other than the main thread
@@ -3147,6 +3318,9 @@ struct controller_impl {
       auto clear_interrupt = fc::make_scoped_exit([this]() { apply_block_interrupt_requested = false; });
       fc::scoped_set_value set_deadline(apply_deadline, deadline);
       try {
+         // a branch that failed a deferred QC check leaves the fork database before anything else is applied
+         remove_failed_qc_branches();
+
          if( !irreversible_mode() ) {
             return maybe_apply_blocks( cb, trx_lookup );
          }
@@ -3220,6 +3394,12 @@ struct controller_impl {
       for( auto ritr = new_head_branch.rbegin(); ritr != new_head_branch.rend(); ++ritr ) {
          auto except = std::exception_ptr{};
          const auto& bsp = *ritr;
+         if (!switch_fork && deferred_qc.has_failures()) {
+            // A deferred QC check failed: stop so the next apply_blocks() removes the failed branch before applying
+            // more of it. The caller calls again on incomplete.
+            result.status = controller::apply_blocks_result_t::status_t::incomplete;
+            break;
+         }
          try {
             controller::apply_blocks_result_t::status_t r =
                apply_block( bsp, bsp->is_valid() ? controller::block_status::validated
@@ -3270,6 +3450,9 @@ struct controller_impl {
             // ritr currently points to the block that threw
             // Remove the block that threw and all forks built off it.
             fork_db_.remove( (*ritr)->id() );
+            // tracked blocks on the removed branch never pass their QC checks
+            if (deferred_qc.forget_branch( (*ritr)->id() ))
+               after_tracked_blocks_removed();
 
             if (switch_fork) {
                // pop all blocks from the bad fork, discarding their transactions
@@ -4055,6 +4238,22 @@ void controller::set_async_voting(async_t val) {
 
 void controller::set_async_aggregation(async_t val) {
    my->async_aggregation = val;
+}
+
+void controller::set_deferred_qc_failure_handler(std::function<void(const block_id_type&)> handler) {
+   my->deferred_qc.set_failure_handler(std::move(handler));
+}
+
+bool controller::is_qc_check_deferred(block_timestamp_type timestamp) const {
+   return my->deferred_qc.should_defer(timestamp, fc::time_point::now());
+}
+
+bool controller::has_deferred_qc_failures() const {
+   return my->deferred_qc.has_failures();
+}
+
+deferred_qc_verifier& controller::testing_deferred_qc() {
+   return my->deferred_qc;
 }
 
 controller::apply_blocks_result_t controller::apply_blocks(const forked_callback_t& cb,
