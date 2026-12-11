@@ -2,6 +2,7 @@
 #include "sysio.system/native.hpp"
 #include "sysio.system/emissions.hpp"
 
+#include <sysio.andon/sysio.andon.hpp>
 #include <sysio.authex/sysio.authex.hpp>
 #include <sysio.opp.common/evm_address.hpp>
 #include <sysio.opp.common/secp256k1_point.hpp>
@@ -43,6 +44,12 @@ namespace sysio {
 
         /// sysio's account-creation RAM pool takes 1/10 of every tier-1 allocation, carved out at activateroa.
         constexpr int64_t SYSIO_POOL_SHARE_DIVISOR{10};
+
+        /// `sysio.andon::pullacct`, which newuser sends when the account-creation rate reaches its threshold.
+        constexpr name ANDON_PULLACCT = "pullacct"_n;
+        /// The permission newuser declares on sysio.andon for that inline pull. sysio.roa is privileged, so the
+        /// chain skips the authority check, but the declared permission must exist.
+        constexpr name ANDON_PULL_PERMISSION = "active"_n;
 
         /// Maximum number of generated account names checked before newuser gives up.
         constexpr uint32_t MAX_ACCOUNT_NAME_ATTEMPTS{100};
@@ -935,6 +942,9 @@ namespace sysio {
 
        check(is_tier1_node_owner(creator, state.network_gen), "Creator is not a registered tier-1 node owner");
 
+        // Account creation stops for everyone while the account-creation cord is pulled.
+        andon::check_account_creation_clear(andon::ANDON_ACCOUNT);
+
         // Hold the creator to its account limit before doing any work for the new account.
         sponsorcount_t sponsorships(get_self(), state.network_gen);
         auto sponsorship = get_sponsorship(sponsorships, creator);
@@ -1041,7 +1051,63 @@ namespace sysio {
             row.ram_weight.amount += ram_weight_amount;
         });
 
+        record_account_creation();
+
         return new_username;
+    }
+
+    void roa::setacctrate(uint64_t threshold, uint32_t window_sec) {
+        require_auth(get_self());
+
+        check(threshold > 0, "threshold must be positive");
+        check(window_sec > 0 && window_sec % ACCOUNT_RATE_BUCKETS == 0, [] {
+            return "window_sec must be a positive multiple of " + std::to_string(ACCOUNT_RATE_BUCKETS);
+        });
+
+        acctratecfg_t(get_self()).set(account_rate_config{
+            .threshold  = threshold,
+            .window_sec = window_sec,
+        }, RAM_PAYER);
+    }
+
+    void roa::record_account_creation() {
+        const auto config = acctratecfg_t(get_self()).get_or_default(account_rate_config{});
+        const uint32_t bucket_sec = config.window_sec / ACCOUNT_RATE_BUCKETS;
+        const time_point now = current_time_point();
+        const uint64_t now_bucket = static_cast<uint64_t>(now.sec_since_epoch()) / bucket_sec;
+
+        acctrate_t rate_table(get_self());
+        auto window = rate_table.get_or_default(account_rate_window{});
+
+        // Each clear starts a new window exactly once: the accounts that pulled the cord, and any made before
+        // governance cleared it, never count toward the next pull. Matching the cord's clear count rather than
+        // comparing times keeps every account made after a clear counted and tells apart clears in one block.
+        const auto cord = andon::account_cord_of(andon::ANDON_ACCOUNT);
+        const bool new_clear = cord.clears != window.clears_seen;
+
+        if (window.bucket_sec != bucket_sec || new_clear || now_bucket - window.head_bucket >= ACCOUNT_RATE_BUCKETS) {
+            window.bucket_sec = bucket_sec;
+            window.counts.assign(ACCOUNT_RATE_BUCKETS, 0);
+            window.clears_seen = cord.clears;
+        } else {
+            // Zero the buckets between the last count and now, which the ring still holds from a window ago.
+            for (uint64_t bucket = window.head_bucket + 1; bucket <= now_bucket; ++bucket)
+                window.counts[bucket % ACCOUNT_RATE_BUCKETS] = 0;
+        }
+        window.head_bucket = now_bucket;
+        window.counts[now_bucket % ACCOUNT_RATE_BUCKETS] += 1;
+        rate_table.set(window, RAM_PAYER);
+
+        uint64_t created = 0;
+        for (const uint64_t count : window.counts) created += count;
+        if (created < config.threshold) return;
+
+        const std::string reason = "account creation rate reached " + std::to_string(created) +
+                                   " newuser accounts in " + std::to_string(config.window_sec) + " s (threshold " +
+                                   std::to_string(config.threshold) + ")";
+        print("sysio.roa::newuser: ", reason, "; pulling the account-creation cord\n");
+        action(permission_level{andon::ANDON_ACCOUNT, ANDON_PULL_PERMISSION}, andon::ANDON_ACCOUNT, ANDON_PULLACCT,
+               std::make_tuple(reason)).send();
     }
 
     void roa::setacctlim(uint64_t default_limit, uint32_t max_raise_multiplier_bps) {

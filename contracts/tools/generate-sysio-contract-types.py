@@ -134,8 +134,12 @@ PRIMITIVE_SCHEMA = {
 
 
 def resolve_type(abi_type: str, type_aliases: dict) -> str:
-    """Resolve type aliases."""
+    """Resolve type aliases, refusing an alias chain that loops."""
+    seen: list[str] = []
     while abi_type in type_aliases:
+        if abi_type in seen:
+            raise ValueError(f"type alias chain {' -> '.join(seen + [abi_type])} loops")
+        seen.append(abi_type)
         abi_type = type_aliases[abi_type]
     return abi_type
 
@@ -537,7 +541,7 @@ def generate(abi_files: list[str], output_dir: str, style: str) -> None:
 
         for struct in abi.get('structs', []):
             sname = struct['name']
-            fields = struct.get('fields', [])
+            fields = struct_fields(sname, structs_map, type_aliases)
             suffix = 'Action' if sname in action_names else 'Type'
 
             # Type name is always PascalCase regardless of --style

@@ -68,6 +68,97 @@ class GenerateSysioContractTypesTests(unittest.TestCase):
         example_schema = schema["definitions"]["sysio.example::example"]
         self.assertEqual(["required_value"], example_schema["required"])
 
+    def test_derived_struct_carries_its_base_fields_first(self) -> None:
+        """Emit a struct with a `base` with the base's fields, recursively, ahead of its own."""
+        abi_path = self.root / "sysio.derived.abi"
+        abi_path.write_text(
+            json.dumps(
+                {
+                    "version": "sysio::abi/1.2",
+                    "types": [],
+                    "structs": [
+                        {"name": "root", "base": "", "fields": [{"name": "root_value", "type": "bool"}]},
+                        {"name": "middle", "base": "root", "fields": [{"name": "middle_value", "type": "string"}]},
+                        {"name": "leaf", "base": "middle", "fields": []},
+                    ],
+                    "actions": [],
+                    "tables": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        output = self.root / "derived"
+        GENERATOR.generate([str(abi_path)], str(output), "snake")
+
+        generated_types = (output / "typescript" / "SysioContractTypes.ts").read_text(encoding="utf-8")
+        self.assertIn(
+            "export interface SysioDerivedLeafType {\n  root_value: boolean\n  middle_value: string\n}",
+            generated_types,
+        )
+        schema = json.loads((output / "schema" / "system-contracts.schema.json").read_text(encoding="utf-8"))
+        self.assertEqual(["root_value", "middle_value"], schema["definitions"]["sysio.derived::leaf"]["required"])
+
+    def test_missing_base_is_refused(self) -> None:
+        """Refuse an ABI whose struct names a base it does not define."""
+        abi_path = self.root / "sysio.broken.abi"
+        abi_path.write_text(
+            json.dumps(
+                {
+                    "version": "sysio::abi/1.2",
+                    "types": [],
+                    "structs": [{"name": "leaf", "base": "absent", "fields": []}],
+                    "actions": [],
+                    "tables": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "ABI struct leaf has base absent, which is not a struct"):
+            GENERATOR.generate([str(abi_path)], str(self.root / "broken"), "snake")
+
+    def test_base_through_alias_and_cycle(self) -> None:
+        """Follow a base named through a type alias, and refuse a base chain that loops."""
+        def write(name: str, abi: dict) -> Path:
+            path = self.root / f"sysio.{name}.abi"
+            path.write_text(json.dumps({"version": "sysio::abi/1.2", "actions": [], "tables": [], **abi}),
+                            encoding="utf-8")
+            return path
+
+        aliased = write("aliased", {
+            "types": [{"new_type_name": "root_alias", "type": "root"}],
+            "structs": [
+                {"name": "root", "base": "", "fields": [{"name": "root_value", "type": "bool"}]},
+                {"name": "leaf", "base": "root_alias", "fields": []},
+            ],
+        })
+        GENERATOR.generate([str(aliased)], str(self.root / "aliased-out"), "snake")
+        generated = (self.root / "aliased-out" / "typescript" / "SysioContractTypes.ts").read_text(encoding="utf-8")
+        self.assertIn("export interface SysioAliasedLeafType {\n  root_value: boolean\n}", generated)
+
+        cyclic = write("cyclic", {
+            "types": [],
+            "structs": [
+                {"name": "first", "base": "second", "fields": []},
+                {"name": "second", "base": "first", "fields": []},
+            ],
+        })
+        with self.assertRaisesRegex(ValueError, "ABI struct first has a circular base: first -> second -> first"):
+            GENERATOR.generate([str(cyclic)], str(self.root / "cyclic-out"), "snake")
+
+        looping_alias = write("loopingalias", {
+            "types": [{"new_type_name": "a", "type": "b"}, {"new_type_name": "b", "type": "a"}],
+            "structs": [{"name": "leaf", "base": "a", "fields": []}],
+        })
+        with self.assertRaisesRegex(ValueError, "type alias chain a -> b -> a loops"):
+            GENERATOR.generate([str(looping_alias)], str(self.root / "looping-out"), "snake")
+
+        scalar_base = write("scalarbase", {
+            "types": [{"new_type_name": "number_alias", "type": "uint64"}],
+            "structs": [{"name": "leaf", "base": "number_alias", "fields": []}],
+        })
+        with self.assertRaisesRegex(ValueError, "ABI struct leaf has base uint64, which is not a struct"):
+            GENERATOR.generate([str(scalar_base)], str(self.root / "scalar-out"), "snake")
+
     def test_generation_is_byte_for_byte_deterministic(self) -> None:
         """Produce byte-identical TypeScript and schema outputs from identical ABIs."""
         first_output = self.root / "first"
