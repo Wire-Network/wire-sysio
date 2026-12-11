@@ -122,8 +122,9 @@ later envelopes the pair has.
   already released out of the forfeit, puts the rest and the returned bounty in the fee pot, and marks
   the envelope INVALID. Holders already paid keep what they received; supply is whole again. The step
   `closeenv` runs sends no claim: it runs two inline levels below the action that reached consensus,
-  and the claim would nest past the inline depth limit. It burns the items, and the pair waits for a
-  `crank` to send the claim.
+  and the claim would nest past the inline depth limit. Once the items are burned, the pair waits for a
+  crank only if `sysio.bond` still owes a settlement. That step then issues none of the pair's requests,
+  so the settlement reaches the fee pot before the next request's bounty is taken from it.
 
 ### Dropping an envelope
 

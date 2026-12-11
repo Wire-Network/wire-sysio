@@ -175,6 +175,8 @@ constexpr std::string_view frozen_burn_reason     =
    "request ruled INVALID while the andon cord is pulled; the burn waits for the clear, the pair waits";
 constexpr std::string_view invalid_claim_reason   =
    "request ruled INVALID; the envelope's items are burned, the forfeit's claim waits for a crank, the pair waits";
+constexpr std::string_view settling_issue_reason  =
+   "the pair's INVALID settlement waits for a crank; the envelope stays WAITING";
 
 /// What a queue step prints once while the `sysio.andon` cord is pulled.
 constexpr std::string_view frozen_step_note =
@@ -611,10 +613,12 @@ public:
    static constexpr uint32_t EXAMINE_FACTOR = 4;
 
    /// A step of at most `limit` work units and `EXAMINE_FACTOR * limit` examinations, run by the contract
-   /// `self` inside `caller`.
-   queue_step(name self, uint32_t limit, step_caller caller, bool underwriting = false)
+   /// `self` inside `caller`. The release and underwriting passes of one step share `settling`.
+   queue_step(name self, uint32_t limit, step_caller caller, std::vector<uint64_t>& settling,
+              bool underwriting = false)
       : underwriting_(underwriting)
       , caller_(caller)
+      , settling_(settling)
       , self_(self)
       , left_(limit)
       , looks_(static_cast<uint32_t>(
@@ -754,8 +758,13 @@ private:
          if (!underwriting_ && row->state == synd::envelope_state::RELEASABLE && !unbonded && !frozen_) {
             release_items(*row, config, st);
          }
-         if (underwriting_ && row->state == synd::envelope_state::WAITING && !unbonded && spend())
-            issue_request(*row, config);
+         if (underwriting_ && row->state == synd::envelope_state::WAITING && !unbonded) {
+            if (settling(st.token_code)) {
+               note(row->chain_code, row->token_code, row->epoch_index, settling_issue_reason);
+            } else if (spend()) {
+               issue_request(*row, config);
+            }
+         }
          // The outcome's snapshots (`forfeit`, `bounty_returned`) are only ever written with the outcome.
          if (row->state != before || row->outcome != outcome || row->request_id != request_id ||
              row->released != released || row->burned != burned) {
@@ -882,6 +891,7 @@ private:
       if (bond::settlement_due(synd::BOND_ACCOUNT, row.request_id, self_) > 0) {
          if (caller_ == step_caller::closeenv) {
             note(row.chain_code, row.token_code, row.epoch_index, invalid_claim_reason);
+            if (!settling(row.token_code)) settling_.push_back(row.token_code.value);
             unbonded = true;
             return;
          }
@@ -1131,8 +1141,14 @@ private:
       return *pair_.pool;
    }
 
+   /// Whether this step's release pass left the INVALID settlement of `token_code`'s pair to a crank.
+   bool settling(sysio::slug_name token_code) const {
+      return std::find(settling_.begin(), settling_.end(), token_code.value) != settling_.end();
+   }
+
    bool                    underwriting_; ///< issuance pass independent of release budget and cursor
    step_caller             caller_;            ///< the action the step runs in
+   std::vector<uint64_t>&  settling_;          ///< token codes of pairs whose INVALID settlement waits for a crank
    name                    self_;              ///< this contract
    uint32_t                left_;              ///< work units left
    uint32_t                looks_;             ///< examinations left
@@ -1143,10 +1159,12 @@ private:
 };
 
 /// The release pass, then the underwriting pass, each of `limit` work units, run by the contract `self` inside
-/// `caller`.
+/// `caller`. A pair whose INVALID settlement the release pass leaves to a crank issues no request in the
+/// underwriting pass: the settlement credits the fee pot the next request's bounty is taken from.
 void run_passes(name self, uint32_t limit, step_caller caller) {
-   queue_step(self, limit, caller).run();
-   queue_step(self, limit, caller, true).run();
+   std::vector<uint64_t> settling;
+   queue_step(self, limit, caller, settling).run();
+   queue_step(self, limit, caller, settling, true).run();
 }
 
 /// Receipt payloads are authenticated by their immediate emitter, not a user-supplied signer.
