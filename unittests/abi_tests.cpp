@@ -783,6 +783,23 @@ BOOST_AUTO_TEST_CASE(std_array_malformed_sizes)
       }
    }
 
+   // A type name cannot take a spelling whose array size does not fit.
+   {
+      const std::string oversized = "uint8[4294967297]";
+      abi_def abi = make_abi(oversized);
+      abi.types.push_back(type_def{oversized, "uint16"});
+      abi_serializer abis;
+      BOOST_CHECK_THROW( abis.set_abi(sysio_contract_abi(abi), yield_fn()), invalid_type_inside_abi );
+   }
+
+   // An array size that does not fit is an error, not an unknown type whose value is taken as hex bytes.
+   {
+      const abi_serializer abis;
+      const std::string oversized = "uint8[4294967297]";
+      BOOST_CHECK_THROW( abis.variant_to_binary(oversized, fc::variant("aabb"), yield_fn()), invalid_type_inside_abi );
+      BOOST_CHECK_THROW( abis.binary_to_variant(oversized, bytes{1}, yield_fn()), invalid_type_inside_abi );
+   }
+
    // A zero-length array packs to no bytes, and the field after it starts where the array would.
    {
       abi_def abi = make_abi("uint8[0]");
