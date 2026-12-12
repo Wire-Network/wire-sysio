@@ -253,11 +253,22 @@ BOOST_FIXTURE_TEST_CASE(widths_and_precisions_are_capped, print_tester) { try {
 } FC_LOG_AND_RETHROW() }
 
 BOOST_FIXTURE_TEST_CASE(output_is_capped, print_tester) { try {
-   const std::string chunk(40 * 1024, 'x');
-   const std::string out = print("{0}{0}", print_args{}.str(chunk));
-   BOOST_CHECK(out.find(error_marker) != std::string::npos);
-   BOOST_CHECK_LE(out.find(error_marker), webassembly::max_print_output);
-   BOOST_CHECK(out.find("output above") != std::string::npos);
+   // Exactly the limit prints whole.
+   const std::string half(webassembly::max_print_output / 2, 'x');
+   const std::string at_limit = half + half;
+   BOOST_CHECK(print("{0}{0}", print_args{}.str(half)) == at_limit);
+
+   // Past it, and when a later field fails with the limit already reached, the text is cut so that it and the marker
+   // together stay at the limit.
+   const auto check_capped = [](const std::string& out, std::string_view reason) {
+      const std::string marker = fmt::format("{}{}>", error_marker, reason);
+      BOOST_CHECK_EQUAL(out.size(), webassembly::max_print_output);
+      BOOST_REQUIRE(out.ends_with(marker));
+      BOOST_CHECK(out.find_first_not_of('x') == out.size() - marker.size());
+   };
+   check_capped(print("{0}{0}x", print_args{}.str(half)),
+                fmt::format("output above {} bytes", webassembly::max_print_output));
+   check_capped(print("{0}{0}{1}", print_args{}.str(half)), "argument not found");
 } FC_LOG_AND_RETHROW() }
 
 // The two spans are bounds-checked by the VM on every node, so a bad pointer aborts whether or not the node prints.

@@ -26,8 +26,14 @@
 
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
    #include <sysio/chain/webassembly/native-module/native_context_stack.hpp>
-/// Native exports a contract built as a shared library calls: the asserts, and the two that take a flag.
+/// Native exports a contract built as a shared library calls: the asserts, the two that take a flag, and the ones the
+/// overlap test calls.
 extern "C" {
+void sha256(const char* data, uint32_t data_len, char* hash, uint32_t hash_len);
+void assert_sha256(const char* data, uint32_t data_len, const char* hash, uint32_t hash_len);
+void get_resource_limits(uint64_t account, int64_t* ram_bytes, int64_t* net_weight, int64_t* cpu_weight);
+int32_t kv_it_read(int32_t handle, uint32_t offset, char* key, uint32_t key_len, char* value, uint32_t value_len,
+                   uint32_t* key_size, uint32_t* value_size);
 void sysio_assert_message(const char* msg, uint32_t msg_len);
 void sysio_assert_code(uint64_t code);
 void blake2_f(uint32_t rounds, const char* state, uint32_t state_len, const char* msg, uint32_t msg_len,
@@ -388,6 +394,53 @@ BOOST_FIXTURE_TEST_CASE(native_exports_take_zero_or_one, value_tester) { try {
    });
 } FC_LOG_AND_RETHROW() }
 #endif
+
+// An output over another argument aborts the same way whether the contract runs as WASM or natively. Outputs next to an
+// input pass, and so do inputs over each other: assert_sha256 then gets as far as comparing the hash.
+BOOST_FIXTURE_TEST_CASE(output_overlap_aborts_as_wasm_and_natively, value_tester) { try {
+   fc_exception_message_contains overlap("pointers not allowed to alias");
+   fc_exception_message_contains mismatch("hash mismatch");
+
+   // Each call leaves one address open: the hash, the second limit, and the key size.
+   constexpr value_case sha256_at{"sha256", "(param i32 i32 i32 i32)",
+                                  "(call $f (i32.const 64) (i32.const 64) (i32.const {}) (i32.const 32))"};
+   constexpr value_case assert_sha256_at{"assert_sha256", "(param i32 i32 i32 i32)",
+                                         "(call $f (i32.const 64) (i32.const 64) (i32.const {}) (i32.const 32))"};
+   constexpr value_case resource_limits_at{"get_resource_limits", "(param i64 i32 i32 i32)",
+                                           "(call $f (get_local $0) (i32.const 64) (i32.const {}) (i32.const 80))"};
+   constexpr value_case kv_size_at{"kv_it_read", "(param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)",
+                                   "(drop (call $f (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 8) "
+                                   "(i32.const 72) (i32.const 8) (i32.const {}) (i32.const 96)))"};
+   BOOST_CHECK_EXCEPTION(run(kv_size_at.with(76)), wasm_exception, overlap);
+   BOOST_CHECK_EXCEPTION(run(resource_limits_at.with(64)), wasm_exception, overlap);
+   run(resource_limits_at.with(72));
+   BOOST_CHECK_EXCEPTION(run(assert_sha256_at.with(96)), crypto_api_exception, mismatch);
+   BOOST_CHECK_EXCEPTION(run(sha256_at.with(96)), wasm_exception, overlap);
+   run(sha256_at.with(128));
+
+#ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
+   // with_interface runs the deployed contract first, which is the accepted sha256 call above.
+   test_utils::with_interface(*this, call_to_contract(), [&](webassembly::interface& host, transaction_context&) {
+      webassembly::native_module::native_context_stack::guard guard(&host);
+
+      std::array<char, 96> buffer{};
+      char* const          data = buffer.data();
+      BOOST_CHECK_EXCEPTION(::sha256(data, 64, data + 32, 32), wasm_exception, overlap);
+      BOOST_CHECK_NO_THROW(::sha256(data, 64, data + 64, 32));
+      BOOST_CHECK_EXCEPTION(::assert_sha256(data, 64, data + 32, 32), crypto_api_exception, mismatch);
+
+      std::array<int64_t, 3> limits{};
+      const uint64_t         account = contract.to_uint64_t();
+      BOOST_CHECK_EXCEPTION(::get_resource_limits(account, &limits[0], &limits[0], &limits[2]), wasm_exception, overlap);
+      BOOST_CHECK_NO_THROW(::get_resource_limits(account, &limits[0], &limits[1], &limits[2]));
+
+      std::array<uint32_t, 8> words{};
+      char* const             key   = reinterpret_cast<char*>(&words[0]);
+      char* const             value = reinterpret_cast<char*>(&words[2]);
+      BOOST_CHECK_EXCEPTION(::kv_it_read(0, 0, key, 8, value, 8, &words[3], &words[6]), wasm_exception, overlap);
+   });
+#endif
+} FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_CASE(checked_bool_accepts_only_zero_and_one) { try {
    BOOST_CHECK(!checked_bool(0));

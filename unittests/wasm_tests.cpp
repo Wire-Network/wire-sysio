@@ -561,26 +561,59 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( check_entry_behavior_2, T, validating_testers ) t
    BOOST_CHECK(!receipt.cpu_usage_us.empty());
 } FC_LOG_AND_RETHROW()
 
-// The intrinsics removed before launch can no longer be imported: setcode refuses the contract.
+// The intrinsics removed before launch can no longer be imported: setcode refuses the contract. Each import has the
+// signature the intrinsic had, so nothing but its absence refuses the module.
 BOOST_AUTO_TEST_CASE_TEMPLATE( removed_intrinsics_rejected, T, validating_testers ) try {
    T chain;
 
    chain.create_accounts( {"removed"_n} );
    chain.produce_block();
 
-   for (const char* removed : {"publication_time", "transaction_size", "expiration", "tapos_block_num",
-                               "tapos_block_prefix", "set_proposed_producers_ex", "get_blockchain_parameters_packed",
-                               "set_blockchain_parameters_packed", "memcmp", "sysio_assert", "abort", "prints",
-                               "prints_l", "printi", "printui", "printi128", "printui128", "printsf", "printdf",
-                               "printqf", "printn", "printhex"}) {
-      const std::string wast = fmt::format(R"=====(
+   struct import_case {
+      std::string_view name;
+      std::string_view signature;
+   };
+   const auto import_only = [](const import_case& import) {
+      return fmt::format(R"=====(
 (module
- (import "env" "{}" (func $removed))
- (func (export "apply") (param i64 i64 i64) (call $removed))
+ (import "env" "{}" (func {}))
+ (func (export "apply") (param i64 i64 i64))
 )
-)=====", removed);
-      BOOST_TEST_CONTEXT(removed) {
-         BOOST_CHECK_THROW(chain.set_code("removed"_n, wast.c_str()), wasm_exception);
+)=====", import.name, import.signature);
+   };
+
+   // The module itself is fine: with an intrinsic that exists, setcode accepts it.
+   chain.set_code("removed"_n, import_only({"action_data_size", "(result i32)"}).c_str());
+
+   constexpr import_case removed_intrinsics[] = {
+      {"publication_time",                 "(result i64)"},
+      {"transaction_size",                 "(result i32)"},
+      {"expiration",                       "(result i32)"},
+      {"tapos_block_num",                  "(result i32)"},
+      {"tapos_block_prefix",               "(result i32)"},
+      {"set_proposed_producers_ex",        "(param i64 i32 i32) (result i64)"},
+      {"get_blockchain_parameters_packed", "(param i32 i32) (result i32)"},
+      {"set_blockchain_parameters_packed", "(param i32 i32)"},
+      {"memcmp",                           "(param i32 i32 i32) (result i32)"},
+      {"sysio_assert",                     "(param i32 i32)"},
+      {"abort",                            ""},
+      {"prints",                           "(param i32)"},
+      {"prints_l",                         "(param i32 i32)"},
+      {"printi",                           "(param i64)"},
+      {"printui",                          "(param i64)"},
+      {"printi128",                        "(param i32)"},
+      {"printui128",                       "(param i32)"},
+      {"printsf",                          "(param f32)"},
+      {"printdf",                          "(param f64)"},
+      {"printqf",                          "(param i32)"},
+      {"printn",                           "(param i64)"},
+      {"printhex",                         "(param i32 i32)"},
+   };
+   for (const import_case& removed : removed_intrinsics) {
+      BOOST_TEST_CONTEXT(removed.name) {
+         BOOST_CHECK_EXCEPTION(chain.set_code("removed"_n, import_only(removed).c_str()), wasm_serialization_error,
+                               fc_exception_message_contains(
+                                  fmt::format("no mapping for imported function {}", removed.name)));
       }
    }
 } FC_LOG_AND_RETHROW()

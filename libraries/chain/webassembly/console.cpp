@@ -9,6 +9,7 @@
 #include <fmt/format.h>
 #include <magic_enum/magic_enum.hpp>
 
+#include <algorithm>
 #include <bit>
 #include <climits>
 #include <cstring>
@@ -361,8 +362,9 @@ namespace sysio { namespace chain { namespace webassembly {
       } catch (const fc::exception& e) {
          append_error(e.top_message());
       }
-      // What was formatted before an error, then the marker.
-      context.console_append(std::string_view(buffer.data(), buffer.size()));
+      // What was formatted before an error, cut to leave room for the marker, then the marker.
+      const size_t room = max_print_output - std::min(error.size(), max_print_output);
+      context.console_append(std::string_view(buffer.data(), std::min(buffer.size(), room)));
       if (!error.empty())
          context.console_append(error);
    }

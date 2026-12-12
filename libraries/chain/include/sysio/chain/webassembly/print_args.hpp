@@ -25,7 +25,7 @@ namespace sysio::chain::webassembly {
    /// Largest width or precision print_fmt formats, dynamic values included.
    inline constexpr size_t max_print_width = 1024;
 
-   /// Most bytes one print_fmt call appends to the console.
+   /// Most bytes one print_fmt call appends to the console, an error marker included.
    inline constexpr size_t max_print_output = 64 * 1024;
 
    /// Longest format string print_fmt reads.
