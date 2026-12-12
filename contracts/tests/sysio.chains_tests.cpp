@@ -114,6 +114,22 @@ public:
 
 BOOST_AUTO_TEST_SUITE(sysio_chains_tests)
 
+BOOST_FIXTURE_TEST_CASE(depot_identity_is_nonzero_and_write_once, sysio_chains_tester) {
+   const auto initialize = [&](const fc::sha256& id) {
+      return push_chains("setdepotid"_n, mvo()("chain_id", id));
+   };
+   BOOST_CHECK_EQUAL(error("assertion failure with message: sysio.chains: depot chain ID must be nonzero"),
+                     initialize(fc::sha256{}));
+   BOOST_REQUIRE_EQUAL(success(), initialize(get_chain_id()));
+   BOOST_CHECK_EQUAL(error("assertion failure with message: sysio.chains: depot identity already initialized"),
+                     initialize(fc::sha256::hash("another WIRE genesis")));
+   const auto data = get_row_by_id(CHAINS_ACCOUNT, CHAINS_ACCOUNT, "depotid"_n, 0);
+   BOOST_REQUIRE(!data.empty());
+   const auto row = chains_abi.binary_to_variant("depot_identity", data, fixture_abi_yield_function());
+   BOOST_CHECK_EQUAL(row["chain_id"].as_string(), get_chain_id().str());
+}
+
+
 // ── EVM: both contract addresses are accepted and stored verbatim ──
 BOOST_FIXTURE_TEST_CASE(regchain_evm_addresses_stored, sysio_chains_tester) { try {
    BOOST_REQUIRE_EQUAL(success(), regchain(ChainKind::CHAIN_KIND_EVM, "ETH", 1,

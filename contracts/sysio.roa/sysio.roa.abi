@@ -178,6 +178,42 @@
             ]
         },
         {
+            "name": "node_result",
+            "base": "",
+            "fields": [
+                {
+                    "name": "sequence",
+                    "type": "uint64"
+                },
+                {
+                    "name": "commit_id",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "owner",
+                    "type": "name"
+                },
+                {
+                    "name": "tier",
+                    "type": "uint8"
+                },
+                {
+                    "name": "reason",
+                    "type": "reject_reason"
+                }
+            ]
+        },
+        {
+            "name": "node_result_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "sequence",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "nodeowner_key",
             "base": "",
             "fields": [
@@ -382,6 +418,54 @@
             ]
         },
         {
+            "name": "regnodev2",
+            "base": "",
+            "fields": [
+                {
+                    "name": "commit_id",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "owner",
+                    "type": "name"
+                },
+                {
+                    "name": "tier",
+                    "type": "uint8"
+                },
+                {
+                    "name": "eth_pub_key",
+                    "type": "public_key"
+                },
+                {
+                    "name": "wire_pub_key",
+                    "type": "public_key"
+                },
+                {
+                    "name": "eth_address",
+                    "type": "bytes"
+                }
+            ]
+        },
+        {
+            "name": "rejectnode",
+            "base": "",
+            "fields": [
+                {
+                    "name": "commit_id",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "owner",
+                    "type": "name"
+                },
+                {
+                    "name": "tier",
+                    "type": "uint8"
+                }
+            ]
+        },
+        {
             "name": "roa_state",
             "base": "",
             "fields": [
@@ -578,6 +662,16 @@
             "ricardian_contract": ""
         },
         {
+            "name": "regnodev2",
+            "type": "regnodev2",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "rejectnode",
+            "type": "rejectnode",
+            "ricardian_contract": ""
+        },
+        {
             "name": "setacctlim",
             "type": "setacctlim",
             "ricardian_contract": ""
@@ -643,6 +737,21 @@
             ]
         },
         {
+            "name": "noderesults",
+            "type": "node_result",
+            "index_type": "i64",
+            "key_names": ["sequence"],
+            "key_types": ["uint64"],
+            "table_id": 19362,
+            "secondary_indexes": [
+                {
+                    "name": "bycommit",
+                    "key_type": "checksum256",
+                    "table_id": 11069
+                }
+            ]
+        },
+        {
             "name": "policies",
             "type": "policies",
             "index_type": "i64",
@@ -681,6 +790,50 @@
         {
             "name": "newuser",
             "result_type": "name"
+        }
+    ],
+    "enums": [
+        {
+            "name": "reject_reason",
+            "type": "int32",
+            "values": [
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_NONE",
+                    "value": 0
+                },
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_NAME_INVALID",
+                    "value": 1
+                },
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_OWNER_NOT_ACCOUNT",
+                    "value": 2
+                },
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_ACCOUNT_KEY_MISMATCH",
+                    "value": 3
+                },
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_DUPLICATE",
+                    "value": 4
+                },
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_LINK_KEY_MISMATCH",
+                    "value": 5
+                },
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_TIER_CAP_REACHED",
+                    "value": 6
+                },
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS",
+                    "value": 7
+                },
+                {
+                    "name": "NODE_OWNER_REJECT_REASON_INVALID_COMMIT",
+                    "value": 9
+                }
+            ]
         }
     ]
 }

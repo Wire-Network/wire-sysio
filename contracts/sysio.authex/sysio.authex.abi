@@ -30,6 +30,34 @@
             ]
         },
         {
+            "name": "funding_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "pubkey_hash",
+                    "type": "checksum256"
+                }
+            ]
+        },
+        {
+            "name": "funding_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "pubkey_hash",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "address_hash",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "account",
+                    "type": "name"
+                }
+            ]
+        },
+        {
             "name": "links_key",
             "base": "",
             "fields": [
@@ -97,6 +125,21 @@
         }
     ],
     "tables": [
+        {
+            "name": "funding",
+            "type": "funding_row",
+            "index_type": "i64",
+            "key_names": ["pubkey_hash"],
+            "key_types": ["checksum256"],
+            "table_id": 24589,
+            "secondary_indexes": [
+                {
+                    "name": "byaddress",
+                    "key_type": "checksum256",
+                    "table_id": 53377
+                }
+            ]
+        },
         {
             "name": "links",
             "type": "links_s",

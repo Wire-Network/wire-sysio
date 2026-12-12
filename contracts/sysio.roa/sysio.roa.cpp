@@ -679,10 +679,37 @@ namespace sysio {
     void roa::nodeownreg(const name& owner, const uint8_t& tier, const public_key& eth_pub_key,
                          const public_key& wire_pub_key,
                          const bytes& eth_address) {
-        // One authenticated depot claim owns creation and registration. Existing accounts are
-        // never eligible, even when the payload copies their public active key.
         require_auth(get_self());
+        register_node(owner, tier, eth_pub_key, wire_pub_key, eth_address);
+    }
 
+    void roa::regnodev2(checksum256 commit_id, name owner, uint8_t tier, const public_key& eth_pub_key,
+                       const public_key& wire_pub_key, const bytes& eth_address) {
+        require_auth(get_self());
+        node_results_t results(get_self());
+        auto by_commit = results.get_index<"bycommit"_n>();
+        if (by_commit.find(commit_id) != by_commit.end()) return;
+
+        const auto reason = register_node(owner, tier, eth_pub_key, wire_pub_key, eth_address);
+        record_node_result(commit_id, owner, tier, reason);
+    }
+
+    void roa::rejectnode(checksum256 commit_id, name owner, uint8_t tier) {
+        require_auth(get_self());
+        record_node_result(commit_id, owner, tier, reject_reason::NODE_OWNER_REJECT_REASON_INVALID_COMMIT);
+    }
+
+    void roa::record_node_result(checksum256 commit_id, name owner, uint8_t tier, reject_reason reason) {
+        node_results_t results(get_self());
+        auto by_commit = results.get_index<"bycommit"_n>();
+        if (by_commit.find(commit_id) != by_commit.end()) return;
+        uint64_t sequence = 1;
+        if (results.cbegin() != results.cend()) sequence = (--results.cend())->sequence + 1;
+        results.emplace(RAM_PAYER, node_result_key{sequence}, node_result{sequence, commit_id, owner, tier, reason});
+    }
+
+    roa::reject_reason roa::register_node(const name& owner, uint8_t tier, const public_key& eth_pub_key,
+                                        const public_key& wire_pub_key, const bytes& eth_address) {
         // ---- Envelope / system invariants (depot misuse) ----
         // Trust-OPP: well-formed traffic cannot trip these, so a failure means the depot has a bug
         // or the system is misconfigured -- abort loudly. These are NOT claim-payload errors.
@@ -714,19 +741,19 @@ namespace sysio {
         // transaction commits and the failure is queryable on Wire (no outbound error attestation).
 
         if (!valid_name_for_tier(owner, tier)) {
-            record_nodereg(owner, tier, REJECTED, NAME_INVALID, gen);
-            return;
+            record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_NAME_INVALID, gen);
+            return reject_reason::NODE_OWNER_REJECT_REASON_NAME_INVALID;
         }
 
         // Preserve the duplicate outcome for an already registered owner.
         nodeowners_t nodeowners(get_self(), gen);
         if (nodeowners.contains(nodeowner_key{owner.value})) {
-            record_nodereg(owner, tier, REJECTED, DUPLICATE, gen);
-            return;
+            record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_DUPLICATE, gen);
+            return reject_reason::NODE_OWNER_REJECT_REASON_DUPLICATE;
         }
         if (is_account(owner)) {
-            record_nodereg(owner, tier, REJECTED, ACCOUNT_EXISTS, gen);
-            return;
+            record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS, gen);
+            return reject_reason::NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS;
         }
         // A trusted import may have recorded a link before account creation. Never confirm
         // against a different depositor identity; recordlink intentionally keeps an existing link.
@@ -735,13 +762,13 @@ namespace sysio {
             auto by_namechain = links.get_index<"bynamechain"_n>();
             auto it = by_namechain.find(to_namechain_key(owner, opp::types::ChainKind::CHAIN_KIND_EVM));
             if (it != by_namechain.end() && it->pub_key != eth_pub_key) {
-                record_nodereg(owner, tier, REJECTED, LINK_KEY_MISMATCH, gen);
-                return;
+                record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_LINK_KEY_MISMATCH, gen);
+                return reject_reason::NODE_OWNER_REJECT_REASON_LINK_KEY_MISMATCH;
             }
         }
         if (nodeowner_count(get_self(), gen, tier) >= nodeowner_cap(tier)) {
-            record_nodereg(owner, tier, REJECTED, TIER_CAP_REACHED, gen);
-            return;
+            record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_TIER_CAP_REACHED, gen);
+            return reject_reason::NODE_OWNER_REJECT_REASON_TIER_CAP_REACHED;
         }
 
         // Allocation must run after the queued native newaccount. All effects, including the
@@ -759,8 +786,9 @@ namespace sysio {
                std::make_tuple(owner, opp::types::ChainKind::CHAIN_KIND_EVM, eth_pub_key,
                                eth_address)).send();
 
-        record_nodereg(owner, tier, CONFIRMED, NONE, gen);
-    };
+        record_nodereg(owner, tier, CONFIRMED, reject_reason::NODE_OWNER_REJECT_REASON_NONE, gen);
+        return reject_reason::NODE_OWNER_REJECT_REASON_NONE;
+    }
 
     void roa::nodeownfin(const name& owner, const uint8_t& tier) {
         require_auth(get_self());
@@ -771,7 +799,7 @@ namespace sysio {
 
     // ---- Private Helper Function ----
 
-    void roa::record_nodereg(const name& owner, uint8_t tier, uint8_t status, uint8_t reason,
+    void roa::record_nodereg(const name& owner, uint8_t tier, uint8_t status, reject_reason reason,
                              uint8_t network_gen) {
         nodeownerreg_t nodereg(get_self(), network_gen);
         auto reg_key = nodeownerreg_key{owner.value};
@@ -780,7 +808,7 @@ namespace sysio {
             row.owner  = owner;
             row.status = status;
             row.tier   = tier;
-            row.reason = reason;
+            row.reason = static_cast<uint8_t>(reason);
         };
 
         // Billed to sysio: rejected claims have no account of their own to bill.

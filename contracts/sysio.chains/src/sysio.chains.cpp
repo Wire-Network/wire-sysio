@@ -1,9 +1,11 @@
 #include <sysio.chains/sysio.chains.hpp>
 #include <sysio.epoch/sysio.epoch.hpp>
 #include <sysio.opp.common/chain_kinds.hpp>
+#include <sysio/hex.hpp>
 #include <sysio.opp.common/registry_codes.hpp>
 #include <sysio.opp.common/registry_metadata.hpp>
 #include <sysio.opp.common/wire_asset.hpp>
+#include <sysio.opp.common/wire_chain_id.hpp>
 
 namespace sysio {
 
@@ -197,6 +199,19 @@ void chains::regchain(opp::types::ChainKind kind,
       .registered_at_ms   = now,
       .activated_at_ms    = bootstrap ? now : 0,
       .outpost            = std::move(outpost),
+   });
+}
+
+void chains::setdepotid(checksum256 chain_id) {
+   require_priv_caller();
+   check(epoch::in_bootstrap_window(), "sysio.chains: depot identity requires the bootstrap window");
+   check(chain_id != checksum256{}, "sysio.chains: depot chain ID must be nonzero");
+   opp::depot_identity_t identity(get_self());
+   const opp::depot_identity_key key{};
+   check(!identity.try_get(key), "sysio.chains: depot identity already initialized");
+   const auto bytes = chain_id.extract_as_byte_array();
+   identity.emplace(ram_payer, key, opp::depot_identity{
+      to_hex(bytes.data(), bytes.size())
    });
 }
 

@@ -97,6 +97,10 @@ namespace sysio {
                     std::string           description,
                     outpost_addrs         outpost);
 
+      /// Record the depot's transaction-signing ID once, before network genesis.
+      [[sysio::action]]
+      void setdepotid(checksum256 chain_id);
+
       /// Activate a previously-registered chain (priv-gated, one-shot).
       [[sysio::action]]
       void activchain(sysio::slug_name code);

@@ -15,6 +15,9 @@
 #include "contract_test_support.hpp"
 #include "shadow_yield_reference.hpp"
 #include <sysio/opp/opp.hpp>
+#include <sysio/opp/depot/authex_link.hpp>
+#include <fc/crypto/ethereum/ethereum_types.hpp>
+#include <fc/crypto/hex.hpp>
 
 using namespace sysio::testing;
 using namespace sysio;
@@ -941,6 +944,7 @@ public:
    void deploy_chain_registry_once() {
       if (chain_registry_deployed) return;
       deploy_privileged(CHAINS_ACCOUNT, contracts::chains_wasm(), contracts::chains_abi(), chains_abi_ser);
+      sysio_system::test_support::initialize_depot_identity(*this, chains_abi_ser);
       chain_registry_deployed = true;
    }
 
@@ -1623,6 +1627,60 @@ BOOST_FIXTURE_TEST_CASE(joinchain_records_a_serving_membership, sysio_opreg_test
       BOOST_REQUIRE(row["status_reason"].as_string().empty());
    }
    BOOST_REQUIRE(served::membership(*this, opreg_abi_ser, "batchop.a"_n, kUnregisteredChain).is_null());
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(evm_operator_signer_is_unique_and_pinned_while_serving, sysio_opreg_tester) { try {
+   constexpr auto first = "batchop.a"_n;
+   constexpr auto second = "batchop.b"_n;
+   BOOST_REQUIRE_EQUAL(success(), setconfig());
+   for (const auto owner : {first, second})
+      BOOST_REQUIRE_EQUAL(success(), regoperator(owner, OPERATOR_TYPE_BATCH, true));
+   setup_served_chain();
+
+   const auto shared = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   const auto pubkey = shared.get_public_key();
+   const auto native_address = fc::crypto::ethereum::address_to_bytes(pubkey);
+   const std::vector<char> address(native_address.begin(), native_address.end());
+   auto other_genesis = tester::default_genesis();
+   ++other_genesis.initial_configuration.max_inline_action_size;
+   const auto other_chain_id = other_genesis.compute_chain_id();
+   BOOST_REQUIRE(other_chain_id != get_chain_id());
+   const auto assignment = [&](name owner, const chain_id_type& wire_chain_id, uint64_t age_ms = 0) {
+      const uint64_t now = control->head().block_time().time_since_epoch().count() / 1000;
+      const uint64_t nonce = now - age_ms;
+      const auto proof = sysio_system::test_support::sign_evm_role(
+         shared, wire_chain_id, OPREG_ACCOUNT, "setevmopkey"_n, owner, EPOCH_CHAIN, address, nonce);
+      return mvo()("account", owner)("chain_code", codename_mvo(EPOCH_CHAIN))
+                  ("address", address)("proof", proof)("nonce", nonce);
+   };
+   abi_serializer authex_abi;
+   sysio_system::test_support::load_account_abi(*this, "sysio.authex"_n, authex_abi);
+   for (const auto owner : {first, second}) {
+      BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::push_contract_action_and_produce_block(
+         *this, "sysio.authex"_n, authex_abi, "sysio.authex"_n, "recordlink"_n,
+         mvo()("account", owner)("chain_kind", ChainKind::CHAIN_KIND_EVM)
+              ("pub_key", pubkey)("native_address", address)));
+   }
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: set an explicit Ethereum signer for this outpost"),
+                       served::join(*this, second, EPOCH_CHAIN, second));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: expired Ethereum wallet proof"),
+                       push_opreg_action(first, "setevmopkey"_n, assignment(first, get_chain_id(), 600001)));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: Ethereum wallet proof does not match the address"),
+                       push_opreg_action(first, "setevmopkey"_n, assignment(first, other_chain_id)));
+   const auto original = assignment(first, get_chain_id());
+   BOOST_REQUIRE_EQUAL(success(), push_opreg_action(first, "setevmopkey"_n, original));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: Ethereum signer is already reserved on this outpost"),
+                       push_opreg_action(second, "setevmopkey"_n, assignment(second, get_chain_id())));
+   BOOST_REQUIRE_EQUAL(success(), served::join(*this, first, EPOCH_CHAIN, first));
+   const auto clear = mvo()("account", first)("chain_code", codename_mvo(EPOCH_CHAIN));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: leave this outpost before changing its signer"),
+                       push_opreg_action(first, "clearevmkey"_n, clear));
+   BOOST_REQUIRE_EQUAL(success(), served::leave(*this, first, EPOCH_CHAIN));
+   BOOST_REQUIRE_EQUAL(success(), push_opreg_action(first, "clearevmkey"_n, clear));
+   produce_blocks(4);
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: operator signer proof nonce must increase"),
+                       push_opreg_action(first, "setevmopkey"_n, original));
+   BOOST_REQUIRE_EQUAL(success(), push_opreg_action(second, "setevmopkey"_n, assignment(second, get_chain_id())));
 } FC_LOG_AND_RETHROW() }
 
 /// `joinchain` refuses an account with no operator row, a non-batch operator, a slashed or a terminated

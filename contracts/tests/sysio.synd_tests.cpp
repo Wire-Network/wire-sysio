@@ -13,6 +13,7 @@
 #include <fc/crypto/base58.hpp>
 #include <fc/crypto/elliptic_ed.hpp>
 #include <fc/crypto/elliptic_em.hpp>
+#include <fc/crypto/ethereum/ethereum_types.hpp>
 #include <fc/crypto/hex.hpp>
 #include <fc/crypto/public_key.hpp>
 #include <fc/crypto/sha256.hpp>
@@ -245,6 +246,7 @@ public:
       deploy(AUTHEX_ACCOUNT, contracts::authex_wasm(), contracts::authex_abi(), authex_abi_ser);
       deploy(DCLAIM_ACCOUNT, contracts::dclaim_wasm(), contracts::dclaim_abi(), dclaim_abi_ser);
       deploy(CHAINS_ACCOUNT, contracts::chains_wasm(), contracts::chains_abi(), chains_abi_ser);
+      sysio_system::test_support::initialize_depot_identity(*this, chains_abi_ser);
       deploy(TOKENS_ACCOUNT, contracts::tokens_wasm(), contracts::tokens_abi(), tokens_abi_ser);
       deploy(TOKEN_ACCOUNT,  contracts::token_wasm(),  contracts::token_abi(),  token_abi_ser);
       deploy(MSGCH_ACCOUNT,  contracts::msgch_wasm(),  contracts::msgch_abi(),  msgch_abi_ser);
@@ -400,7 +402,7 @@ public:
       return push(AUTHEX_ACCOUNT, authex_abi_ser, account, "createlink"_n, mvo()
          ("chain_kind", kind)("account", account.to_string())
          ("sig", sysio_system::test_support::sign_createlink(priv, account.to_string(), kind,
-                                                             nonce))
+                                                             nonce, get_chain_id()))
          ("pub_key", priv.get_public_key())("nonce", nonce));
    }
 
@@ -1520,6 +1522,33 @@ BOOST_FIXTURE_TEST_CASE(createlink_sweeps_parked_from_synd, sysio_synd_tester) t
    BOOST_REQUIRE_EQUAL(alice_wire + static_cast<int64_t>(3 * UNIT), wire_balance("alice"_n));
 } FC_LOG_AND_RETHROW()
 
+BOOST_FIXTURE_TEST_CASE(shared_ethereum_link_routes_import_and_sweep_to_first_account, sysio_synd_tester) try {
+   constexpr auto evm = ChainKind::CHAIN_KIND_EVM;
+   constexpr auto first = "bob"_n;
+   constexpr auto second = "alice"_n;
+   const auto key = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em).get_public_key();
+   const auto pubkey = em_bytes(key);
+   const auto address_bytes = fc::crypto::ethereum::address_to_bytes(key);
+   const std::vector<char> address(address_bytes.begin(), address_bytes.end());
+   BOOST_REQUIRE_EQUAL(success(), importsynd(ETH, LIQETH, {credit(pubkey, 30 * UNIT)}));
+   BOOST_REQUIRE_EQUAL(success(), addyield("carol"_n, 3 * UNIT, LIQETH_SYM));
+
+   for (const auto account : {first, second}) {
+      BOOST_REQUIRE_EQUAL(success(), push(AUTHEX_ACCOUNT, authex_abi_ser, AUTHEX_ACCOUNT, "recordlink"_n, mvo()
+         ("account", account)("chain_kind", evm)("pub_key", key)("native_address", address)));
+   }
+   BOOST_REQUIRE_EQUAL(30 * UNIT, parked_balance(LIQETH, evm, pubkey));
+   BOOST_REQUIRE_EQUAL(success(), sweep(second, evm));
+   BOOST_REQUIRE_EQUAL(success(), sweep(first, evm));
+   BOOST_REQUIRE_EQUAL(success(), importsynd(ETH, LIQETH, {credit(pubkey, 7 * UNIT)}));
+
+   BOOST_REQUIRE(parked_row(LIQETH, evm, pubkey).is_null());
+   BOOST_CHECK_EQUAL(37 * UNIT, liq_balance(first, LIQETH_SYM));
+   BOOST_CHECK_EQUAL(3 * UNIT, liq_owed(first, LIQETH_SYM));
+   BOOST_CHECK_EQUAL(0, liq_balance(second, LIQETH_SYM));
+   BOOST_CHECK_EQUAL(0, liq_owed(second, LIQETH_SYM));
+} FC_LOG_AND_RETHROW()
+
 // sysio.liq's `creditowed` is sysio.synd's alone: it moves WIRE from sysio.synd into sysio.liq and
 // banks it on the holder's row, which claims it like any yield -- a row it has to create included.
 BOOST_FIXTURE_TEST_CASE(liq_creditowed_banks_wire_for_the_holder_and_requires_synd, sysio_synd_tester) try {
@@ -1938,6 +1967,58 @@ BOOST_FIXTURE_TEST_CASE(retsent_stamps_each_return_once_for_its_own_outpost, sys
    BOOST_REQUIRE_EQUAL(7u, sent_epoch(1));
 } FC_LOG_AND_RETHROW()
 
+BOOST_FIXTURE_TEST_CASE(evm_payout_rotation_pins_accepted_destination_and_refuses_stale_intent, sysio_synd_tester) try {
+   constexpr auto holder = "alice"_n;
+   constexpr auto fee_cap = std::numeric_limits<uint64_t>::max();
+   constexpr uint64_t amount = 10 * UNIT;
+   const auto first = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   const auto second = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   auto other_genesis = tester::default_genesis();
+   ++other_genesis.initial_configuration.max_inline_action_size;
+   const auto other_chain_id = other_genesis.compute_chain_id();
+   BOOST_REQUIRE(other_chain_id != get_chain_id());
+   const auto set_destination = [&](const fc::crypto::private_key& key) {
+      const auto pub = key.get_public_key();
+      const auto native = fc::crypto::ethereum::address_to_bytes(pub);
+      const std::vector<char> address(native.begin(), native.end());
+      const uint64_t nonce = control->head().block_time().time_since_epoch().count() / 1000;
+      const auto submit = [&](const chain_id_type& wire_chain_id) {
+         const auto proof = sysio_system::test_support::sign_evm_role(
+            key, wire_chain_id, SYND_ACCOUNT, "setevmpayout"_n, holder, ETH, address, nonce);
+         return push(SYND_ACCOUNT, synd_abi_ser, holder, "setevmpayout"_n, mvo()
+            ("holder", holder)("chain_code", codename_mvo(ETH))("address", address)("proof", proof)("nonce", nonce));
+      };
+      BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum wallet proof does not match the address"), submit(other_chain_id));
+      BOOST_REQUIRE_EQUAL(success(), submit(get_chain_id()));
+      return address;
+   };
+   const auto withdraw = [&](const std::vector<char>& address) {
+      return push(SYND_ACCOUNT, synd_abi_ser, holder, "desyndevm"_n, mvo()
+         ("holder", holder)("quantity", asset(amount, LIQETH_SYM))
+         ("max_fee", fee_cap)("expected_address", address));
+   };
+   BOOST_REQUIRE_EQUAL(success(), liq_mint(holder, LIQETH, 100 * UNIT));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(ETH, LIQETH, {}));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum payout destination changed or is unset"),
+                       withdraw(std::vector<char>(20, 0)));
+   const auto old_address = set_destination(first);
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("use desyndevm with the expected Ethereum payout address"),
+      push(SYND_ACCOUNT, synd_abi_ser, holder, "desyndicate"_n, mvo()
+         ("holder", holder)("quantity", asset(amount, LIQETH_SYM))("max_fee", fee_cap)));
+   BOOST_REQUIRE_EQUAL(success(), withdraw(old_address));
+   const auto next_address = set_destination(second);
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum payout destination changed or is unset"), withdraw(old_address));
+   BOOST_CHECK_EQUAL(liq_balance(holder, LIQETH_SYM), 90 * UNIT);
+   BOOST_REQUIRE_EQUAL(success(), withdraw(next_address));
+   const auto assert_key = [&](uint64_t request_id, const fc::crypto::private_key& signer) {
+      const auto row = return_row(request_id);
+      BOOST_REQUIRE(!row.is_null());
+      BOOST_CHECK(row["pubkey"].as<std::vector<char>>() == em_bytes(signer.get_public_key()));
+   };
+   assert_key(1, first);
+   assert_key(2, second);
+} FC_LOG_AND_RETHROW()
+
 /// A return lives until its outpost has consumed the envelope that carried it. Built but not yet consumed,
 /// it survives a later desyndication; once sysio.msgch has accepted the outpost's envelope for that epoch,
 /// which the outpost emits only after accepting the depot's, the next desyndication erases it.
@@ -2318,7 +2399,8 @@ BOOST_FIXTURE_TEST_CASE(desyndicate_charges_the_fee_and_queues_the_net_amount, s
    BOOST_REQUIRE_EQUAL(success(), liq_mint("alice"_n, LIQSOL, 100 * UNIT));
    BOOST_REQUIRE_EQUAL(success(), link_svm("alice"_n, ed_signer()));
    BOOST_REQUIRE_EQUAL(success(),
-                       setconfig(SOLANA, LIQSOL, {.desynd_fee_bps = 250, .desynd_burst = 100 * UNIT}));
+                       setconfig(SOLANA, LIQSOL, {.desynd_fee_bps = 250, .desynd_burst = 100 * UNIT,
+                                                 .desynd_refill = 0}));
 
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 40 * UNIT));
    // 2.5% of 40 is 1: the holder pays 40, the fee pot keeps 1, 39 are burned and queued to the outpost.

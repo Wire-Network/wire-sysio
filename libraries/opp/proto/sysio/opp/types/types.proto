@@ -114,6 +114,8 @@ enum AttestationType {
   // 60948 was ATTESTATION_TYPE_REMIT_CONFIRM — removed; do not reuse.
   ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS = 60943;
   ATTESTATION_TYPE_NODE_OWNER_REG = 60949;
+  ATTESTATION_TYPE_NODE_OWNER_REG_V2 = 61000;     // Ethereum → depot
+  ATTESTATION_TYPE_NODE_OWNER_RESULT = 61001;     // depot → Ethereum
 
 
   // ---------------------------------------------------------------------------

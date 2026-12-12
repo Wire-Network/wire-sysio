@@ -8,6 +8,7 @@
 #include <sysio/asset.hpp>
 #include <sysio/dispatcher.hpp> // For SYSIO_DISPATCH of native action
 #include <sysio/privileged.hpp>
+#include <sysio/opp/attestations/attestations.pb.hpp>
 
 #include <vector>
 
@@ -167,6 +168,14 @@ namespace sysio {
             void nodeownreg(const name& owner, const uint8_t& tier, const public_key& eth_pub_key,
                             const public_key& wire_pub_key,
                             const bytes& eth_address);
+
+            /// Settle one authenticated BAR commit, idempotent by its source ID.
+            [[sysio::action]] void regnodev2(checksum256 commit_id, name owner, uint8_t tier,
+                                            const public_key& eth_pub_key, const public_key& wire_pub_key,
+                                            const bytes& eth_address);
+
+            /// Record a malformed authenticated V2 commitment so its unit can be returned.
+            [[sysio::action]] void rejectnode(checksum256 commit_id, name owner, uint8_t tier);
 
             /**
              * @brief Allocate a validated claim after its queued native account creation.
@@ -443,19 +452,7 @@ namespace sysio {
             // no intermediate INTENT/PENDING state (those belonged to the retired multi-step flow).
             enum reg_status : uint8_t { CONFIRMED = 0, REJECTED = 1 };
 
-            // Rejection reason for `nodeownerreg::reason` (only meaningful when status == REJECTED).
-            // Under trust-OPP, nodeownreg soft-fails claim-payload errors by recording one of these
-            // instead of aborting the dispatching transaction, so the failure is queryable on Wire.
-            enum reject_reason : uint8_t {
-                NONE                 = 0,  // not rejected
-                NAME_INVALID         = 1,  // name has a `.`, is a reserved sysio. name, or breaks the tier length rule
-                OWNER_NOT_ACCOUNT    = 2,  // historical: creation did not occur
-                ACCOUNT_KEY_MISMATCH = 3,  // historical: submitted key did not match active authority
-                DUPLICATE            = 4,  // owner is already a registered node owner
-                LINK_KEY_MISMATCH    = 5,  // account already carries a different external-chain link key
-                TIER_CAP_REACHED     = 6,  // the claimed tier has no remaining registration capacity
-                ACCOUNT_EXISTS       = 7   // the target existed before this claim; registration requires a new account
-            };
+            using reject_reason = opp::attestations::NodeOwnerRejectReason;
 
             // Under trust-OPP the OPP envelope is the deposit proof, so this audit row records only
             // the claim outcome -- no Ethereum tx id / signature / block number is stored (those
@@ -477,6 +474,32 @@ namespace sysio {
                 kv::index<"bystatus"_n, const_mem_fun<nodeownerreg, uint64_t, &nodeownerreg::by_status>>
             >;
 
+
+        public:
+            struct node_result_key {
+                uint64_t sequence;
+                SYSLIB_SERIALIZE(node_result_key, (sequence))
+            };
+
+            /// A terminal registration outcome keyed by sequence and indexed by Ethereum commitment.
+            struct [[sysio::table("noderesults")]] node_result {
+                uint64_t sequence;
+                checksum256 commit_id;
+                name owner;
+                uint8_t tier;
+                reject_reason reason;
+
+                bool accepted() const { return reason == reject_reason::NODE_OWNER_REJECT_REASON_NONE; }
+
+                checksum256 by_commit() const { return commit_id; }
+
+                SYSLIB_SERIALIZE(node_result, (sequence)(commit_id)(owner)(tier)(reason))
+            };
+
+            using node_results_t = kv::table<"noderesults"_n, node_result_key, node_result,
+                kv::index<"bycommit"_n, const_mem_fun<node_result, checksum256, &node_result::by_commit>>>;
+
+        private:
 
             /**
              * @brief Table mapping (scoped by creator) of nonce to the created username.
@@ -573,6 +596,11 @@ namespace sysio {
              */
             static uint32_t nodeowner_cap(uint8_t tier);
 
+            reject_reason register_node(const name& owner, uint8_t tier, const public_key& eth_pub_key,
+                                        const public_key& wire_pub_key, const bytes& eth_address);
+            /// Record one terminal OPP reply per authenticated Ethereum escrow commitment.
+            void record_node_result(checksum256 commit_id, name owner, uint8_t tier, reject_reason reason);
+
             /**
              * @brief Upsert a row in the `nodeownerreg` audit table. Used by `nodeownreg` to
              *        record the outcome of an OPP claim: CONFIRMED on success, or REJECTED with a
@@ -583,11 +611,11 @@ namespace sysio {
              * @param owner       The claimed account name.
              * @param tier        The claimed tier.
              * @param status      reg_status to record (CONFIRMED or REJECTED).
-             * @param reason      reject_reason; reject_reason::NONE for a CONFIRMED row.
+             * @param reason      The OPP reason code, or NONE for a confirmed row.
              * @param network_gen Generation to scope the audit row under (the caller's live roastate
              *                     network_gen; passed in so this helper does not re-read the singleton).
              */
-            void record_nodereg(const name& owner, uint8_t tier, uint8_t status, uint8_t reason,
+            void record_nodereg(const name& owner, uint8_t tier, uint8_t status, reject_reason reason,
                                 uint8_t network_gen);
 
             /**

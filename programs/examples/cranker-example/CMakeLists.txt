@@ -15,5 +15,7 @@ if (ENABLE_TESTS)
             --test-harness ${CMAKE_BINARY_DIR}/tests
             --output-root ${CMAKE_CURRENT_BINARY_DIR}/test-output
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-    set_tests_properties(cranker_startup_recovery PROPERTIES TIMEOUT 120)
+    # The CTest deadline includes acquiring the shared port lease. The
+    # fixture still enforces its own deadlines for startup and shutdown.
+    set_tests_properties(cranker_startup_recovery PROPERTIES TIMEOUT 600)
 endif ()

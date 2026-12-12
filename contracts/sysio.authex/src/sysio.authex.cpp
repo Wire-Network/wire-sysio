@@ -1,7 +1,7 @@
 #include <cstdint>
 #include <sysio.authex/sysio.authex.hpp>
 #include <sysio.opp.common/chain_kinds.hpp>
-#include <sysio.opp.common/evm_address.hpp>
+#include <sysio.opp.common/evm_wallet_proof.hpp>
 #include <sysio.opp.common/secp256k1_point.hpp>
 #include <sysio/print.hpp>
 #include <sysio/privileged.hpp>
@@ -19,6 +19,25 @@ constexpr auto dclaim_not_ready_message =
 
 using ed_raw_key_t = std::array<uint8_t, 32>;
 
+/// Both indices describe the same proven Ethereum identity. Subsequent NFT
+/// registrations keep its first account as the funding destination.
+name bind_funding_account(name contract, name account, const public_key& key,
+                          const std::vector<char>& native_address) {
+   const auto by_address = authex::funding_account_by_address(contract, native_address);
+   if (by_address != name{}) return by_address;
+   authex::funding_t funding(contract);
+   const auto key_hash = pubkey_to_checksum256(key);
+   const auto existing = funding.try_get(authex::funding_key{key_hash});
+   if (existing) return existing->account;
+   // The trusted link may be known before account creation. Credits must
+   // continue to park until there is a live account to bind.
+   if (!is_account(account)) return {};
+
+   funding.emplace(link_row_payer, authex::funding_key{key_hash},
+      authex::funding_row{key_hash, sha256(native_address.data(), native_address.size()), account});
+   return account;
+}
+
 /**
  * Return whether an external-chain kind is paired with its supported public-key curve.
  *
@@ -30,20 +49,6 @@ using ed_raw_key_t = std::array<uint8_t, 32>;
    using ChainKind = opp::types::ChainKind;
    return (chain_kind == ChainKind::CHAIN_KIND_EVM && pub_key.index() == fc::crypto::key_type_em) ||
           (chain_kind == ChainKind::CHAIN_KIND_SVM && pub_key.index() == fc::crypto::key_type_ed);
-}
-
-/**
- * Return whether recordlink may store this link without a signature by its key.
- *
- * The trusted path is the node-owner one: an EVM link with an EM key the Ethereum outpost bound to
- * the depositing sender. The key must still be a secp256k1 curve point, since bytes off the curve
- * have no private key yet would be published in the OPERATORS roster. SVM links are refused
- * outright: each one must come from createlink, whose ed25519 verification is what keeps a key
- * that cannot sign (Solana's all-zero `Pubkey::default()` included) out of the roster.
- */
-[[nodiscard]] bool is_recordable_link(const opp::types::ChainKind chain_kind, const sysio::public_key& pub_key) {
-   return chain_kind == opp::types::ChainKind::CHAIN_KIND_EVM && pub_key.index() == fc::crypto::key_type_em &&
-          opp::secp256k1::is_compressed_key(std::get<fc::crypto::key_type_em>(pub_key));
 }
 
 [[maybe_unused]] ed_raw_key_t get_ed_raw_key(const sysio::public_key& pub_key) {
@@ -140,10 +145,10 @@ namespace sysio {
    // extracts the underlying value type-safely; off-chain signers
    // reconstruct the same string from their generated `ChainKind` enum's
    // numeric value.
-   static constexpr const char* DIGEST_TAIL = "createlink auth";
+   static constexpr const char* DIGEST_TAIL = "createlink auth v2";
    std::string chain_kind_str = std::to_string(magic_enum::enum_integer(chain_kind));
    std::string msg = pubkey_to_string(pub_key) + "|" + account.to_string() + "|" + chain_kind_str + "|" +
-                     std::to_string(nonce) + "|" + DIGEST_TAIL;
+                     std::to_string(nonce) + "|" + opp::wallet_proof_wire_chain_id() + "|" + DIGEST_TAIL;
 
    // For EM keys, recover_key returns the real y-parity prefix.
    // Store it so downstream consumers (advance → OPERATORS attestation)
@@ -204,7 +209,10 @@ namespace sysio {
    // the row will store, or an opposite-parity spelling can evade the duplicate-key guard.
    auto by_pubkey = links.get_index<"bypubkey"_n>();
    auto pub_hash = pubkey_to_checksum256(verified_pub_key);
-   check(by_pubkey.find(pub_hash) == by_pubkey.end(), "Public key already linked to a different account.");
+   check(by_pubkey.find(pub_hash) == by_pubkey.end()
+            && (chain_kind != ChainKind::CHAIN_KIND_EVM
+                || funding_account_by_address(get_self(), native_address) == name{}),
+         "Public key already linked to a different account.");
 
    // User-created links are atomic with their DClaim sweep. A missing or non-privileged deployment
    // must fail before insertion so the user can submit a fresh retry after bootstrap.
@@ -224,6 +232,9 @@ namespace sysio {
       .pub_key = verified_pub_key,
    });
 
+   if (chain_kind == ChainKind::CHAIN_KIND_EVM) {
+      bind_funding_account(get_self(), account, verified_pub_key, native_address);
+   }
    send_linked_rewards_sweep(get_self(), account, chain_kind, native_address);
    try_send_parked_liq_sweep(get_self(), account, chain_kind, pubkey_to_bytes(verified_pub_key));
 
@@ -245,47 +256,36 @@ namespace sysio {
                                           const public_key& pub_key, const bytes& native_address) {
    require_auth(get_self());
 
-   if (!is_recordable_link(chain_kind, pub_key))
-      return;
-   const bool can_sweep = native_address.size() == opp::evm_address_size;
+   if (chain_kind != opp::types::ChainKind::CHAIN_KIND_EVM
+       || pub_key.index() != fc::crypto::key_type_em
+       || native_address.size() != opp::evm_address_size) return;
+   const auto verified_address =
+      opp::secp256k1::evm_address_from_compressed_key(std::get<fc::crypto::key_type_em>(pub_key));
+   if (!verified_address || *verified_address != native_address) return;
 
    links_t links(get_self());
    auto by_namechain = links.get_index<"bynamechain"_n>();
-   // Idempotent: if this account already has a link for this chain, leave the table unchanged and
-   // return (never throw -- the trust-OPP depot dispatch must not abort).
-   //
-   // We deliberately do NOT reject when `pub_key` is already linked to a *different* account: one
-   // external wallet can hold several WireNodes NFTs and therefore legitimately back several Wire
-   // accounts, so one ETH key -> many accounts is allowed on this path. The operator path
-   // (createlink) keeps its 1:1 `bypubkey` check, which also guarantees an operator's link is the
-   // lowest-primary-key row for that key; sysio.synd's linked_account does a single
-   // `bypubkey.find()` (lowest-primary-key match), so it still lands on the operator's account rather
-   // than a later node-owner duplicate.
    auto existing = by_namechain.find(to_namechain_key(account, chain_kind));
-   if (existing != by_namechain.end()) {
-      if (existing->pub_key == pub_key && can_sweep) {
-         // This is the last available inline depth on the OPP node-owner path:
-         // deliver -> evalcons -> nodeownreg -> recordlink -> linkswept.
-         try_send_linked_rewards_sweep(get_self(), account, chain_kind, native_address);
+   if (existing != by_namechain.end() && existing->pub_key != pub_key) return;
+
+   if (existing == by_namechain.end()) {
+      uint64_t next_key = 0;
+      if (links.cbegin() != links.cend()) {
+         auto last = --links.cend();
+         next_key = last->key + 1;
       }
-      return;
+      links.emplace(link_row_payer, links_key{next_key}, links_s{
+         .key = next_key,
+         .username = account,
+         .chain_kind = chain_kind,
+         .pub_key = pub_key,
+      });
    }
 
-   uint64_t next_key = 0;
-   if (links.cbegin() != links.cend()) {
-      auto last = --links.cend();
-      next_key = last->key + 1;
-   }
-   links.emplace(link_row_payer, links_key{next_key}, links_s{
-      .key = next_key,
-      .username = account,
-      .chain_kind = chain_kind,
-      .pub_key = pub_key,
-   });
-
-   if (can_sweep) {
-      // The OPP node-owner path spends its final inline depth on linkswept.
-      try_send_linked_rewards_sweep(get_self(), account, chain_kind, native_address);
+   const name primary = bind_funding_account(get_self(), account, pub_key, native_address);
+   // The OPP node-owner path spends its final inline depth on the DClaim sweep.
+   if (primary != name{}) {
+      try_send_linked_rewards_sweep(get_self(), primary, chain_kind, native_address);
    }
 }
 

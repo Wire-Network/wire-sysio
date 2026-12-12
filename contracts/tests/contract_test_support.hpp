@@ -152,6 +152,15 @@ typename Tester::action_result push_contract_action_and_produce_block(
                                                  std::move(authorization));
 }
 
+/// Initialize the registry with the fixture's actual genesis ID.
+template<typename Tester>
+void initialize_depot_identity(Tester& tester, abi_serializer& abi) {
+   constexpr auto chains = "sysio.chains"_n;
+   BOOST_REQUIRE_EQUAL(Tester::success(), push_contract_action_and_produce_block(
+      tester, chains, abi, chains, "setdepotid"_n,
+      fc::mutable_variant_object()("chain_id", tester.get_chain_id())));
+}
+
 // ---------------------------------------------------------------------------
 //  Permissions beneath `active`
 //
@@ -325,15 +334,25 @@ inline fc::mutable_variant_object svm_outpost_mvo(std::string_view program_id) {
 /// of the raw point), then account, chain kind, nonce and the fixed suffix. Built by the shared host helper, so these
 /// tests check the same bytes clio's `system createlink` signs.
 inline std::string build_link_message(const fc::crypto::public_key& pub_key, const std::string& account,
-                                      sysio::opp::types::ChainKind chain_kind, uint64_t nonce) {
-   return sysio::opp::depot::authex_link::build_message(pub_key, account, chain_kind, nonce);
+                                      sysio::opp::types::ChainKind chain_kind, uint64_t nonce, const fc::sha256& wire_chain_id) {
+   return sysio::opp::depot::authex_link::build_message(pub_key, account, chain_kind, nonce, wire_chain_id);
 }
 
 /// Sign the contract's curve-specific digest (EM: keccak256 under EIP-191; ED: SHA-256 mapped to printable ASCII)
 /// through the shared host helper.
 inline fc::crypto::signature sign_createlink(const fc::crypto::private_key& priv, const std::string& account,
-                                             sysio::opp::types::ChainKind chain_kind, uint64_t nonce) {
-   return sysio::opp::depot::authex_link::sign(priv, account, chain_kind, nonce);
+                                             sysio::opp::types::ChainKind chain_kind, uint64_t nonce, const fc::sha256& wire_chain_id) {
+   return sysio::opp::depot::authex_link::sign(priv, account, chain_kind, nonce, wire_chain_id);
+}
+
+/// Sign the Ethereum role-proof reference message for a specific WIRE chain.
+inline fc::crypto::signature sign_evm_role(const fc::crypto::private_key& key, const chain_id_type& wire_chain_id,
+                                          name contract, name role, name account, std::string_view outpost,
+                                          const std::vector<char>& address, uint64_t nonce) {
+   const std::string message = "WIRE Ethereum wallet proof v2|" + wire_chain_id.str()
+      + "|" + contract.to_string() + "|" + role.to_string() + "|" + account.to_string() + "|" + std::string(outpost)
+      + "|" + fc::to_hex(address.data(), address.size()) + "|" + std::to_string(nonce);
+   return key.sign(sysio::opp::depot::authex_link::signing_digest(message, key.get_public_key()));
 }
 
 // ---------------------------------------------------------------------------
@@ -369,7 +388,7 @@ void link_fresh_key(Tester& tester, name account, sysio::opp::types::ChainKind k
    tester.push_action(authex_account, createlink_action, account, fc::mutable_variant_object()
       ("chain_kind", kind)
       ("account",    account)
-      ("sig",        sign_createlink(priv, account.to_string(), kind, nonce))
+      ("sig",        sign_createlink(priv, account.to_string(), kind, nonce, tester.get_chain_id()))
       ("pub_key",    priv.get_public_key())
       ("nonce",      nonce));
 }

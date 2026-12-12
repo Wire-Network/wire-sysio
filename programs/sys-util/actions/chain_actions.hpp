@@ -5,6 +5,8 @@
  * Options backing the `chain-state` subcommand group.
  */
 struct chain_options {
+  std::string genesis_file;           ///< Genesis JSON for `genesis-id`.
+  std::string genesis_timestamp;      ///< Optional fixed nodeop timestamp override for `genesis-id`.
   bool build_just_print = false;      ///< `build-info --print`: dump build environment JSON to stdout
   std::string build_output_file = ""; ///< `build-info --output-file`: write build environment JSON here
   std::string sstate_state_dir = "";  ///< `--state-dir` override for `last-shutdown-state`

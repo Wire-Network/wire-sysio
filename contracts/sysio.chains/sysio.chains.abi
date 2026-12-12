@@ -70,6 +70,26 @@
             ]
         },
         {
+            "name": "depot_identity",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_id",
+                    "type": "string"
+                }
+            ]
+        },
+        {
+            "name": "depot_identity_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "outpost_addrs",
             "base": "",
             "fields": [
@@ -114,6 +134,16 @@
             ]
         },
         {
+            "name": "setdepotid",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_id",
+                    "type": "checksum256"
+                }
+            ]
+        },
+        {
             "name": "setoutpost",
             "base": "",
             "fields": [
@@ -137,6 +167,11 @@
         {
             "name": "regchain",
             "type": "regchain",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "setdepotid",
+            "type": "setdepotid",
             "ricardian_contract": ""
         },
         {
@@ -170,6 +205,14 @@
                     "table_id": 40441
                 }
             ]
+        },
+        {
+            "name": "depotid",
+            "type": "depot_identity",
+            "index_type": "i64",
+            "key_names": ["id"],
+            "key_types": ["uint64"],
+            "table_id": 47391
         }
     ],
     "ricardian_clauses": [],

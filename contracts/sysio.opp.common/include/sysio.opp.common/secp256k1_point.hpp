@@ -54,6 +54,11 @@ inline constexpr std::array<std::uint8_t, coordinate_size> euler_exponent = {
    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xfe, 0x17};
 
+/// Since p is 3 mod 4, a square root of a nonzero square is a^((p + 1) / 4).
+inline constexpr field_element sqrt_exponent = {
+   0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+   0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xff, 0xff, 0x0c};
+
 namespace detail {
 
 /** Exponent 1: `mod_exp` with it reduces a wider value mod p. */
@@ -137,6 +142,38 @@ inline bool is_compressed_key(const ecc_public_key& key) {
    field_element one{};
    one.back() = 1;
    return *legendre == one;
+}
+
+/// Verify and decompress a SEC1 key before deriving its Ethereum address.
+inline std::optional<std::vector<char>> evm_address_from_compressed_key(const ecc_public_key& key) {
+   if (key[0] != compressed_even_y_prefix && key[0] != compressed_odd_y_prefix) return std::nullopt;
+   const auto* x = key.data() + 1;
+   if (!detail::is_field_element(x)) return std::nullopt;
+
+   const auto rhs = detail::curve_rhs(x);
+   if (!rhs) return std::nullopt;
+   auto y = detail::pow_mod_p(rhs->data(), rhs->size(), detail::as_chars(sqrt_exponent.data()),
+                              sqrt_exponent.size());
+   if (!y) return std::nullopt;
+   const auto squared = detail::pow_mod_p(y->data(), y->size(), &detail::square_exponent,
+                                         sizeof(detail::square_exponent));
+   if (!squared || *squared != *rhs) return std::nullopt;
+
+   const bool requested_odd = key[0] == compressed_odd_y_prefix;
+   if ((y->back() % 2 != 0) != requested_odd) {
+      // Negate the root in F_p (big-endian subtraction).
+      unsigned borrow = 0;
+      for (std::size_t i = y->size(); i-- > 0;) {
+         const unsigned subtrahend = (*y)[i] + borrow;
+         borrow = field_prime[i] < subtrahend;
+         (*y)[i] = static_cast<std::uint8_t>(field_prime[i] - subtrahend);
+      }
+   }
+   std::array<char, evm_uncompressed_public_key_size> uncompressed{};
+   uncompressed.front() = evm_uncompressed_public_key_prefix;
+   std::copy_n(detail::as_chars(x), coordinate_size, uncompressed.begin() + 1);
+   std::copy_n(detail::as_chars(y->data()), coordinate_size, uncompressed.begin() + 1 + coordinate_size);
+   return evm_address_from_uncompressed_key(uncompressed.data(), uncompressed.size());
 }
 
 /**

@@ -30,6 +30,7 @@
 #include <sysio/opp/opp.hpp>
 #include <sysio/opp/opp.pb.h>
 
+#include <fc/crypto/ethereum/ethereum_types.hpp>
 #include <fc/crypto/keccak256.hpp>
 #include <fc/variant_object.hpp>
 #include <fc/slug_name.hpp>
@@ -566,6 +567,7 @@ public:
       deploy(OPREG_ACCOUNT,  contracts::opreg_wasm(),  contracts::opreg_abi(),  opreg_abi);
       deploy(MSGCH_ACCOUNT,  contracts::msgch_wasm(),  contracts::msgch_abi(),  msgch_abi);
       deploy(CHAINS_ACCOUNT, contracts::chains_wasm(), contracts::chains_abi(), chains_abi);
+      sysio_system::test_support::initialize_depot_identity(*this, chains_abi);
       deploy(TOKEN_ACCOUNT,  contracts::token_wasm(),  contracts::token_abi(),  token_abi);
       // A batch operator joins a chain only with its authex link for the chain's kind, and a
       // user-signed link needs a privileged sysio.dclaim.
@@ -663,7 +665,8 @@ public:
    /// ETH/SOL outpost rows, each chain's one group (the cohort, on duty every epoch), and each chain's genesis
    /// advance. The configurable cohort supports split regressions. SOL's epoch lasts `sol_duration_sec`.
    void bootstrap(uint32_t n_batch_ops = 1, bool batchop_is_bootstrapped = true,
-                  uint32_t sol_duration_sec = EPOCH_DURATION_SEC) {
+                  uint32_t sol_duration_sec = EPOCH_DURATION_SEC,
+                  const std::function<void()>& before_serving = {}) {
       // Both outposts run the same schedule, so their epochs advance in step unless a test drives
       // them apart.
       epoch_chains = {ETH_CHAIN_CODE, SOL_CHAIN_CODE};
@@ -717,6 +720,7 @@ public:
       if (!batchop_is_bootstrapped) {
          BOOST_REQUIRE_EQUAL(success(), fund_and_bond(BATCHOP, BATCH_OPERATOR_MINIMUM_COLLATERAL));
       }
+      if (before_serving) before_serving();
       serve_chains(batch_ops, epoch_chains);
 
       for (const std::string_view chain : epoch_chains) {
@@ -6553,6 +6557,39 @@ BOOST_FIXTURE_TEST_CASE(resendroster_requeues_the_roster_to_one_outpost, sysio_m
 } FC_LOG_AND_RETHROW() }
 
 /// Even sysio.epoch authority cannot invoke the continuation as a top-level action.
+BOOST_FIXTURE_TEST_CASE(ethereum_roster_carries_reserved_signer, sysio_msgch_chain_tester) { try {
+   const auto signer_key = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   const auto signer = signer_key.get_public_key();
+   const auto native = fc::crypto::ethereum::address_to_bytes(signer);
+   const std::vector<char> address(native.begin(), native.end());
+   constexpr auto set_signer = "setevmopkey"_n;
+
+   // Reserve independently before the fixture creates the operator's funding link.
+   bootstrap(1, true, EPOCH_DURATION_SEC, [&] {
+      const uint64_t nonce = control->head().block_time().time_since_epoch().count() / 1000;
+      const auto proof = sysio_system::test_support::sign_evm_role(
+         signer_key, get_chain_id(), OPREG_ACCOUNT, set_signer, BATCHOP, ETH_CHAIN_CODE, address, nonce);
+      BOOST_REQUIRE_EQUAL(success(), push(OPREG_ACCOUNT, opreg_abi, BATCHOP, set_signer,
+         mvo()("account", BATCHOP)("chain_code", ETH_CHAIN_CODE)("address", address)("proof", proof)("nonce", nonce)));
+   });
+
+   const auto roster = carried_roster(find_outbound_envelope(ETH_OUTPOST_ID));
+   BOOST_REQUIRE(roster.has_value());
+   opp::attestations::Operators operators;
+   BOOST_REQUIRE(operators.ParseFromString(*roster));
+   BOOST_REQUIRE_EQUAL(operators.operators_size(), 1);
+   const auto& entry = operators.operators(0);
+   BOOST_REQUIRE_EQUAL(entry.account().name(), BATCHOP.to_string());
+   const auto expected = signer.get<fc::em::public_key_shim>().serialize();
+   size_t eth_keys = 0;
+   for (const auto& key : entry.addresses()) {
+      if (key.kind() != opp::types::ChainKind::CHAIN_KIND_EVM) continue;
+      ++eth_keys;
+      BOOST_CHECK_EQUAL(key.address(), std::string(expected.begin(), expected.end()));
+   }
+   BOOST_CHECK_EQUAL(eth_keys, 1u);
+} FC_LOG_AND_RETHROW() }
+
 BOOST_FIXTURE_TEST_CASE(finishadv_rejects_direct_calls, sysio_msgch_chain_tester) { try {
    bootstrap();
    const auto args = mvo()(epoch_fields::CHAIN_CODE, ETH_CHAIN_CODE)(epoch_fields::EPOCH_INDEX, current_epoch());

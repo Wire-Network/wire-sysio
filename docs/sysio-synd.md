@@ -141,7 +141,9 @@ refused as closed.
 A parked balance sits in `sysio.synd`'s own `sysio.liq` row with a shadow-custody position, so it keeps
 earning WIRE. It is delivered, balance and banked WIRE together, when the pubkey is linked
 (`sysio.authex::createlink` sends `linkswept` inline) or by the permissionless `sweep(account,
-chain_kind)` for a link that already exists. The balance arrives by `sysio.liq::settle`, which invokes no recipient code;
+chain_kind)` for a link that already exists. Ethereum credits and parked LIQ resolve to the wallet's
+first bound WIRE funding account even when more node accounts link to that wallet. Solana continues
+to resolve by its AuthX link. The balance arrives by `sysio.liq::settle`, which invokes no recipient code;
 a rejecting transfer handler cannot block linking or delivery. The banked WIRE is credited with `sysio.liq::creditowed`, which
 notifies no one. WIRE the yield pool cannot cover yet is kept: the parked row stays at balance 0 with it
 banked, and a later delivery pays it. Parked funds have already paid the fee and used the budget.
@@ -158,7 +160,12 @@ fee increase between quoting and execution.
 `desyndicate(holder, quantity, max_fee)`, signed by `holder@active` (`owner` or a permission beneath
 `active` is refused), sends shadow LIQ back to its outpost.
 
-1. The holder must be AuthX-linked for the token's chain; the outpost pays that pubkey.
+1. On Solana the outpost pays the holder's AuthX key. On Ethereum the funding account can use
+   `desyndicate` with its linked wallet until it sets an explicit payout destination. An Ethereum
+   holder can use `setevmpayout(holder, chain_code, address, proof, nonce)` to prove and set an
+   address. Then `desyndevm(holder, quantity, max_fee, expected_address)` requires the expected
+   address to match and pins its proven public key in the accepted request. A secondary account
+   sharing a funding wallet must set an explicit payout destination before withdrawing to Ethereum.
 2. The pair must have a `syndconfig` row (`desyndication budget is not configured`). The quantity
    must meet `min_desyndicate` and the fee must leave a positive net. `max_fee`, the last argument,
    caps the fee in shadow base units: `desyndication fee exceeds max_fee` refuses before the bucket

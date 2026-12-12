@@ -213,6 +213,20 @@
             ]
         },
         {
+            "name": "clearevmkey",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                }
+            ]
+        },
+        {
             "name": "consensus_wait",
             "base": "",
             "fields": [
@@ -314,6 +328,32 @@
                 },
                 {
                     "name": "miss_run",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "evm_operator_signer",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "address",
+                    "type": "bytes"
+                },
+                {
+                    "name": "pubkey",
+                    "type": "bytes"
+                },
+                {
+                    "name": "nonce",
                     "type": "uint64"
                 }
             ]
@@ -708,6 +748,32 @@
             ]
         },
         {
+            "name": "setevmopkey",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "address",
+                    "type": "bytes"
+                },
+                {
+                    "name": "proof",
+                    "type": "signature"
+                },
+                {
+                    "name": "nonce",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "slash",
             "base": "",
             "fields": [
@@ -918,6 +984,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "clearevmkey",
+            "type": "clearevmkey",
+            "ricardian_contract": ""
+        },
+        {
             "name": "deposit",
             "type": "deposit",
             "ricardian_contract": ""
@@ -973,6 +1044,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "setevmopkey",
+            "type": "setevmopkey",
+            "ricardian_contract": ""
+        },
+        {
             "name": "slash",
             "type": "slash",
             "ricardian_contract": ""
@@ -1011,6 +1087,21 @@
                     "name": "bylogid",
                     "key_type": "uint64",
                     "table_id": 9629
+                }
+            ]
+        },
+        {
+            "name": "evmopsigners",
+            "type": "evm_operator_signer",
+            "index_type": "i64",
+            "key_names": ["chain_code","account"],
+            "key_types": ["slug_name","name"],
+            "table_id": 61856,
+            "secondary_indexes": [
+                {
+                    "name": "byaddress",
+                    "key_type": "checksum256",
+                    "table_id": 17684
                 }
             ]
         },
