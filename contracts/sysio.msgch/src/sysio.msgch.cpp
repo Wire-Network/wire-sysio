@@ -681,6 +681,8 @@ std::optional<em_identity> em_identity_from_uncompressed_key(const std::vector<c
    };
 }
 
+void send_note_traffic(name self, uint64_t chain_code, time_point since);
+
 /// Decode an inbound NodeOwnerRegistration and send one claim to sysio.roa::nodeownreg.
 /// ROA rejects existing accounts before creating the chosen name, allocating the tier and
 /// recording the depositor's ETH link atomically. Privileged msgch declares {sysio.roa, active}.
@@ -705,7 +707,7 @@ std::optional<em_identity> em_identity_from_uncompressed_key(const std::vector<c
 /// `source_chain_binding_ok`; the constant stands in for the chain code the claim does not carry.
 /// (If multiple Ethereum-family outposts must each source node-owner registrations, the source has to
 /// become a chain-code field on the proto -- a coordinated outpost change, tracked as a follow-up.)
-void dispatch_node_owner_reg(const std::vector<char>& data, uint64_t chain_code) {
+void dispatch_node_owner_reg(name self, const std::vector<char>& data, uint64_t chain_code, bool tracked = false) {
    if (!source_chain_binding_ok(chain_code, NODE_OWNER_SRC_CHAIN.value, "dispatch_node_owner_reg"))
       return;
 
@@ -715,22 +717,36 @@ void dispatch_node_owner_reg(const std::vector<char>& data, uint64_t chain_code)
       if (in(reg) != zpp::bits::errc{}) return;  // malformed proto; drop
    }
 
+   const auto commit = to_checksum256_exact(reg.commit_id);
+   if (tracked) {
+      if (!commit || *commit == checksum256{}) return;
+      // The inbound envelope consumed the current epoch's traffic. An outcome
+      // is outbound work for the next epoch, including when Ethereum is idle.
+      send_note_traffic(self, chain_code, current_time_point());
+   }
    const uint32_t tier_raw = reg.tier;
-   if (tier_raw < 1 || tier_raw > 3) return;      // unusable tier; drop
-   const uint8_t tier = static_cast<uint8_t>(tier_raw);
+   const auto tier = tier_raw >= 1 && tier_raw <= 3 ? static_cast<uint8_t>(tier_raw) : uint8_t{0};
+   const auto owner = parse_owner_name(reg.account.name);
+   const auto wire_pk = public_key_from_wire_key(reg.wire_pub_key.key_type, reg.wire_pub_key.key);
+   const auto eth_identity = em_identity_from_uncompressed_key(reg.actor_pub_key);
+   const bool invalid_source = tracked && (!eth_identity || reg.actor.kind != ChainKind::CHAIN_KIND_EVM
+      || reg.actor.address != eth_identity->address || reg.token_contract.kind != ChainKind::CHAIN_KIND_EVM
+      || reg.token_contract.address.size() != opp::evm_address_size || reg.token_id != tier_raw
+      || reg.token_amount != 1);
+   const auto authority = permission_level{ROA_ACCOUNT, "active"_n};
+   if (!tier || !owner || !wire_pk || !eth_identity || invalid_source) {
+      if (tracked) action(authority, ROA_ACCOUNT, "rejectnode"_n,
+                           std::make_tuple(*commit, owner.value_or(name{}), tier)).send();
+      return;
+   }
 
-   auto owner = parse_owner_name(reg.account.name);
-   if (!owner) return;                            // unparseable account name; drop
-
-   auto wire_pk = public_key_from_wire_key(reg.wire_pub_key.key_type, reg.wire_pub_key.key);
-   if (!wire_pk) return;                          // unusable owner/active key; drop
-
-   auto eth_identity = em_identity_from_uncompressed_key(reg.actor_pub_key);
-   if (!eth_identity) return;                     // unusable depositor ETH key; drop
-
-   // ROA owns the nonexistence check and account creation within the same claim.
-   action(permission_level{ROA_ACCOUNT, "active"_n}, ROA_ACCOUNT, "nodeownreg"_n,
-          std::make_tuple(*owner, tier, eth_identity->key, *wire_pk, eth_identity->address)).send();
+   if (tracked) {
+      action(authority, ROA_ACCOUNT, "regnodev2"_n,
+             std::make_tuple(*commit, *owner, tier, eth_identity->key, *wire_pk, eth_identity->address)).send();
+   } else {
+      action(authority, ROA_ACCOUNT, "nodeownreg"_n,
+             std::make_tuple(*owner, tier, eth_identity->key, *wire_pk, eth_identity->address)).send();
+   }
 }
 
 /// Per-attestation dispatch entry. Called from the inbound extraction loop
@@ -776,7 +792,11 @@ void dispatch_node_owner_reg(const std::vector<char>& data, uint64_t chain_code)
       case AttestationType::ATTESTATION_TYPE_NODE_OWNER_REG:
          // NFT node-owner claim: create the account + register + record the ETH link. Self-contained
          // (decodes NodeOwnerRegistration, inline-sends sysio.roa); soft-drops a malformed envelope.
-         dispatch_node_owner_reg(data, chain_code);
+         dispatch_node_owner_reg(self, data, chain_code);
+         break;
+
+      case AttestationType::ATTESTATION_TYPE_NODE_OWNER_REG_V2:
+         dispatch_node_owner_reg(self, data, chain_code, true);
          break;
 
       case AttestationType::ATTESTATION_TYPE_UNSPECIFIED:
@@ -1801,21 +1821,49 @@ void msgch::buildenv(uint64_t chain_code) {
    const bool any_ready = in_ready_queue(ready);
 
    std::vector<opp::AttestationEntry> entries;
-   std::vector<uint64_t>              included_ids;
-   size_t                             estimated_bytes = ENVELOPE_BASELINE_BYTES;
-   for (; in_ready_queue(ready) && entries.size() < MAX_ENVELOPE_ATTESTATIONS; ++ready) {
-      const size_t entry_bytes = ATTESTATION_OVERHEAD_BYTES + ready->data.size();
-      if (estimated_bytes + entry_bytes > MAX_ENVELOPE_BYTES) {
-         break;
-      }
+   std::vector<std::optional<uint64_t>> included_ids;
+   size_t estimated_bytes = ENVELOPE_BASELINE_BYTES;
+   const auto append = [&](AttestationType type, const std::vector<char>& data, std::optional<uint64_t> id) {
+      const size_t entry_bytes = ATTESTATION_OVERHEAD_BYTES + data.size();
+      if (entries.size() == MAX_ENVELOPE_ATTESTATIONS || estimated_bytes + entry_bytes > MAX_ENVELOPE_BYTES)
+         return false;
       estimated_bytes += entry_bytes;
-
       opp::AttestationEntry entry;
-      entry.type = ready->type;
-      entry.data_size = zpp::bits::vuint32_t{static_cast<uint32_t>(ready->data.size())};
-      entry.data = ready->data;
+      entry.type = type;
+      entry.data_size = zpp::bits::vuint32_t{static_cast<uint32_t>(data.size())};
+      entry.data = data;
       entries.push_back(std::move(entry));
-      included_ids.push_back(ready->id);
+      included_ids.push_back(id);
+      return true;
+   };
+
+   // Preserve the schedule lane, then reserve a bounded share for terminal NFT
+   // results before ordinary traffic. A full general queue cannot abort an inbound registration.
+   for (; in_ready_queue(ready) && lane_of(ready->type) == queue_lane::schedule; ++ready) {
+      if (!append(ready->type, ready->data, ready->id)) break;
+   }
+   node_reply_cursor_t reply_cursor(get_self());
+   const att_seq_key cursor_key{0};
+   const uint64_t next_reply = reply_cursor.try_get(cursor_key).value_or(node_reply_cursor{0, 1}).next;
+   if (chain_code == NODE_OWNER_SRC_CHAIN.value
+       && (!in_ready_queue(ready) || lane_of(ready->type) == queue_lane::general)) {
+      constexpr unsigned max_replies_per_epoch = 8;
+      const roa::node_results_t results(ROA_ACCOUNT);
+      auto result = results.lower_bound(roa::node_result_key{next_reply});
+      for (unsigned count = 0; result != results.end() && count < max_replies_per_epoch; ++result, ++count) {
+         opp::attestations::NodeOwnerResult reply;
+         const auto raw = result->commit_id.extract_as_byte_array();
+         reply.commit_id.assign(raw.begin(), raw.end());
+         reply.accepted = result->accepted();
+         reply.reason = result->reason;
+         std::vector<char> data;
+         auto out = zpp::bits::out{data, zpp::bits::no_size{}};
+         (void)out(reply);
+         if (!append(AttestationType::ATTESTATION_TYPE_NODE_OWNER_RESULT, data, std::nullopt)) break;
+      }
+   }
+   for (; in_ready_queue(ready); ++ready) {
+      if (!append(ready->type, ready->data, ready->id)) break;
    }
 
    // Invariant, not a reachable failure: `queueout` caps every row at MAX_ATTESTATION_DATA_BYTES, which
@@ -1946,15 +1994,23 @@ void msgch::buildenv(uint64_t chain_code) {
    // outpost's queue. Rows the walk stopped before, or the trim loop popped, stay READY for the next
    // epoch's `buildenv` call.
    uint32_t              general_shipped = 0;
+   uint64_t              replies_shipped = 0;
    std::vector<uint64_t> shipped_returns;
    for (size_t i = 0; i < included_ids.size(); ++i) {
+      if (!included_ids[i]) {
+         ++replies_shipped;
+         continue;
+      }
       if (lane_of(entries[i].type) == queue_lane::general) ++general_shipped;
       if (entries[i].type == AttestationType::ATTESTATION_TYPE_DESYNDICATE_LIQ) {
          if (const auto request_id = desyndication_request_id(entries[i].data)) {
             shipped_returns.push_back(*request_id);
          }
       }
-      atts.erase(id_key{included_ids[i]});
+      atts.erase(id_key{*included_ids[i]});
+   }
+   if (replies_shipped) {
+      reply_cursor.set(ram_payer, cursor_key, node_reply_cursor{0, next_reply + replies_shipped});
    }
    if (general_shipped > 0) {
       outqueue_t queues(get_self());
@@ -1967,6 +2023,11 @@ void msgch::buildenv(uint64_t chain_code) {
    // build cleared the chain's traffic, so the chain is due one minimum after its new epoch starts.
    if (const std::optional<time_point> oldest_ready = oldest_ready_general(get_self(), chain_code)) {
       send_note_traffic(get_self(), chain_code, *oldest_ready);
+   } else if (chain_code == NODE_OWNER_SRC_CHAIN.value) {
+      const roa::node_results_t results(ROA_ACCOUNT);
+      if (results.lower_bound(roa::node_result_key{next_reply + replies_shipped}) != results.end()) {
+         send_note_traffic(get_self(), chain_code, current_time_point());
+      }
    }
    // sysio.synd records this envelope's epoch on each shipped desyndication's `returns` row. A row can wait
    // in the queue past several envelopes, so only this build knows which envelope carried it.

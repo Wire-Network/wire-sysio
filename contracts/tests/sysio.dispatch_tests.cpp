@@ -269,7 +269,8 @@ std::string encode_node_owner_registration(
    sysio::opp::types::WireKeyType wire_key_type,
    const std::vector<char>& wire_key_bytes,
    const std::vector<char>& eth_pubkey_bytes,
-   const std::vector<uint8_t>& eth_address)
+   const std::vector<uint8_t>& eth_address,
+   const std::string& commit_id = {})
 {
    sysio::opp::attestations::NodeOwnerRegistration reg;
    reg.mutable_account()->set_name(account);
@@ -277,6 +278,14 @@ std::string encode_node_owner_registration(
    reg.set_actor_pub_key(eth_pubkey_bytes.data(), eth_pubkey_bytes.size());
    auto* actor = reg.mutable_actor();
    actor->set_address(eth_address.data(), eth_address.size());
+   if (!commit_id.empty()) {
+      reg.set_commit_id(commit_id);
+      actor->set_kind(ChainKind::CHAIN_KIND_EVM);
+      reg.mutable_token_contract()->set_kind(ChainKind::CHAIN_KIND_EVM);
+      reg.mutable_token_contract()->set_address(std::string(20, 't'));
+      reg.set_token_id(tier);
+      reg.set_token_amount(1);
+   }
    auto* wk = reg.mutable_wire_pub_key();
    wk->set_key_type(wire_key_type);
    wk->set_key(wire_key_bytes.data(), wire_key_bytes.size());
@@ -402,6 +411,7 @@ public:
       deploy(AUTHEX_ACCOUNT, contracts::authex_wasm(),  contracts::authex_abi(),  authex_abi);
       deploy(DCLAIM_ACCOUNT, contracts::dclaim_wasm(),  contracts::dclaim_abi(),  dclaim_abi);
       deploy(CHAINS_ACCOUNT, contracts::chains_wasm(),  contracts::chains_abi(),  chains_abi);
+      sysio_system::test_support::initialize_depot_identity(*this, chains_abi);
       // sysio.roa is a genesis system account already running this build's code (active, with the
       // sysio.acct policy), so re-deploying it would fail set_exact_code. Just load its on-chain abi
       // for the kv table reads below.
@@ -459,7 +469,7 @@ public:
 
       auto pub  = priv.get_public_key();
       const uint64_t nonce = control->head().block_time().time_since_epoch().count() / 1000;
-      auto sig = sign_createlink(priv, account.to_string(), ChainKind::CHAIN_KIND_EVM, nonce);
+      auto sig = sign_createlink(priv, account.to_string(), ChainKind::CHAIN_KIND_EVM, nonce, get_chain_id());
 
       BOOST_REQUIRE_EQUAL(success(), push(AUTHEX_ACCOUNT, authex_abi, account,
          "createlink"_n, mvo()
@@ -1167,6 +1177,134 @@ BOOST_FIXTURE_TEST_CASE(dispatch_routes_node_owner_reg_to_roa, sysio_dispatch_te
    auto pending = get_dclaim_row("pclaims"_n, "pending_claim", CLAIM_ACCOUNT.to_uint64_t());
    BOOST_REQUIRE(!pending.is_null());
    BOOST_REQUIRE_EQUAL(pending["balance"].as<asset>().get_amount(), 4321);
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(tracked_node_commits_share_depositor_but_keep_one_outcome_per_commit, sysio_dispatch_tester) { try {
+   bootstrap_for_dispatch("ETHEREUM");
+   const auto eth_code = fc::slug_name{"ETHEREUM"}.value;
+   const auto eth_pub = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em).get_public_key();
+   const auto eth_address = fc::crypto::ethereum::address_to_bytes(eth_pub);
+   const auto eth_bytes = em_uncompressed_pubkey_bytes(eth_pub);
+   constexpr name first = "trackedone"_n;
+   constexpr name second = "trackedtwo"_n;
+   constexpr name rejected = "trackedbad"_n;
+   create_accounts({rejected});
+   const auto encode = [&](name owner, uint32_t tier, name authority, char commit) {
+      return encode_node_owner_registration(owner.to_string(), tier, sysio::opp::types::WIRE_KEY_TYPE_K1,
+         k1_pubkey_bytes(get_public_key(authority, "active")), eth_bytes, eth_address, std::string(32, commit));
+   };
+   start_dispatch_chain();
+   const auto first_commit = encode(first, 2, first, 'a');
+   const auto trace = deliver_trace(eth_code, encode_envelope_with_attestations(
+      current_epoch(), sysio::opp::types::ATTESTATION_TYPE_NODE_OWNER_REG_V2,
+      {first_commit, encode(second, 3, first, 'b'), first_commit, encode(rejected, 3, first, 'c')}));
+   BOOST_REQUIRE(trace && !trace->except);
+   const auto epoch_state_data = get_row_by_id(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "epochstate"_n, eth_code);
+   const auto epoch_state = epoch_abi.binary_to_variant("epoch_state", epoch_state_data, fixture_abi_yield_function());
+   BOOST_CHECK(epoch_state["traffic_since"].as<fc::time_point>().time_since_epoch().count() > 0);
+   BOOST_REQUIRE_EQUAL(get_nodeowner(first)["tier"].as<uint32_t>(), 2u);
+   BOOST_REQUIRE_EQUAL(get_nodeowner(second)["tier"].as<uint32_t>(), 3u);
+   const auto& authorization = control->get_authorization_manager();
+   const auto first_auth = authorization.get_permission({first, config::active_name}).auth.to_authority();
+   const auto second_auth = authorization.get_permission({second, config::active_name}).auth.to_authority();
+   BOOST_CHECK(first_auth == second_auth);
+   BOOST_CHECK(get_nodeowner(rejected).is_null());
+   BOOST_CHECK_EQUAL(get_nodeownerreg(rejected)["reason"].as<uint64_t>(), 7u);
+   for (uint64_t id : {1u, 2u, 3u}) {
+      BOOST_CHECK(!get_row_by_id(ROA_ACCOUNT, ROA_ACCOUNT, "noderesults"_n, id).empty());
+   }
+   BOOST_CHECK(get_row_by_id(ROA_ACCOUNT, ROA_ACCOUNT, "noderesults"_n, 4).empty());
+} FC_LOG_AND_RETHROW() }
+
+BOOST_FIXTURE_TEST_CASE(node_owner_result_envelopes_resume_at_the_first_unshipped_commit, sysio_dispatch_tester) { try {
+   using sysio::opp::attestations::NodeOwnerResult;
+   using sysio::opp::attestations::NODE_OWNER_REJECT_REASON_INVALID_COMMIT;
+   using sysio::opp::attestations::NODE_OWNER_REJECT_REASON_NONE;
+   constexpr name owner = "trackedone"_n;
+   constexpr uint32_t reply_cap = 8;
+   bootstrap_for_dispatch("ETHEREUM");
+   start_dispatch_chain();
+
+   const auto wire_key = k1_pubkey_bytes(get_public_key(owner, "active"));
+   const auto depositor = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em).get_public_key();
+   const auto eth_key = em_uncompressed_pubkey_bytes(depositor);
+   const auto address = fc::crypto::ethereum::address_to_bytes(depositor);
+   std::vector<std::string> registrations;
+   for (uint32_t index = 0; index <= reply_cap; ++index) {
+      // The first commitment is accepted. An invalid tier on the others will
+      // route to rejectnode and give each escrowed NFT a terminal outcome.
+      registrations.push_back(encode_node_owner_registration(owner.to_string(), index == 0 ? 2 : 4,
+         sysio::opp::types::WIRE_KEY_TYPE_K1, wire_key, eth_key, address,
+         std::string(32, static_cast<char>('a' + index))));
+   }
+   const auto delivery = deliver_trace(dispatch_chain, encode_envelope_with_attestations(
+      current_epoch(), sysio::opp::types::ATTESTATION_TYPE_NODE_OWNER_REG_V2, registrations));
+   BOOST_REQUIRE(delivery && !delivery->except);
+   BOOST_CHECK(std::any_of(delivery->action_traces.begin(), delivery->action_traces.end(), [](const auto& action) {
+      return action.receiver == EPOCH_ACCOUNT && action.act.account == EPOCH_ACCOUNT
+         && action.act.name == "notetraffic"_n;
+   }));
+
+   const auto epoch_state = [&] {
+      const auto data = get_row_by_id(EPOCH_ACCOUNT, EPOCH_ACCOUNT, "epochstate"_n, dispatch_chain);
+      return epoch_abi.binary_to_variant("epoch_state", data, fixture_abi_yield_function());
+   };
+   const auto advance_to_due = [&] {
+      const auto due = epoch_state()["due_at"].as<fc::time_point>();
+      BOOST_REQUIRE(due > fc::time_point());
+      produce_blocks();
+      if (due > control->pending_block_time()) {
+         const auto interval = fc::milliseconds(config::block_interval_ms);
+         produce_block(due - interval - control->head().block_time());
+      }
+      BOOST_REQUIRE_EQUAL(success(), push(EPOCH_ACCOUNT, epoch_abi, MSGCH_ACCOUNT, "advance"_n,
+         mvo()("chain_code", "ETHEREUM")));
+      produce_blocks();
+   };
+   const auto read_replies = [&] {
+      std::vector<NodeOwnerResult> replies;
+      const auto rows = sysio_system::test_support::table_rows(
+         *this, MSGCH_ACCOUNT, "outenvelopes"_n, msgch_abi, "outbound_envelope");
+      BOOST_REQUIRE(!rows.empty());
+      const auto raw = rows.back()["raw_envelope"].as<std::vector<char>>();
+      sysio::opp::Envelope envelope;
+      BOOST_REQUIRE(envelope.ParseFromArray(raw.data(), static_cast<int>(raw.size())));
+      for (const auto& message : envelope.messages()) {
+         for (const auto& entry : message.payload().attestations()) {
+            if (entry.type() != sysio::opp::types::ATTESTATION_TYPE_NODE_OWNER_RESULT) continue;
+            BOOST_REQUIRE(replies.emplace_back().ParseFromString(entry.data()));
+         }
+      }
+      return replies;
+   };
+   const auto check_cursor = [&](uint64_t expected) {
+      const auto data = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "nodereplycur"_n, 0);
+      BOOST_REQUIRE(!data.empty());
+      const auto row = msgch_abi.binary_to_variant("node_reply_cursor", data, fixture_abi_yield_function());
+      BOOST_CHECK_EQUAL(row["next"].as_uint64(), expected);
+   };
+
+   advance_to_due();
+   BOOST_REQUIRE_EQUAL(current_epoch(), 2u);
+   const auto first = read_replies();
+   BOOST_REQUIRE_EQUAL(first.size(), reply_cap);
+   for (uint32_t index = 0; index < first.size(); ++index) {
+      BOOST_CHECK_EQUAL(first[index].commit_id(), std::string(32, static_cast<char>('a' + index)));
+      BOOST_CHECK_EQUAL(first[index].accepted(), index == 0);
+      BOOST_CHECK_EQUAL(first[index].reason(), index == 0
+         ? NODE_OWNER_REJECT_REASON_NONE : NODE_OWNER_REJECT_REASON_INVALID_COMMIT);
+   }
+   check_cursor(reply_cap + 1);
+
+   // No general traffic was queued. The unsent result must wake the new epoch.
+   advance_to_due();
+   BOOST_REQUIRE_EQUAL(current_epoch(), 3u);
+   const auto rest = read_replies();
+   BOOST_REQUIRE_EQUAL(rest.size(), 1u);
+   BOOST_CHECK_EQUAL(rest.front().commit_id(), std::string(32, static_cast<char>('a' + reply_cap)));
+   BOOST_CHECK_EQUAL(rest.front().reason(), NODE_OWNER_REJECT_REASON_INVALID_COMMIT);
+   check_cursor(reply_cap + 2);
+   BOOST_CHECK(epoch_state()["due_at"].as<fc::time_point>() == fc::time_point());
 } FC_LOG_AND_RETHROW() }
 
 /// A copied public key cannot authorize an existing name, and rejection must not block a fresh claim.
@@ -2073,7 +2211,7 @@ BOOST_FIXTURE_TEST_CASE(syndicate_liq_refuses_a_key_of_another_chain_family,
    BOOST_REQUIRE_EQUAL(success(), push(
       AUTHEX_ACCOUNT, authex_abi, UWRIT_OP, "createlink"_n, mvo()
          ("chain_kind", SVM)("account", UWRIT_OP.to_string())
-         ("sig", sign_createlink(linked_sol_priv, UWRIT_OP.to_string(), SVM, link_nonce))
+         ("sig", sign_createlink(linked_sol_priv, UWRIT_OP.to_string(), SVM, link_nonce, get_chain_id()))
          ("pub_key", linked_sol_key)("nonce", link_nonce)));
    produce_block();
    const auto stranger_sol_raw = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::ed)

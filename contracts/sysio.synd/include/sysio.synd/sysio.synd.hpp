@@ -453,6 +453,14 @@ namespace sysio {
       /// `max_fee` caps the fee in shadow base units before any bucket tick or movement.
       [[sysio::action]] void desyndicate(name holder, asset quantity, uint64_t max_fee);
 
+      /// Install or replace a holder's destination on one Ethereum outpost.
+      [[sysio::action]] void setevmpayout(name holder, sysio::slug_name chain_code, std::vector<char> address,
+                                         const signature& proof, uint64_t nonce);
+
+      /// Return LIQ only if the configured destination still matches the signed address.
+      [[sysio::action]] void desyndevm(name holder, asset quantity, uint64_t max_fee,
+                                      std::vector<char> expected_address);
+
       /// Self-inline continuation after the recorded return's transfer and burn. Reads live outstanding
       /// shadow and queues its attestation without an intervening callback. Direct calls are refused.
       [[sysio::action]] void emitdesynd(uint64_t request_id);
@@ -674,6 +682,24 @@ namespace sysio {
       /// Parked rows by token, chain family and pubkey.
       using parkeds_t = kv::table<"parked"_n, parked_key, parked_row>;
 
+      struct payout_key {
+         sysio::slug_name chain_code;
+         name holder;
+         SYSLIB_SERIALIZE(payout_key, (chain_code)(holder))
+      };
+
+      /// The proven payout destination and latest proof nonce for a holder on an Ethereum outpost.
+      struct [[sysio::table("evmpayouts")]] evm_payout {
+         sysio::slug_name chain_code;
+         name holder;
+         std::vector<char> address;
+         std::vector<char> pubkey;
+         uint64_t nonce;
+         SYSLIB_SERIALIZE(evm_payout, (chain_code)(holder)(address)(pubkey)(nonce))
+      };
+
+      using evm_payouts_t = kv::table<"evmpayouts"_n, payout_key, evm_payout>;
+
       /// Stable identity of an outstanding external return. IDs are never reused.
       struct return_key {
          uint64_t request_id;
@@ -816,6 +842,9 @@ namespace sysio {
       using mismatches_t = kv::table<"mismatch"_n, mismatch_key, mismatch_row>;
 
    private:
+      void desyndicate_to(name holder, asset quantity, uint64_t max_fee,
+                          const std::vector<char>* expected_address);
+
       /// Admit `sequence` for outpost `chain_code` and advance its cursor, recording `outpost_epoch`
       /// when it is not zero; false, and nothing written, on a replay. Never throws.
       bool admit_sequence(sysio::slug_name chain_code, uint64_t sequence, uint64_t outpost_epoch);

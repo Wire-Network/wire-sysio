@@ -4,6 +4,7 @@
 #include <sysio.chalg/sysio.chalg.hpp>
 #include <sysio.chains/sysio.chains.hpp>
 #include <sysio.authex/sysio.authex.hpp>
+#include <sysio.opp.common/evm_wallet_proof.hpp>
 #include <sysio.liq/sysio.liq.hpp>
 #include <sysio.system/emissions.hpp>
 #include <sysio/slug_name.hpp>
@@ -476,6 +477,55 @@ void opreg::regoperator(name account,
 // ---------------------------------------------------------------------------
 //  joinchain / leavechain — the outpost chains a batch operator serves
 // ---------------------------------------------------------------------------
+namespace {
+
+void assert_operator_signer_can_change(name account, slug_name chain) {
+   const auto membership = opreg::membership_of(account, chain);
+   check(!membership || membership->status != opreg::chain_service_status::SERVING,
+         "leave this outpost before changing its signer");
+   check(!holds_open_seat(account, chain) && !holds_schedule_seat(account, chain),
+         "wait for the operator's remaining seats before changing its signer");
+}
+
+void reserve_evm_signer(name self, name payer, const opreg::evm_operator_signer& signer) {
+   opreg::evm_operator_signers_t signers(self);
+   auto by_address = signers.get_index<"byaddress"_n>();
+   const auto reserved = by_address.find(signer.by_address());
+   check(reserved == by_address.end() || reserved->account == signer.account,
+         "Ethereum signer is already reserved on this outpost");
+   signers.set(payer, opreg::served_chain_key{signer.chain_code, signer.account}, signer);
+}
+
+} // namespace
+
+void opreg::setevmopkey(name account, slug_name chain_code, std::vector<char> address,
+                       const signature& proof, uint64_t nonce) {
+   require_auth(account);
+   const auto op = operators_t(get_self()).try_get(operator_key{account.value});
+   check(op && op->type == OperatorType::OPERATOR_TYPE_BATCH, only_batch_serves_chains_msg);
+   check(!op->has_terminal_status(), terminal_operator_join_msg);
+   check(sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code) == opp::types::ChainKind::CHAIN_KIND_EVM,
+         "operator signer requires an active EVM outpost");
+   assert_operator_signer_can_change(account, chain_code);
+   const auto previous = evm_signer_of(account, chain_code);
+   check(!previous || nonce > previous->nonce, "operator signer proof nonce must increase");
+   const auto key = opp::verify_evm_wallet(get_self(), "setevmopkey"_n, account, chain_code, address, proof, nonce);
+   reserve_evm_signer(get_self(), ram_payer, {chain_code, account, std::move(address),
+                                           std::vector<char>(key.begin(), key.end()), nonce});
+}
+
+void opreg::clearevmkey(name account, slug_name chain_code) {
+   require_auth(account);
+   assert_operator_signer_can_change(account, chain_code);
+   auto signer = evm_signer_of(account, chain_code);
+   if (!signer || signer->address.empty()) return;
+
+   // Preserve the nonce across a release so an older proof cannot restore the reservation.
+   signer->address.clear();
+   signer->pubkey.clear();
+   evm_operator_signers_t(get_self()).set(same_payer, served_chain_key{chain_code, account}, *signer);
+}
+
 void opreg::joinchain(name account, sysio::slug_name chain_code) {
    // Privileged sysio.opreg joins on the operator's behalf at bootstrap; the link check still holds.
    if (!has_auth(get_self())) {
@@ -488,10 +538,29 @@ void opreg::joinchain(name account, sysio::slug_name chain_code) {
    check(op->type == OperatorType::OPERATOR_TYPE_BATCH, only_batch_serves_chains_msg);
    check(!op->has_terminal_status(), terminal_operator_join_msg);
 
-   // The chain's roster carries the operator's address from this link.
+   // Ethereum rosters use a reserved signer. Other outposts use the AuthX link.
    const std::optional<opp::types::ChainKind> kind = sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code);
    check(kind.has_value(), chain_not_active_outpost_msg);
-   check(authex_link_of(account, *kind).has_value(), missing_chain_link_msg);
+   if (*kind == opp::types::ChainKind::CHAIN_KIND_EVM) {
+      const auto signer = evm_signer_of(account, chain_code);
+      if (signer) {
+         check(!signer->pubkey.empty(), "set an Ethereum signer for this outpost");
+      } else {
+         // Bootstrap can reserve the account's first bound wallet. A node whose
+         // funding link is shared must prove a separate signer explicitly.
+         const auto link = authex_link_of(account, *kind);
+         check(link.has_value(), missing_chain_link_msg);
+         const auto pubkey = pubkey_to_bytes(link->pub_key);
+         check(authex::funding_account_by_key(AUTHEX_ACCOUNT, *kind, pubkey) == account,
+               "set an explicit Ethereum signer for this outpost");
+         const auto address = opp::secp256k1::evm_address_from_compressed_key(
+            std::get<fc::crypto::key_type_em>(link->pub_key));
+         check(address.has_value(), "invalid Ethereum signer");
+         reserve_evm_signer(get_self(), ram_payer, {chain_code, account, *address, pubkey, 0});
+      }
+   } else {
+      check(authex_link_of(account, *kind).has_value(), missing_chain_link_msg);
+   }
 
    servchains_t                       members(get_self());
    const served_chain_key             key{chain_code, account};
@@ -891,21 +960,21 @@ bool prune_member_dellog(sysio::slug_name chain_code, name account, uint64_t win
 
 namespace {
 
-/// Look up `account`'s registered public key for `chain_code` from
-/// `sysio.authex::links` (`bynamechain` index) and pack it into a
-/// `ChainAddress`. Returns `{UNKNOWN, []}` when the chain isn't registered
-/// or no authex link exists; the OPERATOR_ACTION audit record then carries an
-/// empty `op_address`.
-///
-/// After the refactor: `authex::links.bynamechain` is still keyed by `(name, ChainKind)`
-/// and `ChainAddress.kind` is still `ChainKind`. opreg now stores chains by
-/// slug_name; resolve via `chain_kind_for_code` first.
+/// Return the operator's reserved Ethereum signer or its AuthX key on other
+/// chains. Leave the address empty when the operator has no key for the chain.
 opp::types::ChainAddress operator_chain_address(name account, sysio::slug_name chain_code) {
    opp::types::ChainAddress addr;
    auto kind_opt = chain_kind_for_code(chain_code);
    if (!kind_opt) return addr;   // chain not registered — empty address
    const opp::types::ChainKind kind = *kind_opt;
    addr.kind = kind;
+
+   if (kind == opp::types::ChainKind::CHAIN_KIND_EVM) {
+      if (const auto signer = opreg::evm_signer_of(account, chain_code)) {
+         addr.address = signer->pubkey;
+      }
+      return addr;
+   }
 
    const std::optional<authex::links_s> link = authex_link_of(account, kind);
    if (link) {

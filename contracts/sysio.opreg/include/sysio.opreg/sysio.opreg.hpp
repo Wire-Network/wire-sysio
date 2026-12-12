@@ -244,6 +244,13 @@ namespace sysio {
       [[sysio::action]]
       void joinchain(name account, sysio::slug_name chain_code);
 
+      /// Reserve a proven Ethereum signer for this account on this outpost.
+      [[sysio::action]] void setevmopkey(name account, sysio::slug_name chain_code, std::vector<char> address,
+                                        const signature& proof, uint64_t nonce);
+
+      /// Release the reservation once all seats and service on the outpost have closed.
+      [[sysio::action]] void clearevmkey(name account, sysio::slug_name chain_code);
+
       /// Stop serving outpost `chain_code`: SERVING becomes LEFT. The operator draws no new seat there
       /// and still owes the duty of every seat it holds. Auth = `account`.
       [[sysio::action]]
@@ -565,6 +572,31 @@ namespace sysio {
       /// `account`'s membership row on outpost `chain_code`, or nullopt when it has none. Never throws.
       static std::optional<served_chain> membership_of(name account, sysio::slug_name chain_code) {
          return servchains_t(OPREG_ACCOUNT).try_get(served_chain_key{chain_code, account});
+      }
+
+      /// One reserved signer per operator and outpost. A released reservation retains its proof nonce.
+      struct [[sysio::table("evmopsigners")]] evm_operator_signer {
+         sysio::slug_name chain_code;
+         name account;
+         std::vector<char> address;
+         std::vector<char> pubkey;
+         uint64_t nonce;
+
+         static checksum256 address_key(sysio::slug_name chain, const std::vector<char>& address) {
+            const auto packed = sysio::pack(std::tie(chain, address));
+            return sha256(packed.data(), packed.size());
+         }
+
+         checksum256 by_address() const { return address_key(chain_code, address); }
+
+         SYSLIB_SERIALIZE(evm_operator_signer, (chain_code)(account)(address)(pubkey)(nonce))
+      };
+
+      using evm_operator_signers_t = kv::table<"evmopsigners"_n, served_chain_key, evm_operator_signer,
+         kv::index<"byaddress"_n, const_mem_fun<evm_operator_signer, checksum256, &evm_operator_signer::by_address>>>;
+
+      static std::optional<evm_operator_signer> evm_signer_of(name account, sysio::slug_name chain) {
+         return evm_operator_signers_t(OPREG_ACCOUNT).try_get(served_chain_key{chain, account});
       }
 
       /// True when `account` may deliver the seats it holds on outpost `chain_code`: it has a membership

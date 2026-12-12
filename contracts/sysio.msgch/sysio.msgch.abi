@@ -298,6 +298,20 @@
             ]
         },
         {
+            "name": "node_reply_cursor",
+            "base": "",
+            "fields": [
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "next",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "outbound_envelope",
             "base": "",
             "fields": [
@@ -643,6 +657,14 @@
             ]
         },
         {
+            "name": "nodereplycur",
+            "type": "node_reply_cursor",
+            "index_type": "i64",
+            "key_names": ["id"],
+            "key_types": ["uint64"],
+            "table_id": 41617
+        },
+        {
             "name": "outenvelopes",
             "type": "outbound_envelope",
             "index_type": "i64",
@@ -732,6 +754,14 @@
                 {
                     "name": "ATTESTATION_TYPE_NODE_OWNER_REG",
                     "value": 60949
+                },
+                {
+                    "name": "ATTESTATION_TYPE_NODE_OWNER_REG_V2",
+                    "value": 61000
+                },
+                {
+                    "name": "ATTESTATION_TYPE_NODE_OWNER_RESULT",
+                    "value": 61001
                 },
                 {
                     "name": "ATTESTATION_TYPE_SYNDICATE_LIQ",

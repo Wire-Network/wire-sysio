@@ -18,7 +18,7 @@
  * createlink links an external (Ethereum or Solana) key to a Wire account only with a signature, made by that
  * key, over the message
  *
- *     <public key>|<account>|<chain kind>|<nonce>|createlink auth
+ *     <public key>|<account>|<chain kind>|<nonce>|<WIRE chain ID>|createlink auth v2
  *
  * - `<public key>` is `PUB_EM_` plus the lowercase hex of the 33-byte compressed secp256k1 point for an EM key,
  *   or `PUB_ED_` plus the base58 of the raw 32-byte ed25519 point for an ED key. This is the contract's own
@@ -39,7 +39,7 @@
 namespace sysio::opp::depot::authex_link {
 
 /// Fixed last field of every createlink message.
-inline constexpr std::string_view auth_suffix = "createlink auth";
+inline constexpr std::string_view auth_suffix = "createlink auth v2";
 
 /// Separator between the message's fields.
 inline constexpr char field_separator = '|';
@@ -88,7 +88,7 @@ std::string message_public_key(const fc::crypto::public_key& key);
  * @param nonce      milliseconds since the Unix epoch.
  */
 std::string build_message(const fc::crypto::public_key& key, std::string_view account, types::ChainKind chain_kind,
-                          uint64_t nonce);
+                          uint64_t nonce, const fc::sha256& wire_chain_id);
 
 /**
  * The 32 bytes an external key of this type signs for `message`: keccak256 for EM, the printable-mapped sha256
@@ -109,9 +109,9 @@ fc::sha256 signing_digest(std::string_view message, const fc::crypto::public_key
  * @return the `SIG_EM_` or `SIG_ED_` signature for createlink's `sig` field.
  */
 fc::crypto::signature sign(const fc::crypto::private_key& key, std::string_view account, types::ChainKind chain_kind,
-                           uint64_t nonce);
+                           uint64_t nonce, const fc::sha256& wire_chain_id);
 
 /// Sign a createlink proof for the key's own chain kind (`chain_kind_for`).
-fc::crypto::signature sign(const fc::crypto::private_key& key, std::string_view account, uint64_t nonce);
+fc::crypto::signature sign(const fc::crypto::private_key& key, std::string_view account, uint64_t nonce, const fc::sha256& wire_chain_id);
 
 } // namespace sysio::opp::depot::authex_link

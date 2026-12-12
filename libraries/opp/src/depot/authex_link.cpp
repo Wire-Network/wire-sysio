@@ -52,7 +52,7 @@ std::string message_public_key(const fc::crypto::public_key& key) {
 }
 
 std::string build_message(const fc::crypto::public_key& key, std::string_view account, types::ChainKind chain_kind,
-                          uint64_t nonce) {
+                          uint64_t nonce, const fc::sha256& wire_chain_id) {
    std::string message = message_public_key(key);
    message += field_separator;
    message += account;
@@ -60,6 +60,8 @@ std::string build_message(const fc::crypto::public_key& key, std::string_view ac
    message += std::to_string(magic_enum::enum_integer(chain_kind));
    message += field_separator;
    message += std::to_string(nonce);
+   message += field_separator;
+   message += wire_chain_id.str();
    message += field_separator;
    message += auth_suffix;
    return message;
@@ -86,13 +88,13 @@ fc::sha256 signing_digest(std::string_view message, const fc::crypto::public_key
 }
 
 fc::crypto::signature sign(const fc::crypto::private_key& key, std::string_view account, types::ChainKind chain_kind,
-                           uint64_t nonce) {
+                           uint64_t nonce, const fc::sha256& wire_chain_id) {
    const auto public_key = key.get_public_key();
-   return key.sign(signing_digest(build_message(public_key, account, chain_kind, nonce), public_key));
+   return key.sign(signing_digest(build_message(public_key, account, chain_kind, nonce, wire_chain_id), public_key));
 }
 
-fc::crypto::signature sign(const fc::crypto::private_key& key, std::string_view account, uint64_t nonce) {
-   return sign(key, account, chain_kind_for(key.get_public_key()), nonce);
+fc::crypto::signature sign(const fc::crypto::private_key& key, std::string_view account, uint64_t nonce, const fc::sha256& wire_chain_id) {
+   return sign(key, account, chain_kind_for(key.get_public_key()), nonce, wire_chain_id);
 }
 
 } // namespace sysio::opp::depot::authex_link

@@ -307,6 +307,20 @@ public:
       return result;
    }
 
+   void set_active_key(name account, name signer) {
+      signed_transaction trx;
+      set_transaction_headers(trx);
+      trx.actions.emplace_back(
+         vector<permission_level>{{account, config::owner_name}},
+         updateauth{.account = account,
+                    .permission = config::active_name,
+                    .parent = config::owner_name,
+                    .auth = authority(get_public_key(signer, "active"))});
+      trx.sign(get_private_key(account, "owner"), control->get_chain_id());
+      push_transaction(trx);
+      produce_block();
+   }
+
    /// Opt `account` into `limitauthchg` so that only its `owner` may change its permissions.
    void limit_auth_changes_to_owner(name account) {
       signed_transaction trx;
@@ -1120,6 +1134,35 @@ BOOST_FIXTURE_TEST_CASE(ballot_guards_and_public_tallies, sysio_councl_tester) {
    BOOST_CHECK_EQUAL(council_member(0).to_string(), get_flight(0)["candidates"].get_array()[1].as_string());
 }
 
+BOOST_FIXTURE_TEST_CASE(shared_authority_can_sign_separate_tier_one_ballots, sysio_councl_tester) {
+   init_ready(23, 1, 1);
+   open_votes();
+   const name first = t1_owners[0];
+   const name second = t1_owners[1];
+   set_active_key(second, first);
+
+   BOOST_REQUIRE_EQUAL(success(), vote(first, {{2, {true, false, false}}}));
+   BOOST_CHECK(get_ballot(second).is_null());
+   BOOST_CHECK(failed_with(vote(first), "already voted in this round"));
+
+   signed_transaction trx;
+   set_transaction_headers(trx);
+   trx.actions.push_back(get_action(COUNCL_ACCOUNT, "vote"_n,
+      vector<permission_level>{{second, config::active_name}},
+      vote_data(second, ballot(second, {{2, {true, false, false}}}))));
+   trx.sign(get_private_key(first, "active"), control->get_chain_id());
+   BOOST_REQUIRE(!push_transaction(trx)->except);
+   produce_block();
+
+   BOOST_CHECK(!get_ballot(second).is_null());
+   BOOST_CHECK_EQUAL(get_state()["t1_ballots"].as_uint64(), 2u);
+   const auto tally = get_flight(2)["tallies"].get_array()[0];
+   BOOST_CHECK_EQUAL(tally["votes_cast"].as_uint64(), 2u);
+   BOOST_CHECK_EQUAL(tally["yes1"].as_uint64(), 2u);
+   BOOST_CHECK_EQUAL(get_flight(0)["tallies"].get_array()[0]["votes_cast"].as_uint64(), 1u);
+   BOOST_CHECK_EQUAL(get_flight(1)["tallies"].get_array()[0]["votes_cast"].as_uint64(), 1u);
+}
+
 /// Fourteen submitted ballots need ten YES; B qualifies while A's nine YES do not.
 BOOST_FIXTURE_TEST_CASE(final_yes_resolution_and_continuation, sysio_councl_tester) {
    init_ready();
@@ -1591,6 +1634,26 @@ BOOST_FIXTURE_TEST_CASE(sixteen_winners_then_five_vacancies_complete, sysio_coun
 // ===========================================================================
 //  Governance authorities
 // ===========================================================================
+
+BOOST_FIXTURE_TEST_CASE(shared_authority_counts_once_for_each_tier_one_seat, sysio_councl_tester) {
+   const auto first = NODE_DADDY;
+   const auto second = t1_owners[1];
+   forcereg_owner(second, 1);
+
+   set_active_key(second, first);
+   BOOST_REQUIRE_EQUAL(success(), syncnodes(first));
+   const auto roster = active_authority(NODE_OWNERS_AUTHORITY);
+   BOOST_CHECK(roster == supermajority_of({first, second}));
+   hand_sysio_to(NODE_OWNERS_AUTHORITY);
+   BOOST_CHECK(satisfies_sysio({first}));
+   BOOST_CHECK(!satisfies_sysio({second}));
+
+   set_active_key(second, second);
+   BOOST_CHECK(active_authority(NODE_OWNERS_AUTHORITY) == roster);
+   BOOST_CHECK(!satisfies_sysio({first}));
+   BOOST_CHECK(!satisfies_sysio({second}));
+   BOOST_CHECK(satisfies_sysio({first, second}));
+}
 
 /// syncnodes mirrors roa's tier-1 owners, and only them, into sysio.nodes@active.
 BOOST_FIXTURE_TEST_CASE(syncnodes_tracks_tier1_owners, sysio_councl_tester) {
