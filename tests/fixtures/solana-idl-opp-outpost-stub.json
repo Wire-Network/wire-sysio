@@ -766,11 +766,39 @@
         "kind": "struct",
         "fields": [
           {
+            "name": "liqsol_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "current_index",
+            "type": "u64"
+          },
+          {
+            "name": "total_shares",
+            "type": "u64"
+          },
+          {
+            "name": "last_bucket_balance",
+            "type": "u64"
+          },
+          {
             "name": "bump",
             "type": "u8"
           },
           {
-            "name": "liqsol_mint",
+            "name": "bucket_bump",
+            "type": "u8"
+          },
+          {
+            "name": "pool_bump",
+            "type": "u8"
+          },
+          {
+            "name": "bucket_authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "pool_authority",
             "type": "pubkey"
           }
         ]
@@ -820,9 +848,7 @@
           },
           {
             "name": "data",
-            "type": {
-              "vec": "u8"
-            }
+            "type": "bytes"
           }
         ]
       }
