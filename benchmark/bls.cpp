@@ -72,7 +72,7 @@ struct interface_in_benchmark {
       trx->sign( chain->get_private_key( "payloadless"_n, "active" ), chain->control.get()->get_chain_id() );
 
       // construct a packed transaction
-      ptrx = std::make_unique<packed_transaction>(*trx, sysio::chain::packed_transaction::compression_type::zlib);
+      ptrx = std::make_unique<packed_transaction>(*trx);
 
       // build transaction context from the packed transaction
       timer = std::make_unique<platform_timer>();
