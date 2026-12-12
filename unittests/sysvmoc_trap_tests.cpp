@@ -91,7 +91,14 @@ const char overlapping_memcpy_wast[] = R"=====(
 
 const char host_function_throws_wast[] = R"=====(
 (module
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (memory 1)
  (func (export "apply") (param i64 i64 i64)
   (call $sysio_assert (i32.const 0) (i32.const 0))
@@ -117,13 +124,13 @@ const char store_out_of_bounds_wast[] = R"=====(
 )
 )=====";
 
-// The data span faults while the arguments are converted, after the unaligned digest's argument proxy is built.
+// The data span faults while the arguments are converted.
 const char host_argument_out_of_bounds_wast[] = R"=====(
 (module
- (import "env" "sha256" (func $sha256 (param i32 i32 i32)))
+ (import "env" "sha256" (func $sha256 (param i32 i32 i32 i32)))
  (memory 1)
  (func (export "apply") (param i64 i64 i64)
-  (call $sha256 (i32.const 65536) (i32.const 8) (i32.const 1))
+  (call $sha256 (i32.const 65536) (i32.const 8) (i32.const 1) (i32.const 32))
  )
 )
 )=====";

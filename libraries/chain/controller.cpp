@@ -4383,10 +4383,10 @@ bool controller::is_writing_snapshot() const {
    return my->writing_snapshot.load(std::memory_order_acquire);
 }
 
-int64_t controller::set_proposed_producers( transaction_context& trx_context, vector<producer_authority> producers ) {
+void controller::set_proposed_producers( transaction_context& trx_context, vector<producer_authority> producers ) {
    assert(my->pending);
    assert(std::holds_alternative<building_block>(my->pending->_block_stage));
-   return trx_context.set_proposed_producers(std::move(producers));
+   trx_context.set_proposed_producers(std::move(producers));
 }
 
 void controller::apply_trx_block_context(trx_block_context& trx_blk_context) {

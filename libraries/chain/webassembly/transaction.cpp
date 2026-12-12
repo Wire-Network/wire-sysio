@@ -13,9 +13,11 @@ namespace sysio { namespace chain { namespace webassembly {
    }
 
    void interface::send_inline( span<const char> data ) {
-      //TODO: Why is this limit even needed? And why is it not consistently checked on actions in input or deferred transactions
-      SYS_ASSERT( data.size() < context.control.get_global_properties().configuration.max_inline_action_size, inline_action_too_big,
-                 "inline action too big" );
+      // Inline actions are created during execution, outside the input transaction's net usage limit, so this caps each
+      // one.
+      const uint32_t max_inline_action_size = context.control.get_global_properties().configuration.max_inline_action_size;
+      SYS_ASSERT( data.size() <= max_inline_action_size, inline_action_too_big,
+                  "inline action too big: {} bytes, the limit is {}", data.size(), max_inline_action_size );
 
       context.execute_inline(unpack_inline_action(data, "send_inline"));
    }

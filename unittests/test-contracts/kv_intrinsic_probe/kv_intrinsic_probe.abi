@@ -714,7 +714,12 @@
         {
             "name": "rdinoverlap",
             "base": "",
-            "fields": []
+            "fields": [
+                {
+                    "name": "which",
+                    "type": "uint32"
+                }
+            ]
         },
         {
             "name": "rdnullsz",
@@ -733,12 +738,22 @@
         {
             "name": "rdoutoverlap",
             "base": "",
-            "fields": []
+            "fields": [
+                {
+                    "name": "which",
+                    "type": "uint32"
+                }
+            ]
         },
         {
             "name": "rdoverlap",
             "base": "",
-            "fields": []
+            "fields": [
+                {
+                    "name": "which",
+                    "type": "uint32"
+                }
+            ]
         },
         {
             "name": "rdrules",

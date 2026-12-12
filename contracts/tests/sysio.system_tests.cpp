@@ -355,7 +355,6 @@ fc::mutable_variant_object config_to_variant( const sysio::chain::chain_config& 
       ( "max_transaction_cpu_usage", config.max_transaction_cpu_usage )
       ( "min_transaction_cpu_usage", config.min_transaction_cpu_usage )
       ( "max_transaction_lifetime", config.max_transaction_lifetime )
-      ( "max_transaction_delay", config.max_transaction_delay )
       ( "max_inline_action_size", config.max_inline_action_size )
       ( "max_inline_action_depth", config.max_inline_action_depth )
       ( "max_authority_depth", config.max_authority_depth )

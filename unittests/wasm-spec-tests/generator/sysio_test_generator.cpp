@@ -30,39 +30,47 @@ struct check_helper {
 // comparison at -O0 gives every check its own temporaries and exceeds the per-function local limit.
 // A canonical NaN masks off only the sign bit, so the payload must be exactly the quiet bit; an arithmetic NaN also
 // masks off the low payload bits, so only the exponent and the quiet bit must be set.
-constexpr check_helper f32_bits_check = {"check_f32_bits",
-                                         R"(   void check_f32_bits(float actual, uint32_t expected, const char* msg) {
-      sysio::check(__builtin_bit_cast(uint32_t, actual) == expected, msg);
+// Every check passes the message length: `check(bool, const char*)` calls libc strlen, which the linker places between
+// the imports and the stubs, where the merge expects the stubs.
+constexpr check_helper f32_bits_check = {
+   "check_f32_bits",
+   R"(   void check_f32_bits(float actual, uint32_t expected, const char* msg, size_t msg_len) {
+      sysio::check(__builtin_bit_cast(uint32_t, actual) == expected, msg, msg_len);
    }
 
 )"};
-constexpr check_helper f32_canonical_nan_check = {"check_f32_canonical_nan",
-                                                  R"(   void check_f32_canonical_nan(float actual, const char* msg) {
-      sysio::check((__builtin_bit_cast(uint32_t, actual) & 0x7fffffff) == 0x7fc00000, msg);
+constexpr check_helper f32_canonical_nan_check = {
+   "check_f32_canonical_nan",
+   R"(   void check_f32_canonical_nan(float actual, const char* msg, size_t msg_len) {
+      sysio::check((__builtin_bit_cast(uint32_t, actual) & 0x7fffffff) == 0x7fc00000, msg, msg_len);
    }
 
 )"};
-constexpr check_helper f32_arithmetic_nan_check = {"check_f32_arithmetic_nan",
-                                                   R"(   void check_f32_arithmetic_nan(float actual, const char* msg) {
-      sysio::check((__builtin_bit_cast(uint32_t, actual) & 0x7fc00000) == 0x7fc00000, msg);
+constexpr check_helper f32_arithmetic_nan_check = {
+   "check_f32_arithmetic_nan",
+   R"(   void check_f32_arithmetic_nan(float actual, const char* msg, size_t msg_len) {
+      sysio::check((__builtin_bit_cast(uint32_t, actual) & 0x7fc00000) == 0x7fc00000, msg, msg_len);
    }
 
 )"};
-constexpr check_helper f64_bits_check = {"check_f64_bits",
-                                         R"(   void check_f64_bits(double actual, uint64_t expected, const char* msg) {
-      sysio::check(__builtin_bit_cast(uint64_t, actual) == expected, msg);
+constexpr check_helper f64_bits_check = {
+   "check_f64_bits",
+   R"(   void check_f64_bits(double actual, uint64_t expected, const char* msg, size_t msg_len) {
+      sysio::check(__builtin_bit_cast(uint64_t, actual) == expected, msg, msg_len);
    }
 
 )"};
-constexpr check_helper f64_canonical_nan_check = {"check_f64_canonical_nan",
-                                                  R"(   void check_f64_canonical_nan(double actual, const char* msg) {
-      sysio::check((__builtin_bit_cast(uint64_t, actual) & 0x7fffffffffffffff) == 0x7ff8000000000000, msg);
+constexpr check_helper f64_canonical_nan_check = {
+   "check_f64_canonical_nan",
+   R"(   void check_f64_canonical_nan(double actual, const char* msg, size_t msg_len) {
+      sysio::check((__builtin_bit_cast(uint64_t, actual) & 0x7fffffffffffffff) == 0x7ff8000000000000, msg, msg_len);
    }
 
 )"};
-constexpr check_helper f64_arithmetic_nan_check = {"check_f64_arithmetic_nan",
-                                                   R"(   void check_f64_arithmetic_nan(double actual, const char* msg) {
-      sysio::check((__builtin_bit_cast(uint64_t, actual) & 0x7ff8000000000000) == 0x7ff8000000000000, msg);
+constexpr check_helper f64_arithmetic_nan_check = {
+   "check_f64_arithmetic_nan",
+   R"(   void check_f64_arithmetic_nan(double actual, const char* msg, size_t msg_len) {
+      sysio::check((__builtin_bit_cast(uint64_t, actual) & 0x7ff8000000000000) == 0x7ff8000000000000, msg, msg_len);
    }
 
 )"};
@@ -425,14 +433,16 @@ string write_test_function_call(string function_name, picojson::object test, int
    }
    func_call << ")";
 
-   const string fail_message = "\"" + function_name + " fail " + to_string(var_index) + "\"";
+   // The message and its length: see the check helpers for why the length is explicit.
+   const string fail_text         = function_name + " fail " + to_string(var_index);
+   const string fail_message_args = "\"" + fail_text + "\", " + to_string(fail_text.size());
    if (float_check) {
       used_check_helpers.insert(float_check->name);
       out << "      " << float_check->name << "(" << func_call.str();
       if (!is_nan_command) {
          out << ", (" << float_bits_type(return_type) << ")" << return_val;
       }
-      out << ", " << fail_message << ");\n\n";
+      out << ", " << fail_message_args << ");\n\n";
       return out.str();
    }
 
@@ -452,7 +462,7 @@ string write_test_function_call(string function_name, picojson::object test, int
       }
       out << " == ";
       out << "(" << c_type(return_type) << ")" << return_val;
-      out << ", " << fail_message;
+      out << ", " << fail_message_args;
       out << ");\n\n";
    } else {
       // If there's no expected return, just call the function to prove it doesn't blow up.

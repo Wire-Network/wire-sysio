@@ -121,7 +121,6 @@ public:
          ("max_transaction_cpu_usage", 1000000 + n )
          ("min_transaction_cpu_usage", 100 + n )
          ("max_transaction_lifetime", 3600 + n)
-         ("max_transaction_delay", 10*86400+n)
          ("max_inline_action_size", 524287 + n)
          ("max_inline_action_depth", 4 + n)
          ("max_authority_depth", 6 + n)

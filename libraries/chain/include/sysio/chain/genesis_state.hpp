@@ -29,7 +29,6 @@ struct genesis_state {
       .min_transaction_cpu_usage            = config::default_min_transaction_cpu_usage,
 
       .max_transaction_lifetime             = config::default_max_trx_lifetime,
-      .max_transaction_delay                = config::default_max_trx_delay,
       .max_inline_action_size               = config::default_max_inline_action_size,
       .max_inline_action_depth              = config::default_max_inline_action_depth,
       .max_authority_depth                  = config::default_max_auth_depth,

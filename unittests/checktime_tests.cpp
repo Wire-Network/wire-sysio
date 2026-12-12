@@ -953,7 +953,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(checktime_intrinsic, T, validating_testers) { try 
   (type $_1 (func (param i64 i64 i64)))
   (export "apply" (func $apply))
    (import "env" "memmove" (func $memmove (param i32 i32 i32) (result i32)))
-   (import "env" "printui" (func $printui (param i64)))
   (memory $0 1)
 
   (func $apply (type $_1)
@@ -962,7 +961,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(checktime_intrinsic, T, validating_testers) { try 
     (param $2 i64)
     (drop (grow_memory (i32.const 527)))
 
-    (call $printui (i64.const 11))
 )CONTRACT";
 
         for(unsigned int i = 0; i < 5000; ++i) {

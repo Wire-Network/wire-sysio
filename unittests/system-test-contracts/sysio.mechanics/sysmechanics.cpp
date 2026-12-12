@@ -25,11 +25,11 @@ CONTRACT sysmechanics : public sysio::contract {
             
             int p;
 
-            //sysio::print_f("Mersenne primes:\n");
+            //sysio::print_fmt("Mersenne primes:\n");
             for (p = 2; p <= CPU_PRIME_MAX; p += 1) {
                 if (is_prime(p) && is_mersenne_prime(p)) {
                     // We need to keep an eye on this to make sure it doesn't get optimized out. So far so good.
-                    //sysio::print_f(" %u", p);
+                    //sysio::print_fmt(" {}", p);
                 }
             }
         }
@@ -55,7 +55,7 @@ CONTRACT sysmechanics : public sysio::contract {
 
             // Read
             for (const auto& row: ramdata) {
-                //sysio::print_f("read %d: %s\n", row.id, row.one);
+                //sysio::print_fmt("read {}: {}\n", row.id, row.one);
                 i = row.id;
             }
 

@@ -16,27 +16,77 @@
 #include <algorithm>
 #include <span>
 
-// bls implementation
 namespace {
    using sysio::chain::span;
    using sysio::chain::webassembly::return_code;
    using bls12_381::from_mont;
+
+   // Fixed sizes of the crypto intrinsics' buffers. A wrong size throws; only invalid data returns failure.
+   constexpr size_t digest_size            = 32;   ///< sha256 digest a signature covers
+   constexpr size_t ed25519_signature_size = 64;
+   constexpr size_t ed25519_key_size       = 32;
+   constexpr size_t k1_signature_size      = 65;   ///< r, s and the recovery id
+   constexpr size_t k1_uncompressed_size   = 65;   ///< 0x04 prefix, x, y
+   constexpr size_t bn128_point_size       = 64;
+   constexpr size_t bn128_scalar_size      = 32;
+   constexpr size_t bn128_pair_size        = 192;  ///< one G1 and one G2 point
+   constexpr size_t blake2f_state_size     = 64;
+   constexpr size_t blake2f_message_size   = 128;
+   constexpr size_t blake2f_offset_size    = 8;
+   constexpr size_t blake2f_result_size    = 64;
+   constexpr size_t bls_g1_size            = 96;
+   constexpr size_t bls_g2_size            = 192;
+   constexpr size_t bls_fp_size            = 48;
+   constexpr size_t bls_fp2_size           = 96;
+   constexpr size_t bls_scalar_size        = 32;
+   constexpr size_t bls_wide_scalar_size   = 64;
+   constexpr size_t bls_gt_size            = 576;
+
+   /// Copies a digest the caller passed as bytes into an fc digest type, after checking its size.
+   template <typename Digest>
+   Digest to_digest(span<const char> bytes, const char* intrinsic, const char* what) {
+      sysio::chain::assert_buffer_size(bytes.size(), sizeof(Digest), intrinsic, what);
+      Digest digest;
+      std::memcpy(digest.data(), bytes.data(), sizeof(Digest));
+      return digest;
+   }
+
+   /// Hashes data and writes the digest to the caller's buffer, whose size is checked before any hashing.
+   template <typename Digest>
+   void hash_into(const sysio::chain::transaction_context& trx_context, span<const char> data, span<char> out,
+                  const char* intrinsic) {
+      sysio::chain::assert_buffer_size(out.size(), sizeof(Digest), intrinsic, "digest");
+      const Digest digest = trx_context.hash_with_checktime<Digest>(data.data(), data.size());
+      std::memcpy(out.data(), digest.data(), sizeof(Digest));
+   }
+
+   /// Divides a packed list into elements of element_size bytes. A size that is not a whole, nonzero number of
+   /// elements throws.
+   size_t element_count(span<const char> list, size_t element_size, const char* intrinsic, const char* what) {
+      SYS_ASSERT(!list.empty() && list.size() % element_size == 0, sysio::chain::wasm_execution_error,
+                 "{}: {} must be a nonzero multiple of {} bytes, got {}", intrinsic, what, element_size, list.size());
+      return list.size() / element_size;
+   }
 }
 
 namespace sysio::chain::webassembly {
 
-   int32_t interface::ed25519_verify(span<const char> sig, span<const char> pub, span<const char> msg) const {
-      if (msg.size() > config::max_ed25519_message_size)
-         return return_code::failure;
+   int32_t interface::ed25519_verify(span<const char> msg, span<const char> sig, span<const char> pub) const {
+      SYS_ASSERT(msg.size() <= config::max_ed25519_message_size, wasm_execution_error,
+                 "ed25519_verify: message must be at most {} bytes, got {}", config::max_ed25519_message_size,
+                 msg.size());
+      assert_buffer_size(sig.size(), ed25519_signature_size, "ed25519_verify", "signature");
+      assert_buffer_size(pub.size(), ed25519_key_size, "ed25519_verify", "public key");
 
       // One bounded verification; the WASM runtime enforces the deadline when execution resumes.
       return fc::crypto::ed::verify_detached(std::as_bytes(sig), std::as_bytes(msg), std::as_bytes(pub))
                 ? return_code::success : return_code::failure;
    }
 
-   void interface::assert_recover_key( aligned_ptr<const fc::sha256> digest,
+   void interface::assert_recover_key( span<const char> digest_bytes,
                                        span<const char> sig,
                                        span<const char> pub ) const {
+      const auto digest = to_digest<fc::sha256>( digest_bytes, "assert_recover_key", "digest" );
       fc::crypto::signature s;
       fc::crypto::public_key p;
       fc::datastream<const char*> ds( sig.data(), sig.size() );
@@ -61,160 +111,158 @@ namespace sysio::chain::webassembly {
       // Every signature type, including ed25519, takes the same recover-then-compare path that recover_key and
       // transaction authorization use. ed25519 signatures embed the signer's public key, and
       // ed::signature_shim::recover verifies the signature (over the hex-encoded digest, matching sign_sha256)
-      // before returning that embedded key, so the comparison below still proves possession. A separate
-      // libsodium raw-digest verify previously lived here and silently disagreed with recover_key about
-      // which payload was signed; one shared path makes such divergence impossible by construction.
-      auto check = fc::crypto::public_key::recover( s, *digest );
+      // before returning that embedded key, so the comparison below still proves possession.
+      auto check = fc::crypto::public_key::recover( s, digest );
       SYS_ASSERT( check == p,
                   crypto_api_exception,
                   "Error expected key different than recovered key" );
    }
 
-   int32_t interface::recover_key( aligned_ptr<const fc::sha256> digest,
+   int32_t interface::recover_key( span<const char> digest_bytes,
                                    span<const char> sig,
                                    span<char> pub ) const {
-      // recover_key is the rc-returning variant of signature recovery: contract-observable failure modes (bad sig
-      // structure, unactivated / unknown sig variant, variable-size component over
-      // config::max_signature_variable_size, secp256k1 / r1 / ed recovery math failure) surface as rc = -1 so
-      // callers can accept untrusted user-submitted signatures without aborting the transaction. Contracts that want
-      // the throw-on-any-failure semantics use assert_recover_key instead.
+      // Contract-observable failures of the signature itself (bad structure, unknown variant, a variable-size component
+      // over config::max_signature_variable_size, recovery math) return -1, so callers can accept untrusted signatures
+      // without aborting the transaction. Contracts that want an abort use assert_recover_key.
+      const auto digest = to_digest<fc::sha256>( digest_bytes, "recover_key", "digest" );
       fc::crypto::signature s;
       try {
          fc::datastream<const char*> ds( sig.data(), sig.size() );
          fc::raw::unpack( ds, s );
          if ( ds.remaining() != 0 )
-            return -1;  // trailing bytes
+            return return_code::failure;  // trailing bytes
       } catch ( const fc::exception& ) {
-         return -1;  // empty / truncated / bad-variant-tag sig
+         return return_code::failure;  // empty / truncated / bad-variant-tag sig
       }
 
       using sig_type = fc::crypto::signature::sig_type;
       if ( !s.contains_type(sig_type::k1, sig_type::r1, sig_type::wa, sig_type::em, sig_type::ed) )
-         return -1;  // unknown or not-yet-activated sig variant
+         return return_code::failure;  // unknown or not-yet-activated sig variant
 
       try {
          assert_signature_variable_size( s );
       } catch ( const sig_variable_size_limit_exception& ) {
-         return -1;  // variable-size component over config::max_signature_variable_size
+         return return_code::failure;  // variable-size component over config::max_signature_variable_size
       }
 
       fc::crypto::public_key recovered;
       try {
-         recovered = fc::crypto::public_key::recover( s, *digest );
+         recovered = fc::crypto::public_key::recover( s, digest );
       } catch ( const fc::exception& ) {
-         return -1;  // bad recovery byte / off-curve r,s / ed25519 verify failure
+         return return_code::failure;  // bad recovery byte / off-curve r,s / ed25519 verify failure
       }
 
-      // Unified small-buffer contract for every signature variant: memcpy min(pub.size(), needed) of the packed
-      // key into the caller's buffer and always return the full required size. Callers can use "query with
-      // buffer=0, allocate, call again" OR the classic "pre-allocate optimistic size + shrink-or-retry on return"
-      // pattern CDT uses. Fast path when the buffer fits (the overwhelmingly common case for CDT-generated
-      // 256-byte optimistic buffers) keeps the in-place datastream pack, so the heap allocation in fc::raw::pack
-      // is paid only on the adversarial under-sized-buffer path.
-      const auto needed = fc::raw::pack_size(recovered);
-      if ( needed <= pub.size() ) {
-         fc::datastream<char*> out_ds(pub.data(), needed);
-         fc::raw::pack(out_ds, recovered);
-      } else if ( pub.size() > 0 ) {
-         auto packed_pubkey = fc::raw::pack(recovered);
-         std::memcpy(pub.data(), packed_pubkey.data(), pub.size());
-      }
-      return static_cast<int32_t>(needed);
+      return static_cast<int32_t>( copy_to_buffer( fc::raw::pack( recovered ), pub ) );
    }
 
-   void interface::assert_sha256(span<const char> data, aligned_ptr<const fc::sha256> hash_val) const {
+   void interface::assert_sha256(span<const char> data, span<const char> hash_val) const {
+      const auto expected = to_digest<fc::sha256>( hash_val, "assert_sha256", "digest" );
       auto result = context.trx_context.hash_with_checktime<fc::sha256>( data.data(), data.size() );
-      SYS_ASSERT( result == *hash_val, crypto_api_exception, "hash mismatch" );
+      SYS_ASSERT( result == expected, crypto_api_exception, "hash mismatch" );
    }
 
-   void interface::assert_sha1(span<const char> data, aligned_ptr<const fc::sha1> hash_val) const {
+   void interface::assert_sha1(span<const char> data, span<const char> hash_val) const {
+      const auto expected = to_digest<fc::sha1>( hash_val, "assert_sha1", "digest" );
       auto result = context.trx_context.hash_with_checktime<fc::sha1>( data.data(), data.size() );
-      SYS_ASSERT( result == *hash_val, crypto_api_exception, "hash mismatch" );
+      SYS_ASSERT( result == expected, crypto_api_exception, "hash mismatch" );
    }
 
-   void interface::assert_sha512(span<const char> data, aligned_ptr<const fc::sha512> hash_val) const {
+   void interface::assert_sha512(span<const char> data, span<const char> hash_val) const {
+      const auto expected = to_digest<fc::sha512>( hash_val, "assert_sha512", "digest" );
       auto result = context.trx_context.hash_with_checktime<fc::sha512>( data.data(), data.size() );
-      SYS_ASSERT( result == *hash_val, crypto_api_exception, "hash mismatch" );
+      SYS_ASSERT( result == expected, crypto_api_exception, "hash mismatch" );
    }
 
-   void interface::assert_ripemd160(span<const char> data, aligned_ptr<const fc::ripemd160> hash_val) const {
+   void interface::assert_ripemd160(span<const char> data, span<const char> hash_val) const {
+      const auto expected = to_digest<fc::ripemd160>( hash_val, "assert_ripemd160", "digest" );
       auto result = context.trx_context.hash_with_checktime<fc::ripemd160>( data.data(), data.size() );
-      SYS_ASSERT( result == *hash_val, crypto_api_exception, "hash mismatch" );
+      SYS_ASSERT( result == expected, crypto_api_exception, "hash mismatch" );
    }
 
-   void interface::sha1(span<const char> data, aligned_ptr<fc::sha1> hash_val) const {
-      *hash_val = context.trx_context.hash_with_checktime<fc::sha1>( data.data(), data.size() );
+   void interface::sha1(span<const char> data, span<char> hash_val) const {
+      hash_into<fc::sha1>( context.trx_context, data, hash_val, "sha1" );
    }
 
-   void interface::sha256(span<const char> data, aligned_ptr<fc::sha256> hash_val) const {
-      *hash_val = context.trx_context.hash_with_checktime<fc::sha256>( data.data(), data.size() );
+   void interface::sha256(span<const char> data, span<char> hash_val) const {
+      hash_into<fc::sha256>( context.trx_context, data, hash_val, "sha256" );
    }
 
-   void interface::sha512(span<const char> data, aligned_ptr<fc::sha512> hash_val) const {
-      *hash_val = context.trx_context.hash_with_checktime<fc::sha512>( data.data(), data.size() );
+   void interface::sha512(span<const char> data, span<char> hash_val) const {
+      hash_into<fc::sha512>( context.trx_context, data, hash_val, "sha512" );
    }
 
-   void interface::ripemd160(span<const char> data, aligned_ptr<fc::ripemd160> hash_val) const {
-      *hash_val = context.trx_context.hash_with_checktime<fc::ripemd160>( data.data(), data.size() );
+   void interface::ripemd160(span<const char> data, span<char> hash_val) const {
+      hash_into<fc::ripemd160>( context.trx_context, data, hash_val, "ripemd160" );
    }
 
    int32_t interface::alt_bn128_add(span<const char> op1, span<const char> op2, span<char> result ) const {
-      if (op1.size() != 64 ||  op2.size() != 64 ||  result.size() != 64 ||
-         bn256::g1_add(std::span<const uint8_t, 64>{(const uint8_t*)op1.data(), 64},
-                       std::span<const uint8_t, 64>{(const uint8_t*)op2.data(), 64},
-                       std::span<uint8_t, 64>{ (uint8_t*)result.data(), 64}) == -1)
+      assert_buffer_size( op1.size(), bn128_point_size, "alt_bn128_add", "first operand" );
+      assert_buffer_size( op2.size(), bn128_point_size, "alt_bn128_add", "second operand" );
+      assert_buffer_size( result.size(), bn128_point_size, "alt_bn128_add", "result" );
+      if (bn256::g1_add(std::span<const uint8_t, bn128_point_size>{(const uint8_t*)op1.data(), bn128_point_size},
+                        std::span<const uint8_t, bn128_point_size>{(const uint8_t*)op2.data(), bn128_point_size},
+                        std::span<uint8_t, bn128_point_size>{(uint8_t*)result.data(), bn128_point_size}) == -1)
          return return_code::failure;
       return return_code::success;
    }
 
    int32_t interface::alt_bn128_mul(span<const char> g1_point, span<const char> scalar, span<char> result) const {
-      if (g1_point.size() != 64 ||  scalar.size() != 32 ||  result.size() != 64 ||
-         bn256::g1_scalar_mul(std::span<const uint8_t, 64>{(const uint8_t*)g1_point.data(), 64},
-                              std::span<const uint8_t, 32>{(const uint8_t*)scalar.data(), 32},
-                              std::span<uint8_t, 64>{ (uint8_t*)result.data(), 64}) == -1)
+      assert_buffer_size( g1_point.size(), bn128_point_size, "alt_bn128_mul", "point" );
+      assert_buffer_size( scalar.size(), bn128_scalar_size, "alt_bn128_mul", "scalar" );
+      assert_buffer_size( result.size(), bn128_point_size, "alt_bn128_mul", "result" );
+      if (bn256::g1_scalar_mul(std::span<const uint8_t, bn128_point_size>{(const uint8_t*)g1_point.data(), bn128_point_size},
+                               std::span<const uint8_t, bn128_scalar_size>{(const uint8_t*)scalar.data(), bn128_scalar_size},
+                               std::span<uint8_t, bn128_point_size>{(uint8_t*)result.data(), bn128_point_size}) == -1)
          return return_code::failure;
       return return_code::success;
    }
 
    int32_t interface::alt_bn128_pair(span<const char> g1_g2_pairs) const {
+      SYS_ASSERT(g1_g2_pairs.size() % bn128_pair_size == 0, wasm_execution_error,
+                 "alt_bn128_pair: input must be a multiple of {} bytes, got {}", bn128_pair_size, g1_g2_pairs.size());
       auto checktime = [this]() { context.trx_context.checktime(); };
       auto res = bn256::pairing_check({(const uint8_t*)g1_g2_pairs.data(), g1_g2_pairs.size()} , checktime);
       if (res == -1)
          return return_code::failure;
-      else
-         return res? 0 : 1;
+      constexpr int32_t pairing_holds = 1;
+      constexpr int32_t pairing_fails = 0;
+      return res ? pairing_holds : pairing_fails;
    }
 
    int32_t interface::mod_exp(span<const char> base,
                               span<const char> exp,
                               span<const char> modulus,
                               span<char> out) const {
-      if (base.size() > config::max_mod_exp_operand_size || modulus.size() > config::max_mod_exp_operand_size)
-         return return_code::failure;
+      SYS_ASSERT(base.size() <= config::max_mod_exp_operand_size, wasm_execution_error,
+                 "mod_exp: base must be at most {} bytes, got {}", config::max_mod_exp_operand_size, base.size());
+      SYS_ASSERT(modulus.size() <= config::max_mod_exp_operand_size, wasm_execution_error,
+                 "mod_exp: modulus must be at most {} bytes, got {}", config::max_mod_exp_operand_size, modulus.size());
+      assert_buffer_size( out.size(), modulus.size(), "mod_exp", "result" );
 
       auto checktime = [this]() { context.trx_context.checktime(); };
 
       auto maybe_err = fc::modexp(base, exp, modulus, checktime);
       if(std::holds_alternative<fc::modular_arithmetic_error>(maybe_err)) {
-         return return_code::failure;
+         return return_code::failure;  // zero-length modulus
       }
 
       const auto& res = std::get<bytes>(maybe_err);
-
-      if( out.size() != res.size() )
-         return return_code::failure;
-
       std::memcpy( out.data(), res.data(), res.size() );
       return return_code::success;
    }
 
-   int32_t interface::blake2_f( uint32_t rounds,
-                                span<const char> state,
-                                span<const char> message,
-                                span<const char> t0_offset,
-                                span<const char> t1_offset,
-                                bool final,
-                                span<char> out) const {
+   void interface::blake2_f( uint32_t rounds,
+                             span<const char> state,
+                             span<const char> message,
+                             span<const char> t0_offset,
+                             span<const char> t1_offset,
+                             bool final,
+                             span<char> out) const {
+      assert_buffer_size( state.size(), blake2f_state_size, "blake2_f", "state" );
+      assert_buffer_size( message.size(), blake2f_message_size, "blake2_f", "message" );
+      assert_buffer_size( t0_offset.size(), blake2f_offset_size, "blake2_f", "t0 offset" );
+      assert_buffer_size( t1_offset.size(), blake2f_offset_size, "blake2_f", "t1 offset" );
+      assert_buffer_size( out.size(), blake2f_result_size, "blake2_f", "result" );
 
       bytes bstate(state.data(), state.data() + state.size());
       bytes bmessage(message.data(), message.data() + message.size());
@@ -224,39 +272,36 @@ namespace sysio::chain::webassembly {
       auto checktime = [this]() { context.trx_context.checktime(); };
 
       auto maybe_err = fc::blake2b(rounds, bstate, bmessage, bt0_offset, bt1_offset, final, checktime);
-      if(std::holds_alternative<fc::blake2b_error>(maybe_err)) {
-         return return_code::failure;
-      }
+      // fc::blake2b fails only on input sizes, which are checked above.
+      SYS_ASSERT( std::holds_alternative<bytes>(maybe_err), wasm_execution_error, "blake2_f: unexpected input error" );
 
       const auto& res = std::get<bytes>(maybe_err);
-
-      if( out.size() != res.size() )
-         return return_code::failure;
-
       std::memcpy( out.data(), res.data(), res.size() );
-      return return_code::success;
    }
 
-   int32_t interface::blake2b_256( span<const char> data, span<char> result ) const {
-      // sanity‐check sizes
-      if( result.size() != BLAKE2B256_DIGEST_LENGTH )
-         return return_code::failure;
-
-      // BLAKE2B256 takes uint8_t*, so cast away const‐char
-      auto in_bytes = reinterpret_cast<const uint8_t*>(data.data());
-      auto out_bytes = reinterpret_cast<uint8_t*>(result.data());
-      try {
-          BLAKE2B256( in_bytes, data.size(), out_bytes );
-      } catch( ... ) {
-          return return_code::failure;
+   void interface::blake2b_256( span<const char> data, span<char> result ) const {
+      assert_buffer_size( result.size(), BLAKE2B256_DIGEST_LENGTH, "blake2b_256", "digest" );
+      const size_t bs = config::hashing_checktime_block_size;
+      BLAKE2B_CTX ctx;
+      BLAKE2B256_Init( &ctx );
+      const char* next = data.data();
+      size_t remaining = data.size();
+      while ( remaining > bs ) {
+         BLAKE2B256_Update( &ctx, next, bs );
+         next      += bs;
+         remaining -= bs;
+         context.trx_context.checktime();
       }
-      return return_code::success;
-  }
+      BLAKE2B256_Update( &ctx, next, remaining );
+      BLAKE2B256_Final( reinterpret_cast<uint8_t*>( result.data() ), &ctx );
+   }
 
    void interface::sha3( span<const char> input, span<char> output, bool keccak ) const {
-      const size_t bs = sysio::chain::config::hashing_checktime_block_size;
+      constexpr size_t sha3_digest_size = 32;
+      assert_buffer_size( output.size(), sha3_digest_size, "sha3", "digest" );
+      const size_t bs = config::hashing_checktime_block_size;
       const char* data = input.data();
-      uint32_t datalen = input.size();
+      size_t datalen = input.size();
       fc::sha3::encoder enc;
       while ( datalen > bs ) {
          enc.write( data, bs);
@@ -266,13 +311,14 @@ namespace sysio::chain::webassembly {
       }
       enc.write( data, datalen);
       auto res = enc.result(!keccak);
-
-      SYS_ASSERT( output.size() == res.data_size(), wasm_execution_error, "sha3 output must be {} bytes, got {}",
-                  res.data_size(), output.size() );
       std::memcpy( output.data(), res.data(), res.data_size() );
    }
 
-   int32_t interface::k1_recover( span<const char> signature, span<const char> digest, span<char> pub) const {
+   int32_t interface::k1_recover( span<const char> digest, span<const char> signature, span<char> pub) const {
+      assert_buffer_size( digest.size(), digest_size, "k1_recover", "digest" );
+      assert_buffer_size( signature.size(), k1_signature_size, "k1_recover", "signature" );
+      assert_buffer_size( pub.size(), k1_uncompressed_size, "k1_recover", "public key" );
+
       bytes bsignature(signature.data(), signature.data() + signature.size());
       bytes bdigest(digest.data(), digest.data() + digest.size());
 
@@ -282,53 +328,50 @@ namespace sysio::chain::webassembly {
       }
 
       const auto& res = std::get<bytes>(maybe_err);
-
-      if( pub.size() != res.size() )
-         return return_code::failure;
-
+      SYS_ASSERT( res.size() == pub.size(), wasm_execution_error, "k1_recover: unexpected key size {}", res.size() );
       std::memcpy( pub.data(), res.data(), res.size() );
       return return_code::success;
    }
 
    int32_t interface::bls_g1_add(span<const char> op1, span<const char> op2, span<char> result) const {
-      if(op1.size() != 96 ||  op2.size() != 96 ||  result.size() != 96)
-         return return_code::failure;
-      std::optional<bls12_381::g1> a = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, 96>((const uint8_t*)op1.data(), 96), {.check_valid = true, .to_mont = true});
-      std::optional<bls12_381::g1> b = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, 96>((const uint8_t*)op2.data(), 96), {.check_valid = true, .to_mont = true});
+      assert_buffer_size(op1.size(), bls_g1_size, "bls_g1_add", "first operand");
+      assert_buffer_size(op2.size(), bls_g1_size, "bls_g1_add", "second operand");
+      assert_buffer_size(result.size(), bls_g1_size, "bls_g1_add", "result");
+      std::optional<bls12_381::g1> a = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, bls_g1_size>((const uint8_t*)op1.data(), bls_g1_size), {.check_valid = true, .to_mont = true});
+      std::optional<bls12_381::g1> b = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, bls_g1_size>((const uint8_t*)op2.data(), bls_g1_size), {.check_valid = true, .to_mont = true});
       if(!a || !b)
          return return_code::failure;
       bls12_381::g1 c = a->add(*b);
-      c.toAffineBytesLE(std::span<uint8_t, 96>((uint8_t*)result.data(), 96), from_mont::yes);
+      c.toAffineBytesLE(std::span<uint8_t, bls_g1_size>((uint8_t*)result.data(), bls_g1_size), from_mont::yes);
       return return_code::success;
    }
 
    int32_t interface::bls_g2_add(span<const char> op1, span<const char> op2, span<char> result) const {
-      if(op1.size() != 192 ||  op2.size() != 192 ||  result.size() != 192)
-         return return_code::failure;
-      std::optional<bls12_381::g2> a = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, 192>((const uint8_t*)op1.data(), 192), {.check_valid = true, .to_mont = true});
-      std::optional<bls12_381::g2> b = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, 192>((const uint8_t*)op2.data(), 192), {.check_valid = true, .to_mont = true});
+      assert_buffer_size(op1.size(), bls_g2_size, "bls_g2_add", "first operand");
+      assert_buffer_size(op2.size(), bls_g2_size, "bls_g2_add", "second operand");
+      assert_buffer_size(result.size(), bls_g2_size, "bls_g2_add", "result");
+      std::optional<bls12_381::g2> a = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, bls_g2_size>((const uint8_t*)op1.data(), bls_g2_size), {.check_valid = true, .to_mont = true});
+      std::optional<bls12_381::g2> b = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, bls_g2_size>((const uint8_t*)op2.data(), bls_g2_size), {.check_valid = true, .to_mont = true});
       if(!a || !b)
          return return_code::failure;
       bls12_381::g2 c = a->add(*b);
-      c.toAffineBytesLE(std::span<uint8_t, 192>((uint8_t*)result.data(), 192), from_mont::yes);
+      c.toAffineBytesLE(std::span<uint8_t, bls_g2_size>((uint8_t*)result.data(), bls_g2_size), from_mont::yes);
       return return_code::success;
    }
 
-   int32_t interface::bls_g1_weighted_sum(span<const char> points, span<const char> scalars, const uint32_t n, span<char> result) const {
-      // 64-bit size math: n*96 / n*32 in uint32_t would wrap modulo 2^32 and could match an
-      // undersized span, letting the i*96 / i*32 reads below run past the validated buffer.
-      const size_t sz = n;
-      if(n == 0 || points.size() != sz*96 ||  scalars.size() != sz*32 ||  result.size() != 96)
-         return return_code::failure;
+   int32_t interface::bls_g1_weighted_sum(span<const char> points, span<const char> scalars, span<char> result) const {
+      const size_t n = element_count(points, bls_g1_size, "bls_g1_weighted_sum", "points");
+      assert_buffer_size(scalars.size(), n * bls_scalar_size, "bls_g1_weighted_sum", "scalars");
+      assert_buffer_size(result.size(), bls_g1_size, "bls_g1_weighted_sum", "result");
 
       // Use much efficient scale for the special case of n == 1.
       if (1 == n) {
-         std::optional<bls12_381::g1> a = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, 96>((const uint8_t*)points.data(), 96), {.check_valid = true, .to_mont = true});
+         std::optional<bls12_381::g1> a = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, bls_g1_size>((const uint8_t*)points.data(), bls_g1_size), {.check_valid = true, .to_mont = true});
          if(!a)
             return return_code::failure;
-         std::array<uint64_t, 4> b = bls12_381::scalar::fromBytesLE<4>(std::span<uint8_t, 32>((uint8_t*)scalars.data(), 32));
+         std::array<uint64_t, 4> b = bls12_381::scalar::fromBytesLE<4>(std::span<const uint8_t, bls_scalar_size>((const uint8_t*)scalars.data(), bls_scalar_size));
          bls12_381::g1 c = a->scale(b);
-         c.toAffineBytesLE(std::span<uint8_t, 96>((uint8_t*)result.data(), 96), from_mont::yes);
+         c.toAffineBytesLE(std::span<uint8_t, bls_g1_size>((uint8_t*)result.data(), bls_g1_size), from_mont::yes);
          return return_code::success;
       }
 
@@ -336,37 +379,35 @@ namespace sysio::chain::webassembly {
       std::vector<std::array<uint64_t, 4>> sv;
       pv.reserve(n);
       sv.reserve(n);
-      for(uint32_t i = 0; i < n; i++)
+      for(size_t i = 0; i < n; i++)
       {
-         std::optional<bls12_381::g1> p = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, 96>((const uint8_t*)points.data() + i*96, 96), {.check_valid = true, .to_mont = true});
+         std::optional<bls12_381::g1> p = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, bls_g1_size>((const uint8_t*)points.data() + i*bls_g1_size, bls_g1_size), {.check_valid = true, .to_mont = true});
          if(!p.has_value())
             return return_code::failure;
-         std::array<uint64_t, 4> s = bls12_381::scalar::fromBytesLE<4>(std::span<const uint8_t, 32>((const uint8_t*)scalars.data() + i*32, 32));
+         std::array<uint64_t, 4> s = bls12_381::scalar::fromBytesLE<4>(std::span<const uint8_t, bls_scalar_size>((const uint8_t*)scalars.data() + i*bls_scalar_size, bls_scalar_size));
          pv.push_back(p.value());
          sv.push_back(s);
          if(i%10 == 0)
             context.trx_context.checktime();
       }
       bls12_381::g1 r = bls12_381::g1::weightedSum(pv, sv, [this](){ context.trx_context.checktime();}); // accessing value is safe
-      r.toAffineBytesLE(std::span<uint8_t, 96>((uint8_t*)result.data(), 96), from_mont::yes);
+      r.toAffineBytesLE(std::span<uint8_t, bls_g1_size>((uint8_t*)result.data(), bls_g1_size), from_mont::yes);
       return return_code::success;
    }
 
-   int32_t interface::bls_g2_weighted_sum(span<const char> points, span<const char> scalars, const uint32_t n, span<char> result) const {
-      // 64-bit size math: see bls_g1_weighted_sum — n*192 / n*32 in uint32_t can wrap and bypass
-      // the span-size guard, allowing the i*192 / i*32 reads below to run past the buffer.
-      const size_t sz = n;
-      if(n == 0 || points.size() != sz*192 ||  scalars.size() != sz*32 ||  result.size() != 192)
-         return return_code::failure;
+   int32_t interface::bls_g2_weighted_sum(span<const char> points, span<const char> scalars, span<char> result) const {
+      const size_t n = element_count(points, bls_g2_size, "bls_g2_weighted_sum", "points");
+      assert_buffer_size(scalars.size(), n * bls_scalar_size, "bls_g2_weighted_sum", "scalars");
+      assert_buffer_size(result.size(), bls_g2_size, "bls_g2_weighted_sum", "result");
 
       // Use much efficient scale for the special case of n == 1.
       if (1 == n) {
-         std::optional<bls12_381::g2> a = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, 192>((const uint8_t*)points.data(), 192), {.check_valid = true, .to_mont = true});
+         std::optional<bls12_381::g2> a = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, bls_g2_size>((const uint8_t*)points.data(), bls_g2_size), {.check_valid = true, .to_mont = true});
          if(!a)
             return return_code::failure;
-         std::array<uint64_t, 4> b = bls12_381::scalar::fromBytesLE<4>(std::span<uint8_t, 32>((uint8_t*)scalars.data(), 32));
+         std::array<uint64_t, 4> b = bls12_381::scalar::fromBytesLE<4>(std::span<const uint8_t, bls_scalar_size>((const uint8_t*)scalars.data(), bls_scalar_size));
          bls12_381::g2 c = a->scale(b);
-         c.toAffineBytesLE(std::span<uint8_t, 192>((uint8_t*)result.data(), 192), from_mont::yes);
+         c.toAffineBytesLE(std::span<uint8_t, bls_g2_size>((uint8_t*)result.data(), bls_g2_size), from_mont::yes);
          return return_code::success;
       }
 
@@ -374,34 +415,32 @@ namespace sysio::chain::webassembly {
       std::vector<std::array<uint64_t, 4>> sv;
       pv.reserve(n);
       sv.reserve(n);
-      for(uint32_t i = 0; i < n; i++)
+      for(size_t i = 0; i < n; i++)
       {
-         std::optional<bls12_381::g2> p = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, 192>((const uint8_t*)points.data() + i*192, 192), {.check_valid = true, .to_mont = true});
+         std::optional<bls12_381::g2> p = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, bls_g2_size>((const uint8_t*)points.data() + i*bls_g2_size, bls_g2_size), {.check_valid = true, .to_mont = true});
          if(!p)
             return return_code::failure;
-         std::array<uint64_t, 4> s = bls12_381::scalar::fromBytesLE<4>(std::span<const uint8_t, 32>((const uint8_t*)scalars.data() + i*32, 32));
+         std::array<uint64_t, 4> s = bls12_381::scalar::fromBytesLE<4>(std::span<const uint8_t, bls_scalar_size>((const uint8_t*)scalars.data() + i*bls_scalar_size, bls_scalar_size));
          pv.push_back(*p);
          sv.push_back(s);
          if(i%6 == 0)
             context.trx_context.checktime();
       }
       bls12_381::g2 r = bls12_381::g2::weightedSum(pv, sv, [this](){ context.trx_context.checktime();}); // accessing value is safe
-      r.toAffineBytesLE(std::span<uint8_t, 192>((uint8_t*)result.data(), 192), from_mont::yes);
+      r.toAffineBytesLE(std::span<uint8_t, bls_g2_size>((uint8_t*)result.data(), bls_g2_size), from_mont::yes);
       return return_code::success;
    }
 
-   int32_t interface::bls_pairing(span<const char> g1_points, span<const char> g2_points, const uint32_t n, span<char> result) const {
-      // 64-bit size math: see bls_g1_weighted_sum — n*96 / n*192 in uint32_t can wrap and bypass
-      // the span-size guard, allowing the i*96 / i*192 reads below to run past the buffers.
-      const size_t sz = n;
-      if(n == 0 || g1_points.size() != sz*96 ||  g2_points.size() != sz*192 ||  result.size() != 576)
-         return return_code::failure;
+   int32_t interface::bls_pairing(span<const char> g1_points, span<const char> g2_points, span<char> result) const {
+      const size_t n = element_count(g1_points, bls_g1_size, "bls_pairing", "G1 points");
+      assert_buffer_size(g2_points.size(), n * bls_g2_size, "bls_pairing", "G2 points");
+      assert_buffer_size(result.size(), bls_gt_size, "bls_pairing", "result");
       std::vector<std::tuple<bls12_381::g1, bls12_381::g2>> v;
       v.reserve(n);
-      for(uint32_t i = 0; i < n; i++)
+      for(size_t i = 0; i < n; i++)
       {
-         std::optional<bls12_381::g1> p_g1 = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, 96>((const uint8_t*)g1_points.data() + i*96, 96), {.check_valid = true, .to_mont = true});
-         std::optional<bls12_381::g2> p_g2 = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, 192>((const uint8_t*)g2_points.data() + i*192, 192), {.check_valid = true, .to_mont = true});
+         std::optional<bls12_381::g1> p_g1 = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, bls_g1_size>((const uint8_t*)g1_points.data() + i*bls_g1_size, bls_g1_size), {.check_valid = true, .to_mont = true});
+         std::optional<bls12_381::g2> p_g2 = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, bls_g2_size>((const uint8_t*)g2_points.data() + i*bls_g2_size, bls_g2_size), {.check_valid = true, .to_mont = true});
          if(!p_g1 || !p_g2)
             return return_code::failure;
          bls12_381::pairing::add_pair(v, *p_g1, *p_g2);
@@ -418,64 +457,63 @@ namespace sysio::chain::webassembly {
       }
       if(!pairs.empty())
          bls12_381::pairing::final_exponentiation(r);
-      r.toBytesLE(std::span<uint8_t, 576>((uint8_t*)result.data(), 576), from_mont::yes);
+      r.toBytesLE(std::span<uint8_t, bls_gt_size>((uint8_t*)result.data(), bls_gt_size), from_mont::yes);
       return return_code::success;
    }
 
    int32_t interface::bls_g1_map(span<const char> e, span<char> result) const {
-      if(e.size() != 48 ||  result.size() != 96)
-         return return_code::failure;
-      std::optional<bls12_381::fp> a = bls12_381::fp::fromBytesLE(std::span<const uint8_t, 48>((const uint8_t*)e.data(), 48), {.check_valid = true, .to_mont = true});
+      assert_buffer_size(e.size(), bls_fp_size, "bls_g1_map", "field element");
+      assert_buffer_size(result.size(), bls_g1_size, "bls_g1_map", "result");
+      std::optional<bls12_381::fp> a = bls12_381::fp::fromBytesLE(std::span<const uint8_t, bls_fp_size>((const uint8_t*)e.data(), bls_fp_size), {.check_valid = true, .to_mont = true});
       if(!a)
          return return_code::failure;
       bls12_381::g1 c = bls12_381::g1::mapToCurve(*a);
-      c.toAffineBytesLE(std::span<uint8_t, 96>((uint8_t*)result.data(), 96), from_mont::yes);
+      c.toAffineBytesLE(std::span<uint8_t, bls_g1_size>((uint8_t*)result.data(), bls_g1_size), from_mont::yes);
       return return_code::success;
    }
 
    int32_t interface::bls_g2_map(span<const char> e, span<char> result) const {
-      if(e.size() != 96 ||  result.size() != 192)
-         return return_code::failure;
-      std::optional<bls12_381::fp2> a = bls12_381::fp2::fromBytesLE(std::span<const uint8_t, 96>((const uint8_t*)e.data(), 96), {.check_valid = true, .to_mont = true});
+      assert_buffer_size(e.size(), bls_fp2_size, "bls_g2_map", "field element");
+      assert_buffer_size(result.size(), bls_g2_size, "bls_g2_map", "result");
+      std::optional<bls12_381::fp2> a = bls12_381::fp2::fromBytesLE(std::span<const uint8_t, bls_fp2_size>((const uint8_t*)e.data(), bls_fp2_size), {.check_valid = true, .to_mont = true});
       if(!a)
          return return_code::failure;
       bls12_381::g2 c = bls12_381::g2::mapToCurve(*a);
-      c.toAffineBytesLE(std::span<uint8_t, 192>((uint8_t*)result.data(), 192), from_mont::yes);
+      c.toAffineBytesLE(std::span<uint8_t, bls_g2_size>((uint8_t*)result.data(), bls_g2_size), from_mont::yes);
       return return_code::success;
    }
 
-   int32_t interface::bls_fp_mod(span<const char> s, span<char> result) const {
-      // s is scalar.
-      if(s.size() != 64 ||  result.size() != 48)
-         return return_code::failure;
-      std::array<uint64_t, 8> k = bls12_381::scalar::fromBytesLE<8>(std::span<const uint8_t, 64>((const uint8_t*)s.data(), 64));
+   void interface::bls_fp_mod(span<const char> s, span<char> result) const {
+      assert_buffer_size(s.size(), bls_wide_scalar_size, "bls_fp_mod", "scalar");
+      assert_buffer_size(result.size(), bls_fp_size, "bls_fp_mod", "result");
+      std::array<uint64_t, 8> k = bls12_381::scalar::fromBytesLE<8>(std::span<const uint8_t, bls_wide_scalar_size>((const uint8_t*)s.data(), bls_wide_scalar_size));
       bls12_381::fp e = bls12_381::fp::modPrime<8>(k);
-      e.toBytesLE(std::span<uint8_t, 48>((uint8_t*)result.data(), 48), from_mont::yes);
-      return return_code::success;
+      e.toBytesLE(std::span<uint8_t, bls_fp_size>((uint8_t*)result.data(), bls_fp_size), from_mont::yes);
    }
 
    int32_t interface::bls_fp_mul(span<const char> op1, span<const char> op2, span<char> result) const {
-      if(op1.size() != 48 || op2.size() != 48 || result.size() != 48)
-         return return_code::failure;
-      std::optional<bls12_381::fp> a = bls12_381::fp::fromBytesLE(std::span<const uint8_t, 48>((const uint8_t*)op1.data(), 48), {.check_valid = true, .to_mont = true});
-      std::optional<bls12_381::fp> b = bls12_381::fp::fromBytesLE(std::span<const uint8_t, 48>((const uint8_t*)op2.data(), 48), {.check_valid = true, .to_mont = true});
+      assert_buffer_size(op1.size(), bls_fp_size, "bls_fp_mul", "first operand");
+      assert_buffer_size(op2.size(), bls_fp_size, "bls_fp_mul", "second operand");
+      assert_buffer_size(result.size(), bls_fp_size, "bls_fp_mul", "result");
+      std::optional<bls12_381::fp> a = bls12_381::fp::fromBytesLE(std::span<const uint8_t, bls_fp_size>((const uint8_t*)op1.data(), bls_fp_size), {.check_valid = true, .to_mont = true});
+      std::optional<bls12_381::fp> b = bls12_381::fp::fromBytesLE(std::span<const uint8_t, bls_fp_size>((const uint8_t*)op2.data(), bls_fp_size), {.check_valid = true, .to_mont = true});
       if(!a || !b)
          return return_code::failure;
       bls12_381::fp c = a->multiply(*b);
-      c.toBytesLE(std::span<uint8_t, 48>((uint8_t*)result.data(), 48), from_mont::yes);
+      c.toBytesLE(std::span<uint8_t, bls_fp_size>((uint8_t*)result.data(), bls_fp_size), from_mont::yes);
       return return_code::success;
    }
 
    int32_t interface::bls_fp_exp(span<const char> base, span<const char> exp, span<char> result) const {
-      // exp is scalar.
-      if(base.size() != 48 || exp.size() != 64 || result.size() != 48)
-         return return_code::failure;
-      std::optional<bls12_381::fp> a = bls12_381::fp::fromBytesLE(std::span<const uint8_t, 48>((const uint8_t*)base.data(), 48), {.check_valid = true, .to_mont = true});
+      assert_buffer_size(base.size(), bls_fp_size, "bls_fp_exp", "base");
+      assert_buffer_size(exp.size(), bls_wide_scalar_size, "bls_fp_exp", "exponent");
+      assert_buffer_size(result.size(), bls_fp_size, "bls_fp_exp", "result");
+      std::optional<bls12_381::fp> a = bls12_381::fp::fromBytesLE(std::span<const uint8_t, bls_fp_size>((const uint8_t*)base.data(), bls_fp_size), {.check_valid = true, .to_mont = true});
       if(!a)
          return return_code::failure;
-      std::array<uint64_t, 8> b = bls12_381::scalar::fromBytesLE<8>(std::span<const uint8_t, 64>((const uint8_t*)exp.data(), 64));
+      std::array<uint64_t, 8> b = bls12_381::scalar::fromBytesLE<8>(std::span<const uint8_t, bls_wide_scalar_size>((const uint8_t*)exp.data(), bls_wide_scalar_size));
       bls12_381::fp c = a->exp<8>(b);
-      c.toBytesLE(std::span<uint8_t, 48>((uint8_t*)result.data(), 48), from_mont::yes);
+      c.toBytesLE(std::span<uint8_t, bls_fp_size>((uint8_t*)result.data(), bls_fp_size), from_mont::yes);
       return return_code::success;
    }
 

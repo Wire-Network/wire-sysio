@@ -9,6 +9,10 @@
 #include <sysio/vm/span.hpp>
 #include <sysio/vm/types.hpp>
 
+#include <algorithm>
+#include <cstring>
+#include <span>
+
 namespace sysio { namespace chain { namespace webassembly {
    // forward declaration
    class interface;
@@ -27,27 +31,14 @@ namespace sysio { namespace chain {
    template <typename T, std::size_t Extent = sysio::vm::dynamic_extent>
    using span = sysio::vm::span<T, Extent>;
 
-   template <typename T, std::size_t Align = alignof(T)>
-   using aligned_ptr = sysio::vm::argument_proxy<T*, Align>;
-
-   template <typename T, std::size_t Align = alignof(T)>
-   using aligned_span = sysio::vm::argument_proxy<sysio::vm::span<T>, Align>;
-
-   struct null_terminated_ptr {
-      null_terminated_ptr(const char* ptr) : ptr(ptr) {}
-      const char* data() const { return ptr; }
-      const char* ptr;
-   };
+   /// A single-value out-param, such as an `int64_t*`: one wasm pointer, bounds-checked, with the value copied in and
+   /// out whatever the address's alignment.
+   template <typename T>
+   using value_ptr = sysio::vm::argument_proxy<T*>;
 
    struct memcpy_params {
       void* dst;
       const void* src;
-      vm::wasm_size_t size;
-   };
-
-   struct memcmp_params {
-      const void* lhs;
-      const void* rhs;
       vm::wasm_size_t size;
    };
 
@@ -78,6 +69,22 @@ namespace sysio { namespace chain {
                  ds.remaining());
    }
 
+   /// Aborts unless a buffer whose size the intrinsic fixes has exactly that size. A wrong size is a caller bug, not a
+   /// data-dependent outcome, so it throws rather than returning a failure code.
+   inline void assert_buffer_size(size_t actual, size_t expected, const char* intrinsic, const char* what) {
+      SYS_ASSERT(actual == expected, wasm_execution_error, "{}: {} must be {} bytes, got {}", intrinsic, what,
+                 expected, actual);
+   }
+
+   /// Copies a variable-size result into a caller buffer under the one output rule every intrinsic follows: a zero-size
+   /// buffer skips the copy, a short buffer receives the prefix, and the full size is returned either way.
+   inline uint32_t copy_to_buffer(std::span<const char> result, std::span<char> buffer) {
+      const size_t copy_size = std::min(result.size(), buffer.size());
+      if (copy_size > 0)
+         std::memcpy(buffer.data(), result.data(), copy_size);
+      return static_cast<uint32_t>(result.size());
+   }
+
    // define the type converter for sysio
    template<typename Interface>
    struct basic_type_converter : public sysio::vm::type_converter<webassembly::interface, Interface> {
@@ -93,12 +100,6 @@ namespace sysio { namespace chain {
          auto s = this->template validate_pointer<char>(src, size);
          this->template validate_pointer<char>(dst, 1);
          return { d, s, size };
-      }
-
-      SYS_VM_FROM_WASM(memcmp_params, (vm::wasm_ptr_t lhs, vm::wasm_ptr_t rhs, vm::wasm_size_t size)) {
-         auto l = this->template validate_pointer<char>(lhs, size);
-         auto r = this->template validate_pointer<char>(rhs, size);
-         return { l, r, size };
       }
 
       SYS_VM_FROM_WASM(memset_params, (vm::wasm_ptr_t dst, int32_t val, vm::wasm_size_t size)) {
@@ -119,21 +120,12 @@ namespace sysio { namespace chain {
       auto from_wasm(vm::wasm_ptr_t ptr, vm::tag<T> = {}) const
          -> std::enable_if_t< vm::is_argument_proxy_type_v<T> &&
                               std::is_pointer_v<typename T::proxy_type>, T> {
-         if constexpr(T::is_legacy()) {
-            SYS_ASSERT(ptr != 0, wasm_execution_error, "references cannot be created for null pointers");
-         }
+         static_assert(!T::is_legacy(), "intrinsics take value_ptr, never a legacy-aligned argument_proxy");
          auto p = this->template validate_pointer<typename T::pointee_type>(ptr, 1);
          return {p};
       }
-
-      SYS_VM_FROM_WASM(null_terminated_ptr, (vm::wasm_ptr_t ptr)) {
-         auto p = this->validate_null_terminated_pointer(ptr);
-         return {static_cast<const char*>(p)};
-      }
       SYS_VM_FROM_WASM(name, (uint64_t e)) { return name{e}; }
       uint64_t to_wasm(name&& n) { return n.to_uint64_t(); }
-      SYS_VM_FROM_WASM(softfloat32_t, (float f)) { return ::to_softfloat32(f); }
-      SYS_VM_FROM_WASM(softfloat64_t, (double f)) { return ::to_softfloat64(f); }
    };
 
    using type_converter = basic_type_converter<sysio::vm::execution_interface>;

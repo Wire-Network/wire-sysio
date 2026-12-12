@@ -151,8 +151,9 @@ namespace sysio::chain {
          bool is_implicit()const { return trx_type == transaction_metadata::trx_type::implicit; };
          bool has_undo()const;
 
-         int64_t set_proposed_producers(vector<producer_authority> producers);
-         void    set_proposed_finalizers(finalizer_policy&& fin_pol);
+         /// Records a validated producer schedule (see proposer_policy::validate()) to propose with this block.
+         void set_proposed_producers(vector<producer_authority> producers);
+         void set_proposed_finalizers(finalizer_policy&& fin_pol);
 
       private:
 
@@ -255,8 +256,6 @@ namespace sysio::chain {
          std::optional<trx_session>     undo_session;
          transaction_trace_ptr                       trace;
          fc::time_point                              start;
-
-         fc::time_point                published;
 
          action_digests_t              executed_action_receipts;
          accounts_billing_t            accounts_billing;

@@ -181,17 +181,17 @@ constexpr const char* UIC_DISPATCH_REJECTED_LOG_PREFIX =
 
 /// Diagnostic for a split with fewer competing versions than a Tier-1 vote can adjudicate.
 constexpr const char* DISPUTE_TOO_FEW_CANDIDATES_LOG =
-   "msgch::maybe_open_dispute: no dispute for (chain=%llu, epoch=%u): "
-   "%u distinct version(s), a vote needs >=%u\n";
+   "msgch::maybe_open_dispute: no dispute for (chain={}, epoch={}): "
+   "{} distinct version(s), a vote needs >={}\n";
 
 /// Diagnostic for a split in which a version can still reach a strict majority with the silent members.
 constexpr const char* DISPUTE_A_VERSION_CAN_STILL_WIN_LOG =
-   "msgch::maybe_open_dispute: no dispute for (chain=%llu, epoch=%u): "
-   "a version can still win (leading %u + silent %u, majority %u of %u seats)\n";
+   "msgch::maybe_open_dispute: no dispute for (chain={}, epoch={}): "
+   "a version can still win (leading {} + silent {}, majority {} of {} seats)\n";
 
 /// Diagnostic for a terminal split that cannot be voted on until Tier-1 registration exists.
 constexpr const char* DISPUTE_NO_TIER_ONE_ELECTORATE_LOG =
-   "msgch::maybe_open_dispute: no dispute for (chain=%llu, epoch=%u): "
+   "msgch::maybe_open_dispute: no dispute for (chain={}, epoch={}): "
    "no registered tier-1 node owners\n";
 
 /// Mint the next attestation id from the `attseq` singleton.
@@ -455,9 +455,9 @@ std::optional<checksum256> to_checksum256_exact(const std::vector<char>& bytes) 
                                        checksum256& new_message_tip, uint64_t chain_code,
                                        uint32_t epoch_index) {
    const auto drop = [&](size_t msg_index, const char* what) {
-      sysio::print_f("DROP envelope semantic header: chain_code=%llu epoch=%u message=%llu %s\n",
-                     static_cast<unsigned long long>(chain_code), epoch_index,
-                     static_cast<unsigned long long>(msg_index), what);
+      sysio::print_fmt("DROP envelope semantic header: chain_code={} epoch={} message={} {}\n",
+                     chain_code, epoch_index,
+                     msg_index, what);
       return false;
    };
 
@@ -823,9 +823,9 @@ void dispatch_node_owner_reg(const std::vector<char>& data, uint64_t chain_code)
       if (chain_tip != checksum256{}) {
          const auto prev = to_checksum256_exact(envelope.previous_envelope_hash);
          if (!prev.has_value() || *prev != chain_tip) {
-            sysio::print_f("DROP envelope chain break: chain_code=%llu epoch=%u "
+            sysio::print_fmt("DROP envelope chain break: chain_code={} epoch={} "
                            "previous_envelope_hash does not continue the accepted chain\n",
-                           static_cast<unsigned long long>(chain_code), epoch_index);
+                           chain_code, epoch_index);
             return false;
          }
       }
@@ -892,9 +892,9 @@ void slash_non_canonical_deliverers(name self, uint64_t chain_code, uint32_t epo
    // normal operation (`evalcons` returns for a decided epoch, and a dispute opens only for an epoch
    // without a winner), so it is defense in depth against a re-dispatch.
    if (msgch::consensus_for_epoch(self, chain_code, epoch_index)) {
-      sysio::print_f("apply_consensus: chain_code=%llu epoch=%u already dispatched, "
+      sysio::print_fmt("apply_consensus: chain_code={} epoch={} already dispatched, "
                      "treating as benign no-op\n",
-                     static_cast<unsigned long long>(chain_code), epoch_index);
+                     chain_code, epoch_index);
       return true;   // winner already recorded for this epoch -- an accepted state
    }
 
@@ -1087,7 +1087,7 @@ void maybe_open_dispute(name self, uint64_t chain_code, uint32_t epoch_index, co
    // dispute. Logged (visible under --contracts-console) so "the dispute never
    // opened" is greppable instead of a black hole.
    if (seen_checksums.size() < chalg_limits::minimum_dispute_candidate_versions) {
-      sysio::print_f(DISPUTE_TOO_FEW_CANDIDATES_LOG,
+      sysio::print_fmt(DISPUTE_TOO_FEW_CANDIDATES_LOG,
                      chain_code, epoch_index, (uint32_t)seen_checksums.size(),
                      chalg_limits::minimum_dispute_candidate_versions);
       return;
@@ -1099,7 +1099,7 @@ void maybe_open_dispute(name self, uint64_t chain_code, uint32_t epoch_index, co
    uint32_t       leading_count = 0;
    for (const uint32_t count : checksum_counts) leading_count = std::max(leading_count, count);
    if (leading_count + silent >= majority_size) {
-      sysio::print_f(DISPUTE_A_VERSION_CAN_STILL_WIN_LOG,
+      sysio::print_fmt(DISPUTE_A_VERSION_CAN_STILL_WIN_LOG,
                      chain_code, epoch_index, leading_count, silent, majority_size, group.seats);
       return;
    }
@@ -1110,7 +1110,7 @@ void maybe_open_dispute(name self, uint64_t chain_code, uint32_t epoch_index, co
    const uint8_t network_gen = roa::current_network_gen(ROA_ACCOUNT);
    const uint8_t tier_one = magic_enum::enum_integer(NodeOwnerTier::NODE_OWNER_TIER_T1);
    if (roa::nodeowner_count(ROA_ACCOUNT, network_gen, tier_one) == 0) {
-      sysio::print_f(DISPUTE_NO_TIER_ONE_ELECTORATE_LOG, chain_code, epoch_index);
+      sysio::print_fmt(DISPUTE_NO_TIER_ONE_ELECTORATE_LOG, chain_code, epoch_index);
       return;
    }
 
@@ -1393,7 +1393,7 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
    // duty_group_of(). A delivery from a member that is no longer eligible is skipped outright.
    const duty_group group = duty_group_of(chain_code);
    if (group.eligible.empty()) {
-      sysio::print_f("msgch::evalcons: no consensus for (chain=%llu, epoch=%u): no eligible batch operators\n",
+      sysio::print_fmt("msgch::evalcons: no consensus for (chain={}, epoch={}): no eligible batch operators\n",
                      chain_code, epoch_index);
       return;
    }
@@ -2021,8 +2021,8 @@ void msgch::buildenv(uint64_t chain_code) {
       if (it != by_epoch.end() && it->chain_code == chain_code && it->id != out_id) {
          // Not expected: only a transaction signed directly by sysio.msgch or sysio.epoch skips the
          // `chkcons` consensus check. Logged once so retained rows are visible.
-         sysio::print_f("msgch::buildenv: retaining unacknowledged emits from epoch %u, chain_code=%llu\n",
-                        it->epoch_index, static_cast<unsigned long long>(chain_code));
+         sysio::print_fmt("msgch::buildenv: retaining unacknowledged emits from epoch {}, chain_code={}\n",
+                        it->epoch_index, chain_code);
       }
 
       // Drop this outpost's inbound attestations: `evalcons` stores them PROCESSED and dispatches them

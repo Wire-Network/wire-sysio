@@ -51,43 +51,43 @@ extern "C" {
    }
    void sub_apply_6() {
       int32_t x1 = _size();
-      sysio::check(x1 == (int32_t)1, "_size fail 1");
+      sysio::check(x1 == (int32_t)1, "_size fail 1", 12);
 
       int32_t x2 = _grow((int32_t)1);
-      sysio::check(x2 == (int32_t)1, "_grow fail 2");
+      sysio::check(x2 == (int32_t)1, "_grow fail 2", 12);
 
       int32_t x3 = _size();
-      sysio::check(x3 == (int32_t)2, "_size fail 3");
+      sysio::check(x3 == (int32_t)2, "_size fail 3", 12);
 
       int32_t x4 = _load_at_zero();
-      sysio::check(x4 == (int32_t)0, "_load_at_zero fail 4");
+      sysio::check(x4 == (int32_t)0, "_load_at_zero fail 4", 20);
 
       _store_at_zero();
 
       int32_t x6 = _load_at_zero();
-      sysio::check(x6 == (int32_t)2, "_load_at_zero fail 6");
+      sysio::check(x6 == (int32_t)2, "_load_at_zero fail 6", 20);
 
       int32_t x7 = _grow((int32_t)4);
-      sysio::check(x7 == (int32_t)2, "_grow fail 7");
+      sysio::check(x7 == (int32_t)2, "_grow fail 7", 12);
 
       int32_t x8 = _size();
-      sysio::check(x8 == (int32_t)6, "_size fail 8");
+      sysio::check(x8 == (int32_t)6, "_size fail 8", 12);
 
       int32_t x9 = _load_at_zero();
-      sysio::check(x9 == (int32_t)2, "_load_at_zero fail 9");
+      sysio::check(x9 == (int32_t)2, "_load_at_zero fail 9", 20);
 
       _store_at_zero();
 
       int32_t x11 = _load_at_zero();
-      sysio::check(x11 == (int32_t)2, "_load_at_zero fail 11");
+      sysio::check(x11 == (int32_t)2, "_load_at_zero fail 11", 21);
 
       int32_t x12 = _load_at_page_size();
-      sysio::check(x12 == (int32_t)0, "_load_at_page_size fail 12");
+      sysio::check(x12 == (int32_t)0, "_load_at_page_size fail 12", 26);
 
       _store_at_page_size();
 
       int32_t x14 = _load_at_page_size();
-      sysio::check(x14 == (int32_t)3, "_load_at_page_size fail 14");
+      sysio::check(x14 == (int32_t)3, "_load_at_page_size fail 14", 26);
 
    }
    void apply(uint64_t, uint64_t, uint64_t test_to_run) {

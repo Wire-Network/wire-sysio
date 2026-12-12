@@ -686,13 +686,8 @@ BOOST_FIXTURE_TEST_CASE(action_tests, validating_tester) { try {
 
    produce_block();
 
-   // test_publication_time
-   uint64_t pub_time = static_cast<uint64_t>( head().block_time().time_since_epoch().count() );
-   pub_time += config::block_interval_us;
-   CALL_TEST_FUNCTION( *this, "test_action", "test_publication_time", fc::raw::pack(pub_time) );
-
-   // test test_abort
-   BOOST_CHECK_EXCEPTION(CALL_TEST_FUNCTION( *this, "test_action", "test_abort", {} ), abort_called,
+   // test test_abort: libc abort() aborts through sysio_assert_message
+   BOOST_CHECK_EXCEPTION(CALL_TEST_FUNCTION( *this, "test_action", "test_abort", {} ), sysio_assert_message_exception,
          [](const fc::exception& e) {
             return expect_assert_message(e, "abort() called");
          }
@@ -1201,7 +1196,14 @@ BOOST_AUTO_TEST_SUITE(api_part2_tests)
 static const char get_active_producers_byte_len_wast[] = R"=====(
 (module
  (import "env" "get_active_producers" (func $gap (param i32 i32) (result i32)))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (memory $0 1)
  (data (i32.const 0) "size query must return the packed byte size")
  (data (i32.const 64) "full-size buffer must receive all bytes")
@@ -1425,7 +1427,14 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(crypto_tests, T, validating_testers) { try {
 static const char memcpy_pass_wast[] = R"======(
 (module
  (import "env" "memcpy" (func $memcpy (param i32 i32 i32) (result i32)))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (memory 1)
  (func (export "apply") (param i64 i64 i64)
   (i64.store (i32.const 0) (i64.const 0x8877665544332211))
@@ -1462,7 +1471,14 @@ static const char memcpy_past_end_wast[] = R"======(
 static const char memmove_pass_wast[] = R"======(
 (module
  (import "env" "memmove" (func $memmove (param i32 i32 i32) (result i32)))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (memory 1)
  (func $fillmem (param i32 i32)
   (loop
@@ -1484,15 +1500,12 @@ static const char memmove_pass_wast[] = R"======(
   (i64.store (i32.const 0) (i64.const 0x8877665544332211))
   (call $sysio_assert (i32.eq (call $memmove (i32.const 65535) (i32.const 0) (i32.const 1)) (i32.const 65535)) (i32.const 128))
   (call $sysio_assert (i64.eq (i64.load (i32.const 65528)) (i64.const 0x1100000000000000)) (i32.const 256))
-
   (call $fillmem (i32.const 8) (i32.const 128))
   (drop (call $memmove (i32.const 64) (i32.const 8) (i32.const 128)))
   (call $checkmem (i32.const 64) (i32.const 128) (i32.const 384))
-
   (call $fillmem (i32.const 8) (i32.const 128))
   (drop (call $memmove (i32.const 8) (i32.const 8) (i32.const 128)))
   (call $checkmem (i32.const 8) (i32.const 128) (i32.const 512))
-
   (call $fillmem (i32.const 64) (i32.const 128))
   (drop (call $memmove (i32.const 8) (i32.const 64) (i32.const 128)))
   (call $checkmem (i32.const 8) (i32.const 128) (i32.const 640))
@@ -1507,8 +1520,24 @@ static const char memmove_pass_wast[] = R"======(
 
 static const char memcmp_pass_wast[] = R"======(
 (module
- (import "env" "memcmp" (func $memcmp (param i32 i32 i32) (result i32)))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
+ (func $memcmp (param $a i32) (param $b i32) (param $n i32) (result i32) (local $i i32) (local $x i32) (local $y i32)
+  (block $done (loop $scan
+   (br_if $done (i32.ge_u (get_local $i) (get_local $n)))
+   (set_local $x (i32.load8_u (i32.add (get_local $a) (get_local $i))))
+   (set_local $y (i32.load8_u (i32.add (get_local $b) (get_local $i))))
+   (if (i32.lt_u (get_local $x) (get_local $y)) (then (return (i32.const -1))))
+   (if (i32.gt_u (get_local $x) (get_local $y)) (then (return (i32.const 1))))
+   (set_local $i (i32.add (get_local $i) (i32.const 1)))
+   (br $scan)))
+  (i32.const 0))
  (memory 1)
  (func (export "apply") (param i64 i64 i64)
   (call $sysio_assert (i32.eq (call $memcmp (i32.const 65535) (i32.const 65535) (i32.const 1)) (i32.const 0)) (i32.const 128))
@@ -1527,7 +1556,14 @@ static const char memcmp_pass_wast[] = R"======(
 static const char memset_pass_wast[] = R"======(
 (module
  (import "env" "memset" (func $memset (param i32 i32 i32) (result i32)))
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (memory 1)
  (func (export "apply") (param i64 i64 i64)
   (call $sysio_assert (i32.eq (call $memset (i32.const 65535) (i32.const 0xCC) (i32.const 1)) (i32.const 65535)) (i32.const 128))
@@ -1572,7 +1608,14 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(memory_tests, T, validating_testers) {
 
 static const char cstr_wast[] = R"======(
 (module
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+ (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+ (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+  (if (i32.eqz (get_local $cond)) (then
+   (block $done (loop $scan
+    (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+    (set_local $len (i32.add (get_local $len) (i32.const 1)))
+    (br $scan)))
+   (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (memory 1)
  (func (export "apply") (param i64 i64 i64)
   (call $sysio_assert (i32.const 1) (i32.const 65534))
@@ -1687,32 +1730,27 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(print_tests, T, validating_testers) { try {
    auto tx8_trace = CALL_TEST_FUNCTION( chain, "test_print", "test_printsf", {} );
    auto tx8_act_cnsl = tx8_trace->action_traces.front().console;
    start = 0; end = tx8_act_cnsl.find('\n', start);
-   BOOST_CHECK_EQUAL( tx8_act_cnsl.substr(start, end-start), "5.000000e-01" );
+   // Floats print as the shortest string that round-trips, identically on every platform.
+   BOOST_CHECK_EQUAL( tx8_act_cnsl.substr(start, end-start), "0.5" );
    start = end + 1; end = tx8_act_cnsl.find('\n', start);
-   BOOST_CHECK_EQUAL( tx8_act_cnsl.substr(start, end-start), "-3.750000e+00" );
+   BOOST_CHECK_EQUAL( tx8_act_cnsl.substr(start, end-start), "-3.75" );
    start = end + 1; end = tx8_act_cnsl.find('\n', start);
-   BOOST_CHECK_EQUAL( tx8_act_cnsl.substr(start, end-start), "6.666667e-07" );
+   BOOST_CHECK_EQUAL( tx8_act_cnsl.substr(start, end-start), "6.6666666e-07" );
 
    // test printdf
    auto tx9_trace = CALL_TEST_FUNCTION( chain, "test_print", "test_printdf", {} );
    auto tx9_act_cnsl = tx9_trace->action_traces.front().console;
    start = 0; end = tx9_act_cnsl.find('\n', start);
-   BOOST_CHECK_EQUAL( tx9_act_cnsl.substr(start, end-start), "5.000000000000000e-01" );
+   BOOST_CHECK_EQUAL( tx9_act_cnsl.substr(start, end-start), "0.5" );
    start = end + 1; end = tx9_act_cnsl.find('\n', start);
-   BOOST_CHECK_EQUAL( tx9_act_cnsl.substr(start, end-start), "-3.750000000000000e+00" );
+   BOOST_CHECK_EQUAL( tx9_act_cnsl.substr(start, end-start), "-3.75" );
    start = end + 1; end = tx9_act_cnsl.find('\n', start);
    BOOST_CHECK_EQUAL( tx9_act_cnsl.substr(start, end-start), "6.666666666666666e-07" );
 
-   // test printqf
-#ifdef __x86_64__
-   std::string expect1 = "5.000000000000000000e-01";
-   std::string expect2 = "-3.750000000000000000e+00";
-   std::string expect3 = "6.666666666666666667e-07";
-#else
-   std::string expect1 = "5.000000000000000e-01";
-   std::string expect2 = "-3.750000000000000e+00";
-   std::string expect3 = "6.666666666666667e-07";
-#endif
+   // test printqf: a long double prints as the double nearest it, the same on every architecture
+   const std::string expect1 = "0.5";
+   const std::string expect2 = "-3.75";
+   const std::string expect3 = "6.666666666666667e-07";
    auto tx10_trace = CALL_TEST_FUNCTION( chain, "test_print", "test_printqf", {} );
    auto tx10_act_cnsl = tx10_trace->action_traces.front().console;
    start = 0; end = tx10_act_cnsl.find('\n', start);
@@ -1721,6 +1759,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(print_tests, T, validating_testers) { try {
    BOOST_CHECK_EQUAL( tx10_act_cnsl.substr(start, end-start), expect2 );
    start = end + 1; end = tx10_act_cnsl.find('\n', start);
    BOOST_CHECK_EQUAL( tx10_act_cnsl.substr(start, end-start), expect3 );
+
+   // test print_fmt with std::format specs
+   auto tx11_trace = CALL_TEST_FUNCTION( chain, "test_print", "test_print_fmt", {} );
+   BOOST_CHECK_EQUAL( tx11_trace->action_traces.front().console, "[   -42] [0xff] [3.14] [bob  ] [true] [01abff]" );
 
    BOOST_REQUIRE_EQUAL( chain.validate(), true );
 } FC_LOG_AND_RETHROW() }
@@ -1840,68 +1882,47 @@ static const char resource_limits_wast[] = R"=====(
 (module
  (func $set_resource_limits (import "env" "set_resource_limits") (param i64 i64 i64 i64))
  (func $get_resource_limits (import "env" "get_resource_limits") (param i64 i32 i32 i32))
- (func $sysio_assert (import "env" "sysio_assert") (param i32 i32))
+ (func $sysio_assert_message (import "env" "sysio_assert_message") (param i32 i32))
+ (func $check (param $cond i32) (param $msg i32) (param $len i32)
+  (if (i32.eqz (get_local $cond)) (then (call $sysio_assert_message (get_local $msg) (get_local $len)))))
  (memory 1)
  (func (export "apply") (param i64 i64 i64)
   (call $set_resource_limits (get_local 2) (i64.const 2788) (i64.const 11) (i64.const 12))
   (call $get_resource_limits (get_local 2) (i32.const 0x100) (i32.const 0x108) (i32.const 0x110))
-  (call $sysio_assert (i64.eq (i64.const 2788) (i64.load (i32.const 0x100))) (i32.const 8))
-  (call $sysio_assert (i64.eq (i64.const 11) (i64.load (i32.const 0x108))) (i32.const 32))
-  (call $sysio_assert (i64.eq (i64.const 12) (i64.load (i32.const 0x110))) (i32.const 64))
-  ;; Aligned overlap
-  (call $get_resource_limits (get_local 2) (i32.const 0x100) (i32.const 0x100) (i32.const 0x110))
-  (call $sysio_assert (i64.eq (i64.const 11) (i64.load (i32.const 0x100))) (i32.const 96))
-  (call $get_resource_limits (get_local 2) (i32.const 0x100) (i32.const 0x110) (i32.const 0x110))
-  (call $sysio_assert (i64.eq (i64.const 12) (i64.load (i32.const 0x110))) (i32.const 128))
-  ;; Unaligned beats aligned
-  (call $get_resource_limits (get_local 2) (i32.const 0x101) (i32.const 0x108) (i32.const 0x100))
-  (call $sysio_assert (i64.eq (i64.const 2788) (i64.load (i32.const 0x101))) (i32.const 160))
-  ;; Unaligned overlap
-  (call $get_resource_limits (get_local 2) (i32.const 0x101) (i32.const 0x101) (i32.const 0x110))
-  (call $sysio_assert (i64.eq (i64.const 11) (i64.load (i32.const 0x101))) (i32.const 192))
-  (call $get_resource_limits (get_local 2) (i32.const 0x100) (i32.const 0x111) (i32.const 0x111))
-  (call $sysio_assert (i64.eq (i64.const 12) (i64.load (i32.const 0x111))) (i32.const 224))
+  (call $check (i64.eq (i64.const 2788) (i64.load (i32.const 0x100))) (i32.const 8) (i32.const 17))
+  (call $check (i64.eq (i64.const 11) (i64.load (i32.const 0x108))) (i32.const 32) (i32.const 15))
+  (call $check (i64.eq (i64.const 12) (i64.load (i32.const 0x110))) (i32.const 64) (i32.const 15))
+  ;; Unaligned outputs
+  (call $get_resource_limits (get_local 2) (i32.const 0x121) (i32.const 0x12a) (i32.const 0x133))
+  (call $check (i64.eq (i64.const 2788) (i64.load (i32.const 0x121))) (i32.const 96) (i32.const 18))
+  (call $check (i64.eq (i64.const 11) (i64.load (i32.const 0x12a))) (i32.const 128) (i32.const 18))
+  (call $check (i64.eq (i64.const 12) (i64.load (i32.const 0x133))) (i32.const 160) (i32.const 18))
+  ;; Address 0 is ordinary memory
+  (call $get_resource_limits (get_local 2) (i32.const 0) (i32.const 0x140) (i32.const 0x148))
+  (call $check (i64.eq (i64.const 2788) (i64.load (i32.const 0))) (i32.const 192) (i32.const 21))
  )
  (data (i32.const 8) "expected ram 2788")
  (data (i32.const 32) "expected net 11")
  (data (i32.const 64) "expected cpu 12")
- (data (i32.const 96) "expected net to overwrite ram")
- (data (i32.const 128) "expected cpu to overwrite net")
- (data (i32.const 160) "expected unaligned")
- (data (i32.const 192) "expected unet to overwrite uram")
- (data (i32.const 224) "expected ucpu to overwrite unet")
+ (data (i32.const 96) "expected uram 2788")
+ (data (i32.const 128) "expected unet 11  ")
+ (data (i32.const 160) "expected ucpu 12  ")
+ (data (i32.const 192) "expected ram at addr 0")
 )
 )=====";
 
-static const char get_resource_limits_null_ram_wast[] = R"=====(
+/// get_resource_limits with two outputs that overlap at the given addresses.
+static std::string get_resource_limits_overlap_wast(uint32_t ram, uint32_t net, uint32_t cpu) {
+   return fmt::format(R"=====(
 (module
  (func $get_resource_limits (import "env" "get_resource_limits") (param i64 i32 i32 i32))
  (memory 1)
  (func (export "apply") (param i64 i64 i64)
-  (call $get_resource_limits (get_local 2) (i32.const 0) (i32.const 0x10) (i32.const 0x10))
+  (call $get_resource_limits (get_local 2) (i32.const {}) (i32.const {}) (i32.const {}))
  )
 )
-)=====";
-
-static const char get_resource_limits_null_net_wast[] = R"=====(
-(module
- (func $get_resource_limits (import "env" "get_resource_limits") (param i64 i32 i32 i32))
- (memory 1)
- (func (export "apply") (param i64 i64 i64)
-  (call $get_resource_limits (get_local 2) (i32.const 0x10) (i32.const 0) (i32.const 0x10))
- )
-)
-)=====";
-
-static const char get_resource_limits_null_cpu_wast[] = R"=====(
-(module
- (func $get_resource_limits (import "env" "get_resource_limits") (param i64 i32 i32 i32))
- (memory 1)
- (func (export "apply") (param i64 i64 i64)
-  (call $get_resource_limits (get_local 2) (i32.const 0x10) (i32.const 0x10) (i32.const 0))
- )
-)
-)=====";
+)=====", ram, net, cpu);
+}
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(resource_limits_tests, T, validating_testers) {
    T chain;
@@ -1921,14 +1942,13 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(resource_limits_tests, T, validating_testers) {
    pushit();
    chain.produce_block();
 
-   chain.set_code("rlimits"_n, get_resource_limits_null_ram_wast);
-   BOOST_CHECK_THROW(pushit(), wasm_exception);
-
-   chain.set_code("rlimits"_n, get_resource_limits_null_net_wast);
-   BOOST_CHECK_THROW(pushit(), wasm_exception);
-
-   chain.set_code("rlimits"_n, get_resource_limits_null_cpu_wast);
-   BOOST_CHECK_THROW(pushit(), wasm_exception);
+   // Outputs may not overlap, aligned or not: each one writes back when its proxy dies.
+   for (const auto& [ram, net, cpu] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>{
+           {0x100, 0x100, 0x110}, {0x100, 0x110, 0x110}, {0x100, 0x110, 0x100},
+           {0x101, 0x104, 0x110}, {0x101, 0x110, 0x10d}}) {
+      chain.set_code("rlimits"_n, get_resource_limits_overlap_wast(ram, net, cpu).c_str());
+      BOOST_CHECK_EXCEPTION(pushit(), wasm_exception, fc_exception_message_is("pointers not allowed to alias"));
+   }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -2719,32 +2739,21 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( action_results_tests, T, validating_testers ) { t
 static const char get_code_hash_wast[] = R"=====(
 (module
    (import "env" "get_code_hash" (func $get_code_hash (param i64 i32 i32 i32) (result i32)))
-   (import "env" "prints_l" (func $prints_l (param i32 i32)))
-   (import "env" "printui" (func $printui (param i64)))
-   (import "env" "printhex" (func $printhex (param i32 i32)))
+   (import "env" "set_action_return_value" (func $set_action_return_value (param i32 i32)))
    (memory $0 32)
-   (data (i32.const 4) ":")
    (data (i32.const 8) "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
    (export "apply" (func $apply))
+   ;; Returns the size get_code_hash reports (4 bytes), then the 43 bytes it wrote.
    (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
-      (call $printui (i64.extend_u/i32
+      (i32.store (i32.const 4)
          (call $get_code_hash
             (get_local $2)
             (i32.const 0)
             (i32.const 8)
             (i32.const 43)
          )
-      ))
-      (call $prints_l (i32.const 4) (i32.const 1))
-      (call $printui (i64.load8_u offset=8 (i32.const 0)))
-      (call $prints_l (i32.const 4) (i32.const 1))
-      (call $printui (i64.load offset=9 (i32.const 0)))
-      (call $prints_l (i32.const 4) (i32.const 1))
-      (call $printhex (i32.const 17) (i32.const 32))
-      (call $prints_l (i32.const 4) (i32.const 1))
-      (call $printui (i64.load8_u offset=49 (i32.const 0)))
-      (call $prints_l (i32.const 4) (i32.const 1))
-      (call $printui (i64.load8_u offset=50 (i32.const 0)))
+      )
+      (call $set_action_return_value (i32.const 4) (i32.const 47))
    )
 )
 )=====";
@@ -2762,8 +2771,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( get_code_hash_tests, T, validating_testers ) { tr
       auto obj = t.control->db().template find<account_metadata_object,by_name>(acc);
       if(obj)
          expected_code_hash = obj->code_hash;
-      auto expected = "43:0:" + std::to_string(expected_seq) +
-         ":" + expected_code_hash.str() + ":0:0";
 
       signed_transaction trx;
       trx.actions.emplace_back(vector<permission_level>{{"gethash"_n, config::active_name}}, "gethash"_n, acc, bytes{});
@@ -2771,7 +2778,28 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( get_code_hash_tests, T, validating_testers ) { tr
       trx.sign(t.get_private_key("gethash"_n, "active"), t.get_chain_id());
       auto tx_trace = t.push_transaction(trx);
       BOOST_CHECK(!!tx_trace->receipt);
-      BOOST_REQUIRE(tx_trace->action_traces.front().console == expected);
+      const auto& returned = tx_trace->action_traces.front().return_value;
+      fc::datastream<const char*> ds(returned.data(), returned.size());
+      // The reported size, then the version 0 result: struct_version, code_sequence, code_hash, vm_type, vm_version.
+      uint32_t         reported_size = 0;
+      fc::unsigned_int struct_version;
+      uint64_t         code_sequence = 0;
+      fc::sha256       code_hash;
+      uint8_t          vm_type = 0;
+      uint8_t          vm_version = 0;
+      fc::raw::unpack(ds, reported_size);
+      fc::raw::unpack(ds, struct_version);
+      fc::raw::unpack(ds, code_sequence);
+      fc::raw::unpack(ds, code_hash);
+      fc::raw::unpack(ds, vm_type);
+      fc::raw::unpack(ds, vm_version);
+      BOOST_REQUIRE_EQUAL(reported_size, 43u);
+      BOOST_REQUIRE_EQUAL(ds.remaining(), 0u);
+      BOOST_REQUIRE_EQUAL(struct_version.value, 0u);
+      BOOST_REQUIRE_EQUAL(code_sequence, expected_seq);
+      BOOST_REQUIRE_EQUAL(code_hash, expected_code_hash);
+      BOOST_REQUIRE_EQUAL(vm_type, 0);
+      BOOST_REQUIRE_EQUAL(vm_version, 0);
       t.produce_block();
    };
 

@@ -46,12 +46,7 @@ namespace sysio { namespace chain { namespace webassembly {
       get_code_hash_result result = {struct_version};
       context.get_code_hash(account, result.code_sequence, result.code_hash, result.vm_type, result.vm_version);
 
-      auto s = fc::raw::pack_size(result);
-      if (s <= packed_result.size()) {
-         fc::datastream<char*> ds(packed_result.data(), s);
-         fc::raw::pack(ds, result);
-      }
-      return s;
+      return copy_to_buffer(fc::raw::pack(result), packed_result);
    }
 }}} // ns sysio::chain::webassembly
 

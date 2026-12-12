@@ -36,10 +36,6 @@
                 {
                     "name": "res",
                     "type": "bytes"
-                },
-                {
-                    "name": "expected_error",
-                    "type": "int32"
                 }
             ]
         },
@@ -118,10 +114,6 @@
                     "type": "bytes"
                 },
                 {
-                    "name": "num",
-                    "type": "uint32"
-                },
-                {
                     "name": "res",
                     "type": "bytes"
                 },
@@ -184,10 +176,6 @@
                     "type": "bytes"
                 },
                 {
-                    "name": "num",
-                    "type": "uint32"
-                },
-                {
                     "name": "res",
                     "type": "bytes"
                 },
@@ -208,10 +196,6 @@
                 {
                     "name": "g2_points",
                     "type": "bytes"
-                },
-                {
-                    "name": "num",
-                    "type": "uint32"
                 },
                 {
                     "name": "res",

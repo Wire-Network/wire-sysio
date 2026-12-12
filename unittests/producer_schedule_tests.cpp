@@ -226,8 +226,6 @@ BOOST_FIXTURE_TEST_CASE( duplicate_keys_test, validating_tester ) try {
 } FC_LOG_AND_RETHROW()
 
 // Empty producer schedule is rejected by proposer_policy::validate().
-// Note: the transaction_context::set_proposed_producers() early-return-on-empty is
-// behind this check so it never fires when the intrinsic is called via setprods.
 BOOST_AUTO_TEST_CASE(empty_producer_schedule_test) try {
    savanna_tester chain;
    chain.produce_block();
@@ -471,7 +469,7 @@ BOOST_AUTO_TEST_CASE(absent_bls_payload_is_rejected_on_both_formats) try {
    // A one-key authority slips past proposer_policy::validate untouched, because the first
    // insertion into the uniqueness set compares nothing. Deserialization has to reject it.
 
-   // Authority format, as set_proposed_producers_ex(1) unpacks it.
+   // Authority format, as set_proposed_producers unpacks it.
    vector<producer_authority> authority_schedule = {
       producer_authority{ "alice"_n, block_signing_authority_v0{ 1, {{ bls_key(), 1 }} } }
    };

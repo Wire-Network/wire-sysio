@@ -299,10 +299,6 @@
                     "type": "uint32"
                 },
                 {
-                    "name": "max_transaction_delay",
-                    "type": "uint32"
-                },
-                {
                     "name": "max_inline_action_size",
                     "type": "uint32"
                 },

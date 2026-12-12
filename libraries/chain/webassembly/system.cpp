@@ -4,17 +4,15 @@
 #include <sysio/chain/resource_limits.hpp>
 
 namespace sysio { namespace chain { namespace webassembly {
-   /* these are both unfortunate that we didn't make the return type an int64_t */
    uint64_t interface::current_time() const {
       return static_cast<uint64_t>( context.control.pending_block_time().time_since_epoch().count() );
    }
 
-   uint64_t interface::publication_time() const {
-      return static_cast<uint64_t>( context.trx_context.published.time_since_epoch().count() );
-   }
-
-   bool interface::is_feature_activated( aligned_ptr<const digest_type> feature_digest ) const {
-      return context.control.is_protocol_feature_activated( *feature_digest );
+   bool interface::is_feature_activated( span<const char> feature_digest ) const {
+      assert_buffer_size( feature_digest.size(), sizeof(digest_type), "is_feature_activated", "feature digest" );
+      digest_type digest;
+      std::memcpy( digest.data(), feature_digest.data(), sizeof(digest_type) );
+      return context.control.is_protocol_feature_activated( digest );
    }
 
    name interface::get_sender() const {

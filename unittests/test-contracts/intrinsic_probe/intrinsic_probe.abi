@@ -149,21 +149,6 @@
             "fields": []
         },
         {
-            "name": "bcpgetok",
-            "base": "",
-            "fields": []
-        },
-        {
-            "name": "bcpgetsm",
-            "base": "",
-            "fields": []
-        },
-        {
-            "name": "bcpsetnp",
-            "base": "",
-            "fields": []
-        },
-        {
             "name": "chktrxem",
             "base": "",
             "fields": []
@@ -240,6 +225,21 @@
         },
         {
             "name": "printok",
+            "base": "",
+            "fields": []
+        },
+        {
+            "name": "prmgetok",
+            "base": "",
+            "fields": []
+        },
+        {
+            "name": "prmgetsm",
+            "base": "",
+            "fields": []
+        },
+        {
+            "name": "prmsetnp",
             "base": "",
             "fields": []
         },
@@ -404,27 +404,12 @@
             "fields": []
         },
         {
-            "name": "samok",
-            "base": "",
-            "fields": []
-        },
-        {
             "name": "sarvem",
             "base": "",
             "fields": []
         },
         {
             "name": "sarvok",
-            "base": "",
-            "fields": []
-        },
-        {
-            "name": "sasng",
-            "base": "",
-            "fields": []
-        },
-        {
-            "name": "sasok",
             "base": "",
             "fields": []
         },
@@ -626,21 +611,6 @@
             "ricardian_contract": ""
         },
         {
-            "name": "bcpgetok",
-            "type": "bcpgetok",
-            "ricardian_contract": ""
-        },
-        {
-            "name": "bcpgetsm",
-            "type": "bcpgetsm",
-            "ricardian_contract": ""
-        },
-        {
-            "name": "bcpsetnp",
-            "type": "bcpsetnp",
-            "ricardian_contract": ""
-        },
-        {
             "name": "chktrxem",
             "type": "chktrxem",
             "ricardian_contract": ""
@@ -713,6 +683,21 @@
         {
             "name": "printok",
             "type": "printok",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "prmgetok",
+            "type": "prmgetok",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "prmgetsm",
+            "type": "prmgetsm",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "prmsetnp",
+            "type": "prmsetnp",
             "ricardian_contract": ""
         },
         {
@@ -826,11 +811,6 @@
             "ricardian_contract": ""
         },
         {
-            "name": "samok",
-            "type": "samok",
-            "ricardian_contract": ""
-        },
-        {
             "name": "sarvem",
             "type": "sarvem",
             "ricardian_contract": ""
@@ -838,16 +818,6 @@
         {
             "name": "sarvok",
             "type": "sarvok",
-            "ricardian_contract": ""
-        },
-        {
-            "name": "sasng",
-            "type": "sasng",
-            "ricardian_contract": ""
-        },
-        {
-            "name": "sasok",
-            "type": "sasok",
             "ricardian_contract": ""
         },
         {

@@ -9,70 +9,46 @@
 
 namespace sysio { namespace chain { namespace webassembly {
    namespace detail {
-      template <typename T, std::size_t A>
-      constexpr std::integral_constant<bool, A != 0> is_aligned_ptr(aligned_ptr<T, A>);
-      template <typename T>
-      constexpr std::false_type is_aligned_ptr(T);
-      template <typename T, std::size_t A>
-      constexpr std::integral_constant<bool, A != 0> is_aligned_span(aligned_span<T, A>);
-      template <typename T>
-      constexpr std::false_type is_aligned_span(T);
-
-      template<typename T>
-      inline constexpr bool is_softfloat_type_v =
-         std::is_same_v<T, softfloat32_t> || std::is_same_v<T, softfloat64_t> || std::is_same_v<T, softfloat128_t>;
-
-      template<typename T>
-      inline constexpr bool is_wasm_arithmetic_type_v =
-         is_softfloat_type_v<T> || std::is_integral_v<T>;
-
-      template <typename T>
-      struct is_whitelisted_aligned_type {
-         static constexpr bool value = std::is_same_v<softfloat128_t, T> ||
-                                       std::is_same_v<null_terminated_ptr, T> ||
-                                       std::is_same_v<memcpy_params, T> ||
-                                       std::is_same_v<memcmp_params, T> ||
-                                       std::is_same_v<memset_params, T> ||
-                                       std::is_same_v<decltype(is_aligned_ptr(std::declval<T>())), std::true_type> ||
-                                       std::is_same_v<decltype(is_aligned_span(std::declval<T>())), std::true_type> ||
-                                       std::is_same_v<name, T> ||
-                                       std::is_arithmetic_v<T>;
-      };
-      // Hybrid legacy intrinsics (some args aligned_ptr / aligned_span, other args plain
-      // vm::span for byte buffers) register through REGISTER_LEGACY_*_HOST_FUNCTION.
-      // Specialize on vm::span<T> so the legacy-whitelist accepts plain byte spans using
-      // the same char-only rule as the non-legacy whitelist.
-      template <typename T>
-      struct is_whitelisted_aligned_type<vm::span<T>> {
-         static constexpr bool value = std::is_same_v<std::remove_const_t<T>, char>;
-      };
-
+      /// The argument types an intrinsic may take. Byte buffers are spans of char, which carry no alignment
+      /// requirement; single values are integers, names, or a value_ptr to an integer; memcpy_params and
+      /// memset_params validate their own ranges.
       template <typename T>
       struct is_whitelisted_type {
-         static constexpr bool value = (is_wasm_arithmetic_type_v<T> || std::is_same_v<name, T>) &&
+         static constexpr bool value = (std::is_integral_v<T> || std::is_same_v<name, T> ||
+                                        std::is_same_v<memcpy_params, T> || std::is_same_v<memset_params, T>) &&
                                        !(std::is_pointer_v<T> || std::is_reference_v<T>);
       };
       template <typename T>
       struct is_whitelisted_type<vm::span<T>> {
-         // Currently only a span of [const] char is allowed so there are no alignment concerns.
-         // If we wish to expand to general span<T> in the future, changes are needed in SYS VM
-         // to check proper alignment of the void* within from_wasm before constructing the span.
          static constexpr bool value = std::is_same_v<std::remove_const_t<T>, char>;
       };
       template <typename T>
-      struct is_whitelisted_type<vm::argument_proxy<T*, 0>> {
-         static constexpr bool value = is_wasm_arithmetic_type_v<std::remove_const_t<T>>;
+      struct is_whitelisted_type<value_ptr<T>> {
+         static constexpr bool value = std::is_integral_v<std::remove_const_t<T>>;
       };
+
+      /// Whether an argument names wasm memory the intrinsic writes.
+      template <typename T>
+      struct is_writable_buffer : std::false_type {};
+      template <typename T>
+      struct is_writable_buffer<vm::span<T>> : std::bool_constant<!std::is_const_v<T>> {};
+      template <typename T>
+      struct is_writable_buffer<value_ptr<T>> : std::bool_constant<!std::is_const_v<T>> {};
+
+      template <typename T>
+      inline constexpr bool is_buffer_v = vm::is_span_type_v<T> || vm::is_argument_proxy_type_v<T>;
+
+      template <typename T>
+      vm::span<const char> to_span(const value_ptr<T>& val) {
+         return {static_cast<const char*>(val.get_original_pointer()), sizeof(T)};
+      }
+
+      template <typename T>
+      vm::span<T> to_span(const vm::span<T>& val) { return val; }
    }
 
    template <typename T>
    inline static constexpr bool is_whitelisted_type_v = detail::is_whitelisted_type<T>::value;
-
-   template <typename T>
-   inline static constexpr bool is_whitelisted_aligned_type_v = detail::is_whitelisted_aligned_type<T>::value;
-
-   template <typename... Ts>
-   inline static constexpr bool are_whitelisted_aligned_types_v = (... && detail::is_whitelisted_aligned_type<Ts>::value);
 
    template <typename T, typename U>
    inline static bool is_aliasing(const T& s1, const U& s2) {
@@ -100,69 +76,28 @@ namespace sysio { namespace chain { namespace webassembly {
       return true;
    }
 
-   inline static bool is_nan( const softfloat32_t f ) {
-      return f32_is_nan( f );
-   }
-   inline static bool is_nan( const softfloat64_t f ) {
-      return f64_is_nan( f );
-   }
-   inline static bool is_nan( const softfloat128_t& f ) {
-      return f128_is_nan( f );
-   }
-
    SYS_VM_PRECONDITION(privileged_check,
          SYS_VM_INVOKE_ONCE([&](auto&&...) {
             SYS_ASSERT(ctx.get_host().get_context().is_privileged(), unaccessible_api,
                        "{} does not have permission to call this API", ctx.get_host().get_context().get_receiver());
          }));
 
-   namespace detail {
-      template<typename T, std::size_t Align>
-      vm::span<const char> to_span(const vm::argument_proxy<T*, Align>& val) {
-         return {static_cast<const char*>(val.get_original_pointer()), sizeof(T)};
-      }
-
-      template<typename T>
-      vm::span<T> to_span(const vm::span<T>& val) { return val; }
-   }
-
+   /// Checks every argument type against the whitelist, and refuses a writable buffer that overlaps any other buffer
+   /// argument. Read-only buffers may overlap each other.
    SYS_VM_PRECONDITION(core_precondition,
          SYS_VM_INVOKE_ON_ALL(([&](auto&& arg, auto&&... rest) {
-            using namespace sysio::vm;
             using arg_t = std::decay_t<decltype(arg)>;
             static_assert( is_whitelisted_type_v<arg_t>, "whitelisted type violation");
-            if constexpr (is_span_type_v<arg_t> || vm::is_argument_proxy_type_v<arg_t>) {
+            if constexpr (detail::is_buffer_v<arg_t>) {
                sysio::vm::invoke_on<false, sysio::vm::invoke_on_all_t>([&arg](auto&& narg, auto&&... nrest) {
                   using nested_arg_t = std::decay_t<decltype(narg)>;
-                  if constexpr (sysio::vm::is_span_type_v<nested_arg_t> || vm::is_argument_proxy_type_v<nested_arg_t>)
-                      SYS_ASSERT(!is_aliasing(detail::to_span(arg), detail::to_span(narg)), wasm_exception, "pointers not allowed to alias");
+                  if constexpr (detail::is_buffer_v<nested_arg_t> &&
+                                (detail::is_writable_buffer<arg_t>::value ||
+                                 detail::is_writable_buffer<nested_arg_t>::value))
+                     SYS_ASSERT(!is_aliasing(detail::to_span(arg), detail::to_span(narg)), wasm_exception,
+                                "pointers not allowed to alias");
                }, rest...);
             }
          })));
-
-   template<typename T>
-   inline constexpr bool should_check_nan_v =
-      std::is_same_v<T, softfloat32_t> || std::is_same_v<T, softfloat64_t> || std::is_same_v<T, softfloat128_t>;
-
-   template<typename T>
-   struct remove_argument_proxy {
-      using type = T;
-   };
-   template<typename T, std::size_t A>
-   struct remove_argument_proxy<vm::argument_proxy<T*, A>> {
-      using type = T;
-   };
-
-   SYS_VM_PRECONDITION(is_nan_check,
-         SYS_VM_INVOKE_ON_ALL([&](auto&& arg, auto&&... rest) {
-            if constexpr (should_check_nan_v<std::remove_cv_t<typename remove_argument_proxy<std::decay_t<decltype(arg)>>::type>>) {
-               SYS_ASSERT(!webassembly::is_nan(*arg), transaction_exception, "NaN is not an allowed value for a secondary key");
-            }
-         }));
-
-   SYS_VM_PRECONDITION(aligned_static_check_wl_args,
-         SYS_VM_INVOKE_ONCE([&](auto&&... args) {
-            static_assert( are_whitelisted_aligned_types_v<std::decay_t<decltype(args)>...>, "legacy whitelisted type violation");
-         }));
 
 }}} // ns sysio::chain::webassembly

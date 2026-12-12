@@ -90,39 +90,6 @@ inline void* array_ptr_impl (size_t ptr, size_t length)
    return (void*)ptr;
 }
 
-/**
- * validate an in-wasm-memory char array that must be null terminated
- */
-inline char* null_terminated_ptr_impl(uint64_t ptr)
-{
-   constexpr int cb_full_linear_memory_start_segment_offset = OFFSET_OF_CONTROL_BLOCK_MEMBER(full_linear_memory_start);
-   constexpr int cb_first_invalid_memory_address_segment_offset = OFFSET_OF_CONTROL_BLOCK_MEMBER(first_invalid_memory_address);
-
-   char dumpster;
-   uint64_t scratch;
-
-   asm volatile("mov %%gs:(%[Ptr]), %[Dumpster]\n"                   //probe memory location at ptr to see if valid
-                "mov %%gs:%c[firstInvalidMemory], %[Scratch]\n"      //get first invalid memory address
-                "cmpb $0, %%gs:-1(%[Scratch])\n"                     //is last byte in valid linear memory 0?
-                "je 2f\n"                                            //if so, this will be a null terminated string one way or another
-                "mov %[Ptr],%[Scratch]\n"
-                "1:\n"                                               //start loop looking for either 0, or until we SEGV
-                "inc %[Scratch]\n"
-                "cmpb $0,%%gs:-1(%[Scratch])\n"
-                "jne 1b\n"
-                "2:\n"
-                "add %%gs:%c[linearMemoryStart], %[Ptr]\n"           //add address of linear memory 0 to ptr
-                : [Ptr] "+r" (ptr),
-                  [Dumpster] "=r" (dumpster),
-                  [Scratch] "=r" (scratch)
-                : [linearMemoryStart] "i" (cb_full_linear_memory_start_segment_offset),
-                  [firstInvalidMemory] "i" (cb_first_invalid_memory_address_segment_offset)
-                : "cc"
-               );
-
-   return (char*)ptr;
-}
-
 inline auto convert_native_to_wasm(char* ptr) {
    constexpr int cb_full_linear_memory_start_offset = OFFSET_OF_CONTROL_BLOCK_MEMBER(full_linear_memory_start);
    char* full_linear_memory_start;
@@ -224,12 +191,6 @@ struct sys_vm_oc_type_converter : public sysio::vm::type_converter<webassembly::
       return { d, s, size };
    }
 
-   SYS_VM_FROM_WASM(memcmp_params, (vm::wasm_ptr_t lhs, vm::wasm_ptr_t rhs, vm::wasm_size_t size)) {
-     auto l = array_ptr_impl<char>(lhs, size);
-     auto r = array_ptr_impl<char>(rhs, size);
-     return { l, r, size };
-   }
-
    SYS_VM_FROM_WASM(memset_params, (vm::wasm_ptr_t dst, int32_t val, vm::wasm_size_t size)) {
      auto d = array_ptr_impl<char>(dst, size);
      array_ptr_impl<char>(dst, 1);
@@ -263,24 +224,16 @@ struct sys_vm_oc_type_converter : public sysio::vm::type_converter<webassembly::
    auto from_wasm(vm::wasm_ptr_t ptr, vm::tag<T> = {}) const
       -> std::enable_if_t< vm::is_argument_proxy_type_v<T> &&
                            std::is_pointer_v<typename T::proxy_type>, T> {
-      if constexpr(T::is_legacy()) {
-         SYS_ASSERT(ptr != 0, wasm_execution_error, "references cannot be created for null pointers");
-      }
+      static_assert(!T::is_legacy(), "intrinsics take value_ptr, never a legacy-aligned argument_proxy");
       void* p = array_ptr_impl<typename T::pointee_type>(ptr, 1);
       return {p};
    }
 
-   SYS_VM_FROM_WASM(null_terminated_ptr, (vm::wasm_ptr_t ptr)) {
-      auto p = null_terminated_ptr_impl(ptr);
-      return {static_cast<const char*>(p)};
-   }
    SYS_VM_FROM_WASM(name, (uint64_t e)) { return name{e}; }
    uint64_t to_wasm(name&& n) { return n.to_uint64_t(); }
    vm::wasm_ptr_t to_wasm(void*&& ptr) {
       return convert_native_to_wasm(static_cast<char*>(ptr));
    }
-   SYS_VM_FROM_WASM(softfloat32_t, (float f)) { return ::to_softfloat32(f); }
-   SYS_VM_FROM_WASM(softfloat64_t, (double f)) { return ::to_softfloat64(f); }
 
    template<typename T>
    inline decltype(auto) as_value(const vm::native_value& val) const {

@@ -368,7 +368,6 @@ extern const char* const state_history_plugin_abi = R"({
                 { "type": "uint32", "name": "max_transaction_cpu_usage" },
                 { "type": "uint32", "name": "min_transaction_cpu_usage" },
                 { "type": "uint32", "name": "max_transaction_lifetime" },
-                { "type": "uint32", "name": "max_transaction_delay" },
                 { "type": "uint32", "name": "max_inline_action_size" },
                 { "type": "uint16", "name": "max_inline_action_depth" },
                 { "type": "uint16", "name": "max_authority_depth" },

@@ -940,7 +940,7 @@ void epoch::tickeconomy(uint32_t epoch_index) {
    const auto gate =
       check_emissions_ready(closed_epoch_duration_sec, epoch_index, crank_behind && spend, spend, reaches_grid);
    if (gate.blocked()) {
-      sysio::print_f("epoch::tickeconomy: economic epoch %u emissions held -- see blocklog\n", epoch_index);
+      sysio::print_fmt("epoch::tickeconomy: economic epoch {} emissions held -- see blocklog\n", epoch_index);
       record_gate_block(get_self(), epoch_index, gate);
    } else if (!gate.deferred) {
       clear_gate_block(get_self());

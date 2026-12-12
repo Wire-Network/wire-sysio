@@ -313,11 +313,10 @@ namespace sysiosystem {
       for( auto& item : top_producers )
          producers.push_back( std::move(item.first) );
 
-      if( set_proposed_producers( producers ) >= 0 ) {
-         _prodstate.modify( get_self(), [&]( auto& g ) {
-            g.last_producer_schedule_size = static_cast<decltype(g.last_producer_schedule_size)>( producers.size() );
-         });
-      }
+      set_proposed_producers( producers );
+      _prodstate.modify( get_self(), [&]( auto& g ) {
+         g.last_producer_schedule_size = static_cast<decltype(g.last_producer_schedule_size)>( producers.size() );
+      });
 
       set_proposed_finalizers( std::move(proposed_finalizers) );
    }

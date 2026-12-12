@@ -301,25 +301,15 @@ struct host_function_registrator {
    }                                                                                                                   \
    inline static auto NAME##_registrator = NAME##_registrator_impl();
 
-#define REGISTER_ALIGNED_HOST_FUNCTION(NAME, ...)                                                                       \
-   static host_function_registrator<&interface::NAME, aligned_static_check_wl_args, ##__VA_ARGS__>                      \
-       NAME##_registrator_impl() {                                                                                     \
-      return {BOOST_HANA_STRING("env"), BOOST_HANA_STRING(#NAME)};                                                     \
-   }                                                                                                                   \
-   inline static auto NAME##_registrator = NAME##_registrator_impl();
-
 // privileged api
-REGISTER_ALIGNED_HOST_FUNCTION(preactivate_feature, privileged_check);
+REGISTER_HOST_FUNCTION(preactivate_feature, privileged_check);
 REGISTER_HOST_FUNCTION(set_resource_limits, privileged_check);
-REGISTER_ALIGNED_HOST_FUNCTION(get_resource_limits, privileged_check);
+REGISTER_HOST_FUNCTION(get_resource_limits, privileged_check);
 REGISTER_HOST_FUNCTION(get_parameters_packed, privileged_check);
 REGISTER_HOST_FUNCTION(set_parameters_packed, privileged_check);
 REGISTER_HOST_FUNCTION(get_wasm_parameters_packed, privileged_check);
 REGISTER_HOST_FUNCTION(set_wasm_parameters_packed, privileged_check);
-REGISTER_ALIGNED_HOST_FUNCTION(set_proposed_producers, privileged_check);
-REGISTER_ALIGNED_HOST_FUNCTION(set_proposed_producers_ex, privileged_check);
-REGISTER_ALIGNED_HOST_FUNCTION(get_blockchain_parameters_packed, privileged_check);
-REGISTER_ALIGNED_HOST_FUNCTION(set_blockchain_parameters_packed, privileged_check);
+REGISTER_HOST_FUNCTION(set_proposed_producers, privileged_check);
 REGISTER_HOST_FUNCTION(is_privileged, privileged_check);
 REGISTER_HOST_FUNCTION(set_privileged, privileged_check);
 REGISTER_HOST_FUNCTION(set_finalizers, privileged_check);
@@ -389,20 +379,20 @@ REGISTER_HOST_FUNCTION(get_active_producers);
 
 // crypto api
 REGISTER_HOST_FUNCTION(ed25519_verify);
-REGISTER_ALIGNED_HOST_FUNCTION(assert_recover_key);
-REGISTER_ALIGNED_HOST_FUNCTION(recover_key);
-REGISTER_ALIGNED_HOST_FUNCTION(assert_sha256);
-REGISTER_ALIGNED_HOST_FUNCTION(assert_sha1);
-REGISTER_ALIGNED_HOST_FUNCTION(assert_sha512);
-REGISTER_ALIGNED_HOST_FUNCTION(assert_ripemd160);
-REGISTER_ALIGNED_HOST_FUNCTION(sha256);
-REGISTER_ALIGNED_HOST_FUNCTION(sha1);
-REGISTER_ALIGNED_HOST_FUNCTION(sha512);
-REGISTER_ALIGNED_HOST_FUNCTION(ripemd160);
+REGISTER_HOST_FUNCTION(assert_recover_key);
+REGISTER_HOST_FUNCTION(recover_key);
+REGISTER_HOST_FUNCTION(assert_sha256);
+REGISTER_HOST_FUNCTION(assert_sha1);
+REGISTER_HOST_FUNCTION(assert_sha512);
+REGISTER_HOST_FUNCTION(assert_ripemd160);
+REGISTER_HOST_FUNCTION(sha256);
+REGISTER_HOST_FUNCTION(sha1);
+REGISTER_HOST_FUNCTION(sha512);
+REGISTER_HOST_FUNCTION(ripemd160);
 
 // permission api
-REGISTER_ALIGNED_HOST_FUNCTION(check_transaction_authorization);
-REGISTER_ALIGNED_HOST_FUNCTION(check_permission_authorization);
+REGISTER_HOST_FUNCTION(check_transaction_authorization);
+REGISTER_HOST_FUNCTION(check_permission_authorization);
 REGISTER_HOST_FUNCTION(get_permission_lower_bound);
 
 // authorization api
@@ -415,77 +405,53 @@ REGISTER_HOST_FUNCTION(get_code_hash);
 
 // system api
 REGISTER_HOST_FUNCTION(current_time);
-REGISTER_HOST_FUNCTION(publication_time);
-REGISTER_ALIGNED_HOST_FUNCTION(is_feature_activated);
+REGISTER_HOST_FUNCTION(is_feature_activated);
 REGISTER_HOST_FUNCTION(get_sender);
 REGISTER_HOST_FUNCTION(get_ram_usage);
-
-// system api
-REGISTER_HOST_FUNCTION(abort)
-REGISTER_ALIGNED_HOST_FUNCTION(sysio_assert)
-REGISTER_ALIGNED_HOST_FUNCTION(sysio_assert_message)
-REGISTER_HOST_FUNCTION(sysio_assert_code)
-REGISTER_HOST_FUNCTION(sysio_exit)
+REGISTER_HOST_FUNCTION(get_block_num);
+REGISTER_HOST_FUNCTION(sysio_assert_message);
+REGISTER_HOST_FUNCTION(sysio_assert_code);
+REGISTER_HOST_FUNCTION(sysio_exit);
 
 // action api
-REGISTER_ALIGNED_HOST_FUNCTION(read_action_data);
+REGISTER_HOST_FUNCTION(read_action_data);
 REGISTER_HOST_FUNCTION(action_data_size);
 REGISTER_HOST_FUNCTION(current_receiver);
 REGISTER_HOST_FUNCTION(set_action_return_value);
 
 // console api
-REGISTER_ALIGNED_HOST_FUNCTION(prints);
-REGISTER_ALIGNED_HOST_FUNCTION(prints_l);
-REGISTER_HOST_FUNCTION(printi);
-REGISTER_HOST_FUNCTION(printui);
-REGISTER_ALIGNED_HOST_FUNCTION(printi128);
-REGISTER_ALIGNED_HOST_FUNCTION(printui128);
-REGISTER_HOST_FUNCTION(printsf);
-REGISTER_HOST_FUNCTION(printdf);
-REGISTER_ALIGNED_HOST_FUNCTION(printqf);
-REGISTER_HOST_FUNCTION(printn);
-REGISTER_ALIGNED_HOST_FUNCTION(printhex);
+REGISTER_HOST_FUNCTION(print_fmt);
 
 // kv database api
-REGISTER_ALIGNED_HOST_FUNCTION(kv_set);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_erase);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_get);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_store);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_update);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_erase);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_it_create);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_it_next);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_it_prev);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_it_lower_bound);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_it_read);
+REGISTER_HOST_FUNCTION(kv_set);
+REGISTER_HOST_FUNCTION(kv_erase);
+REGISTER_HOST_FUNCTION(kv_get);
+REGISTER_HOST_FUNCTION(kv_idx_store);
+REGISTER_HOST_FUNCTION(kv_idx_update);
+REGISTER_HOST_FUNCTION(kv_idx_erase);
+REGISTER_HOST_FUNCTION(kv_it_create);
+REGISTER_HOST_FUNCTION(kv_it_next);
+REGISTER_HOST_FUNCTION(kv_it_prev);
+REGISTER_HOST_FUNCTION(kv_it_lower_bound);
+REGISTER_HOST_FUNCTION(kv_it_read);
 REGISTER_HOST_FUNCTION(kv_it_destroy);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_create);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_next);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_prev);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_lower_bound);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_read);
+REGISTER_HOST_FUNCTION(kv_idx_create);
+REGISTER_HOST_FUNCTION(kv_idx_next);
+REGISTER_HOST_FUNCTION(kv_idx_prev);
+REGISTER_HOST_FUNCTION(kv_idx_lower_bound);
+REGISTER_HOST_FUNCTION(kv_idx_read);
 REGISTER_HOST_FUNCTION(kv_idx_destroy);
-REGISTER_ALIGNED_HOST_FUNCTION(kv_idx_find);
+REGISTER_HOST_FUNCTION(kv_idx_find);
 
 // memory api
-REGISTER_ALIGNED_HOST_FUNCTION(memcpy);
-REGISTER_ALIGNED_HOST_FUNCTION(memmove);
-REGISTER_ALIGNED_HOST_FUNCTION(memcmp);
-REGISTER_ALIGNED_HOST_FUNCTION(memset);
+REGISTER_HOST_FUNCTION(memcpy);
+REGISTER_HOST_FUNCTION(memmove);
+REGISTER_HOST_FUNCTION(memset);
 
 // transaction api
-REGISTER_ALIGNED_HOST_FUNCTION(send_inline);
-
-// transaction api
-REGISTER_ALIGNED_HOST_FUNCTION(read_transaction);
-REGISTER_HOST_FUNCTION(transaction_size);
-REGISTER_HOST_FUNCTION(expiration);
-REGISTER_HOST_FUNCTION(tapos_block_num);
-REGISTER_HOST_FUNCTION(tapos_block_prefix);
-REGISTER_ALIGNED_HOST_FUNCTION(get_action);
-
-// get_block_num
-REGISTER_HOST_FUNCTION( get_block_num );
+REGISTER_HOST_FUNCTION(send_inline);
+REGISTER_HOST_FUNCTION(read_transaction);
+REGISTER_HOST_FUNCTION(get_action);
 
 // crypto_primitives
 REGISTER_HOST_FUNCTION( alt_bn128_add );

@@ -225,7 +225,7 @@ void benchmark_bls_g1_weighted_sum_impl(const std::string& test_name, uint32_t n
    // set up bls_g1_weighted_sum to be benchmarked
    interface_in_benchmark interface;
    auto benchmarked_func = [&]() {
-      interface.interface->bls_g1_weighted_sum(g1_points, scalars, num_points, result);
+      interface.interface->bls_g1_weighted_sum(g1_points, scalars, result);
    };
 
    benchmarking(test_name, benchmarked_func);
@@ -270,7 +270,7 @@ void benchmark_bls_g2_weighted_sum_impl(const std::string& test_name, uint32_t n
    // set up bls_g2_weighted_sum to be benchmarked
    interface_in_benchmark interface;
    auto  benchmarked_func = [&]() {
-      interface.interface->bls_g2_weighted_sum(g2_points, scalars, num_points, result);
+      interface.interface->bls_g2_weighted_sum(g2_points, scalars, result);
    };
 
    benchmarking(test_name, benchmarked_func);
@@ -315,7 +315,7 @@ void benchmark_bls_pairing_impl(const std::string& test_name, uint32_t num_pairs
    // set up bls_pairing to be benchmarked
    interface_in_benchmark interface;
    auto  benchmarked_func = [&]() {
-      interface.interface->bls_pairing(g1_points, g2_points, num_pairs, result);
+      interface.interface->bls_pairing(g1_points, g2_points, result);
    };
 
    benchmarking(test_name, benchmarked_func);
