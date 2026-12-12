@@ -1,12 +1,35 @@
 #pragma once
 #include <fc/filesystem.hpp>
+#include <fc/time.hpp>
 #include <sysio/chain/block.hpp>
 #include <sysio/chain/genesis_state.hpp>
 #include <sysio/chain/block_log_config.hpp>
 
+#include <fmt/format.h>
+
 namespace sysio { namespace chain {
 
    namespace detail { struct block_log_impl; }
+
+   namespace detail {
+   /// Measure completed replay work by head advancement, including an interrupted replay.
+   struct replay_stats {
+      block_num_type completed;
+      fc::microseconds elapsed;
+
+      replay_stats(block_num_type initial_head, block_num_type final_head, fc::microseconds duration)
+         : completed(final_head - initial_head)
+         , elapsed(duration.count() < 0 ? fc::microseconds{} : duration) {}
+
+      /// Report milliseconds to microsecond precision, using zero when no block completed.
+      std::string ms_per_block() const {
+         constexpr auto us_per_ms = fc::milliseconds(1).count();
+         constexpr auto format = "{}.{:03}";
+         const auto average_us = completed == 0 ? 0 : elapsed.count() / completed;
+         return fmt::format(format, average_us / us_per_ms, average_us % us_per_ms);
+      }
+   };
+   } // namespace detail
 
    /**
     * Byte budget for a batch block read. The first block is always admitted, so a reader makes progress; later blocks
