@@ -138,9 +138,12 @@ BOOST_AUTO_TEST_CASE(overlay_falls_through_to_wasm) { try {
 } FC_LOG_AND_RETHROW() }
 
 // Verify that every native contract module built (<name>_native.so) loads: dlopen finds all the intrinsics it uses, and
-// dlsym finds its apply.
+// dlsym finds its apply. sysio.councl must be among them: it is the module an older wire-cdt leaves with undefined
+// symbols.
 BOOST_AUTO_TEST_CASE(all_native_so_load) { try {
    namespace fs = std::filesystem;
+   const fs::path councl_so = fs::path(NATIVE_CONTRACTS_DIR) / "sysio.councl" / "sysio.councl_native.so";
+   BOOST_REQUIRE_MESSAGE(fs::exists(councl_so), "Native .so not found: " + councl_so.string());
 
    for (const auto& entry : fs::recursive_directory_iterator(NATIVE_CONTRACTS_DIR)) {
       const std::string file = entry.path().filename().string();
