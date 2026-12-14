@@ -161,7 +161,8 @@ namespace webassembly {
           * @brief Retrieve the blockchain config parameters.
           * @ingroup privileged
           *
-          * @param packed_parameter_ids - the input buffer with the format as described above. Trailing bytes abort.
+          * @param packed_parameter_ids - the input buffer with the format as described above. An unknown or repeated id
+          *    and trailing bytes abort.
           * @param[out] packed_parameters - the output buffer with the format as described above. A short buffer
           *    receives the prefix.
           *
@@ -758,7 +759,7 @@ namespace webassembly {
           * @param key - destination for the key
           * @param value - destination for the value
           * @param key_size - [out] full key size, 0 at end
-          * @param value_size - [out] full value size, 0 at end. Must not overlap the other size
+          * @param value_size - [out] full value size, 0 at end. Must not overlap any other argument
           * @return kv_status: ok or end
           */
          int32_t  kv_it_next(int32_t handle, span<char> key, span<char> value,
@@ -771,7 +772,7 @@ namespace webassembly {
           * @param key - destination for the key
           * @param value - destination for the value
           * @param key_size - [out] full key size, 0 at end
-          * @param value_size - [out] full value size, 0 at end. Must not overlap the other size
+          * @param value_size - [out] full value size, 0 at end. Must not overlap any other argument
           * @return kv_status: ok or end
           */
          int32_t  kv_it_prev(int32_t handle, span<char> key, span<char> value,
@@ -785,7 +786,7 @@ namespace webassembly {
           * @param key - destination for the key
           * @param value - destination for the value
           * @param key_size - [out] full key size, 0 at end
-          * @param value_size - [out] full value size, 0 at end. Must not overlap the other size
+          * @param value_size - [out] full value size, 0 at end. Must not overlap any other argument
           * @return kv_status: ok or end
           */
          int32_t  kv_it_lower_bound(int32_t handle, span<const char> seek, span<char> key, span<char> value,
@@ -799,7 +800,7 @@ namespace webassembly {
           * @param key - destination for the key
           * @param value - destination for the value
           * @param key_size - [out] full key size, 0 unless the status is ok
-          * @param value_size - [out] full value size, 0 unless the status is ok. Must not overlap the other size
+          * @param value_size - [out] full value size, 0 unless the status is ok. Must not overlap any other argument
           * @return kv_status: ok; end; no_row if no row is stored at the current key
           */
          int32_t  kv_it_read(int32_t handle, uint32_t offset, span<char> key, span<char> value,
@@ -837,7 +838,7 @@ namespace webassembly {
           * @param sec_key - destination for the secondary key
           * @param pri_key - destination for the primary key
           * @param sec_size - [out] full secondary key size, 0 at end
-          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap the other size
+          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap any other argument
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_next(int32_t handle, span<char> sec_key, span<char> pri_key,
@@ -850,7 +851,7 @@ namespace webassembly {
           * @param sec_key - destination for the secondary key
           * @param pri_key - destination for the primary key
           * @param sec_size - [out] full secondary key size, 0 at end
-          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap the other size
+          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap any other argument
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_prev(int32_t handle, span<char> sec_key, span<char> pri_key,
@@ -864,7 +865,7 @@ namespace webassembly {
           * @param sec_key - destination for the secondary key
           * @param pri_key - destination for the primary key
           * @param sec_size - [out] full secondary key size, 0 at end
-          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap the other size
+          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap any other argument
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_lower_bound(int32_t handle, span<const char> seek, span<char> sec_key, span<char> pri_key,
@@ -877,7 +878,8 @@ namespace webassembly {
           * @param sec_key - destination for the secondary key
           * @param pri_key - destination for the primary key
           * @param sec_size - [out] full secondary key size, 0 unless the status is ok
-          * @param pri_size - [out] full primary key size, 0 unless the status is ok. Must not overlap the other size
+          * @param pri_size - [out] full primary key size, 0 unless the status is ok. Must not overlap any other
+          *    argument
           * @return kv_status: ok; end; no_row if no entry is stored at the current position
           */
          int32_t  kv_idx_read(int32_t handle, span<char> sec_key, span<char> pri_key,
@@ -966,7 +968,8 @@ namespace webassembly {
           * @ingroup crypto
           * @param g1_g2_pairs - pairs of G1,G2 points, (2 * 32 bytes) + (2 * 64 bytes) each. The size must be a
           *    multiple of 192 bytes.
-          * @return 1 if the pairing check holds, 0 if it does not, -1 if a point is not valid
+          * @return 0 if the product of the pairings is one, which it is for no pairs; 1 if it is not; -1 if a point is
+          *    not valid
          */
          int32_t alt_bn128_pair(span<const char> g1_g2_pairs) const;
 
@@ -974,7 +977,7 @@ namespace webassembly {
           * Big integer modular exponentiation
           *
           * <BASE> <EXPONENT> <MODULUS>
-          * returns an output (BASE**EXPONENT) % MODULUS as a byte array {{{{ with the same length as the modulus }}}}
+          * returns an output (BASE**EXPONENT) % MODULUS as a byte array with the same length as the modulus
           *
           * @ingroup crypto
           * @param base        - BASE, at most config::max_mod_exp_operand_size bytes; larger aborts.
@@ -992,7 +995,7 @@ namespace webassembly {
           * Precompiled contract which implements the compression function F used in the BLAKE2 cryptographic hashing algorithm.
           *
           * @ingroup crypto
-          * @param rounds        - the number of rounds - 32-bit unsigned big-endian word
+          * @param rounds        - the number of rounds
           * @param state         - the state vector - 8 unsigned 64-bit little-endian words. Must be 64 bytes.
           * @param message       - the message block vector - 16 unsigned 64-bit little-endian words. Must be 128 bytes.
           * @param t0_offset     - offset counter - unsigned 64-bit little-endian word. Must be 8 bytes.
@@ -1026,12 +1029,18 @@ namespace webassembly {
           *
           * @ingroup crypto
           * @param digest - digest of the message that was signed. Must be 32 bytes.
-          * @param signature - signature. Must be 65 bytes.
-          * @param[out] pub - the uncompressed public key. Must be 65 bytes.
+          * @param signature - the recovery byte, 27 to 30 or the same plus 4, then r and s, 32 bytes big-endian each.
+          *    Must be 65 bytes.
+          * @param[out] pub - the uncompressed public key: 0x04, then x and y. Must be 65 bytes.
           *
           * @return -1 if no key could be recovered, 0 otherwise.
          */
          int32_t k1_recover( span<const char> digest, span<const char> signature, span<char> pub) const;
+
+         // ---- BLS12-381 ----
+         //
+         // A point is valid if its coordinates are canonical (below the field prime) and it lies on its curve. All
+         // zeros is the point at infinity. Only bls_pairing also requires a point to be in the prime-order subgroup.
 
          /**
           * Host function for G1 addition on the elliptic curve bls12-381
@@ -1084,7 +1093,8 @@ namespace webassembly {
           * @param g1_points - a list of n >= 1 G1 points (P0, P1, P2... Pn) - affine coordinates 96*n bytes little-endian.
           * @param g2_points - a list of n G2 points (P0, P1, P2... Pn) - affine coordinates 192*n bytes little-endian.
           * @param[out] result - the result e(g1_0, g2_0) * e(g1_1, g2_1) * ... * e(g1_n, g2_n) - 576 bytes little-endian.
-          * @return -1 if a point is not valid, 0 otherwise. Sizes that do not describe n >= 1 pairs abort.
+          * @return -1 if a point is not valid or not in its prime-order subgroup, 0 otherwise. Sizes that do not
+          *    describe n >= 1 pairs abort.
          */
          int32_t bls_pairing(span<const char> g1_points, span<const char> g2_points, span<char> result) const;
 

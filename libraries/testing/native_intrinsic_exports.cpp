@@ -34,6 +34,15 @@ decltype(auto) call(Args&&... args) {
    return (native_context_stack::current()->*Method)(std::forward<Args>(args)...);
 }
 
+/// `call` for the privileged intrinsics, which also refuses an account that is not privileged as the WASM runtimes do.
+template <auto Method, typename... Args>
+decltype(auto) call_privileged(Args&&... args) {
+   sysio::chain::webassembly::assert_no_writable_overlap(args...);
+   interface* host = native_context_stack::current();
+   sysio::chain::webassembly::assert_privileged(host->get_context());
+   return (host->*Method)(std::forward<Args>(args)...);
+}
+
 } // namespace
 
 // ============================================================================
@@ -320,12 +329,12 @@ void send_inline(char* serialized_action, size_t size) {
 }
 
 INTRINSIC_EXPORT
-int32_t read_transaction(char* buffer, size_t buffer_size) {
+int32_t read_transaction(char* buffer, uint32_t buffer_size) {
    return call<&interface::read_transaction>(span<char>{buffer, buffer_size});
 }
 
 INTRINSIC_EXPORT
-int32_t get_action(uint32_t index, char* buffer, size_t buffer_size) {
+int32_t get_action(uint32_t index, char* buffer, uint32_t buffer_size) {
    return call<&interface::get_action>(index, span<char>{buffer, buffer_size});
 }
 
@@ -335,56 +344,56 @@ int32_t get_action(uint32_t index, char* buffer, size_t buffer_size) {
 
 INTRINSIC_EXPORT
 void set_resource_limits(uint64_t account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight) {
-   call<&interface::set_resource_limits>(name{account}, ram_bytes, net_weight, cpu_weight);
+   call_privileged<&interface::set_resource_limits>(name{account}, ram_bytes, net_weight, cpu_weight);
 }
 
 INTRINSIC_EXPORT
 void get_resource_limits(uint64_t account, int64_t* ram_bytes, int64_t* net_weight, int64_t* cpu_weight) {
-   call<&interface::get_resource_limits>(name{account}, value_ptr<int64_t>{ram_bytes}, value_ptr<int64_t>{net_weight},
-                                         value_ptr<int64_t>{cpu_weight});
+   call_privileged<&interface::get_resource_limits>(name{account}, value_ptr<int64_t>{ram_bytes},
+                                                    value_ptr<int64_t>{net_weight}, value_ptr<int64_t>{cpu_weight});
 }
 
 INTRINSIC_EXPORT
 uint32_t get_parameters_packed(const char* ids, uint32_t ids_len, char* params, uint32_t params_len) {
-   return call<&interface::get_parameters_packed>(
+   return call_privileged<&interface::get_parameters_packed>(
       sysio::vm::span<const char>{ids, ids_len},
       sysio::vm::span<char>{params, params_len});
 }
 
 INTRINSIC_EXPORT
 void set_parameters_packed(const char* params, uint32_t params_len) {
-   call<&interface::set_parameters_packed>(
+   call_privileged<&interface::set_parameters_packed>(
       sysio::vm::span<const char>{params, params_len});
 }
 
 INTRINSIC_EXPORT
 uint32_t get_wasm_parameters_packed(char* data, uint32_t datalen, uint32_t max_version) {
-   return call<&interface::get_wasm_parameters_packed>(span<char>{data, datalen}, max_version);
+   return call_privileged<&interface::get_wasm_parameters_packed>(span<char>{data, datalen}, max_version);
 }
 
 INTRINSIC_EXPORT
 void set_wasm_parameters_packed(const char* data, uint32_t datalen) {
-   call<&interface::set_wasm_parameters_packed>(span<const char>{data, datalen});
+   call_privileged<&interface::set_wasm_parameters_packed>(span<const char>{data, datalen});
 }
 
 INTRINSIC_EXPORT
 bool is_privileged(uint64_t account) {
-   return call<&interface::is_privileged>(name{account});
+   return call_privileged<&interface::is_privileged>(name{account});
 }
 
 INTRINSIC_EXPORT
 void set_privileged(uint64_t account, bool is_priv) {
-   call<&interface::set_privileged>(name{account}, is_priv);
+   call_privileged<&interface::set_privileged>(name{account}, is_priv);
 }
 
 INTRINSIC_EXPORT
 void preactivate_feature(const char* feature_digest, uint32_t len) {
-   call<&interface::preactivate_feature>(span<const char>{feature_digest, len});
+   call_privileged<&interface::preactivate_feature>(span<const char>{feature_digest, len});
 }
 
 INTRINSIC_EXPORT
 void set_proposed_producers(const char* data, uint32_t datalen) {
-   call<&interface::set_proposed_producers>(span<const char>{data, datalen});
+   call_privileged<&interface::set_proposed_producers>(span<const char>{data, datalen});
 }
 
 INTRINSIC_EXPORT
@@ -396,7 +405,7 @@ int32_t get_active_producers(uint64_t* producers, uint32_t datalen) {
 
 INTRINSIC_EXPORT
 void set_finalizers(uint64_t packed_finalizer_format, const char* data, size_t datalen) {
-   call<&interface::set_finalizers>(packed_finalizer_format,
+   call_privileged<&interface::set_finalizers>(packed_finalizer_format,
       sysio::vm::span<const char>{data, datalen});
 }
 

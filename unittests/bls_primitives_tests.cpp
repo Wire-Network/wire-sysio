@@ -244,6 +244,53 @@ void push_empty_action(tester& c, account_name account) {
    c.push_transaction(trx);
 }
 
+/// A point on the G1 curve that is not in the prime-order subgroup, the one with the smallest x, and twice that point.
+/// Computed in Python from the curve equation, as are the G2 ones.
+constexpr auto g1_outside_subgroup =
+   "040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+   "6c70be4a353ea95e5ddee100edb84663448384925ed89dda266b92c988f960c79b3e76f3c3ff3cb312620dd4ad9b980a";
+constexpr auto g1_outside_subgroup_doubled =
+   "747387878787c32b3c3c8cfc4a4bfbca53a329589e40cf9fc35e2e1bf23e49bd41bf023d8536bb20f7eaf076915e1e06"
+   "8e83381b89e61e0a1633a3190cbc11e2b29406f90fd5429baff88a1c759206630c639f80df3f669e4d788db538e8dc03";
+
+/// A point on the G2 curve that is not in the prime-order subgroup, and twice that point.
+constexpr auto g2_outside_subgroup =
+   "020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+   "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+   "38ecfc5bb965a3a16b47cd20048373414a28162737387424757ceb6abca725643066b9efff0342a69ddc17ae64b8c618"
+   "5c3dbff3fbfcd0d6b05de624191a29fe2c0ac4b7064001caab1931064a0f2fdae05d6f6b1b07d5a700844a76db932e17";
+constexpr auto g2_outside_subgroup_doubled =
+   "ff7fcccccc4c32f43233656c989967e886dd3811c4f0aba912c4f7a7f7c3d14028b55d09244affa9571cf366ec5c6717"
+   "aa2a666666e69868999987e2cbccde7b4cac48460a2da22eb926dd10ddb486f9c9c58195ff8ec667d287d9c1f0f23312"
+   "5a84b0adb750dea1e9673e00425bde265d5545b66103802b8bcb268deaf59e3218c913a4dc972a2e6c3334c73603a616"
+   "d604cef7887766c8428d27a9a1ce75e28bd89ec6e73920cef9b29b65186e79bcd454e0c78f5a54dc430dd5fee8c3bd01";
+
+/// Encodes `point` as the BLS intrinsics read it.
+std::vector<char> encode(const bls12_381::g1& point) {
+   std::vector<char> bytes(g1_bytes);
+   point.toAffineBytesLE(std::span<uint8_t, g1_bytes>(reinterpret_cast<uint8_t*>(bytes.data()), g1_bytes),
+                         bls12_381::from_mont::yes);
+   return bytes;
+}
+std::vector<char> encode(const bls12_381::g2& point) {
+   std::vector<char> bytes(g2_bytes);
+   point.toAffineBytesLE(std::span<uint8_t, g2_bytes>(reinterpret_cast<uint8_t*>(bytes.data()), g2_bytes),
+                         bls12_381::from_mont::yes);
+   return bytes;
+}
+
+std::vector<char> concat(std::vector<char> first, const std::vector<char>& second) {
+   first.insert(first.end(), second.begin(), second.end());
+   return first;
+}
+
+/// Little-endian 32-byte scalar.
+std::vector<char> small_scalar(uint8_t value) {
+   std::vector<char> scalar(32);
+   scalar[0] = static_cast<char>(value);
+   return scalar;
+}
+
 } // anonymous namespace
 
 BOOST_AUTO_TEST_SUITE(bls_primitives_tests)
@@ -1118,8 +1165,8 @@ BOOST_AUTO_TEST_CASE( bls_testfpmod ) { try {
 
 } FC_LOG_AND_RETHROW() }
 
-// Each buffer of a fixed-size BLS intrinsic one byte short or long aborts, naming that buffer. The exact sizes pass the
-// size checks; whether zeroed buffers are valid data does not matter, the contract drops the status.
+// Each buffer of a fixed-size BLS intrinsic aborts when empty or one byte short or long, naming that buffer. The exact
+// sizes pass the size checks; whether zeroed buffers are valid data does not matter, the contract drops the status.
 BOOST_AUTO_TEST_CASE( bls_fixed_sizes ) { try {
    tester c( setup_policy::full );
 
@@ -1141,7 +1188,7 @@ BOOST_AUTO_TEST_CASE( bls_fixed_sizes ) { try {
          BOOST_CHECK_NO_THROW( call_with_sizes(call, exact) );
 
          for( size_t i = 0; i < call.buffers.size(); ++i ) {
-            for( const uint32_t wrong : {exact[i] - 1, exact[i] + 1} ) {
+            for( const uint32_t wrong : {0u, exact[i] - 1, exact[i] + 1} ) {
                std::vector<uint32_t> sizes = exact;
                sizes[i] = wrong;
                const std::string size_error = fmt::format("{}: {} must be {} bytes, got {}", call.intrinsic,
@@ -1153,6 +1200,159 @@ BOOST_AUTO_TEST_CASE( bls_fixed_sizes ) { try {
       }
    }
 
+} FC_LOG_AND_RETHROW() }
+
+/// Calls the point intrinsics through the test contract, which checks the status and the result.
+struct bls_point_tester : tester {
+   static constexpr account_name account = "tester1"_n;
+
+   bls_point_tester() : tester( setup_policy::full ) {
+      create_accounts( {account} );
+      produce_block();
+      expand_roa_policy( NODE_DADDY, account, "1.0000 SYS", "1.0000 SYS", "4.0000 SYS", 0 );
+      set_code( account, test_contracts::bls_primitives_test_wasm() );
+      set_abi( account, test_contracts::bls_primitives_test_abi().data() );
+      produce_block();
+   }
+
+   /// Adds the two points and sums them with weights of one. Both give `sum`, or fail if it is empty.
+   void check_sums( const std::vector<char>& a, const std::vector<char>& b, const std::vector<char>& sum ) {
+      const bool              g1  = a.size() == g1_bytes;
+      const int32_t           status = sum.empty() ? return_code::failure : return_code::success;
+      const std::vector<char> result = sum.empty() ? std::vector<char>(a.size()) : sum;
+      push_action( account, g1 ? "testg1add"_n : "testg2add"_n, account, mutable_variant_object()
+         ("op1", a)("op2", b)("res", result)("expected_error", status) );
+      push_action( account, g1 ? "testg1wsum"_n : "testg2wsum"_n, account, mutable_variant_object()
+         ("points", concat(a, b))("scalars", concat(small_scalar(1), small_scalar(1)))
+         ("res", result)("expected_error", status) );
+   }
+
+   /// The weighted sum of a single point, which the host computes on its own path.
+   void check_scale( const std::vector<char>& point, uint8_t scalar, const std::vector<char>& product ) {
+      const int32_t           status = product.empty() ? return_code::failure : return_code::success;
+      const std::vector<char> result = product.empty() ? std::vector<char>(point.size()) : product;
+      push_action( account, point.size() == g1_bytes ? "testg1wsum"_n : "testg2wsum"_n, account,
+                   mutable_variant_object()("points", point)("scalars", small_scalar(scalar))
+                   ("res", result)("expected_error", status) );
+   }
+
+   /// Pairs the lists of points, which succeeds with the product `result`, or fails if that is empty.
+   void check_pairing( const std::vector<char>& g1_points, const std::vector<char>& g2_points,
+                       const std::vector<char>& result ) {
+      push_action( account, "testpairing"_n, account, mutable_variant_object()
+         ("g1_points", g1_points)("g2_points", g2_points)
+         ("res", result.empty() ? std::vector<char>(gt_bytes) : result)
+         ("expected_error", (int32_t)(result.empty() ? return_code::failure : return_code::success)) );
+   }
+};
+
+/// Every call that takes points refuses one that is not on its curve or whose coordinates are not below the field
+/// prime, wherever it is in the arguments.
+BOOST_FIXTURE_TEST_CASE( bls_invalid_points, bls_point_tester ) { try {
+   const std::vector<char> g1 = encode(bls12_381::g1::one());
+   const std::vector<char> g2 = encode(bls12_381::g2::one());
+
+   using spoil_function = std::vector<char> (*)( std::vector<char> );
+   constexpr spoil_function off_curve = []( std::vector<char> point ) {
+      point[0] ^= 1;
+      return point;
+   };
+   constexpr spoil_function not_canonical = []( std::vector<char> point ) {
+      return std::vector<char>(point.size(), '\xff');
+   };
+   for( const spoil_function spoil : {off_curve, not_canonical} ) {
+      for( const std::vector<char>& good : {g1, g2} ) {
+         const std::vector<char> bad = spoil(good);
+         check_sums( good, bad, {} );
+         check_sums( bad, good, {} );
+         check_scale( bad, 1, {} );
+      }
+      check_pairing( spoil(g1), g2, {} );
+      check_pairing( g1, spoil(g2), {} );
+      check_pairing( concat(g1, spoil(g1)), concat(g2, g2), {} );
+      check_pairing( concat(g1, g1), concat(g2, spoil(g2)), {} );
+   }
+} FC_LOG_AND_RETHROW() }
+
+/// Points on the curve but outside the prime-order subgroup are valid to add and sum, and refused by the pairing alone.
+BOOST_FIXTURE_TEST_CASE( bls_points_outside_the_subgroup, bls_point_tester ) { try {
+   const std::vector<char> g1         = encode(bls12_381::g1::one());
+   const std::vector<char> g2         = encode(bls12_381::g2::one());
+   const std::vector<char> g1_outside = hex2bin(g1_outside_subgroup);
+   const std::vector<char> g2_outside = hex2bin(g2_outside_subgroup);
+
+   check_sums( g1_outside, g1_outside, hex2bin(g1_outside_subgroup_doubled) );
+   check_sums( g2_outside, g2_outside, hex2bin(g2_outside_subgroup_doubled) );
+   check_scale( g1_outside, 2, hex2bin(g1_outside_subgroup_doubled) );
+   check_scale( g2_outside, 2, hex2bin(g2_outside_subgroup_doubled) );
+
+   check_pairing( g1, g2, unbatched_pairing({{bls12_381::g1::one(), bls12_381::g2::one()}}) );
+   check_pairing( g1_outside, g2, {} );
+   check_pairing( g1, g2_outside, {} );
+   check_pairing( concat(g1, g1_outside), concat(g2, g2), {} );
+   check_pairing( concat(g1, g1), concat(g2, g2_outside), {} );
+   // A point at infinity on the other side, which leaves a pair out of the product, does not excuse the point.
+   check_pairing( g1_outside, std::vector<char>(g2_bytes), {} );
+   check_pairing( std::vector<char>(g1_bytes), g2_outside, {} );
+} FC_LOG_AND_RETHROW() }
+
+/// A weighted sum is stopped by the deadline while it reads its points and while it sums them.
+BOOST_FIXTURE_TEST_CASE( bls_weighted_sum_deadline_test, bls_point_tester ) { try {
+   signed_transaction trx;
+   trx.actions.emplace_back( vector<permission_level>{{account, config::active_name}}, account, ""_n, bytes{} );
+   set_transaction_headers( trx );
+   trx.sign( get_private_key(account, "active"), get_chain_id() );
+
+   // Reading this many points takes a small part of the time limit, summing them a multiple of it.
+   constexpr size_t g1_count   = 1u << 16;
+   constexpr size_t g2_count   = 1u << 15;
+   constexpr auto   time_limit = fc::milliseconds(100);
+   const auto repeat = []( const std::vector<char>& element, size_t count ) {
+      std::vector<char> list;
+      list.reserve( element.size() * count );
+      for( size_t i = 0; i < count; ++i )
+         list.insert( list.end(), element.begin(), element.end() );
+      return list;
+   };
+   const std::vector<char> scalars = [] {
+      std::mt19937_64   rng(pairing_seed);
+      std::vector<char> result(32 * g1_count);
+      for( char& c : result )
+         c = static_cast<char>(rng());
+      return result;
+   }();
+   const std::vector<char> g1 = encode(bls12_381::g1::one());
+   const std::vector<char> g2 = encode(bls12_381::g2::one());
+   const std::vector<char> g1_points = repeat(g1, g1_count);
+   const std::vector<char> g2_points = repeat(g2, g2_count);
+   std::vector<char>       g1_sum(g1_bytes);
+   std::vector<char>       g2_sum(g2_bytes);
+
+   const span<const char>  g1_scalars{scalars.data(), 32 * g1_count};
+   const span<const char>  g2_scalars{scalars.data(), 32 * g2_count};
+   const auto run = [&]( const auto& test ) {
+      sysio::test_utils::with_interface( *this, trx, [&]( interface& host, transaction_context& trx_context ) {
+         test( host, trx_context.transaction_timer );
+      } );
+   };
+   run( [&]( interface& host, auto& timer ) {
+      timer.stop();
+      timer.start( fc::time_point::now() + time_limit );
+      BOOST_CHECK_THROW( host.bls_g1_weighted_sum(g1_points, g1_scalars, g1_sum), deadline_exception );
+   } );
+   run( [&]( interface& host, auto& timer ) {
+      timer.stop();
+      timer.start( fc::time_point::now() + time_limit );
+      BOOST_CHECK_THROW( host.bls_g2_weighted_sum(g2_points, g2_scalars, g2_sum), deadline_exception );
+   } );
+   // Past the deadline, the second point is never read: it is invalid, which would return a failure.
+   run( [&]( interface& host, auto& timer ) {
+      timer.set_expired();
+      const std::vector<char> g1_list = concat(g1, std::vector<char>(g1_bytes, '\xff'));
+      const std::vector<char> g2_list = concat(g2, std::vector<char>(g2_bytes, '\xff'));
+      BOOST_CHECK_THROW( host.bls_g1_weighted_sum(g1_list, {scalars.data(), 64}, g1_sum), deadline_exception );
+      BOOST_CHECK_THROW( host.bls_g2_weighted_sum(g2_list, {scalars.data(), 64}, g2_sum), deadline_exception );
+   } );
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()

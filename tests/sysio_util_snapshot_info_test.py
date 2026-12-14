@@ -17,7 +17,7 @@ expected_results = [
         "result": {
             "version": 1,
             "chain_id": "0d06d380760d8761a0279f4adad19bd656958a5288df12424b8b4621ef9704e4",
-            "head_block_id": "0000001d203ec3d88dc82c774ce9911069831e616c781071d58a80ac900dd079",
+            "head_block_id": "0000001dc0ac64ace83f7d9fd7a41766e30c841f8c73f51e88b834a0abb9d6aa",
             "head_block_num": 29,
             "head_block_time": "2025-01-01T00:00:14.000"
         }

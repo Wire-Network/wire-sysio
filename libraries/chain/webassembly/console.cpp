@@ -10,6 +10,7 @@
 #include <magic_enum/magic_enum.hpp>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <climits>
 #include <cstring>
@@ -33,8 +34,13 @@ namespace sysio { namespace chain { namespace webassembly {
       constexpr char print_error_prefix[] = "<print_fmt error: ";
       constexpr char print_error_suffix[] = ">";
 
-      /// Width and precision values found while decoding, by argument index, for checking dynamic `{:{}}` specs.
-      using integer_args = std::vector<std::optional<uint64_t>>;
+      /// What the format check needs to know of an argument.
+      struct arg_info {
+         std::optional<uint64_t> integer;       ///< its value, if a dynamic width or precision may use it
+         size_t                  text_size = 0; ///< bytes of text it prints as, up to the output limit
+         bool                    is_float  = false;
+      };
+      using arg_infos = std::vector<arg_info>;
 
       /// Reads packed print_fmt arguments. Every read is bounds-checked and reports a short buffer as a print_error.
       class arg_reader {
@@ -88,30 +94,35 @@ namespace sysio { namespace chain { namespace webassembly {
          const char* end_;
       };
 
-      /// Decodes the packed arguments into fmt's dynamic store, recording each integer for the width check.
+      /// Decodes the packed arguments into fmt's dynamic store, recording what the format check needs.
       void decode_args(span<const char> args, fmt::dynamic_format_arg_store<fmt::format_context>& store,
-                       integer_args& integers) {
+                       arg_infos& infos) {
          arg_reader reader(args);
          size_t     bytes_total = 0;
          while (!reader.done()) {
-            if (integers.size() == max_print_args)
+            if (infos.size() == max_print_args)
                throw print_error{fmt::format("more than {} arguments", max_print_args)};
             const uint8_t tag_byte = reader.read_byte();
             const auto tag = magic_enum::enum_cast<print_arg_type>(tag_byte);
             if (!tag)
                throw print_error{fmt::format("unknown argument tag {}", tag_byte)};
-            std::optional<uint64_t> integer;
+            arg_info info;
+            // The store copies a std::string and keeps only a view of a std::string_view.
+            const auto push_text = [&](const auto& text) {
+               info.text_size = std::min(text.size(), max_print_output);
+               store.push_back(text);
+            };
             switch (*tag) {
                case print_arg_type::i64: {
                   const auto v = static_cast<int64_t>(reader.read_le<uint64_t>());
                   if (v >= 0)
-                     integer = static_cast<uint64_t>(v);
+                     info.integer = static_cast<uint64_t>(v);
                   store.push_back(v);
                   break;
                }
                case print_arg_type::u64: {
                   const uint64_t v = reader.read_le<uint64_t>();
-                  integer = v;
+                  info.integer = v;
                   store.push_back(v);
                   break;
                }
@@ -125,10 +136,12 @@ namespace sysio { namespace chain { namespace webassembly {
                   break;
                }
                case print_arg_type::f32: {
+                  info.is_float = true;
                   store.push_back(std::bit_cast<float>(reader.read_le<uint32_t>()));
                   break;
                }
                case print_arg_type::f64: {
+                  info.is_float = true;
                   store.push_back(std::bit_cast<double>(reader.read_le<uint64_t>()));
                   break;
                }
@@ -138,6 +151,7 @@ namespace sysio { namespace chain { namespace webassembly {
                   const unsigned __int128 bits = reader.read_le<unsigned __int128>();
                   static_assert(sizeof(f) == sizeof(bits));
                   std::memcpy(&f, &bits, sizeof(f));
+                  info.is_float = true;
                   store.push_back(from_softfloat64(f128M_to_f64(&f)));
                   break;
                }
@@ -153,12 +167,13 @@ namespace sysio { namespace chain { namespace webassembly {
                   break;
                }
                case print_arg_type::string: {
-                  // A view into the call's argument buffer, which outlives the formatting below.
-                  store.push_back(reader.read_sized());
+                  // A view into the call's argument buffer, which outlives the formatting below. fmt measures all of
+                  // an aligned string before it writes any, so give it no more than it takes to pass the output limit.
+                  push_text(reader.read_sized().substr(0, max_print_output + 1));
                   break;
                }
                case print_arg_type::name: {
-                  store.push_back(name{reader.read_le<uint64_t>()}.to_string());
+                  push_text(name{reader.read_le<uint64_t>()}.to_string());
                   break;
                }
                case print_arg_type::bytes: {
@@ -166,21 +181,22 @@ namespace sysio { namespace chain { namespace webassembly {
                   bytes_total += b.size();
                   if (bytes_total > max_print_bytes_total)
                      throw print_error{fmt::format("bytes arguments above {} bytes in total", max_print_bytes_total)};
-                  store.push_back(fc::to_hex(b.data(), b.size()));
+                  push_text(fc::to_hex(b.data(), b.size()));
                   break;
                }
             }
-            integers.push_back(integer);
+            infos.push_back(info);
          }
       }
 
-      /// Refuses widths and precisions above max_print_width, which fmt would otherwise pad or compute in full, and
-      /// drops the locale flag `L` so output never depends on a node's locale. Walks the replacement fields with the
-      /// std::format grammar; a field it cannot read is refused.
+      /// Refuses what fmt would do too much work for: widths and precisions above max_print_width, and fields with a
+      /// precision that count more than max_print_precision_total together. Drops the locale flag `L` so output never
+      /// depends on a node's locale. Walks the replacement fields with the std::format grammar; a field it cannot read
+      /// is refused.
       class format_limit_checker {
        public:
-         format_limit_checker(std::string_view fmt, const integer_args& integers)
-            : fmt_(fmt), integers_(integers) {}
+         format_limit_checker(std::string_view fmt, const arg_infos& infos)
+            : fmt_(fmt), infos_(infos) {}
 
          /// Checks the format and returns it without its `L` flags.
          std::string check() {
@@ -245,20 +261,32 @@ namespace sysio { namespace chain { namespace webassembly {
             return next_automatic_++;
          }
 
-         /// Checks a width or precision: a literal number, or a nested `{id}` naming an integer argument.
-         void width_or_precision() {
+         /// Checks an optional width or precision, a literal number or a nested `{id}` naming an integer argument, and
+         /// returns its value.
+         size_t width_or_precision() {
             if (peek() == '{') {
                ++pos_;
                const size_t id = arg_id();
                if (peek() != '}')
                   throw print_error{"unterminated dynamic width or precision"};
                ++pos_;
-               if (id >= integers_.size() || !integers_[id] || *integers_[id] > max_print_width)
+               if (id >= infos_.size() || !infos_[id].integer || *infos_[id].integer > max_print_width)
                   throw print_error{fmt::format("dynamic width or precision must be an integer in [0, {}]",
                                                 max_print_width)};
-            } else if (is_digit(peek())) {
-               number();
+               return *infos_[id].integer;
             }
+            return is_digit(peek()) ? number() : 0;
+         }
+
+         /// Counts what fmt computes for a field with a precision before the precision cuts it: all of a quoted text,
+         /// and the digits of a floating-point number.
+         void add_precision_field(size_t id, size_t precision, bool quoted) {
+            if (id >= infos_.size())
+               return;
+            precision_total_ += quoted ? infos_[id].text_size : infos_[id].is_float ? precision : 0;
+            if (precision_total_ > max_print_precision_total)
+               throw print_error{fmt::format("fields with a precision above {} bytes in total",
+                                             max_print_precision_total)};
          }
 
          /// Length of the UTF-8 code point at `at`, for the fill character. The top bits of its lead byte give it.
@@ -278,7 +306,7 @@ namespace sysio { namespace chain { namespace webassembly {
 
          /// Checks `[arg_id][:spec]}` after an opening brace.
          void replacement_field() {
-            arg_id();
+            const size_t id = arg_id();
             if (peek() == '}') { ++pos_; return; }
             if (peek() != ':')
                throw print_error{"invalid replacement field"};
@@ -295,13 +323,17 @@ namespace sysio { namespace chain { namespace webassembly {
             if (peek() == '#') ++pos_;
             if (peek() == '0') ++pos_;
             width_or_precision();
-            if (peek() == '.') {
+            const bool has_precision = peek() == '.';
+            size_t     precision     = 0;
+            if (has_precision) {
                ++pos_;
                if (peek() != '{' && !is_digit(peek()))
                   throw print_error{"expected a precision after '.'"};
-               width_or_precision();
+               precision = width_or_precision();
             }
             if (peek() == 'L') { locale_flags_.push_back(pos_); ++pos_; }
+            if (has_precision)
+               add_precision_field(id, precision, peek() == '?');
             if (peek() != '\0' && type_chars.find(peek()) != std::string_view::npos) ++pos_;
             if (peek() != '}')
                throw print_error{"unsupported format spec"};
@@ -309,29 +341,28 @@ namespace sysio { namespace chain { namespace webassembly {
          }
 
          std::string_view    fmt_;
-         const integer_args& integers_;
+         const arg_infos&    infos_;
          size_t              pos_ = 0;
          size_t              next_automatic_ = 0;
+         size_t              precision_total_ = 0;  ///< see add_precision_field
          std::vector<size_t> locale_flags_;  ///< positions of `L` flags to drop
       };
 
-      /// Allocator for the output buffer. fmt grows a memory buffer only up to its allocator's max_size(), then asks
-      /// for exactly what it needs, so the first allocation past max_print_output stops the formatting with a
-      /// print_error, through fmt's ordinary error path.
-      struct capped_allocator {
-         using value_type = char;
+      /// fmt's output, up to the output limit. A write past it fills the buffer and then throws a print_error, through
+      /// fmt's ordinary error path.
+      class capped_buffer : public fmt::detail::buffer<char> {
+       public:
+         capped_buffer() : buffer(grow) { set(store_.data(), store_.size()); }
 
-         char* allocate(size_t n) {
-            if (n > max_print_output)
+       private:
+         /// fmt calls this when its next write does not fit. While there is room left it writes as much as fits.
+         static void grow(buffer& self, size_t) {
+            if (self.size() == self.capacity())
                throw print_error{fmt::format("output above {} bytes", max_print_output)};
-            return std::allocator<char>{}.allocate(n);
          }
-         void deallocate(char* p, size_t n) { std::allocator<char>{}.deallocate(p, n); }
-         size_t max_size() const { return max_print_output; }
-         bool operator==(const capped_allocator&) const = default;
-      };
 
-      using capped_buffer = fmt::basic_memory_buffer<char, fmt::inline_buffer_size, capped_allocator>;
+         std::array<char, max_print_output> store_;
+      };
    } // namespace
 
    void interface::print_fmt( span<const char> fmt, span<const char> args ) {
@@ -349,9 +380,9 @@ namespace sysio { namespace chain { namespace webassembly {
          if (fmt.size() > max_print_format)
             throw print_error{fmt::format("format string above {} bytes", max_print_format)};
          fmt::dynamic_format_arg_store<fmt::format_context> store;
-         integer_args integers;
-         decode_args(args, store, integers);
-         const std::string format = format_limit_checker(std::string_view(fmt.data(), fmt.size()), integers).check();
+         arg_infos infos;
+         decode_args(args, store, infos);
+         const std::string format = format_limit_checker(std::string_view(fmt.data(), fmt.size()), infos).check();
          fmt::vformat_to(fmt::appender(buffer), format, store);
       } catch (const print_error& e) {
          append_error(e.reason);
@@ -359,8 +390,6 @@ namespace sysio { namespace chain { namespace webassembly {
          append_error(e.what());
       } catch (const std::exception& e) {
          append_error(e.what());
-      } catch (const fc::exception& e) {
-         append_error(e.top_message());
       }
       // What was formatted before an error, cut to leave room for the marker, then the marker.
       const size_t room = max_print_output - std::min(error.size(), max_print_output);

@@ -7,6 +7,9 @@
 #include <sysio/vm/backend.hpp>
 #include <sysio/vm/host_function.hpp>
 
+#include <algorithm>
+#include <cstdint>
+
 namespace sysio { namespace chain { namespace webassembly {
    namespace detail {
       /// The argument types an intrinsic may take. Byte buffers are spans of char, which carry no alignment
@@ -50,30 +53,17 @@ namespace sysio { namespace chain { namespace webassembly {
    template <typename T>
    inline static constexpr bool is_whitelisted_type_v = detail::is_whitelisted_type<T>::value;
 
+   /// Whether the two buffers share a byte. An empty buffer shares none.
    template <typename T, typename U>
-   inline static bool is_aliasing(const T& s1, const U& s2) {
-      std::uintptr_t a_begin = reinterpret_cast<std::uintptr_t>(s1.data());
-      std::uintptr_t a_end   = a_begin + s1.size_bytes();
+   inline bool is_aliasing(const T& a, const U& b) {
+      const auto a_begin = reinterpret_cast<std::uintptr_t>(a.data());
+      const auto b_begin = reinterpret_cast<std::uintptr_t>(b.data());
+      return std::max(a_begin, b_begin) < std::min(a_begin + a.size_bytes(), b_begin + b.size_bytes());
+   }
 
-      std::uintptr_t b_begin = reinterpret_cast<std::uintptr_t>(s2.data());
-      std::uintptr_t b_end   = b_begin + s2.size_bytes();
-
-      // Aliasing iff the intersection of intervals [a_begin, a_end) and [b_begin, b_end) has non-zero size.
-
-      if (a_begin > b_begin) {
-         std::swap(a_begin, b_begin);
-         std::swap(a_end, b_end);
-      }
-
-      if (a_end <= b_begin) // intersection interval with non-zero size does not exist
-         return false;
-
-      // Intersection interval is [b_begin, std::min(a_end, b_end)).
-
-      if (std::min(a_end, b_end) == b_begin) // intersection interval has zero size
-         return false;
-
-      return true;
+   /// Out of line, so that the overlap test inlines into every host call.
+   [[noreturn, gnu::cold, gnu::noinline]] inline void throw_aliasing() {
+      SYS_THROW(wasm_exception, "pointers not allowed to alias");
    }
 
    /// Refuses `arg` if it overlaps one of `rest` and either of the two is writable.
@@ -83,8 +73,8 @@ namespace sysio { namespace chain { namespace webassembly {
          const auto check = [&arg]<typename Other>(const Other& other) {
             if constexpr (detail::is_buffer_v<Other> &&
                           (detail::is_writable_buffer<Arg>::value || detail::is_writable_buffer<Other>::value))
-               SYS_ASSERT(!is_aliasing(detail::to_span(arg), detail::to_span(other)), wasm_exception,
-                          "pointers not allowed to alias");
+               if (is_aliasing(detail::to_span(arg), detail::to_span(other))) [[unlikely]]
+                  throw_aliasing();
          };
          (check(rest), ...);
       }
@@ -101,11 +91,14 @@ namespace sysio { namespace chain { namespace webassembly {
       assert_no_writable_overlap(rest...);
    }
 
+   /// Refuses a contract whose account is not privileged.
+   inline void assert_privileged(const apply_context& context) {
+      SYS_ASSERT(context.is_privileged(), unaccessible_api, "{} does not have permission to call this API",
+                 context.get_receiver());
+   }
+
    SYS_VM_PRECONDITION(privileged_check,
-         SYS_VM_INVOKE_ONCE([&](auto&&...) {
-            SYS_ASSERT(ctx.get_host().get_context().is_privileged(), unaccessible_api,
-                       "{} does not have permission to call this API", ctx.get_host().get_context().get_receiver());
-         }));
+         SYS_VM_INVOKE_ONCE([&](auto&&...) { assert_privileged(ctx.get_host().get_context()); }));
 
    /// Checks every argument type against the whitelist, and the buffers for overlap.
    SYS_VM_PRECONDITION(core_precondition,

@@ -907,16 +907,17 @@ BOOST_AUTO_TEST_CASE( test_blockchain_params_enabled ) { try {
    // setparams on a chain with only the preactivate feature and the new bios
    tester chain( setup_policy::preactivate_feature_and_new_bios );
 
-   //change max_transaction_lifetime to one hour
-   constexpr uint32_t one_hour = 60 * 60;
+   //change max_transaction_lifetime to two hours
+   constexpr uint32_t two_hours = 2 * 60 * 60;
    auto params = chain.control->get_global_properties().configuration;
-   params.max_transaction_lifetime = one_hour;
+   BOOST_REQUIRE_NE(params.max_transaction_lifetime, two_hours);
+   params.max_transaction_lifetime = two_hours;
    chain.push_action(config::system_account_name,
                      "setparams"_n,
                      config::system_account_name,
                      mutable_variant_object()("params", params) );
 
-   BOOST_CHECK_EQUAL(chain.control->get_global_properties().configuration.max_transaction_lifetime, one_hour);
+   BOOST_CHECK_EQUAL(chain.control->get_global_properties().configuration.max_transaction_lifetime, two_hours);
 
    chain.produce_block();
 

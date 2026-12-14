@@ -6,7 +6,10 @@
 #include <sysio/testing/tester.hpp>
 
 #include <fc/exception/exception.hpp>
+#include <fc/scoped_exit.hpp>
 #include <fmt/format.h>
+
+#include <boost/test/unit_test.hpp>
 
 #include <exception>
 #include <iterator>
@@ -27,10 +30,10 @@ inline std::string to_wast_string(const bytes& data) {
 }
 
 /**
- * Calls `test` with a host interface on a real context, so a test can reach a native export or a host method directly.
- * The transaction runs but is not committed.
+ * Runs `trx` with `test` in place of its contract: `test` gets the host interface the contract would call, on the
+ * action's own context, so it can reach a native export or a host method directly. The transaction is not committed.
  * @param chain the chain to run on
- * @param trx a signed transaction with one action, which the chain would accept
+ * @param trx a signed transaction with one action, whose account has a contract
  * @param test called with the interface and the transaction context
  */
 template <typename F>
@@ -42,11 +45,18 @@ void with_interface(testing::base_tester& chain, const signed_transaction& trx, 
                                transaction_metadata::trx_type::input, std::nullopt, fc::time_point::maximum(),
                                fc::microseconds::maximum(), true, previous_billing,
                                cpu_usage_t{fc::unsigned_int{testing::base_tester::DEFAULT_BILLED_CPU_TIME_US}});
+   auto& substitute_apply = chain.control->get_wasm_interface().substitute_apply;
+   const auto restore = fc::make_scoped_exit([&, previous = substitute_apply] { substitute_apply = previous; });
+   bool called = false;
+   substitute_apply = [&](const digest_type&, uint8_t, uint8_t, apply_context& action_context) {
+      webassembly::interface host(action_context);
+      called = true;
+      test(host, context);
+      return true;
+   };
    context.init_for_input_trx();
    context.exec();
-   apply_context action_context(*chain.control, context, 1);
-   webassembly::interface host(action_context);
-   std::forward<F>(test)(host, context);
+   BOOST_REQUIRE(called);
 }
 
 inline bool is_access_violation(const fc::unhandled_exception& e) {

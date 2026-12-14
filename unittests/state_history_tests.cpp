@@ -534,10 +534,11 @@ BOOST_AUTO_TEST_CASE(test_deltas_global_property_history) {
    table_deltas_tester chain;
    chain.produce_block();
 
-   // Change max_transaction_lifetime to one hour
-   constexpr uint32_t one_hour = 60 * 60;
+   // Change max_transaction_lifetime to two hours
+   constexpr uint32_t two_hours = 2 * 60 * 60;
    auto params = chain.control->get_global_properties().configuration;
-   params.max_transaction_lifetime = one_hour;
+   BOOST_REQUIRE_NE(params.max_transaction_lifetime, two_hours);
+   params.max_transaction_lifetime = two_hours;
    chain.push_action( config::system_account_name, "setparams"_n, config::system_account_name,
                              mutable_variant_object()
                              ("params", params) );
@@ -549,7 +550,7 @@ BOOST_AUTO_TEST_CASE(test_deltas_global_property_history) {
    BOOST_REQUIRE_EQUAL(it_global_property->rows.obj.size(), 1u);
    const variants global_properties = chain.deserialize_data(it_global_property, "global_property_v1", "global_property");
    BOOST_REQUIRE_EQUAL(global_properties[0]["configuration"][0ul].get_string(), "chain_config_v0");
-   BOOST_REQUIRE_EQUAL(global_properties[0]["configuration"][1ul]["max_transaction_lifetime"].as_uint64(), one_hour);
+   BOOST_REQUIRE_EQUAL(global_properties[0]["configuration"][1ul]["max_transaction_lifetime"].as_uint64(), two_hours);
 }
 
 

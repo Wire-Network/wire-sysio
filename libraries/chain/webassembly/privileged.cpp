@@ -65,8 +65,8 @@ namespace sysio { namespace chain { namespace webassembly {
       // it cannot live on proposer_policy::validate(). A schedule naming an account that does not
       // exist is malformed, not merely unusable.
       //
-      // Key type and key validity are deliberately NOT checked, on either packing format. Both are
-      // per-producer capability facts already enforced where they decide something:
+      // Key type and key validity are deliberately NOT checked. Both are per-producer capability facts
+      // already enforced where they decide something:
       // block_state::verify_signee rejects any key recovered from a block signature that is not K1
       // or R1, and a key that decodes to no curve point is recovered from no signature at all, so
       // it never matches in keys_satisfy_and_relevant. Checking them here adds no safety and one

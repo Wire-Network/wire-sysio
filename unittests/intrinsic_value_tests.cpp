@@ -419,7 +419,6 @@ BOOST_FIXTURE_TEST_CASE(output_overlap_aborts_as_wasm_and_natively, value_tester
    run(sha256_at.with(128));
 
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
-   // with_interface runs the deployed contract first, which is the accepted sha256 call above.
    test_utils::with_interface(*this, call_to_contract(), [&](webassembly::interface& host, transaction_context&) {
       webassembly::native_module::native_context_stack::guard guard(&host);
 

@@ -147,8 +147,8 @@ std::string wast_with_output_size(const output_size_case& call, uint32_t output_
 }
 
 /// What alt_bn128_pair returns for valid points: whether the product of their pairings is one.
-constexpr int32_t pairing_holds = 1;
-constexpr int32_t pairing_fails = 0;
+constexpr int32_t pairing_holds = 0;
+constexpr int32_t pairing_fails = 1;
 
 /// The account the mod_exp tests deploy crypto_primitives_test to.
 constexpr account_name modexp_account = "tester1"_n;

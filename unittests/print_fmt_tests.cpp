@@ -26,7 +26,7 @@ namespace {
 constexpr auto contract = "printer"_n;
 
 /// Where the format string and the packed arguments sit in linear memory. Data segments must end within the initial
-/// memory the wasm config allows to be initialized (64 KiB by default), which the largest arguments here approach.
+/// memory the wasm config allows to be initialized (64 KiB by default).
 constexpr uint32_t fmt_offset  = 1024;
 constexpr uint32_t args_offset = 2048;
 
@@ -269,6 +269,94 @@ BOOST_FIXTURE_TEST_CASE(output_is_capped, print_tester) { try {
    check_capped(print("{0}{0}x", print_args{}.str(half)),
                 fmt::format("output above {} bytes", webassembly::max_print_output));
    check_capped(print("{0}{0}{1}", print_args{}.str(half)), "argument not found");
+} FC_LOG_AND_RETHROW() }
+
+// A string far past the output limit, aligned or not, prints what fits and the marker, and a precision still prints its
+// start. The string is 1 MiB of zeroed memory behind its tag and length.
+BOOST_FIXTURE_TEST_CASE(oversized_strings_are_capped, print_tester) { try {
+   const auto print_oversized = [&](std::string_view format) {
+      constexpr uint32_t string_size = 1024 * 1024;
+      // The tag and the length, as a varuint32; the string itself is the memory after them.
+      const bytes header{static_cast<char>(magic_enum::enum_integer(print_arg_type::string)), '\x80', '\x80', '\x40'};
+      return run(fmt::format(R"=====(
+(module
+ (import "env" "print_fmt" (func $print_fmt (param i32 i32 i32 i32)))
+ (memory $0 17)
+ (data (i32.const {}) "{}")
+ (data (i32.const {}) "{}")
+ (export "apply" (func $apply))
+ (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
+  (call $print_fmt (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}))
+ )
+)
+)=====",
+                             fmt_offset, to_wast_string(bytes(format.begin(), format.end())), args_offset,
+                             to_wast_string(header), fmt_offset, format.size(), args_offset,
+                             header.size() + string_size));
+   };
+   const std::string marker =
+      fmt::format("{}output above {} bytes>", error_marker, webassembly::max_print_output);
+   const size_t room = webassembly::max_print_output - marker.size();
+   for (const std::string_view format : {"[{}]", "[{:>10}]", "[{:*^70}]"}) {
+      BOOST_TEST_CONTEXT("format " << format) {
+         BOOST_CHECK(print_oversized(format) == "[" + std::string(room - 1, '\0') + marker);
+      }
+   }
+   const std::string quoted = print_oversized("[{:?}]");
+   BOOST_CHECK_EQUAL(quoted.size(), webassembly::max_print_output);
+   BOOST_CHECK(quoted.starts_with("[\"\\x00\\x00"));
+   BOOST_CHECK(quoted.ends_with(marker));
+   BOOST_CHECK(print_oversized("[{:>4.2}]") == std::string_view("[  \0\0]", 6));
+   BOOST_CHECK_EQUAL(print_oversized("[{:>6.3?}]"), "[   \"\\x]");
+} FC_LOG_AND_RETHROW() }
+
+// fmt escapes all of a quoted text even when a precision cuts it, so the text that such fields name is limited: each
+// field counts its argument in full, also when they share one, and also the hex form of a bytes argument.
+BOOST_FIXTURE_TEST_CASE(quoted_text_with_a_precision_is_capped, print_tester) { try {
+   const auto repeat = [](std::string_view field, size_t count) {
+      std::string result;
+      for (size_t i = 0; i < count; ++i)
+         result += field;
+      return result;
+   };
+   const std::string marker = fmt::format("{}fields with a precision above {} bytes in total>", error_marker,
+                                          webassembly::max_print_precision_total);
+   constexpr size_t text_size = 64;
+   constexpr size_t most      = webassembly::max_print_precision_total / text_size;
+   const std::string text(text_size, 'w');
+
+   BOOST_CHECK_EQUAL(print("{:.5?}", print_args{}.str(text)), "\"wwww");
+   BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most), print_args{}.str(text)), repeat("\"w", most));
+   BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most + 1), print_args{}.str(text)), marker);
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0?}", most + 1), print_args{}.str(text)), marker);
+   BOOST_CHECK_EQUAL(print(repeat("{0:>3.{1}?}", most + 1), print_args{}.str(text).u64(1)), marker);
+   // Half as many bytes print as that many hex digits.
+   BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most), print_args{}.raw_bytes(std::string(text_size / 2, '\x11'))),
+                     repeat("\"1", most));
+   BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most + 1), print_args{}.raw_bytes(std::string(text_size / 2, '\x11'))),
+                     marker);
+
+   // Without `?` or without a precision a field costs no more than it prints, so the output limit is enough.
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0}", most + 1), print_args{}.str(text)), "");
+   BOOST_CHECK_EQUAL(print(repeat("{0:.1}", most + 1), print_args{}.str(text)), std::string(most + 1, 'w'));
+   BOOST_CHECK_EQUAL(print("{0:?}{0:.1?}", print_args{}.str("ab")), "\"ab\"\"");
+} FC_LOG_AND_RETHROW() }
+
+// A floating-point field counts its precision toward the same limit, whether it is literal or dynamic. The CDT's
+// print_tests has the same cases for its native tester.
+BOOST_FIXTURE_TEST_CASE(float_precision_is_capped_in_total, print_tester) { try {
+   const std::string marker = fmt::format("{}fields with a precision above {} bytes in total>", error_marker,
+                                          webassembly::max_print_precision_total);
+   static_assert(webassembly::max_print_precision_total == 4 * webassembly::max_print_width);
+   constexpr uint64_t f128_one_high = 0x3fff000000000000; // 1.0
+   for (const print_args& one : {print_args{}.f32(1.0f), print_args{}.f64(1.0), print_args{}.f128(0, f128_one_high)}) {
+      const print_args args = print_args{one}.u64(webassembly::max_print_width).str("ab");
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.{1}}", args), "1111");
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.{1}}{0:.1}", args), marker);
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.1023}{2:.1?}", args), marker);
+      // A field without a precision, and text that is cut but not quoted, count nothing.
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.{1}}{0}{2:.1}", args), "11111a");
+   }
 } FC_LOG_AND_RETHROW() }
 
 // The two spans are bounds-checked by the VM on every node, so a bad pointer aborts whether or not the node prints.

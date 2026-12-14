@@ -224,8 +224,8 @@ namespace sysio::chain::webassembly {
       auto res = bn256::pairing_check({(const uint8_t*)g1_g2_pairs.data(), g1_g2_pairs.size()} , checktime);
       if (res == -1)
          return return_code::failure;
-      constexpr int32_t pairing_holds = 1;
-      constexpr int32_t pairing_fails = 0;
+      constexpr int32_t pairing_holds = 0;
+      constexpr int32_t pairing_fails = 1;
       return res ? pairing_holds : pairing_fails;
    }
 
@@ -441,11 +441,12 @@ namespace sysio::chain::webassembly {
       {
          std::optional<bls12_381::g1> p_g1 = bls12_381::g1::fromAffineBytesLE(std::span<const uint8_t, bls_g1_size>((const uint8_t*)g1_points.data() + i*bls_g1_size, bls_g1_size), {.check_valid = true, .to_mont = true});
          std::optional<bls12_381::g2> p_g2 = bls12_381::g2::fromAffineBytesLE(std::span<const uint8_t, bls_g2_size>((const uint8_t*)g2_points.data() + i*bls_g2_size, bls_g2_size), {.check_valid = true, .to_mont = true});
-         if(!p_g1 || !p_g2)
+         // The pairing is bilinear only on the prime-order subgroups, and decoding checks only that a point is on its
+         // curve.
+         if(!p_g1 || !p_g2 || !p_g1->inCorrectSubgroup() || !p_g2->inCorrectSubgroup())
             return return_code::failure;
          bls12_381::pairing::add_pair(v, *p_g1, *p_g2);
-         if(i%4 == 0)
-            context.trx_context.checktime();
+         context.trx_context.checktime();
       }
       const auto yield = [this]() { context.trx_context.checktime(); };
       const std::span<const std::tuple<bls12_381::g1, bls12_381::g2>> pairs(v);
