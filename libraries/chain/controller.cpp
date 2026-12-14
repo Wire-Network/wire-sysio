@@ -1232,12 +1232,14 @@ struct controller_impl {
       return should_replay;
    }
 
+   /// Replay irreversible blocks and report the work completed even on shutdown or failure.
    void replay_block_log() {
       auto blog_head = blog.head();
       assert(blog_head);
 
-      auto start_block_num = chain_head.block_num() + 1;
-      auto start = fc::time_point::now();
+      const block_num_type initial_head = chain_head.block_num();
+      const block_num_type start_block_num = initial_head + 1;
+      const fc::time_point start = fc::time_point::now();
 
       assert(start_block_num <= blog_head->block_num());
 
@@ -1258,12 +1260,11 @@ struct controller_impl {
          wlog("Exception caught while replaying block log: {}", e.what());
          except_ptr = std::current_exception();
       }
-      auto end = fc::time_point::now();
-      ilog( "{} irreversible blocks replayed from block log, chain head {}",
-            1 + chain_head.block_num() - start_block_num, chain_head.block_num() );
-      ilog( "replayed {} blocks in {} seconds, {} ms/block",
-            chain_head.block_num() + 1 - start_block_num, (end-start).count()/1000000,
-            ((end-start).count()/1000.0)/(chain_head.block_num()-start_block_num) );
+      const block_num_type replayed = chain_head.block_num() - initial_head;
+      const fc::microseconds elapsed = fc::time_point::now() - start;
+      const int64_t us_per_block = replayed ? elapsed.count() / replayed : 0;
+      ilog("{} irreversible blocks replayed from block log, chain head {}", replayed, chain_head.block_num());
+      ilog("replayed {} blocks in {} seconds, {} us/block", replayed, elapsed.to_seconds(), us_per_block);
 
       // if the irreverible log is played without undo sessions enabled, we need to sync the
       // revision ordinal to the appropriate expected value here.
