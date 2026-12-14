@@ -209,6 +209,9 @@ namespace sysio {
       static void send_block_nack_resets();
       bool syncing_from_peer() const { return sync_state == lib_catchup; }
       bool is_lib_catchup() const { return sync_state == lib_catchup; }
+      /// Whether more blocks of the requested sync ranges are due after block `blk_num`: catching up to LIB, below the
+      /// end of the last range requested. thread safe
+      bool more_sync_blocks_due( block_num_type blk_num );
       void sync_reset_fork_db_root_num( const connection_ptr& conn, bool closing );
       void sync_timeout(const connection_ptr& c, const boost::system::error_code& ec);
       void sync_wait(const connection_ptr& c);
@@ -463,6 +466,14 @@ namespace sysio {
       chain_plugin*                         chain_plug = nullptr;
       producer_plugin*                      producer_plug = nullptr;
       /** @} */
+
+      /// Sender of the last block accepted: blocks the controller holds staged (controller::accept_block) come from
+      /// it, as other senders' blocks commit them first. Dispatcher strand only.
+      std::optional<connection_id_t>        staged_sender;
+      /// Before accepting a block from `cid`: if another sender's blocks may be staged, has the controller check and
+      /// add them, so a failure is laid to that sender, which is then rejected. Dispatcher strand.
+      /// @return false if they failed: sync starts over, and a block building on them would not link
+      bool commit_blocks_staged_by_other( connection_id_t cid );
 
       alignas(hardware_destructive_interference_sz)
       fc::mutex                             expire_timer_mtx;
@@ -2583,6 +2594,14 @@ namespace sysio {
       }
    }
 
+   // called from dispatcher strand
+   bool sync_manager::more_sync_blocks_due( block_num_type blk_num ) {
+      if( !is_lib_catchup() )
+         return false;
+      fc::lock_guard g( sync_mtx );
+      return blk_num < sync_last_requested_num;
+   }
+
    // called from connection strand
    void sync_manager::rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode ) {
       c->block_status_monitor_.rejected();
@@ -4345,13 +4364,22 @@ namespace sysio {
          fork_db_add_t fork_db_add_result = fork_db_add_t::failure;
          bool unlinkable = false;
          sync_manager::closing_mode close_mode = sync_manager::closing_mode::immediately;
+         // blocks staged from another sender are checked first, so a failure among them is laid to that sender
+         if( !my_impl->commit_blocks_staged_by_other( cid ) ) {
+            fc_dlog( p2p_blk_log, "dropping block {} {}..., which may build on failed staged blocks, connection - {}",
+                     ptr->block_num(), id.short_id(), cid );
+            return;
+         }
+         // while sync blocks keep coming, old ones are staged and their QCs checked together
+         const bool stage = my_impl->sync_master->more_sync_blocks_due( ptr->block_num() );
+         const block_id_type fork_db_head_before = cc.fork_db_head().id();
          try {
             const bool from_the_future = net_utils::rejects_block_from_the_future(
                cc.is_producer_node(), cc.is_finalizer_node(), *ptr, fc::time_point::now());
             SYS_ASSERT(!from_the_future, block_from_the_future,
                        "received a block from the future, rejecting it: {}", id);
             // this will return empty optional<block_handle> if block is not linkable
-            controller::accepted_block_result abh = cc.accept_block( id, ptr, received_time );
+            controller::accepted_block_result abh = cc.accept_block( id, ptr, received_time, stage );
             fork_db_add_result = abh.add_result;
             obh = std::move(abh.block);
             unlinkable = fork_db_add_result == fork_db_add_t::failure;
@@ -4368,6 +4396,11 @@ namespace sysio {
             exception = true;
             fc_wlog( p2p_blk_log, "bad block connection - {}: #{} {}...: unknown exception",
                      cid, ptr->block_num(), id.short_id());
+         }
+         my_impl->staged_sender = cid; // any blocks staged now are this sender's
+         if( exception ) {
+            // if it came from checking staged blocks, the blocks staged before the failed one were added
+            my_impl->producer_plug->process_blocks();
          }
          if( exception || unlinkable) {
             if (unlinkable) {
@@ -4396,6 +4429,13 @@ namespace sysio {
          }
 
          assert(obh);
+         if( fork_db_add_result == fork_db_add_t::staged ) {
+            // not in the fork database until its QC is checked with the blocks staged with it
+            c->block_status_monitor_.accepted();
+            if( cc.fork_db_head().id() != fork_db_head_before ) // blocks staged before it were added
+               my_impl->producer_plug->process_blocks();
+            return;
+         }
          uint32_t block_num = obh->block_num();
          fc_dlog( p2p_blk_log, "validated block header, forkdb add {}, broadcasting immediately, connection - {}, blk num = {}, id = {}",
                   fork_db_add_result, cid, block_num, obh->id() );
@@ -4517,6 +4557,40 @@ namespace sysio {
             }
          });
       }
+   }
+
+   // called from dispatcher strand
+   bool net_plugin_impl::commit_blocks_staged_by_other( connection_id_t cid ) {
+      if( !staged_sender || *staged_sender == cid )
+         return true;
+      const connection_id_t sender = *staged_sender;
+      staged_sender.reset();
+      controller& cc = chain_plug->chain();
+      try {
+         const controller::accepted_block_result r = cc.commit_staged_blocks();
+         if( r.add_result == fork_db_add_t::appended_to_head || r.add_result == fork_db_add_t::fork_switch ) {
+            producer_plug->received_block( r.block->block_num(), r.add_result );
+            producer_plug->process_blocks();
+         }
+         return true;
+      } catch( const fc::exception& ex ) {
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their QC check: {}", sender, ex.to_string() );
+      } catch( const std::exception& ex ) {
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their QC check: {}", sender, ex.what() );
+      } catch( ... ) {
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their QC check: unknown exception", sender );
+      }
+      producer_plug->process_blocks(); // the blocks before the failed one were added
+      const uint32_t blk_num = cc.fork_db_head().block_num() + 1;
+      connections.any_of_connections( [sender, blk_num]( const connection_ptr& c ) {
+         if( c->connection_id != sender )
+            return false;
+         boost::asio::post( c->strand, [c, blk_num]() {
+            my_impl->sync_master->rejected_block( c, blk_num, sync_manager::closing_mode::immediately );
+         } );
+         return true;
+      } );
+      return false;
    }
 
    // called from application thread
