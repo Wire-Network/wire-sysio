@@ -23,7 +23,7 @@ struct code_descriptor;
 
 /**
  * The `sysvmoc_internal.depth_assert` trap intrinsic: leaves wasm with a wasm_execution_error for exceeding the
- * maximum call depth. Host function wrappers call it directly.
+ * maximum call depth. Host functions call it through webassembly::sysvmoc::check_host_call_depth().
  */
 [[noreturn]] void depth_assert();
 
