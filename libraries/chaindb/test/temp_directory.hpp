@@ -1,14 +1,20 @@
 #include <cstdlib>
 #include <filesystem>
-#include <string_view>
 
 #ifdef __APPLE__
 #include <unistd.h>
 #endif
 
-/// Build-directory parent for a database in a map mode other than `mapped`: those modes refuse tmpfs, which the
-/// system temp directory may be.
-inline constexpr std::string_view disk_temp_root{CHAINBASE_TEST_DISK_TEMP_ROOT};
+/// Environment variable naming the directory `disk_temp_root()` returns, for a build directory that is on tmpfs.
+inline constexpr const char* disk_temp_root_env = "CHAINBASE_TEST_DISK_DIR";
+
+/// Parent for a database in a map mode other than `mapped`: those modes refuse tmpfs, which the system temp directory
+/// may be. The build directory unless `disk_temp_root_env` is set.
+inline std::filesystem::path disk_temp_root() {
+   if (const char* dir = std::getenv(disk_temp_root_env); dir && *dir)
+      return dir;
+   return CHAINBASE_TEST_DISK_TEMP_ROOT;
+}
 
 class temp_directory {
    std::filesystem::path tmp_path;
