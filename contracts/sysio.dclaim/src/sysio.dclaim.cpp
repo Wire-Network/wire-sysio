@@ -1,4 +1,5 @@
 #include <sysio.dclaim/sysio.dclaim.hpp>
+#include <sysio.authex/sysio.authex.hpp>
 
 #include <cstdint>
 #include <string>
@@ -163,9 +164,14 @@ void dclaim::importseed(ChainKind chain, std::vector<import_credit> credits) {
       check(!credit.native_address.empty(), "empty native_address");
       if (credit.wire_atomic == 0) continue;
 
-      // Pre-launch holders remain unmapped until an AuthX link sweeps their credit.
-      credit_unmapped(get_self(), chain, credit.native_address,
-                  asset{ credit.wire_atomic, WIRE_SYM });
+      const asset amount{credit.wire_atomic, WIRE_SYM};
+      const name primary = chain == ChainKind::CHAIN_KIND_EVM
+         ? authex::funding_account_by_address(AUTHEX_ACCOUNT, credit.native_address) : name{};
+      if (primary != name{} && is_account(primary)) {
+         credit_pending(get_self(), primary, amount);
+      } else {
+         credit_unmapped(get_self(), chain, credit.native_address, amount);
+      }
    }
 }
 

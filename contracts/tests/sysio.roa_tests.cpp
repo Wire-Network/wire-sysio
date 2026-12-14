@@ -1,3 +1,4 @@
+#include <sysio/opp/attestations/attestations.pb.h>
 #include <test_contracts.hpp>
 #include <sysio/testing/tester.hpp>
 #include <sysio/chain/abi_serializer.hpp>
@@ -2989,11 +2990,11 @@ public:
    // nodeownerreg reg_status + reject_reason values, shared with the depot dispatch tests.
    static constexpr uint64_t CONFIRMED              = nodeownerreg_audit::status_confirmed;
    static constexpr uint64_t REJECTED               = nodeownerreg_audit::status_rejected;
-   static constexpr uint64_t R_NAME_INVALID         = nodeownerreg_audit::reason_name_invalid;
-   static constexpr uint64_t R_ACCOUNT_EXISTS       = nodeownerreg_audit::reason_account_exists;
-   static constexpr uint64_t R_DUPLICATE            = nodeownerreg_audit::reason_duplicate;
-   static constexpr uint64_t R_LINK_KEY_MISMATCH    = nodeownerreg_audit::reason_link_key_mismatch;
-   static constexpr uint64_t R_TIER_CAP_REACHED     = nodeownerreg_audit::reason_tier_cap_reached;
+   static constexpr auto R_NAME_INVALID         = sysio::opp::attestations::NODE_OWNER_REJECT_REASON_NAME_INVALID;
+   static constexpr auto R_ACCOUNT_EXISTS       = sysio::opp::attestations::NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS;
+   static constexpr auto R_DUPLICATE            = sysio::opp::attestations::NODE_OWNER_REJECT_REASON_DUPLICATE;
+   static constexpr auto R_LINK_KEY_MISMATCH    = sysio::opp::attestations::NODE_OWNER_REJECT_REASON_LINK_KEY_MISMATCH;
+   static constexpr auto R_TIER_CAP_REACHED     = sysio::opp::attestations::NODE_OWNER_REJECT_REASON_TIER_CAP_REACHED;
 
    abi_serializer authex_abi_ser;
 };
@@ -3045,7 +3046,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_rejects_existing_account_with_matching_key, 
    BOOST_CHECK(get_authex_link(0).is_null());
    const auto audit = get_nodeownerreg(owner);
    BOOST_CHECK_EQUAL(audit["status"].as<uint64_t>(), REJECTED);
-   BOOST_CHECK_EQUAL(audit["reason"].as<uint64_t>(), R_ACCOUNT_EXISTS);
+   BOOST_CHECK_EQUAL(audit["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(R_ACCOUNT_EXISTS));
    const auto& active = control->get_authorization_manager().get_permission({owner, config::active_name});
    BOOST_REQUIRE_EQUAL(active.auth.keys.size(), 1u);
    BOOST_CHECK(active.auth.keys[0].key == wire_pub);
@@ -3093,7 +3094,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_rejects_existing_account_with_different_key,
    BOOST_REQUIRE(get_nodeowner(owner).is_null());
    auto audit = get_nodeownerreg(owner);
    BOOST_REQUIRE_EQUAL(audit["status"].as<uint64_t>(), REJECTED);
-   BOOST_REQUIRE_EQUAL(audit["reason"].as<uint64_t>(), R_ACCOUNT_EXISTS);
+   BOOST_REQUIRE_EQUAL(audit["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(R_ACCOUNT_EXISTS));
 } FC_LOG_AND_RETHROW()
 
 // Privileged forcereg of an account that already holds a policy keeps the limits the policy granted.
@@ -3331,7 +3332,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_link_key_mismatch, sysio_roa_nodeownreg_test
    BOOST_REQUIRE(get_nodeowner(owner).is_null());
    auto audit = get_nodeownerreg(owner);
    BOOST_REQUIRE_EQUAL(audit["status"].as<uint64_t>(), REJECTED);
-   BOOST_REQUIRE_EQUAL(audit["reason"].as<uint64_t>(), R_LINK_KEY_MISMATCH);
+   BOOST_REQUIRE_EQUAL(audit["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(R_LINK_KEY_MISMATCH));
 } FC_LOG_AND_RETHROW()
 
 // Name invalid for the tier (tier-1 name > 6 chars) -> REJECTED/NAME_INVALID (account need not exist).
@@ -3343,7 +3344,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_name_invalid, sysio_roa_nodeownreg_tester ) 
    BOOST_REQUIRE(get_nodeowner(owner).is_null());
    auto audit = get_nodeownerreg(owner);
    BOOST_REQUIRE_EQUAL(audit["status"].as<uint64_t>(), REJECTED);
-   BOOST_REQUIRE_EQUAL(audit["reason"].as<uint64_t>(), R_NAME_INVALID);
+   BOOST_REQUIRE_EQUAL(audit["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(R_NAME_INVALID));
 } FC_LOG_AND_RETHROW()
 
 // No tier may claim a name under the reserved sysio. prefix, however deep: newnameduser creates nothing (sysio's RAM
@@ -3369,7 +3370,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_rejects_reserved_system_names, sysio_roa_nod
       const auto audit = get_nodeownerreg(owner);
       BOOST_REQUIRE(!audit.is_null());
       BOOST_CHECK_EQUAL(audit["status"].as<uint64_t>(), REJECTED);
-      BOOST_CHECK_EQUAL(audit["reason"].as<uint64_t>(), R_NAME_INVALID);
+      BOOST_CHECK_EQUAL(audit["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(R_NAME_INVALID));
    }
 } FC_LOG_AND_RETHROW()
 
@@ -3403,7 +3404,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_rejects_dotted_names, sysio_roa_nodeownreg_t
       const auto rejected = get_nodeownerreg(dotted);
       BOOST_REQUIRE(!rejected.is_null());
       BOOST_CHECK_EQUAL(rejected["status"].as<uint64_t>(), REJECTED);
-      BOOST_CHECK_EQUAL(rejected["reason"].as<uint64_t>(), R_NAME_INVALID);
+      BOOST_CHECK_EQUAL(rejected["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(R_NAME_INVALID));
 
       BOOST_REQUIRE_EQUAL(success(), nodeownreg(dot_free, tier, gen_em_key(), wire_pub));
       produce_blocks();
@@ -3428,7 +3429,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_already_registered, sysio_roa_nodeownreg_tes
    produce_blocks();
    auto audit = get_nodeownerreg(owner);
    BOOST_REQUIRE_EQUAL(audit["status"].as<uint64_t>(), REJECTED);
-   BOOST_REQUIRE_EQUAL(audit["reason"].as<uint64_t>(), R_DUPLICATE);
+   BOOST_REQUIRE_EQUAL(audit["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(R_DUPLICATE));
 } FC_LOG_AND_RETHROW()
 
 /// At capacity, both existing and fresh accounts reject without allocating resources or an ETH link.
@@ -3453,7 +3454,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_full_tier_has_no_registration_side_effects,
       const auto audit = get_nodeownerreg(owner);
       BOOST_REQUIRE(!audit.is_null());
       BOOST_CHECK_EQUAL(audit["status"].as<uint64_t>(), REJECTED);
-      BOOST_CHECK_EQUAL(audit["reason"].as<uint64_t>(), owner == fresh ? R_TIER_CAP_REACHED : R_ACCOUNT_EXISTS);
+      BOOST_CHECK_EQUAL(audit["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(owner == fresh ? R_TIER_CAP_REACHED : R_ACCOUNT_EXISTS));
       BOOST_CHECK(get_nodeowner(owner).is_null());
       BOOST_CHECK(get_authex_link(0).is_null());
       BOOST_CHECK_EQUAL(owners::count(*this, abi_ser, owners::tier1), owners::tier1_cap);
@@ -3492,7 +3493,7 @@ BOOST_FIXTURE_TEST_CASE( nodeownreg_full_tier_preserves_rejection_precedence,
       const auto audit = get_nodeownerreg(owner);
       BOOST_REQUIRE(!audit.is_null());
       BOOST_CHECK_EQUAL(audit["status"].as<uint64_t>(), REJECTED);
-      BOOST_CHECK_EQUAL(audit["reason"].as<uint64_t>(), reason);
+      BOOST_CHECK_EQUAL(audit["reason"].as_string(), sysio::opp::attestations::NodeOwnerRejectReason_Name(reason));
       BOOST_CHECK_EQUAL(owners::count(*this, abi_ser, owners::tier1), owners::tier1_cap);
    }
    BOOST_CHECK(!get_nodeowner("alice"_n).is_null());

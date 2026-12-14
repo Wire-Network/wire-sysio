@@ -592,7 +592,8 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
    check(state.current_epoch_index == epoch_index, "finishadv epoch mismatch");
    const bool had_expiring_group = epoch_index > 1;
    // Outbound attestations go to this chain only, and only while it is an active outpost.
-   const bool active_outpost = sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code).has_value();
+   const auto outpost_kind = sysio::chains::outpost_kind_of(CHAINS_ACCOUNT, chain_code);
+   const bool active_outpost = outpost_kind.has_value();
 
    // The group just served epoch `epoch_index - 1`. Keep it, before an announced group replaces it, while that
    // epoch's books are open: `closebooks` or the next `advance` closes them. Only an active outpost owes deliveries,
@@ -648,10 +649,9 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
 
    state_tbl.set(ram_payer, key, state);
 
-   // Queue the OPERATORS roster for this outpost: every member of the group it describes to the outpost
-   // (`announced_group`), with its current status and authex chain addresses. Outposts read the roster only
-   // to map those members to the keys they deliver with (Solana also refuses a group that seats an
-   // ineligible member), so they are all it needs, and the roster stays within
+   // Queue the OPERATORS roster for this outpost: each member of the announced group, its status,
+   // and its delivery keys. Ethereum uses the signer reserved for this outpost. Solana uses its
+   // AuthX link and refuses any group that seats an ineligible member. The roster stays within
    // MAX_OPERATORS_PER_EPOCH however many operators register. A member whose opreg row was pruned is
    // left out.
    // An outpost keeps the last roster it received, so the roster is queued to it only when it
@@ -679,11 +679,24 @@ void epoch::finishadv(sysio::slug_name chain_code, uint32_t epoch_index) {
          entry.type = op->type;
          entry.status = op->status;
 
-         // Collect all authex-linked chain addresses for this operator.
+         if (outpost_kind == opp::types::ChainKind::CHAIN_KIND_EVM) {
+            const auto signer = opreg::evm_signer_of(member, chain_code);
+            if (signer && !signer->pubkey.empty()) {
+               entry.addresses.push_back({opp::types::ChainKind::CHAIN_KIND_EVM, signer->pubkey});
+            }
+         }
+
+         // Collect authex-linked addresses. An Ethereum outpost seats the
+         // separately reserved signer for its own chain.
          // Store raw public key bytes from the variant (33 bytes for EM/secp256k1,
          // 32 bytes for ED/Ed25519).
          auto link_it = links_by_name.lower_bound(member.value);
          while (link_it != links_by_name.end() && link_it->username == member) {
+            if (outpost_kind == opp::types::ChainKind::CHAIN_KIND_EVM
+                && link_it->chain_kind == opp::types::ChainKind::CHAIN_KIND_EVM) {
+               ++link_it;
+               continue;
+            }
             opp::types::ChainAddress chain_addr;
             chain_addr.kind = link_it->chain_kind;
 

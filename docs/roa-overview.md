@@ -921,6 +921,8 @@ and are omitted.
 | `setacctlim` | `sysio.roa` | Set the default account limit and the raise multiplier |
 | `newnameduser` | `sysio.roa` | Privileged vanity-account creation; also called internally by `nodeownreg` |
 | `nodeownreg` | `sysio.roa` | Create and register a fresh node-owner account from an OPP attestation |
+| `regnodev2` | `sysio.roa` | Register a tracked Ethereum claim and record its terminal outcome by commitment ID |
+| `rejectnode` | `sysio.roa` | Record `INVALID_COMMIT` for a malformed tracked claim with a usable ID |
 | `nodeownfin` | `sysio.roa`, self-inline only | Allocate a validated claim after native account creation |
 | `forcereg` | `sysio.roa` | Register a node owner directly (governance/bootstrap) |
 | `activateroa` | `sysio.roa` | Activate ROA and set the initial byte price |
@@ -932,6 +934,7 @@ and are omitted.
 |---|---|---|
 | `roastate` | singleton | Activation flag, `total_sys`, `bytes_per_unit`, `network_gen` |
 | `nodeowners` | `network_gen` | Node owner rows: tier, total and allocated SYS |
+| `noderesults` | contract | Sequenced terminal outcomes with a commitment ID, owner, tier and typed reason. Read by `sysio.msgch::buildenv` for Ethereum. |
 | `policies` | issuer | One row per (issuer, owner) pair, billed to the issuer |
 | `sponsorcount` | `network_gen` | Per tier-1 owner: accounts sponsored and the limit it raised to |
 | `acctlimcfg` | singleton | Default account limit and the raise multiplier |
@@ -964,7 +967,7 @@ with executable tests. The transcript blocks reproduce actual test output.*
 ## NFT registration names
 
 Node-owner NFT claims create **new accounts only**.
-`sysio.msgch` dispatches `nodeownreg`, which rejects an existing name with
+`sysio.msgch` dispatches `nodeownreg` or `regnodev2`. Both reject an existing name with
 `ACCOUNT_EXISTS` (7), including when the claim copies its public active key.
 Already registered owners retain the `DUPLICATE` outcome. Rejection records an
 audit row without changing the account authority, AuthEx link or owner allocation.
@@ -975,7 +978,7 @@ the separate privileged governance/bootstrap path. AuthEx `recordlink` remains
 a sibling action of `nodeownfin`, so its DClaim sweep stays within the inline-depth limit.
 
 The Hub checks name availability before BAR commitment; this cannot reserve the
-name against a competing claim. A name taken before depot execution is rejected
-and the NFT remains subject to BAR's existing escrow/recovery rules. This change
-adds no automatic refund or recovery action. Deploy the coupled contracts as
+name against a competing claim. On rejection, the tracked BAR path uses the
+`NODE_OWNER_RESULT` reply for that commitment so the depositor can claim the
+refund. Deploy the coupled contracts as
 specified in [contract upgrade order](contract-upgrade-order.md#wire-439-node-owner-registration).
