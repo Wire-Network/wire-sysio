@@ -57,6 +57,8 @@ if("native-module" IN_LIST SYSIO_WASM_RUNTIMES AND BUILD_SYSTEM_CONTRACTS)
       CONTRACT_CLASS "sysiosystem::system_contract"
       HEADERS        ${SYSIO_SYSTEM_HEADERS}
       ABI_FILE       ${CMAKE_BINARY_DIR}/contracts/sysio.system/sysio.system.abi
+      NOTIFY_DISPATCH "sysio.opreg::processprod:onprocessprod"
+                      "sysio.opreg::setconfig:onsetconfig"
       EXTRA_DISPATCH "sysiosystem::peer_keys:regpeerkey,delpeerkey,getpeerkeys"
                      "sysiosystem::trx_priority:addtrxp,deltrxp"
                      "sysiosystem::subjective_exempt:addsubjex,delsubjex"

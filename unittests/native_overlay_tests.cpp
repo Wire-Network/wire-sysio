@@ -137,45 +137,32 @@ BOOST_AUTO_TEST_CASE(overlay_falls_through_to_wasm) { try {
 
 } FC_LOG_AND_RETHROW() }
 
-// Verify all native .so contract files load successfully (dlopen + dlsym apply).
-// This ensures the KV intrinsic exports link correctly for all production contracts.
+// Verify that every native contract module built (<name>_native.so) loads: dlopen finds all the intrinsics it uses, and
+// dlsym finds its apply.
 BOOST_AUTO_TEST_CASE(all_native_so_load) { try {
    namespace fs = std::filesystem;
-   fs::path contracts_dir = fs::path(NATIVE_CONTRACTS_DIR);
 
-   struct so_info { std::string dir; std::string file; };
-   std::vector<so_info> native_contracts = {
-      {"sysio.bios",   "sysio.bios_native.so"},
-      {"sysio.token",  "sysio.token_native.so"},
-      {"sysio.msig",   "sysio.msig_native.so"},
-      {"sysio.system", "sysio.system_native.so"},
-      {"sysio.roa",    "sysio.roa_native.so"},
-      {"sysio.wrap",   "sysio.wrap_native.so"},
-      {"sysio.authex", "sysio.authex_native.so"},
-   };
-
-   for (const auto& nc : native_contracts) {
-      fs::path so_path = contracts_dir / nc.dir / nc.file;
-      if (!fs::exists(so_path)) {
-         BOOST_TEST_MESSAGE("Skipping " + nc.file + " (not built)");
+   for (const auto& entry : fs::recursive_directory_iterator(NATIVE_CONTRACTS_DIR)) {
+      const std::string file = entry.path().filename().string();
+      if (!entry.is_regular_file() || !file.ends_with("_native.so"))
          continue;
-      }
 
       // dlopen the .so
       dlerror(); // clear any prior error
-      void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+      void* handle = dlopen(entry.path().c_str(), RTLD_NOW | RTLD_LOCAL);
       const char* dl_err = dlerror();
-      BOOST_REQUIRE_MESSAGE(handle != nullptr,
-         nc.file + " failed to load: " + (dl_err ? dl_err : "unknown error"));
+      BOOST_CHECK_MESSAGE(handle != nullptr, file + " failed to load: " + (dl_err ? dl_err : "unknown error"));
+      if (!handle)
+         continue;
 
       // Verify the 'apply' symbol exists
       dlerror(); // clear
       void* apply_sym = dlsym(handle, "apply");
       dl_err = dlerror();
-      BOOST_REQUIRE_MESSAGE(apply_sym != nullptr,
-         nc.file + " missing 'apply' symbol: " + (dl_err ? dl_err : "unknown error"));
+      BOOST_CHECK_MESSAGE(apply_sym != nullptr,
+         file + " missing 'apply' symbol: " + (dl_err ? dl_err : "unknown error"));
 
-      BOOST_TEST_MESSAGE(nc.file + " loaded and verified");
+      BOOST_TEST_MESSAGE(file + " checked");
       dlclose(handle);
    }
 
