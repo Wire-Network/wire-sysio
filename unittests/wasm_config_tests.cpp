@@ -1165,6 +1165,18 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( host_call_uses_one_level_of_call_depth, T, wasm_c
    BOOST_CHECK_THROW(push(deepest), overlapping_memory_error);
    BOOST_CHECK_THROW(push(deepest + 1), wasm_execution_error);
 
+   set_host_call("(call $sysio_exit (i32.const 1))");
+   BOOST_CHECK_EXCEPTION(push(deepest), wasm_execution_error,
+                         fc_exception_message_is("sysio_exit code must be 0, got 1"));
+   if (chain.get_config().wasm_runtime == wasm_interface::vm_type::sys_vm_oc) {
+      BOOST_CHECK_EXCEPTION(push(deepest + 1), wasm_execution_error,
+                            fc_exception_message_is("Exceeded call depth maximum"));
+   } else {
+      // The text after this prefix depends on the runtime and the architecture.
+      BOOST_CHECK_EXCEPTION(push(deepest + 1), wasm_execution_error,
+                            fc_exception_message_starts_with("sys-vm system failure: "));
+   }
+
    // A source past the end of memory is the same exception at both depths.
    set_host_call("(drop (call $memcpy (i32.const 0) (i32.const 65536) (i32.const 8)))");
    BOOST_CHECK_THROW(push(deepest), wasm_execution_error);
