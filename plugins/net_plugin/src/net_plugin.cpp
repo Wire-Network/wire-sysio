@@ -14,6 +14,7 @@
 #include <sysio/net_plugin/message_rate_limiter.hpp>
 #include <sysio/net_plugin/peer_auth.hpp>
 #include <sysio/net_plugin/peer_scoring.hpp>
+#include <sysio/net_plugin/sync_ahead.hpp>
 #include <sysio/chain/types.hpp>
 #include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/controller.hpp>
@@ -2263,20 +2264,18 @@ namespace sysio {
    // called from c's connection strand
    bool sync_manager::is_sync_request_ahead_allowed(block_num_type blk_num, kick_controller_t kick) const
       REQUIRES(sync_mtx) {
-      // once blocks from any peer reach the known root there is nothing left to request: the queued blocks finish
-      // catch-up, where a request for an empty range would reset it
-      if (blk_num >= sync_last_requested_num && sync_last_requested_num < sync_known_fork_db_root_num &&
-          sync_next_expected_num <= sync_known_fork_db_root_num) {
-         // do not allow to get too far ahead (sync_fetch_span) of chain head
-         // use chain head instead of fork head so we do not get too far ahead of applied blocks
-         uint32_t head_num = my_impl->get_chain_head_num();
-         block_num_type num_blocks_not_applied = blk_num > head_num ? blk_num - head_num : 0;
-         if (num_blocks_not_applied < sync_fetch_span) {
-            fc_dlog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} head {} fork_db size {}",
-                    sync_fetch_span, blk_num, head_num, my_impl->chain_plug->chain().fork_db_size());
-            return true;
-         }
+      // do not allow to get too far ahead (sync_fetch_span) of chain head
+      // use chain head instead of fork head so we do not get too far ahead of applied blocks
+      const uint32_t     head_num = my_impl->get_chain_head_num();
+      const sync_ahead_t ahead    = sync_ahead_check(blk_num, sync_last_requested_num, sync_known_fork_db_root_num,
+                                                     sync_next_expected_num, head_num, sync_fetch_span);
+      if (ahead == sync_ahead_t::allowed) {
+         fc_dlog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} head {} fork_db size {}",
+                 sync_fetch_span, blk_num, head_num, my_impl->chain_plug->chain().fork_db_size());
+         return true;
+      }
 
+      if (ahead == sync_ahead_t::too_far_ahead) {
          controller& cc = my_impl->chain_plug->chain();
          if (cc.get_read_mode() == db_read_mode::IRREVERSIBLE) {
             auto fork_db_head = cc.fork_db_head();
@@ -2725,10 +2724,12 @@ namespace sysio {
                   }
                }
             } else { // blk_applied
-               // Judge from the newest block received, not the one applied: once a whole range has arrived, the next
-               // is requested as soon as less than a span waits to be applied, so one range is applied while the next
-               // is fetched. In irreversible mode this also runs when a block is added to the fork database.
-               blk_num = sync_next_expected_num-1;
+               // Judge from the newest block received in order, but never below the one applied: once a whole range
+               // has arrived, the next is requested as soon as less than a span waits to be applied, so one range is
+               // applied while the next is fetched, and a range whose blocks arrived out of order is requested again
+               // once its end is applied. In irreversible mode this also runs when a block is added to the fork
+               // database.
+               blk_num = sync_recheck_num(blk_num, sync_next_expected_num);
                // outside irreversible mode a block was just applied, so the controller needs no kick
                const auto kick = my_impl->chain_plug->chain().get_read_mode() == db_read_mode::IRREVERSIBLE
                                     ? kick_controller_t::yes : kick_controller_t::no;
@@ -4737,8 +4738,9 @@ namespace sysio {
          ( "net-threads", bpo::value<uint16_t>()->default_value(my->thread_pool_size),
            "Number of worker threads in net_plugin thread pool" )
          ( "sync-fetch-span", bpo::value<uint32_t>()->default_value(def_sync_fetch_span),
-           "Number of blocks to retrieve in a chunk from any individual peer during synchronization. Sync holds at "
-           "most two chunks, except in irreversible read mode while finality pauses")
+           "Number of blocks to retrieve in a chunk from any individual peer during synchronization. Sync normally "
+           "holds two chunks; blocks other peers deliver out of order, or irreversible read mode while finality "
+           "pauses, can take it further ahead")
          ( "sync-peer-limit", bpo::value<uint32_t>()->default_value(3),
            "Number of peers to sync from")
          ( "peer-log-format", bpo::value<string>()->default_value( "[\"${_peer} - ${_sid}\" - ${_cid} ${_ip}:${_port}] " ),
