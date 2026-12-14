@@ -823,7 +823,8 @@ struct controller_impl {
                                       return fork_db_.get_block(id);
                                    }};
 
-   /// Checks the QCs of staged blocks together, on the chain thread pool (conf.qc_batch).
+   /// Checks the QCs of staged blocks together, on the chain thread pool (conf.qc_batch). Destroyed after
+   /// ~controller stops thread_pool, as qc_batch_verifier requires.
    qc_batch_verifier qc_verifier{conf.qc_batch.max_batch_size, thread_pool.get_executor(),
                                  qc_batch_config::workers_for(conf.chain_thread_pool_size)};
 

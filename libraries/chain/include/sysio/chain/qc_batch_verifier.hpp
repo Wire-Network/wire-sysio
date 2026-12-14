@@ -32,7 +32,8 @@ namespace sysio::chain {
  * pool, each checking one batch, so other work on the pool waits for at most one batch and always finds a thread when
  * `workers` is below the pool's size.
  *
- * Thread safe. The pool must stop, or every check started finish, before the verifier is destroyed.
+ * Thread safe. The pool must be stopped, its threads joined, before the verifier is destroyed: a worker still uses
+ * the verifier after setting a check's result, and tasks it posted may be queued on the pool.
  */
 class qc_batch_verifier {
 public:

@@ -6,6 +6,7 @@ import struct
 from pathlib import Path
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
+from TestHarness.TestHelper import AppArgs
 
 ###############################################################################################################
 # sync_staged_qc_forged_peer_test
@@ -30,14 +31,26 @@ from TestHarness import Cluster, TestHelper, Utils, WalletMgr
 #      forged QC, adds the blocks staged before it, drops it and the rest, and rejects node 2.
 #   3. Stop node 2 and restart node 1 with node 3 as a peer: node 3 syncs the honest blocks to the head, with the
 #      honest QC in the formerly forged block.
+#
+# With --handoff, node 2 leaves before the forged QC fails: node 3 connects to node 2, which serves sync blocks at
+# about one a second; node 1 restarts with node 3 as a peer while node 2 still serves the range; and node 2 is stopped,
+# and its connection removed, as soon as node 3 receives the forged block, which then waits staged, its QC unchecked or
+# its failure not yet acted on. Node 3 asks node 1 for the blocks after the staged ones, and node 1's first block has
+# the staged blocks checked and added: the forged QC fails with its sender gone, and node 3 must still start sync over
+# and finish it from node 1, which it does not reject.
 ###############################################################################################################
 
 Print = Utils.Print
 errorExit = Utils.errorExit
 
-args = TestHelper.parse_args({"-v", "--dump-error-details", "--leave-running", "--keep-logs", "--unshared"})
+appArgs = AppArgs()
+appArgs.add_bool(flag="--handoff", help="stop the dishonest peer before the forged QC fails, so a block from the "
+                                         "honest peer finds the failure with its sender gone")
+args = TestHelper.parse_args({"-v", "--dump-error-details", "--leave-running", "--keep-logs", "--unshared"},
+                             applicationSpecificArgs=appArgs)
 Utils.Debug = args.v
 dumpErrorDetails = args.dump_error_details
+handoff = args.handoff
 
 relayNodeId = 1
 dishonestNodeId = 2
@@ -46,6 +59,19 @@ producerNodes = 1
 # blocks the chain produces before node 1 stops; the forged block lies in the middle
 historyBlocks = 240
 syncTimeout = 180
+# --handoff: node 2's sync rate cap, about a block a second, so node 2 can be stopped with the forged block staged
+handoffRateCap = "500B/s"
+handoffPollSeconds = 0.1
+# --handoff: seconds between node 1's reconnect attempts (connection-cleanup-period), after node 3 restarts its sync
+handoffReconnectSeconds = 2
+# node 3's log lines for: a received sync block, a failed staged QC, staged blocks failing as another peer's block
+# arrives, a peer closed for a rejected block, and a block rejected
+receivedBlockLog = "got block {}:"
+receivedAnyBlockLog = r"got block \d+:"
+forgedQcFailedLog = "QC of staged block {} .*failed its signature check"
+handoffFailedLog = "blocks staged from connection .* failed their QC check"
+peerClosedLog = "not accepted, closing connection"
+blockRejectedLog = r"rejected block \d+"
 
 # Byte layout of the end of a packed signed_block whose QC has no pending-policy signature: the active policy's
 # aggregate signature (varint length 192, then 192 bytes), the absent pending_policy_sig (one zero byte) and the empty
@@ -124,7 +150,8 @@ try:
     Print("Produce history")
     assert relay.waitForBlock(historyBlocks, timeout=historyBlocks), "node 1 did not sync the history"
     relayLib = relay.getIrreversibleBlockNum()
-    forgedBlockNum = relayLib // 2
+    # at a block a second, an earlier forged block keeps the handoff variant short
+    forgedBlockNum = relayLib // 4 if handoff else relayLib // 2
     honestBlock = node0.getBlock(forgedBlockNum, exitOnError=True)
     assert honestBlock.get("qc"), f"block {forgedBlockNum} carries no QC"
 
@@ -142,24 +169,65 @@ try:
     syncing = cluster.unstartedNodes[1]
     # node 2 takes its genesis from the block log it replays
     dishonest.cmd = stripOptions(dishonest.cmd, {"--genesis-json", "--genesis-timestamp"})
-    syncing.cmd = stripOptions(syncing.cmd, {"--p2p-peer-address"}) # node 2 connects to it; nothing else does
+    syncing.cmd = stripOptions(syncing.cmd, {"--p2p-peer-address"})
+    if handoff:
+        # node 3 connects to node 2, whose listener caps the sync blocks it sends; node 2 connects to no one
+        dishonestEndpoint = p2pEndpoint(dishonest)
+        dishonest.cmd = stripOptions(dishonest.cmd, {"--p2p-peer-address"})
+        listen = dishonest.cmd.index("--p2p-listen-endpoint") + 1
+        dishonest.cmd[listen] = f"{dishonest.cmd[listen]}:{handoffRateCap}"
+        # net_api_plugin lets the test remove node 2's connection once node 2 stops
+        syncing.cmd += ["--p2p-peer-address", dishonestEndpoint, "--plugin", "sysio::net_api_plugin"]
+    # otherwise node 2 connects to node 3; nothing else does
     cluster.launchUnstarted(numToLaunch=2)
 
-    def forgedQcRejected():
-        return syncing.findInLog(f"QC of staged block {forgedBlockNum} .*failed its signature check") is not None and \
-               syncing.findInLog("not accepted, closing connection immediately") is not None
-    assert Utils.waitForBool(forgedQcRejected, timeout=syncTimeout), \
-        "node 3 did not reject the block with the forged QC and drop the peer that served it"
+    forgedQcFailed = forgedQcFailedLog.format(forgedBlockNum)
+    # the cluster sets connection-cleanup-period already: replace its value
+    reconnectFlags = {"--connection-cleanup-period": str(handoffReconnectSeconds)} if handoff else None
+    def restartRelay():
+        assert relay.relaunch(chainArg=f"--p2p-peer-address {p2pEndpoint(syncing)}", addSwapFlags=reconnectFlags), \
+            "node 1 did not restart"
+    if handoff:
+        def syncingFromDishonest():
+            return syncing.findInLog(receivedAnyBlockLog) is not None
+        assert Utils.waitForBool(syncingFromDishonest, timeout=syncTimeout), "node 3 did not sync from node 2"
+        Print("Restart node 1 as node 3's second peer while node 2 serves the range")
+        restartRelay()
+        def forgedBlockReceived():
+            return syncing.findInLog(receivedBlockLog.format(forgedBlockNum)) is not None
+        assert Utils.waitForBool(forgedBlockReceived, timeout=syncTimeout, sleepTime=handoffPollSeconds), \
+            "node 3 did not receive the forged block"
+        dishonest.kill(signal.SIGKILL)
+        assert syncing.findInLog(forgedQcFailed) is None, \
+            "the forged QC failed before node 2 stopped; slow node 2 further (handoffRateCap)"
+        # node 3 dialled node 2, so it keeps node 2's connection to reconnect: remove it, as for a peer that left
+        syncing.processUrllibRequest("net", "disconnect", payload=dishonestEndpoint, exitOnError=True)
+        Print("Stopped node 2 with the forged block staged on node 3, and removed its connection")
+    else:
+        def forgedQcRejected():
+            return syncing.findInLog(forgedQcFailed) is not None and \
+                   syncing.findInLog(f"{peerClosedLog} immediately") is not None
+        assert Utils.waitForBool(forgedQcRejected, timeout=syncTimeout), \
+            "node 3 did not reject the block with the forged QC and drop the peer that served it"
+        Print("Stop node 2")
+        dishonest.kill(signal.SIGKILL)
     assert syncing.getHeadBlockNum() < forgedBlockNum, "node 3 applied blocks past the forged one"
 
-    Print("Stop node 2 and restart node 1 as node 3's honest peer")
-    dishonest.kill(signal.SIGKILL)
-    assert relay.relaunch(chainArg=f"--p2p-peer-address {p2pEndpoint(syncing)}"), "node 1 did not restart"
+    if not handoff:
+        Print("Restart node 1 as node 3's honest peer")
+        restartRelay()
 
     target = node0.getIrreversibleBlockNum()
     def syncedPastForgedBlock():
         return syncing.getIrreversibleBlockNum() >= target
     assert Utils.waitForBool(syncedPastForgedBlock, timeout=syncTimeout), "node 3 did not sync from the honest peer"
+
+    if handoff:
+        assert syncing.findInLog(handoffFailedLog) is not None, \
+            "the forged QC did not fail as node 1's first block arrived"
+        # node 2's connection was gone before the forgery failed, and node 1 serves nothing node 3 should reject
+        assert syncing.findInLog(blockRejectedLog) is None, "node 3 rejected a block from node 1, the honest peer"
+        assert syncing.findInLog(peerClosedLog) is None, "node 3 closed a peer for a rejected block"
 
     syncedBlock = syncing.getBlock(forgedBlockNum, exitOnError=True)
     assert syncedBlock["id"] == honestBlock["id"], f"node 3 holds another block {forgedBlockNum}"

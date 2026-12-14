@@ -199,6 +199,8 @@ namespace sysio {
       /// Complete LIB catchup when the local fork DB root has already reached the known peer root.
       bool complete_lib_catchup_if_root_reached( uint32_t fork_db_root_num ) REQUIRES(sync_mtx);
       bool verify_catchup( const connection_ptr& c, uint32_t num, const block_id_type& id ); // locks mutex
+      /// Restarts lib catchup from the fork database root: the next request starts there.
+      void restart_lib_catchup_from_root() REQUIRES(sync_mtx);
    public:
       enum class closing_mode {
          immediately,  // closing connection immediately
@@ -217,6 +219,11 @@ namespace sysio {
       void sync_wait(const connection_ptr& c);
       void sync_reassign_fetch( const connection_ptr& c );
       void rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode );
+      /// Called on the dispatcher strand when blocks staged from `sender`, from `blk_num` on, were dropped because a
+      /// QC among them failed its check. Restarts lib catchup from the fork database root, as a rejected block does,
+      /// whether or not `sender` is still connected; and closes the sync source, unless it is `sender`, to reconnect
+      /// without penalty, since its blocks after the dropped ones cannot link.
+      void staged_blocks_dropped( uint32_t blk_num, connection_id_t sender );
       void sync_recv_block( const connection_ptr& c, const block_id_type& blk_id, uint32_t blk_num,
                             const fc::microseconds& blk_latency );
       void recv_handshake( const connection_ptr& c, const handshake_message& msg, uint32_t nblk_combined_latency );
@@ -2609,10 +2616,8 @@ namespace sysio {
       {
          // reset sync on rejected block
          fc::lock_guard g( sync_mtx );
-         if (sync_last_requested_num != 0 && blk_num <= sync_next_expected_num-1) { // no need to reset if we already reset and are syncing again
-            sync_last_requested_num = 0;
-            sync_next_expected_num = my_impl->get_fork_db_root_num() + 1;
-         }
+         if (sync_last_requested_num != 0 && blk_num <= sync_next_expected_num-1) // no need to reset if we already reset and are syncing again
+            restart_lib_catchup_from_root();
       }
       if( mode == closing_mode::immediately || c->block_status_monitor_.max_events_violated()) {
          c->adjust_peer_score(peer_scoring::max_violated);
@@ -2622,6 +2627,33 @@ namespace sysio {
       } else {
          peer_dlog(p2p_blk_log, c, "rejected block {}, sending handshake", blk_num);
          c->send_handshake();
+      }
+   }
+
+   void sync_manager::restart_lib_catchup_from_root() REQUIRES(sync_mtx) {
+      sync_last_requested_num = 0;
+      sync_next_expected_num = my_impl->get_fork_db_root_num() + 1;
+   }
+
+   // called from the dispatcher strand
+   void sync_manager::staged_blocks_dropped( uint32_t blk_num, connection_id_t sender ) {
+      connection_ptr source;
+      {
+         fc::lock_guard g( sync_mtx );
+         // blocks from blk_num on must come again, even with no request outstanding, as when the sender left
+         if( sync_next_expected_num > blk_num )
+            restart_lib_catchup_from_root();
+         if( sync_source && sync_source->connection_id != sender )
+            source = sync_source;
+         else if( !sync_source && sync_state == lib_catchup )
+            request_next_chunk();
+      }
+      if( source ) {
+         // closing the sync source requests the next range, from the fork database root, of another peer
+         peer_ilog( p2p_blk_log, source, "blocks staged from connection {} failed their QC check from block {}; "
+                                         "closing to reconnect and sync again from block {}",
+                    sender, blk_num, my_impl->get_fork_db_root_num() + 1 );
+         source->close( true );
       }
    }
 
@@ -4398,8 +4430,9 @@ namespace sysio {
                      cid, ptr->block_num(), id.short_id());
          }
          my_impl->staged_sender = cid; // any blocks staged now are this sender's
-         if( exception ) {
-            // if it came from checking staged blocks, the blocks staged before the failed one were added
+         if( exception || (unlinkable && cc.fork_db_head().id() != fork_db_head_before) ) {
+            // blocks staged before it may have been added: those before a QC that failed its check, or every one
+            // when it did not extend them
             my_impl->producer_plug->process_blocks();
          }
          if( exception || unlinkable) {
@@ -4582,6 +4615,8 @@ namespace sysio {
       }
       producer_plug->process_blocks(); // the blocks before the failed one were added
       const uint32_t blk_num = cc.fork_db_head().block_num() + 1;
+      // sync starts over whether or not the sender is still connected; the lookup only rejects it
+      sync_master->staged_blocks_dropped( blk_num, sender );
       connections.any_of_connections( [sender, blk_num]( const connection_ptr& c ) {
          if( c->connection_id != sender )
             return false;

@@ -470,8 +470,12 @@ BOOST_AUTO_TEST_CASE(flushes_before_other_blocks) try {
 
    node.stage(blocks, staged_count + 1, staged_count + 3);
    BOOST_CHECK(node.stage(blocks[staged_count + 1]) == fork_db_add_t::staged); // staged already, not added
+   const block_id_type fork_db_head_before = node.control().fork_db_head().id();
    BOOST_CHECK(node.stage(blocks[staged_count + 4]) == fork_db_add_t::failure);   // skips a block: unlinkable
    BOOST_CHECK(node.in_fork_db(blocks[staged_count + 2]));                         // added before it
+   // the fork database head moves though the block itself failed, which net_plugin checks to have them applied
+   BOOST_CHECK(node.control().fork_db_head().id() != fork_db_head_before);
+   BOOST_CHECK_EQUAL(node.control().fork_db_head().id(), blocks[staged_count + 2]->calculate_id());
 } FC_LOG_AND_RETHROW()
 
 /// A block too young to stage is accepted as without staging, its QC checked as it is accepted.
