@@ -2280,10 +2280,8 @@ namespace sysio {
          if (cc.get_read_mode() == db_read_mode::IRREVERSIBLE) {
             auto fork_db_head = cc.fork_db_head();
             auto calculated_lib = fork_db_head.irreversible_blocknum();
-            auto num_blocks_that_can_be_applied = calculated_lib > head_num ? calculated_lib - head_num : 0;
-            // add blocks that can potentially be applied as they are not in the fork_db yet
-            num_blocks_that_can_be_applied += blk_num > fork_db_head.block_num() ? blk_num - fork_db_head.block_num() : 0;
-            if (num_blocks_that_can_be_applied < sync_fetch_span) {
+            if (sync_ahead_while_finality_paused(blk_num, head_num, fork_db_head.block_num(), calculated_lib,
+                                                 sync_fetch_span)) {
                if (head_num )
                   fc_ilog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} for paused lib {}, head {}, fork_db size {}",
                           sync_fetch_span, blk_num, calculated_lib, head_num, cc.fork_db_size());
@@ -2724,15 +2722,15 @@ namespace sysio {
                   }
                }
             } else { // blk_applied
-               // Judge from the newest block received in order, but never below the one applied: once a whole range
-               // has arrived, the next is requested as soon as less than a span waits to be applied, so one range is
-               // applied while the next is fetched, and a range whose blocks arrived out of order is requested again
-               // once its end is applied. In irreversible mode this also runs when a block is added to the fork
-               // database.
-               blk_num = sync_recheck_num(blk_num, sync_next_expected_num);
+               // Judge from the newest block received in order, so the next range is requested while the last one
+               // is applied; outside irreversible mode never from below the block applied, so a range whose blocks
+               // arrived out of order is requested again once its end is applied (sync_recheck_num). In irreversible
+               // mode this runs when a block is added to the fork database or made irreversible.
+               const db_read_mode read_mode = my_impl->chain_plug->chain().get_read_mode();
+               blk_num = sync_recheck_num(blk_num, sync_next_expected_num, read_mode);
                // outside irreversible mode a block was just applied, so the controller needs no kick
-               const auto kick = my_impl->chain_plug->chain().get_read_mode() == db_read_mode::IRREVERSIBLE
-                                    ? kick_controller_t::yes : kick_controller_t::no;
+               const auto kick =
+                  read_mode == db_read_mode::IRREVERSIBLE ? kick_controller_t::yes : kick_controller_t::no;
                if (is_sync_request_ahead_allowed(blk_num, kick)) {
                   fc_dlog(p2p_blk_log, "Requesting blocks, head: {} fhead {} blk_num: {} sync_next_expected_num {} "
                                        "sync_last_requested_num: {}",
