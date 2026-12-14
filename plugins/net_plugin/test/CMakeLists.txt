@@ -14,6 +14,7 @@ add_executable( test_net_plugin
         peer_scoring_unittest.cpp
         queued_buffer_unittest.cpp
         subnet_mask_unittest.cpp
+        sync_ahead_unittest.cpp
         main.cpp
 )
 target_link_libraries( test_net_plugin net_plugin sysio_testing sysio_chain_wrap )
