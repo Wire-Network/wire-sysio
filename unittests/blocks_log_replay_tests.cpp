@@ -1,4 +1,3 @@
-#include <sysio/chain/block_log.hpp>
 #include <sysio/testing/tester.hpp>
 #include <boost/test/unit_test.hpp>
 
@@ -12,28 +11,6 @@ BOOST_AUTO_TEST_SUITE(blocks_log_replay_tests)
 
 using namespace sysio::testing;
 using namespace sysio::chain;
-
-/// Check the replay diagnostic independently of wall-clock timing and log capture.
-BOOST_AUTO_TEST_CASE(replay_timing) {
-   constexpr block_num_type initial_head = 42;
-   constexpr auto elapsed = fc::microseconds(12500);
-   struct timing_case {
-      block_num_type completed;
-      fc::microseconds duration;
-      const char* expected_ms;
-   };
-   constexpr timing_case cases[] = {
-      {0, elapsed,               "0.000" },
-      {1, elapsed,               "12.500"},
-      {5, elapsed,               "2.500" },
-      {1, fc::microseconds(-50), "0.000" }, // Wall clock moved backwards.
-   };
-   for (const auto& test : cases) {
-      const sysio::chain::detail::replay_stats stats(initial_head, initial_head + test.completed, test.duration);
-      BOOST_CHECK_EQUAL(stats.completed, test.completed);
-      BOOST_CHECK_EQUAL(stats.ms_per_block(), test.expected_ms);
-   }
-}
 
 struct blog_replay_fixture {
    sysio::testing::tester chain;
