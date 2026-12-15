@@ -12,7 +12,7 @@
 #include <sstream>
 #include <vector>
 
-// Times kv_object operations directly against chainbase, with no WASM or intrinsic layer.
+// Times kv_object operations directly against chainbase. For a deployed WASM contract, run with -f kv_table.
 //
 //    benchmark/benchmark -f kv_chainbase
 
@@ -23,6 +23,15 @@ namespace {
 
 constexpr uint16_t bench_table_id = 1;
 constexpr uint64_t bench_db_size  = 1024 * 1024 * 256; // 256 MB
+
+constexpr auto chainbase_description =
+   "Direct chainbase operations exclude WASM execution, intrinsic calls and resource billing.\n"
+   "Use -f kv_table to benchmark a deployed WASM contract.\n";
+constexpr auto modeled_heading = "\n===== Modeled KV Operations on Chainbase =====\n";
+constexpr auto store_label = "Store (find + create)";
+constexpr auto find_label = "Find";
+constexpr auto update_label = "Update (find + modify)";
+constexpr auto erase_label = "Erase (find + remove)";
 
 // Helper: measure execution time
 template<typename Func>
@@ -160,7 +169,8 @@ void chainbase_micro_benchmark() {
    std::cout << "=================================================\n\n";
 }
 
-void full_intrinsic_path_benchmark() {
+/// Models KV operations with direct index lookups and chainbase writes.
+void modeled_chainbase_benchmark() {
    fc::temp_directory dir;
    chainbase::database db(dir.path(), chainbase::database::read_write, bench_db_size);
 
@@ -170,7 +180,7 @@ void full_intrinsic_path_benchmark() {
 
    const std::vector<int> row_counts = {100, 1000, 10000};
 
-   std::cout << "\n===== KV Full Intrinsic Path Benchmark =====\n";
+   std::cout << modeled_heading;
    std::cout << std::left << std::setw(25) << "Operation"
              << std::setw(10) << "Rows"
              << std::setw(15) << "ns/op" << "\n";
@@ -187,16 +197,15 @@ void full_intrinsic_path_benchmark() {
       std::vector<std::vector<char>> kv_keys(N);
 
       double kv_store = measure_ns([&](int i) {
-         // KV: single composite key check + create
          char key_buf[8];
          uint64_t k = static_cast<uint64_t>(i);
          for (int j = 7; j >= 0; --j) { key_buf[j] = static_cast<char>(k & 0xFF); k >>= 8; }
          kv_keys[i].assign(key_buf, key_buf + 8);
          auto sv = std::string_view(key_buf, 8);
 
-         // Check if exists (what kv_set does)
+         // Store includes an explicit existence probe. In insert mode with a nonzero payer,
+         // apply_context::kv_set detects duplicates during insertion without this extra lookup.
          (void)kv_idx.find(boost::make_tuple(name("kvbench"), bench_table_id, sv));
-         // Create new
          db.create<kv_object>([&](auto& o) {
             o.code = "kvbench"_n;
             o.table_id = bench_table_id;
@@ -205,7 +214,7 @@ void full_intrinsic_path_benchmark() {
          });
       }, N);
 
-      std::cout << std::setw(25) << "Store (full path)"
+      std::cout << std::setw(25) << store_label
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_store) << "\n";
 
@@ -217,7 +226,7 @@ void full_intrinsic_path_benchmark() {
          FC_ASSERT(itr != kv_idx.end());
       }, N);
 
-      std::cout << std::setw(25) << "Find (full path)"
+      std::cout << std::setw(25) << find_label
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_find) << "\n";
 
@@ -226,7 +235,7 @@ void full_intrinsic_path_benchmark() {
          int idx = i % N;
          auto sv = std::string_view(kv_keys[idx].data(), kv_keys[idx].size());
          auto itr = kv_idx.find(boost::make_tuple(name("kvbench"), bench_table_id, sv));
-         // Compute delta on value size (simulating intrinsic path)
+         // Compute the change in value size without billing RAM.
          int64_t old_size = static_cast<int64_t>(itr->value_view().size());
          int64_t new_size = static_cast<int64_t>(new_value.size());
          volatile int64_t delta = new_size - old_size;
@@ -236,7 +245,7 @@ void full_intrinsic_path_benchmark() {
          });
       }, N);
 
-      std::cout << std::setw(25) << "Update (full path)"
+      std::cout << std::setw(25) << update_label
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_update) << "\n";
 
@@ -248,7 +257,7 @@ void full_intrinsic_path_benchmark() {
          db.remove(*itr);
       }, N);
 
-      std::cout << std::setw(25) << "Erase (full path)"
+      std::cout << std::setw(25) << erase_label
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_erase) << "\n";
 
@@ -263,8 +272,9 @@ void full_intrinsic_path_benchmark() {
 } // namespace
 
 void kv_chainbase_benchmarking() {
+   std::cout << chainbase_description;
    chainbase_micro_benchmark();
-   full_intrinsic_path_benchmark();
+   modeled_chainbase_benchmark();
 }
 
 } // namespace sysio::benchmark
