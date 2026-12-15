@@ -14,6 +14,7 @@
 #include "fork_test_utilities.hpp"
 #include "test_utils.hpp"
 
+#include <bit>
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -184,6 +185,90 @@ void push_testmodexp(base_tester& c, const bytes& base, const bytes& exp, const 
       ("expected_error", expected_error)
       ("expected_result", expected_result)
    );
+}
+
+/// The account and action of the contract alt_bn128_pair_deadline_test deploys.
+constexpr account_name pairing_account = "pairing"_n;
+constexpr action_name  pairing_action  = "pair"_n;
+
+/// CPU limits of the transactions alt_bn128_pair_deadline_test expects to be stopped, and how long stopping one may
+/// take.
+constexpr uint32_t pairing_timeout_ms       = 100;
+constexpr uint32_t pairing_block_timeout_ms = 1'000;
+constexpr int64_t  pairing_stop_bound_ms    = 3'000;
+
+/// Bytes of a G1 point and a G2 point as alt_bn128_pair reads them.
+constexpr uint32_t pair_bytes = 192;
+
+/// Pairs of the timed calls: many times what pairing_timeout_ms allows.
+constexpr uint32_t deadline_pairs = 1u << 16;
+static_assert(std::has_single_bit(deadline_pairs), "the contract fills its pair array by doubling");
+
+/// Where the pairing contract reads its action data, a uint32 pair count and one pair. The pair lands at input_offset,
+/// as the first of the array.
+constexpr uint32_t pair_count_at = input_offset - sizeof(uint32_t);
+constexpr uint32_t pairs_end     = input_offset + deadline_pairs * pair_bytes;
+constexpr uint32_t pairing_pages = (pairs_end + wasm_constraints::wasm_page_size - 1) /
+                                   wasm_constraints::wasm_page_size;
+
+/// Selects the action of the contract on pairing_account for push_trx.
+struct pairing_call {
+   static account_name get_account() { return pairing_account; }
+   static action_name  get_name() { return pairing_action; }
+};
+
+/// Action data of the pairing contract for `pairs` copies of `pair`, a power of two up to deadline_pairs.
+bytes pairing_data(const bytes& pair, uint32_t pairs) {
+   bytes data = fc::raw::pack(pairs);
+   data.insert(data.end(), pair.begin(), pair.end());
+   return data;
+}
+
+/// A contract that calls alt_bn128_pair with as many copies of a pair as its action data asks for, and aborts if the
+/// call refuses them. It fills the pair array by doubling it.
+std::string pairing_wast() {
+   return fmt::format(R"=====(
+(module
+ (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
+ (import "env" "memcpy" (func $memcpy (param i32 i32 i32) (result i32)))
+ (import "env" "alt_bn128_pair" (func $alt_bn128_pair (param i32 i32) (result i32)))
+ (memory $0 {pages})
+ (export "apply" (func $apply))
+ (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
+  (local $size i32)
+  (local $filled i32)
+  (drop (call $read_action_data (i32.const {count_at}) (i32.const {data_size})))
+  (set_local $size (i32.mul (i32.load (i32.const {count_at})) (i32.const {pair_size})))
+  (set_local $filled (i32.const {pair_size}))
+  (block $done
+   (loop $double
+    (br_if $done (i32.ge_u (get_local $filled) (get_local $size)))
+    (drop (call $memcpy (i32.add (i32.const {pairs_at}) (get_local $filled)) (i32.const {pairs_at})
+                        (get_local $filled)))
+    (set_local $filled (i32.shl (get_local $filled) (i32.const 1)))
+    (br $double)
+   )
+  )
+  (if (i32.eq (call $alt_bn128_pair (i32.const {pairs_at}) (get_local $size)) (i32.const {refused}))
+   (then (unreachable))
+  )
+ )
+)
+)=====",
+                      fmt::arg("pages", pairing_pages), fmt::arg("count_at", pair_count_at),
+                      fmt::arg("pairs_at", input_offset), fmt::arg("pair_size", pair_bytes),
+                      fmt::arg("data_size", sizeof(uint32_t) + pair_bytes),
+                      fmt::arg("refused", int32_t{return_code::failure}));
+}
+
+/// Push the pairing contract's action for `pairs` copies of `pair`, billed explicitly so that no deadline applies.
+void push_pairs(tester& c, const bytes& pair, uint32_t pairs) {
+   signed_transaction trx;
+   trx.actions.emplace_back(vector<permission_level>{{pairing_account, config::active_name}}, pairing_account,
+                            pairing_action, pairing_data(pair, pairs));
+   c.set_transaction_headers(trx);
+   trx.sign(c.get_private_key(pairing_account, "active"), c.get_chain_id());
+   c.push_transaction(trx);
 }
 
 } // anonymous namespace
@@ -762,6 +847,52 @@ BOOST_AUTO_TEST_CASE( modexp_deadline_test ) { try {
 
    push_testmodexp(c, h2bin("02"), h2bin("03"), h2bin("0f"), return_code::success, h2bin("08"));
    c.produce_block();
+
+} FC_LOG_AND_RETHROW() }
+
+/// A call with more pairs than the transaction deadline allows time for is stopped by the deadline, which is checked
+/// once for every pair, whatever its points.
+BOOST_AUTO_TEST_CASE( alt_bn128_pair_deadline_test ) { try {
+   tester c( setup_policy::full );
+
+   c.create_accounts( {pairing_account} );
+   c.produce_block();
+   c.set_code( pairing_account, pairing_wast().c_str() );
+   c.produce_block();
+
+   const std::string g1_generator = "0000000000000000000000000000000000000000000000000000000000000001"  // x
+                                    "0000000000000000000000000000000000000000000000000000000000000002"; // y
+   const std::string g1_identity(g1_generator.size(), '0');
+   const std::string g2_generator = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2"  // x
+                                    "1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed"
+                                    "090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b"  // y
+                                    "12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa";
+   const std::vector<std::pair<std::string, bytes>> tests = {
+      {"ordinary points", h2bin(g1_generator + g2_generator)},
+      {"G1 identity", h2bin(g1_identity + g2_generator)}
+   };
+
+   for (const auto& [description, pair] : tests) {
+      BOOST_TEST_CONTEXT(description) {
+         // A few copies of the pair are accepted. The first call also loads the contract before the timed transaction.
+         push_pairs(c, pair, 1);
+         push_pairs(c, pair, 2);
+
+         const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+         BOOST_CHECK_EXCEPTION( sysio::test_utils::push_trx(c, pairing_call{}, 0, pairing_timeout_ms,
+                                                            pairing_block_timeout_ms, false,
+                                                            pairing_data(pair, deadline_pairs), pairing_account),
+                                tx_cpu_usage_exceeded, sysio::test_utils::is_tx_cpu_usage_exceeded );
+         const int64_t elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+         BOOST_TEST_MESSAGE( "alt_bn128_pair of " << deadline_pairs << " pairs (" << description
+                             << ") stopped after " << elapsed_ms << " ms" );
+         BOOST_CHECK_LT( elapsed_ms, pairing_stop_bound_ms );
+
+         push_pairs(c, pair, 4);
+         c.produce_block();
+      }
+   }
 
 } FC_LOG_AND_RETHROW() }
 

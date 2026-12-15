@@ -311,6 +311,17 @@ inline unsigned call_depth_remaining() {
 }
 
 /**
+ * Traps when no call depth remains for a host function call, which uses one level as a wasm function call does.
+ *
+ * The trap leaves wasm through siglongjmp, so nothing with a destructor may be alive in the caller.
+ */
+inline void check_host_call_depth() {
+   // Called from C++, never from inline asm, so the compiler aligns the stack for the call.
+   if(call_depth_remaining() == host_call_trap_depth_remaining) [[unlikely]]
+      sysio::chain::sysvmoc::depth_assert();
+}
+
+/**
  * Host function wrapper that compiled wasm calls.
  *
  * Unless `is_injected`, it first traps when the call depth is exhausted. It then calls `F` with the wasm arguments
@@ -319,11 +330,8 @@ inline unsigned call_depth_remaining() {
 template<auto F, typename Interface, typename Preconditions, bool is_injected, typename... A>
 auto fn(A... a) {
    try {
-      if constexpr(!is_injected) {
-         // Called from C++, never from inline asm, so the compiler aligns the stack for the call.
-         if(call_depth_remaining() == host_call_trap_depth_remaining) [[unlikely]]
-            sysio::chain::sysvmoc::depth_assert();
-      }
+      if constexpr(!is_injected)
+         check_host_call_depth();
       using native_args = vm::flatten_parameters_t<AUTO_PARAM_WORKAROUND(F)>;
 
 #pragma GCC diagnostic push

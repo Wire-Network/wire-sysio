@@ -17,6 +17,7 @@ if(BUILD_SYSTEM_CONTRACTS)
                 CONTRACT_CLASS "sysio::epoch"
                 HEADERS ${HEADERS}
                 ABI_FILE ${CMAKE_BINARY_DIR}/contracts/${contract_name}/${contract_name}.abi
+                NOTIFY_DISPATCH "sysio.msgch::queueout:onqueueout"
         )
     endif()
 

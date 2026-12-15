@@ -1,4 +1,5 @@
 #include <sysio/chain/abi_serializer.hpp>
+#include <sysio/chain/global_property_object.hpp>
 #include <sysio/testing/tester.hpp>
 #include <sysio/chain/wast_to_wasm.hpp>
 
@@ -1093,6 +1094,90 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( call_depth, T, wasm_config_testers ) try {
    chain.set_code("depth"_n, wasm_float_depth_one_over.c_str());
    BOOST_CHECK_THROW(pushit(), wasm_execution_error);
 
+} FC_LOG_AND_RETHROW()
+
+// Calls $descend as deep as the action name's value says, then makes HOST_CALL from the deepest call.
+static const char host_call_after_descent_wast[] = R"=====(
+(module
+ (import "env" "memcpy" (func $$memcpy (param i32 i32 i32) (result i32)))
+ (import "env" "sysio_exit" (func $$sysio_exit (param i32)))
+ (memory 1)
+ (data (i32.const 1024) "\08")
+ (func $$descend (param $$levels i32)
+  (if (get_local $$levels)
+   (then (call $$descend (i32.sub (get_local $$levels) (i32.const 1))))
+   (else ${HOST_CALL})
+  )
+ )
+ (func (export "apply") (param i64 i64 i64)
+  (call $$descend (i32.wrap/i64 (get_local 2)))
+ )
+)
+)=====";
+
+/// A host call uses one level of call depth, whichever way the runtime implements the host function.
+BOOST_AUTO_TEST_CASE_TEMPLATE( host_call_uses_one_level_of_call_depth, T, wasm_config_testers ) try {
+   T chain;
+   chain.create_account("depth"_n);
+   chain.produce_block();
+
+   // apply, the first $descend and the host call take three levels.
+   const uint32_t deepest = chain.control->get_global_properties().wasm_configuration.max_call_depth - 3;
+
+   auto set_host_call = [&](const std::string& host_call) {
+      chain.set_code("depth"_n, fc::format_string(host_call_after_descent_wast,
+                                                  fc::mutable_variant_object()("HOST_CALL", host_call)).c_str());
+      chain.produce_block();
+   };
+   auto push = [&](uint32_t levels) {
+      signed_transaction trx;
+      trx.actions.push_back({{{"depth"_n, config::active_name}}, "depth"_n, name(levels), {}});
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key("depth"_n, "active"), chain.get_chain_id());
+      chain.push_transaction(trx);
+   };
+
+   const std::vector<std::string> host_calls = {
+      // sys-vm-oc copies a constant size of 1 through 128 inline.
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 1)))",
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 8)))",
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 100)))",
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 128)))",
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 129)))",
+      // A size read from memory is not constant.
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.load8_u (i32.const 1024))))",
+      "(call $sysio_exit (i32.const 0))"
+   };
+   for (const std::string& host_call : host_calls) {
+      BOOST_TEST_CONTEXT(host_call) {
+         set_host_call(host_call);
+         BOOST_CHECK_NO_THROW(push(deepest));
+         BOOST_CHECK_THROW(push(deepest + 1), wasm_execution_error);
+         BOOST_CHECK_THROW(push(deepest + 2), wasm_execution_error);
+      }
+   }
+
+   // At the limit the depth is what fails the call, before its arguments are checked.
+   set_host_call("(drop (call $memcpy (i32.const 0) (i32.const 1) (i32.const 8)))");
+   BOOST_CHECK_THROW(push(deepest), overlapping_memory_error);
+   BOOST_CHECK_THROW(push(deepest + 1), wasm_execution_error);
+
+   set_host_call("(call $sysio_exit (i32.const 1))");
+   BOOST_CHECK_EXCEPTION(push(deepest), wasm_execution_error,
+                         fc_exception_message_is("sysio_exit code must be 0, got 1"));
+   if (chain.get_config().wasm_runtime == wasm_interface::vm_type::sys_vm_oc) {
+      BOOST_CHECK_EXCEPTION(push(deepest + 1), wasm_execution_error,
+                            fc_exception_message_is("Exceeded call depth maximum"));
+   } else {
+      // The text after this prefix depends on the runtime and the architecture.
+      BOOST_CHECK_EXCEPTION(push(deepest + 1), wasm_execution_error,
+                            fc_exception_message_starts_with("sys-vm system failure: "));
+   }
+
+   // A source past the end of memory is the same exception at both depths.
+   set_host_call("(drop (call $memcpy (i32.const 0) (i32.const 65536) (i32.const 8)))");
+   BOOST_CHECK_THROW(push(deepest), wasm_execution_error);
+   BOOST_CHECK_THROW(push(deepest + 1), wasm_execution_error);
 } FC_LOG_AND_RETHROW()
 
 // This contract is one of the smallest that can be used to reset

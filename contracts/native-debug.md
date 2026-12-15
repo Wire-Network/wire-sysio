@@ -82,11 +82,11 @@ The host `CXX` compiler (whatever is configured for the wire-sysio build) is use
 | Setting | Value |
 |---------|-------|
 | **Library type** | `MODULE` (dlopen-able `.so`, no `lib` prefix) |
-| **Compile definitions** | `__sysio_cdt_native__`, `SYSIO_NATIVE`, `uint128_t=unsigned __int128`, `int128_t=__int128` |
-| **Compile flags** | `-Wno-unknown-attributes`, `-fPIC` |
-| **Force-included headers** | `sysio/native_types.hpp`, `sysio/native_abort.hpp` (which includes `cstdlib`), `cstdint`, `cstring`, `memory` (via `-include`) |
-| **Linux linker flags** | `--allow-shlib-undefined` (intrinsics resolved at dlopen time) |
-| **macOS linker flags** | `-bundle -undefined dynamic_lookup` with `_native.so` suffix |
+| **Compile definitions** | `__sysio_cdt_native__`, `SYSIO_NATIVE` |
+| **Compile flags** | `-Wno-unknown-attributes`, `-fPIC`, `-ffunction-sections` |
+| **Force-included headers** | `sysio/native_types.hpp` (which defines `uint128_t` and `int128_t`), `sysio/native_abort.hpp` (which includes `cstdlib`), `cstdint`, `cstring`, `memory` (via `-include`) |
+| **Linux linker flags** | `--allow-shlib-undefined` (intrinsics resolved at dlopen time), `--version-script` (export only `apply`), `--gc-sections` |
+| **macOS linker flags** | `-bundle -undefined dynamic_lookup` with `_native.so` suffix, `-exported_symbol _apply`, `-dead_strip` |
 | **Linux linked libraries** | Shared `libgcc_s`, `libstdc++` (for cross-`.so` exception unwinding) |
 | **macOS linked libraries** | AppleClang/libc++ system libraries |
 
@@ -116,6 +116,7 @@ A Python script (`gen_native_dispatch.py`) auto-generates a `*_dispatch.cpp` fil
 - `#include` directives for the contract headers
 - An `extern "C" apply(uint64_t receiver, uint64_t code, uint64_t action)` entry point
 - A `switch` statement dispatching each ABI action name to the corresponding contract class method via `execute_action<>()` templates
+- A `switch` statement dispatching each notification named in `NOTIFY_DISPATCH` to its handler. An ABI does not list `[[sysio::on_notify]]` handlers, so a handler missing from `NOTIFY_DISPATCH` never runs natively.
 
 The dispatch file is regenerated whenever the ABI changes.
 
@@ -385,6 +386,7 @@ endif()
 - **CONTRACT_CLASS**: The fully-qualified C++ class name (as used in `SYSIO_DISPATCH`)
 - **HEADERS**: The contract header file(s) (used in the `#include` of the generated dispatch)
 - **ABI_FILE**: Path to the `.abi` JSON file (usually in the contract's build directory)
+- **NOTIFY_DISPATCH**: One `"CONTRACT::ACTION:HANDLER"` entry for each `[[sysio::on_notify("CONTRACT::ACTION")]]` handler, if the contract has any
 
 CDT's `gen_native_dispatch.py` reads the `.abi` JSON, extracts all action names, and generates a dispatch `.cpp`. This runs automatically whenever the ABI changes.
 
@@ -412,6 +414,9 @@ On macOS, exception unwinding uses AppleClang/libc++ system libraries. The Linux
 
 **Tests pass with `--sys-vm` but crash with `--native-module`**
 The contract is compiled as native x86-64 code where `sizeof(void*)` is 8, not 4 as in WASM. Watch for CDT code that assumes 32-bit pointer arithmetic — e.g., negating a `uint32_t` used in `std::advance()` wraps to a large positive value on 64-bit instead of the expected negative offset.
+
+**A notification handler has no effect with `--native-module`**
+Check that the handler is listed in the `NOTIFY_DISPATCH` argument of the contract's `add_native_contract()` call.
 
 **`dlopen failed` errors**
 Check that the `.so` was built and the symlink exists. Run `ls -la /tmp/wire-sysio-native-contracts/` to verify. On Linux, check `ldd cmake-build-debug/contracts/sysio.bios/sysio.bios_native.so` to ensure all shared library dependencies are available. On macOS, use:

@@ -62,6 +62,11 @@ struct transaction_dedup_test_access {
 };
 } // namespace sysio::chain
 
+namespace {
+/// Size of the database `driven_by_chainbase_database` opens; it holds no objects, only undo sessions.
+constexpr uint64_t chainbase_db_size_bytes = 8 * 1024 * 1024;
+} // namespace
+
 // Helper: create a deterministic transaction id from an integer
 static transaction_id_type make_id(uint64_t n) {
    return fc::sha256::hash(reinterpret_cast<const char*>(&n), sizeof(n));
@@ -1319,8 +1324,8 @@ BOOST_AUTO_TEST_CASE(fuzz_matches_reference_oracle) {
 BOOST_AUTO_TEST_CASE(driven_by_chainbase_database) {
    using acc = transaction_dedup_test_access;
    fc::temp_directory tmp_dir;
-   chainbase::database db(tmp_dir.path(), chainbase::database::read_write, 8 * 1024 * 1024, false,
-                          chainbase::pinnable_mapped_file::map_mode::heap);
+   // Default `mapped` mode: the others refuse a temp directory on tmpfs, and the mode does not matter here.
+   chainbase::database db(tmp_dir.path(), chainbase::database::read_write, chainbase_db_size_bytes);
    transaction_dedup d;
    db.add_undo_participant(std::make_unique<dedup_undo_index>(d));
    BOOST_CHECK_EQUAL(db.revision(), 0);
