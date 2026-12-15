@@ -341,6 +341,8 @@ bool apply_context::has_recipient( account_name code )const {
 }
 
 void apply_context::require_recipient( account_name recipient ) {
+   SYS_ASSERT( is_account( recipient ), action_validate_exception,
+               "require_recipient: account {} does not exist", recipient );
    if( !has_recipient(recipient) ) {
       _notified.emplace_back(
          recipient,

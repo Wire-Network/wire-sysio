@@ -178,18 +178,22 @@ void push_pairs(tester& c, uint32_t pairs) {
    c.push_transaction(trx);
 }
 
-/// Bytes of a field element, a quadratic-extension field element and a wide scalar as the BLS intrinsics read them.
+/// Bytes of a field element, a quadratic-extension field element, a scalar and a wide scalar as the BLS intrinsics read
+/// them.
 constexpr uint32_t fp_bytes          = 48;
 constexpr uint32_t fp2_bytes         = 96;
+constexpr uint32_t scalar_bytes      = 32;
 constexpr uint32_t wide_scalar_bytes = 64;
 
-/// One buffer argument of a fixed-size BLS intrinsic: what its abort message calls it, and the size it must have.
+/// One buffer argument of a BLS intrinsic: what its abort message calls it, and the size it must have.
 struct fixed_size_buffer {
    std::string_view what;
    uint32_t         size;
+   bool             sets_count = false; ///< a list of one element here, whose size bls_list_length_agreement covers
 };
 
-/// A BLS intrinsic whose every buffer has a fixed size, with its buffers in argument order.
+/// A BLS intrinsic with its buffers in argument order. Each list holds one element, so every other buffer has a size
+/// that follows from it.
 struct fixed_size_call {
    std::string_view               intrinsic;
    std::vector<fixed_size_buffer> buffers;
@@ -197,9 +201,13 @@ struct fixed_size_call {
 };
 
 std::vector<fixed_size_call> fixed_size_calls() {
+   constexpr bool list = true;
    return {
       {"bls_g1_add", {{"first operand", g1_bytes}, {"second operand", g1_bytes}, {"result", g1_bytes}}, true},
       {"bls_g2_add", {{"first operand", g2_bytes}, {"second operand", g2_bytes}, {"result", g2_bytes}}, true},
+      {"bls_g1_weighted_sum", {{"points", g1_bytes, list}, {"scalars", scalar_bytes}, {"result", g1_bytes}}, true},
+      {"bls_g2_weighted_sum", {{"points", g2_bytes, list}, {"scalars", scalar_bytes}, {"result", g2_bytes}}, true},
+      {"bls_pairing", {{"G1 points", g1_bytes, list}, {"G2 points", g2_bytes}, {"result", gt_bytes}}, true},
       {"bls_g1_map", {{"field element", fp_bytes}, {"result", g1_bytes}}, true},
       {"bls_g2_map", {{"field element", fp2_bytes}, {"result", g2_bytes}}, true},
       {"bls_fp_mod", {{"scalar", wide_scalar_bytes}, {"result", fp_bytes}}, false},
@@ -211,7 +219,8 @@ std::vector<fixed_size_call> fixed_size_calls() {
 /// Distance between the buffers of a fixed_size_wast contract, each at its own multiple of it.
 constexpr uint32_t fixed_size_stride = 1024;
 
-/// A contract that calls `call.intrinsic` once, passing zeroed buffers of `sizes` bytes.
+/// A contract that calls `call.intrinsic` once, passing zeroed buffers of `sizes` bytes. Zeroed points are the points
+/// at infinity, which every call accepts.
 std::string fixed_size_wast(const fixed_size_call& call, const std::vector<uint32_t>& sizes) {
    std::string params;
    std::string arguments;
@@ -244,7 +253,7 @@ void push_empty_action(tester& c, account_name account) {
    c.push_transaction(trx);
 }
 
-/// A point on the G1 curve that is not in the prime-order subgroup, the one with the smallest x, and twice that point.
+/// A point on the G1 curve that is not in the prime-order subgroup, the one with x = 4, and twice that point.
 /// Computed in Python from the curve equation, as are the G2 ones.
 constexpr auto g1_outside_subgroup =
    "040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -282,6 +291,15 @@ std::vector<char> encode(const bls12_381::g2& point) {
 std::vector<char> concat(std::vector<char> first, const std::vector<char>& second) {
    first.insert(first.end(), second.begin(), second.end());
    return first;
+}
+
+/// `count` copies of `element`, one after the other.
+std::vector<char> repeated(const std::vector<char>& element, size_t count) {
+   std::vector<char> list;
+   list.reserve(element.size() * count);
+   for (size_t i = 0; i < count; ++i)
+      list.insert(list.end(), element.begin(), element.end());
+   return list;
 }
 
 /// Little-endian 32-byte scalar.
@@ -929,8 +947,6 @@ BOOST_AUTO_TEST_CASE( bls_list_length_agreement ) { try {
    c.set_abi( tester1_account, test_contracts::bls_primitives_test_abi().data() );
    c.produce_block();
 
-   constexpr size_t scalar_bytes = 32;
-
    const auto zeros = []( size_t size ) { return std::vector<char>(size, 0); };
    const auto push_wsum = [&]( action_name action, size_t point_bytes, size_t points_size, size_t scalars_size ) {
       c.push_action( tester1_account, action, tester1_account, mutable_variant_object()
@@ -1188,6 +1204,8 @@ BOOST_AUTO_TEST_CASE( bls_fixed_sizes ) { try {
          BOOST_CHECK_NO_THROW( call_with_sizes(call, exact) );
 
          for( size_t i = 0; i < call.buffers.size(); ++i ) {
+            if( call.buffers[i].sets_count )
+               continue;
             for( const uint32_t wrong : {0u, exact[i] - 1, exact[i] + 1} ) {
                std::vector<uint32_t> sizes = exact;
                sizes[i] = wrong;
@@ -1307,13 +1325,6 @@ BOOST_FIXTURE_TEST_CASE( bls_weighted_sum_deadline_test, bls_point_tester ) { tr
    constexpr size_t g1_count   = 1u << 16;
    constexpr size_t g2_count   = 1u << 15;
    constexpr auto   time_limit = fc::milliseconds(100);
-   const auto repeat = []( const std::vector<char>& element, size_t count ) {
-      std::vector<char> list;
-      list.reserve( element.size() * count );
-      for( size_t i = 0; i < count; ++i )
-         list.insert( list.end(), element.begin(), element.end() );
-      return list;
-   };
    const std::vector<char> scalars = [] {
       std::mt19937_64   rng(pairing_seed);
       std::vector<char> result(32 * g1_count);
@@ -1323,8 +1334,8 @@ BOOST_FIXTURE_TEST_CASE( bls_weighted_sum_deadline_test, bls_point_tester ) { tr
    }();
    const std::vector<char> g1 = encode(bls12_381::g1::one());
    const std::vector<char> g2 = encode(bls12_381::g2::one());
-   const std::vector<char> g1_points = repeat(g1, g1_count);
-   const std::vector<char> g2_points = repeat(g2, g2_count);
+   const std::vector<char> g1_points = repeated(g1, g1_count);
+   const std::vector<char> g2_points = repeated(g2, g2_count);
    std::vector<char>       g1_sum(g1_bytes);
    std::vector<char>       g2_sum(g2_bytes);
 
@@ -1352,6 +1363,51 @@ BOOST_FIXTURE_TEST_CASE( bls_weighted_sum_deadline_test, bls_point_tester ) { tr
       const std::vector<char> g2_list = concat(g2, std::vector<char>(g2_bytes, '\xff'));
       BOOST_CHECK_THROW( host.bls_g1_weighted_sum(g1_list, {scalars.data(), 64}, g1_sum), deadline_exception );
       BOOST_CHECK_THROW( host.bls_g2_weighted_sum(g2_list, {scalars.data(), 64}, g2_sum), deadline_exception );
+   } );
+} FC_LOG_AND_RETHROW() }
+
+/// bls_pairing checks the deadline in its Miller loop too: a deadline that falls after the points are read and before
+/// the call ends stops it. The test times the reading with a list whose last point is invalid, which bls_pairing reads
+/// to the end and then refuses, and times the whole call with valid points. Without a check in the Miller loop the call
+/// with the deadline between the two would return.
+BOOST_FIXTURE_TEST_CASE( bls_pairing_miller_loop_deadline_test, bls_point_tester ) { try {
+   signed_transaction trx;
+   trx.actions.emplace_back( vector<permission_level>{{account, config::active_name}}, account, ""_n, bytes{} );
+   set_transaction_headers( trx );
+   trx.sign( get_private_key(account, "active"), get_chain_id() );
+
+   constexpr size_t pairs   = 64;
+   constexpr int    samples = 3;
+   const std::vector<char> g1_points = repeated(encode(bls12_381::g1::one()), pairs);
+   const std::vector<char> g2_points = repeated(encode(bls12_381::g2::one()), pairs);
+   std::vector<char>       g2_last_invalid = g2_points;
+   std::fill( g2_last_invalid.end() - g2_bytes, g2_last_invalid.end(), '\xff' );
+   std::vector<char>       result(gt_bytes);
+
+   // The fastest of a few calls, without a deadline.
+   const auto fastest = [&]( const std::vector<char>& g2, int32_t status ) {
+      fc::microseconds best = fc::microseconds::maximum();
+      for( int i = 0; i < samples; ++i ) {
+         sysio::test_utils::with_interface( *this, trx, [&]( interface& host, transaction_context& ) {
+            const fc::time_point start = fc::time_point::now();
+            BOOST_REQUIRE_EQUAL( host.bls_pairing(g1_points, g2, result), status );
+            best = std::min( best, fc::time_point::now() - start );
+         } );
+      }
+      return best;
+   };
+   const fc::microseconds reading = fastest( g2_last_invalid, return_code::failure );
+   const fc::microseconds total   = fastest( g2_points, return_code::success );
+   BOOST_TEST_MESSAGE( "bls_pairing of " << pairs << " pairs: reading " << reading.count() << " us, in all "
+                       << total.count() << " us" );
+   // The pairing after the reading has to leave room for a deadline in between.
+   BOOST_REQUIRE_GT( 2 * total.count(), 3 * reading.count() );
+
+   sysio::test_utils::with_interface( *this, trx, [&]( interface& host, transaction_context& trx_context ) {
+      trx_context.transaction_timer.stop();
+      trx_context.transaction_timer.start( fc::time_point::now() + reading +
+                                           fc::microseconds((total - reading).count() / 2) );
+      BOOST_CHECK_THROW( host.bls_pairing(g1_points, g2_points, result), deadline_exception );
    } );
 } FC_LOG_AND_RETHROW() }
 

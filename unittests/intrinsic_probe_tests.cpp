@@ -372,9 +372,11 @@ BOOST_FIXTURE_TEST_CASE(assert_recover_key_mismatch, intrinsic_probe_fixture) {
       t.run_with_data("arecng"_n, t.recover_key_payload), crypto_api_exception);
 }
 
+// The recovery math refuses the signature with a plain fc::exception; the contract's own check never runs.
 BOOST_FIXTURE_TEST_CASE(assert_recover_key_bad_recovery, intrinsic_probe_fixture) {
-   BOOST_CHECK_THROW(
-      t.run_with_data("arecbadrec"_n, t.recover_key_payload), fc::exception);
+   BOOST_CHECK_EXCEPTION(
+      t.run_with_data("arecbadrec"_n, t.recover_key_payload), fc::exception,
+      fc_exception_message_is("unable to reconstruct public key from signature"));
 }
 
 BOOST_FIXTURE_TEST_CASE(assert_recover_key_pubtype, intrinsic_probe_fixture) {
@@ -383,7 +385,8 @@ BOOST_FIXTURE_TEST_CASE(assert_recover_key_pubtype, intrinsic_probe_fixture) {
 }
 
 BOOST_FIXTURE_TEST_CASE(assert_recover_key_empty_sig, intrinsic_probe_fixture) {
-   BOOST_CHECK_THROW(t.run("arecempsig"_n), fc::exception);
+   BOOST_CHECK_EXCEPTION(t.run("arecempsig"_n), fc::out_of_range_exception,
+                         fc_exception_message_is("get datastream of length 0 over by 1"));
 }
 
 // -----------------------------------------------------------------------------
@@ -443,8 +446,10 @@ BOOST_FIXTURE_TEST_CASE(preactivate_nonpriv, intrinsic_probe_fixture) {
 
 BOOST_FIXTURE_TEST_CASE(preactivate_bogus_digest, intrinsic_probe_fixture) {
    // All-zero digest -> controller rejects; in speculative-block context the
-   // throw is subjective_block_production_exception, which is-a fc::exception.
-   BOOST_CHECK_THROW(t.run_priv("preactbog"_n), fc::exception);
+   // throw is subjective_block_production_exception.
+   BOOST_CHECK_EXCEPTION(t.run_priv("preactbog"_n), subjective_block_production_exception,
+                         fc_exception_message_is("protocol feature with digest '" + digest_type().str() +
+                                                 "' is unrecognized"));
 }
 
 // E + F (compiler_builtins int128 + float128 host probes) removed: those host
@@ -455,17 +460,18 @@ BOOST_FIXTURE_TEST_CASE(preactivate_bogus_digest, intrinsic_probe_fixture) {
 // =============================================================================
 // G. resource / auth / producer / blockchain-parameters (P2)
 //
-// get_resource_limits, set_resource_limits, set_proposed_producers,
-// get_parameters_packed and set_parameters_packed are all registered with
-// privileged_check -- their accept paths must run from the privileged account.
-// get_active_producers and check_transaction_authorization are NOT priv-gated.
+// set_resource_limits, set_proposed_producers and set_parameters_packed are
+// registered with privileged_check -- their accept paths must run from the
+// privileged account. The reads get_resource_limits and get_parameters_packed,
+// get_active_producers and check_transaction_authorization are NOT priv-gated,
+// so their probes run from the account that is not privileged.
 // =============================================================================
 
 BOOST_FIXTURE_TEST_CASE(resource_limits_aligned,   intrinsic_probe_fixture) {
-   BOOST_CHECK_NO_THROW(t.run_priv("reslimok"_n));
+   BOOST_CHECK_NO_THROW(t.run("reslimok"_n));
 }
 BOOST_FIXTURE_TEST_CASE(resource_limits_unaligned, intrinsic_probe_fixture) {
-   BOOST_CHECK_NO_THROW(t.run_priv("reslimua"_n));
+   BOOST_CHECK_NO_THROW(t.run("reslimua"_n));
 }
 BOOST_FIXTURE_TEST_CASE(set_resource_limits_priv, intrinsic_probe_fixture) {
    BOOST_CHECK_NO_THROW(t.run_priv("setreslim"_n));
@@ -482,17 +488,18 @@ BOOST_FIXTURE_TEST_CASE(set_proposed_producers_nonpriv, intrinsic_probe_fixture)
 }
 
 BOOST_FIXTURE_TEST_CASE(bc_params_get_size, intrinsic_probe_fixture) {
-   BOOST_CHECK_NO_THROW(t.run_priv("prmgetsm"_n));
+   BOOST_CHECK_NO_THROW(t.run("prmgetsm"_n));
 }
 BOOST_FIXTURE_TEST_CASE(bc_params_get_ok, intrinsic_probe_fixture) {
-   BOOST_CHECK_NO_THROW(t.run_priv("prmgetok"_n));
+   BOOST_CHECK_NO_THROW(t.run("prmgetok"_n));
 }
 BOOST_FIXTURE_TEST_CASE(bc_params_set_nonpriv, intrinsic_probe_fixture) {
    BOOST_CHECK_THROW(t.run("prmsetnp"_n), unaccessible_api);
 }
 
 BOOST_FIXTURE_TEST_CASE(check_trx_auth_empty, intrinsic_probe_fixture) {
-   BOOST_CHECK_THROW(t.run("chktrxem"_n), fc::exception);
+   BOOST_CHECK_EXCEPTION(t.run("chktrxem"_n), fc::out_of_range_exception,
+                         fc_exception_message_is("read datastream of length 0 over by 1"));
 }
 
 // =============================================================================
@@ -527,7 +534,8 @@ BOOST_FIXTURE_TEST_CASE(read_transaction_ok,   intrinsic_probe_fixture) { BOOST_
 BOOST_FIXTURE_TEST_CASE(read_transaction_zero, intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("rtxsm"_n)); }
 
 BOOST_FIXTURE_TEST_CASE(send_inline_empty, intrinsic_probe_fixture) {
-   BOOST_CHECK_THROW(t.run("sinlem"_n), fc::exception);
+   BOOST_CHECK_EXCEPTION(t.run("sinlem"_n), fc::out_of_range_exception,
+                         fc_exception_message_is("read datastream of length 0 over by 1"));
 }
 
 BOOST_FIXTURE_TEST_CASE(set_action_return_value_ok,    intrinsic_probe_fixture) { BOOST_CHECK_NO_THROW(t.run("sarvok"_n)); }

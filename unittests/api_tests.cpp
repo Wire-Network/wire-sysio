@@ -1595,9 +1595,12 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(memory_tests, T, validating_testers) {
    pushit("memcpy"_n, name());
    pushit("memcpy2"_n, name(0));
    pushit("memcpy2"_n, name(8));
+   // One byte of overlap, with the source below and above the destination.
+   BOOST_CHECK_THROW(pushit("memcpy2"_n, name(9)), overlapping_memory_error);
    BOOST_CHECK_THROW(pushit("memcpy2"_n, name(12)), overlapping_memory_error);
    BOOST_CHECK_THROW(pushit("memcpy2"_n, name(16)), overlapping_memory_error);
    BOOST_CHECK_THROW(pushit("memcpy2"_n, name(20)), overlapping_memory_error);
+   BOOST_CHECK_THROW(pushit("memcpy2"_n, name(23)), overlapping_memory_error);
    BOOST_CHECK_THROW(pushit("memcpy3"_n, name()), wasm_execution_error);
    pushit("memcpy2"_n, name(24));
 

@@ -2,6 +2,7 @@
 from multiprocessing import Pool
 from pathlib import Path
 
+import filecmp
 import os
 import shutil
 import subprocess
@@ -35,10 +36,28 @@ def main():
     for j in json_files:
         setup_tests(j)
 
+    test_failures.extend(f'{f} differs from its altered module' for f in mismatched_altered_wasms())
+
     if test_failures:
         print('The following errors occurred:')
         for t in test_failures:
             print(t)
+        sys.exit(1)
+
+
+def mismatched_altered_wasms():
+    """Returns the altered modules whose copy in the generated tests is missing or not byte-identical."""
+    mismatched = []
+    for d in sorted(os.listdir(ALTERED_WASMS_DIR)):
+        for f in sorted(os.listdir(os.path.join(ALTERED_WASMS_DIR, d))):
+            if not f.endswith('.wasm'):
+                continue
+            generated = os.path.join(TEST_DIR, 'wasms', f)
+            if not os.path.isfile(generated) or not filecmp.cmp(os.path.join(ALTERED_WASMS_DIR, d, f), generated,
+                                                                shallow=False):
+                mismatched.append(f)
+    return mismatched
+
 
 def get_altered_wasms():
     aws = {}
@@ -173,7 +192,8 @@ def copy_cpp():
 if __name__ == '__main__':
     if len(sys.argv) < 2:
         print("""Please provide:
-                Arg 1: Directory containing test wasms
+                Arg 1: Directory containing test wasms, or --check-altered to only compare the altered modules with
+                       their copies in the generated tests
                 (optional) Arg 2: Directory to output results to <defaults to this repo>
                 (optional) Arg 3: Directory for intermediate test files <defaults to a temp directory>
 
@@ -183,6 +203,14 @@ if __name__ == '__main__':
         sys.exit(1)
 
     REPO_ROOT = Path(os.path.realpath(__file__)).parent.parent
+
+    if sys.argv[1] == '--check-altered':
+        TEST_DIR = sys.argv[2] if len(sys.argv) > 2 else os.path.join(REPO_ROOT, 'generated-tests')
+        ALTERED_WASMS_DIR = os.path.join(REPO_ROOT, 'generator', 'altered-wasms')
+        mismatched = mismatched_altered_wasms()
+        for f in mismatched:
+            print(f'{f} differs from its altered module')
+        sys.exit(1 if mismatched else 0)
 
     WASM_DIR = sys.argv[1]
     if len(sys.argv) > 2:

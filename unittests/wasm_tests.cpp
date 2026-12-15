@@ -1715,8 +1715,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( fuzz, T, validating_testers ) try {
       BOOST_CHECK_THROW(chain.set_code("fuzzy"_n, wasm), wasm_serialization_error);
    }
    {
+      // Refused for its nesting, before its imports are resolved: it imports two names the host does not have.
       vector<uint8_t> wasm(gdeep_loops_ext_reportData, gdeep_loops_ext_reportData + gdeep_loops_ext_reportSize);
-      BOOST_CHECK_THROW(chain.set_code("fuzzy"_n, wasm), wasm_exception);
+      BOOST_CHECK_EXCEPTION(chain.set_code("fuzzy"_n, wasm), wasm_serialization_error,
+                            fc_exception_message_is("nested structures validation failure"));
    }
    {
       vector<uint8_t> wasm(g80k_deep_loop_with_retData, g80k_deep_loop_with_retData + g80k_deep_loop_with_retSize);

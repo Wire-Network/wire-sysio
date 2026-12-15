@@ -34,7 +34,8 @@ decltype(auto) call(Args&&... args) {
    return (native_context_stack::current()->*Method)(std::forward<Args>(args)...);
 }
 
-/// `call` for the privileged intrinsics, which also refuses an account that is not privileged as the WASM runtimes do.
+/// `call` for the intrinsics that change chain state through a privileged account, which also refuses an account that
+/// is not privileged as the WASM runtimes do.
 template <auto Method, typename... Args>
 decltype(auto) call_privileged(Args&&... args) {
    sysio::chain::webassembly::assert_no_writable_overlap(args...);
@@ -329,7 +330,7 @@ void send_inline(char* serialized_action, size_t size) {
 }
 
 INTRINSIC_EXPORT
-int32_t read_transaction(char* buffer, uint32_t buffer_size) {
+uint32_t read_transaction(char* buffer, uint32_t buffer_size) {
    return call<&interface::read_transaction>(span<char>{buffer, buffer_size});
 }
 
@@ -349,13 +350,13 @@ void set_resource_limits(uint64_t account, int64_t ram_bytes, int64_t net_weight
 
 INTRINSIC_EXPORT
 void get_resource_limits(uint64_t account, int64_t* ram_bytes, int64_t* net_weight, int64_t* cpu_weight) {
-   call_privileged<&interface::get_resource_limits>(name{account}, value_ptr<int64_t>{ram_bytes},
-                                                    value_ptr<int64_t>{net_weight}, value_ptr<int64_t>{cpu_weight});
+   call<&interface::get_resource_limits>(name{account}, value_ptr<int64_t>{ram_bytes}, value_ptr<int64_t>{net_weight},
+                                         value_ptr<int64_t>{cpu_weight});
 }
 
 INTRINSIC_EXPORT
 uint32_t get_parameters_packed(const char* ids, uint32_t ids_len, char* params, uint32_t params_len) {
-   return call_privileged<&interface::get_parameters_packed>(
+   return call<&interface::get_parameters_packed>(
       sysio::vm::span<const char>{ids, ids_len},
       sysio::vm::span<char>{params, params_len});
 }
@@ -368,7 +369,7 @@ void set_parameters_packed(const char* params, uint32_t params_len) {
 
 INTRINSIC_EXPORT
 uint32_t get_wasm_parameters_packed(char* data, uint32_t datalen, uint32_t max_version) {
-   return call_privileged<&interface::get_wasm_parameters_packed>(span<char>{data, datalen}, max_version);
+   return call<&interface::get_wasm_parameters_packed>(span<char>{data, datalen}, max_version);
 }
 
 INTRINSIC_EXPORT
@@ -378,7 +379,7 @@ void set_wasm_parameters_packed(const char* data, uint32_t datalen) {
 
 INTRINSIC_EXPORT
 bool is_privileged(uint64_t account) {
-   return call_privileged<&interface::is_privileged>(name{account});
+   return call<&interface::is_privileged>(name{account});
 }
 
 INTRINSIC_EXPORT
@@ -397,14 +398,14 @@ void set_proposed_producers(const char* data, uint32_t datalen) {
 }
 
 INTRINSIC_EXPORT
-int32_t get_active_producers(uint64_t* producers, uint32_t datalen) {
+uint32_t get_active_producers(uint64_t* producers, uint32_t datalen) {
    // datalen is a byte count (CDT-side ABI); the interface takes a byte span
    return call<&interface::get_active_producers>(
       sysio::vm::span<char>{(char*)producers, datalen});
 }
 
 INTRINSIC_EXPORT
-void set_finalizers(uint64_t packed_finalizer_format, const char* data, size_t datalen) {
+void set_finalizers(uint64_t packed_finalizer_format, const char* data, uint32_t datalen) {
    call_privileged<&interface::set_finalizers>(packed_finalizer_format,
       sysio::vm::span<const char>{data, datalen});
 }
@@ -482,22 +483,24 @@ int32_t mod_exp(const char* base, uint32_t base_len, const char* exp, uint32_t e
 }
 
 INTRINSIC_EXPORT
-void blake2_f(uint32_t rounds, const char* state, uint32_t state_len, const char* msg, uint32_t msg_len, const char* t0_offset, uint32_t t0_len, const char* t1_offset, uint32_t t1_len, int32_t final, char* result, uint32_t result_len) {
+void blake2_f(uint32_t rounds, const char* state, uint32_t state_len, const char* msg, uint32_t msg_len,
+              const char* t0_offset, uint32_t t0_len, const char* t1_offset, uint32_t t1_len, bool final, char* result,
+              uint32_t result_len) {
    call<&interface::blake2_f>(rounds,
       sysio::vm::span<const char>{state, state_len},
       sysio::vm::span<const char>{msg, msg_len},
       sysio::vm::span<const char>{t0_offset, t0_len},
       sysio::vm::span<const char>{t1_offset, t1_len},
-      checked_bool(final),
+      final,
       sysio::vm::span<char>{result, result_len});
 }
 
 INTRINSIC_EXPORT
-void sha3(const char* data, uint32_t data_len, char* hash, uint32_t hash_len, int32_t keccak) {
+void sha3(const char* data, uint32_t data_len, char* hash, uint32_t hash_len, bool keccak) {
    call<&interface::sha3>(
       sysio::vm::span<const char>{data, data_len},
       sysio::vm::span<char>{hash, hash_len},
-      checked_bool(keccak));
+      keccak);
 }
 
 INTRINSIC_EXPORT

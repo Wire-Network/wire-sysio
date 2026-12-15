@@ -10,6 +10,7 @@
 
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -272,7 +273,8 @@ BOOST_FIXTURE_TEST_CASE(output_is_capped, print_tester) { try {
 } FC_LOG_AND_RETHROW() }
 
 // A string far past the output limit, aligned or not, prints what fits and the marker, and a precision still prints its
-// start. The string is 1 MiB of zeroed memory behind its tag and length.
+// start; quoted with a precision, it counts twice the output limit and prints only the field-work marker. The string is
+// 1 MiB of zeroed memory behind its tag and length.
 BOOST_FIXTURE_TEST_CASE(oversized_strings_are_capped, print_tester) { try {
    const auto print_oversized = [&](std::string_view format) {
       constexpr uint32_t string_size = 1024 * 1024;
@@ -307,56 +309,115 @@ BOOST_FIXTURE_TEST_CASE(oversized_strings_are_capped, print_tester) { try {
    BOOST_CHECK(quoted.starts_with("[\"\\x00\\x00"));
    BOOST_CHECK(quoted.ends_with(marker));
    BOOST_CHECK(print_oversized("[{:>4.2}]") == std::string_view("[  \0\0]", 6));
-   BOOST_CHECK_EQUAL(print_oversized("[{:>6.3?}]"), "[   \"\\x]");
+   BOOST_CHECK_EQUAL(print_oversized("[{:>6.3?}]"),
+                     fmt::format("{}quoted text and float digits above {} bytes in total>", error_marker,
+                                 webassembly::max_print_field_work));
 } FC_LOG_AND_RETHROW() }
 
-// fmt escapes all of a quoted text even when a precision cuts it, so the text that such fields name is limited: each
-// field counts its argument in full, also when they share one, and also the hex form of a bytes argument.
-BOOST_FIXTURE_TEST_CASE(quoted_text_with_a_precision_is_capped, print_tester) { try {
+// fmt escapes all of a quoted text even when a precision cuts it, and measures it again for a width or a precision, so
+// the text such fields name is limited: each field counts its argument in full, twice with a width or a precision, also
+// when fields share one, and also the hex form of a bytes argument. The CDT's print_tests has the same cases for its
+// native tester.
+BOOST_FIXTURE_TEST_CASE(quoted_text_is_capped, print_tester) { try {
    const auto repeat = [](std::string_view field, size_t count) {
       std::string result;
       for (size_t i = 0; i < count; ++i)
          result += field;
       return result;
    };
-   const std::string marker = fmt::format("{}fields with a precision above {} bytes in total>", error_marker,
-                                          webassembly::max_print_precision_total);
+   const std::string marker = fmt::format("{}quoted text and float digits above {} bytes in total>", error_marker,
+                                          webassembly::max_print_field_work);
    constexpr size_t text_size = 64;
-   constexpr size_t most      = webassembly::max_print_precision_total / text_size;
+   constexpr size_t most      = webassembly::max_print_field_work / (2 * text_size); // fields with a precision
    const std::string text(text_size, 'w');
+   const std::string quoted = "\"" + text + "\"";
 
    BOOST_CHECK_EQUAL(print("{:.5?}", print_args{}.str(text)), "\"wwww");
    BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most), print_args{}.str(text)), repeat("\"w", most));
    BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most + 1), print_args{}.str(text)), marker);
    BOOST_CHECK_EQUAL(print(repeat("{0:.0?}", most + 1), print_args{}.str(text)), marker);
+   BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most) + "{0:1?}", print_args{}.str(text)), marker);
    BOOST_CHECK_EQUAL(print(repeat("{0:>3.{1}?}", most + 1), print_args{}.str(text).u64(1)), marker);
+   // Without a width or a precision a quoted field counts its argument once.
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0?}", most - 1) + "{0:?}{0:?}", print_args{}.str(text)), quoted + quoted);
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0?}", most - 1) + "{0:?}{0:?}{0:?}", print_args{}.str(text)), marker);
+   // A width alone also makes a quoted field count twice.
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0?}", most - 1) + "{0:1?}", print_args{}.str(text)), quoted);
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0?}", most - 1) + "{0:1?}{0:?}", print_args{}.str(text)), marker);
    // Half as many bytes print as that many hex digits.
    BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most), print_args{}.raw_bytes(std::string(text_size / 2, '\x11'))),
                      repeat("\"1", most));
    BOOST_CHECK_EQUAL(print(repeat("{0:.2?}", most + 1), print_args{}.raw_bytes(std::string(text_size / 2, '\x11'))),
                      marker);
+   // Text longer than the output limit counts as 4 KiB, so one quoted field without a width or a precision prints its
+   // start; with a precision, 2 KiB of text is the most a field takes.
+   const std::string half(webassembly::max_print_field_work / 2, 'w');
+   BOOST_CHECK_EQUAL(print("{:.3?}", print_args{}.str(half)), "\"ww");
+   BOOST_CHECK_EQUAL(print("{:.3?}", print_args{}.str(half + "w")), marker);
+   BOOST_CHECK_EQUAL(print("{:.3?}", print_args{}.str(std::string(5000, 'w'))), marker);
 
-   // Without `?` or without a precision a field costs no more than it prints, so the output limit is enough.
-   BOOST_CHECK_EQUAL(print(repeat("{0:.0}", most + 1), print_args{}.str(text)), "");
-   BOOST_CHECK_EQUAL(print(repeat("{0:.1}", most + 1), print_args{}.str(text)), std::string(most + 1, 'w'));
+   // Without `?` a field costs no more than it prints, so the output limit is enough.
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0}", 2 * most + 1), print_args{}.str(text)), "");
+   BOOST_CHECK_EQUAL(print(repeat("{0:.1}", 2 * most + 1), print_args{}.str(text)), std::string(2 * most + 1, 'w'));
    BOOST_CHECK_EQUAL(print("{0:?}{0:.1?}", print_args{}.str("ab")), "\"ab\"\"");
 } FC_LOG_AND_RETHROW() }
 
-// A floating-point field counts its precision toward the same limit, whether it is literal or dynamic. The CDT's
-// print_tests has the same cases for its native tester.
-BOOST_FIXTURE_TEST_CASE(float_precision_is_capped_in_total, print_tester) { try {
-   const std::string marker = fmt::format("{}fields with a precision above {} bytes in total>", error_marker,
-                                          webassembly::max_print_precision_total);
-   static_assert(webassembly::max_print_precision_total == 4 * webassembly::max_print_width);
+// A floating-point field counts its precision toward the same limit, whether it is literal or dynamic, and in `f`
+// notation also its digits before the point, with 6 for no precision. The CDT's print_tests has the same cases for its
+// native tester.
+BOOST_FIXTURE_TEST_CASE(float_digits_are_capped_in_total, print_tester) { try {
+   const auto repeat = [](std::string_view field, size_t count) {
+      std::string result;
+      for (size_t i = 0; i < count; ++i)
+         result += field;
+      return result;
+   };
+   const auto has_marker = [](const std::string& out) { return out.find(error_marker) != std::string::npos; };
+   const std::string marker = fmt::format("{}quoted text and float digits above {} bytes in total>", error_marker,
+                                          webassembly::max_print_field_work);
+   static_assert(webassembly::max_print_field_work == 4 * webassembly::max_print_width);
    constexpr uint64_t f128_one_high = 0x3fff000000000000; // 1.0
    for (const print_args& one : {print_args{}.f32(1.0f), print_args{}.f64(1.0), print_args{}.f128(0, f128_one_high)}) {
       const print_args args = print_args{one}.u64(webassembly::max_print_width).str("ab");
       BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.{1}}", args), "1111");
       BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.{1}}{0:.1}", args), marker);
       BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.1023}{2:.1?}", args), marker);
-      // A field without a precision, and text that is cut but not quoted, count nothing.
+      // A field without a precision outside `f` notation, and text that is cut but not quoted, count nothing.
       BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.{1}}{0}{2:.1}", args), "11111a");
+      // In `f` notation the digits before the point count too, and a field without a precision counts 6.
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.1017}{0:f}{0:e}", args), "11111.0000001.000000e+00");
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.1017}{0:F}", args), "11111.000000");
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.1018}{0:f}", args), marker);
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.1022}{0:.0f}{0:.0F}", args), "111111");
+      BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.1023}{0:.0f}{0:.0F}", args), marker);
    }
+   // 1e308 has 309 digits before the point: thirteen `{:.0f}` fields count 4017, fourteen 4326.
+   constexpr size_t largest_double_digits = 309;
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0f}", 13), print_args{}.f64(1e308)).size(), 13 * largest_double_digits);
+   BOOST_CHECK_EQUAL(print(repeat("{0:.0f}", 14), print_args{}.f64(1e308)), marker);
+   BOOST_CHECK(!has_marker(print(repeat("{0:.1000f}", 4), print_args{}.f64(1.0))));
+   BOOST_CHECK_EQUAL(print(repeat("{0:.1000f}", 4), print_args{}.f64(1e30)), marker);
+   // The largest float has 39, and infinity none.
+   const print_args with_float = print_args{}.f64(1.0).f32(std::numeric_limits<float>::max());
+   BOOST_CHECK(!has_marker(print("{0:.1024}{0:.1024}{0:.1024}{1:.985f}", with_float)));
+   BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{1:.986f}", with_float), marker);
+   BOOST_CHECK_EQUAL(print("{0:.1024}{0:.1024}{0:.1024}{0:.1024f}",
+                           print_args{}.f64(std::numeric_limits<double>::infinity())),
+                     "infinfinfinf");
+} FC_LOG_AND_RETHROW() }
+
+// `{:c}` takes an integer from 0 to 255 and refuses any other. A quoted char above 0x7f prints as an escape on every
+// target, and counts as one column like any char.
+BOOST_FIXTURE_TEST_CASE(char_presentations, print_tester) { try {
+   BOOST_CHECK_EQUAL(print("{:c}|{:04c}|{:c}{:c}", print_args{}.i64(255).u64(65).i128(66).u128(67)), "\xff|000A|BC");
+   const std::string marker = fmt::format("{}{{:c}} needs an integer in [0, {}]>", error_marker,
+                                          webassembly::max_print_char_code);
+   for (const print_args& outside : {print_args{}.i64(-1), print_args{}.i64(256), print_args{}.u64(321),
+                                     print_args{}.i128(-1), print_args{}.u128(256)})
+      BOOST_CHECK_EQUAL(print("{:c}", outside), marker);
+   BOOST_CHECK_EQUAL(print("{:?}|{:>3?}|{:*<3?}|{:?}",
+                           print_args{}.character('\xa1').character('\x80').character('\xff').character('\x7f')),
+                     "'\\xa1'|  '\\x80'|'\\xff'**|'\\x7f'");
 } FC_LOG_AND_RETHROW() }
 
 // The two spans are bounds-checked by the VM on every node, so a bad pointer aborts whether or not the node prints.

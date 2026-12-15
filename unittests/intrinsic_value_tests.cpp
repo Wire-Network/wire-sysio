@@ -37,9 +37,9 @@ int32_t kv_it_read(int32_t handle, uint32_t offset, char* key, uint32_t key_len,
 void sysio_assert_message(const char* msg, uint32_t msg_len);
 void sysio_assert_code(uint64_t code);
 void blake2_f(uint32_t rounds, const char* state, uint32_t state_len, const char* msg, uint32_t msg_len,
-              const char* t0_offset, uint32_t t0_len, const char* t1_offset, uint32_t t1_len, int32_t final,
+              const char* t0_offset, uint32_t t0_len, const char* t1_offset, uint32_t t1_len, bool final,
               char* result, uint32_t result_len);
-void sha3(const char* data, uint32_t data_len, char* hash, uint32_t hash_len, int32_t keccak);
+void sha3(const char* data, uint32_t data_len, char* hash, uint32_t hash_len, bool keccak);
 }
 #endif
 
@@ -352,34 +352,26 @@ BOOST_FIXTURE_TEST_CASE(asserts_always_abort, value_tester) { try {
 } FC_LOG_AND_RETHROW() }
 
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
-// A native contract's calls reach these exports without the wasm argument conversion, so each export checks its own
-// flag, and the asserts abort without one.
+// A native contract passes the two flags as bool, the CDT's type, so each takes 0 or 1 and selects a different result.
+// The asserts abort without a condition.
 BOOST_FIXTURE_TEST_CASE(native_exports_take_zero_or_one, value_tester) { try {
    constexpr uint32_t blake2_rounds   = 12;
    constexpr uint64_t assert_code     = 7;
    std::array<char, 64>  blake2_state{};
    std::array<char, 128> blake2_message{};
    std::array<char, 8>   blake2_offset{};
-   std::array<char, 64>  blake2_result{};
    std::array<char, 32>  digest{};
 
-   const auto call_blake2_f = [&](int32_t final) {
+   const auto call_blake2_f = [&](bool final) {
+      std::array<char, 64> result{};
       ::blake2_f(blake2_rounds, blake2_state.data(), blake2_state.size(), blake2_message.data(), blake2_message.size(),
                  blake2_offset.data(), blake2_offset.size(), blake2_offset.data(), blake2_offset.size(), final,
-                 blake2_result.data(), blake2_result.size());
+                 result.data(), result.size());
+      return result;
    };
-   const auto call_sha3 = [&](int32_t keccak) {
+   const auto call_sha3 = [&](bool keccak) {
       ::sha3(blake2_state.data(), blake2_state.size(), digest.data(), digest.size(), keccak);
-   };
-
-   // Every junk value aborts and 1 passes. 0 is checked below on the two calls where it is not a failed assert.
-   const auto check_flag = [](const auto& call) {
-      for (const int32_t junk : junk_flags) {
-         BOOST_TEST_CONTEXT("flag " << junk) {
-            BOOST_CHECK_EXCEPTION(call(junk), wasm_execution_error, fc_exception_message_contains(flag_error));
-         }
-      }
-      BOOST_CHECK_NO_THROW(call(1));
+      return digest;
    };
 
    test_utils::with_interface(*this, call_to_contract(), [&](webassembly::interface& host, transaction_context&) {
@@ -387,10 +379,8 @@ BOOST_FIXTURE_TEST_CASE(native_exports_take_zero_or_one, value_tester) { try {
 
       BOOST_CHECK_THROW(::sysio_assert_message("", 0), sysio_assert_message_exception);
       BOOST_CHECK_THROW(::sysio_assert_code(assert_code), sysio_assert_code_exception);
-      check_flag(call_blake2_f);
-      check_flag(call_sha3);
-      BOOST_CHECK_NO_THROW(call_blake2_f(0));
-      BOOST_CHECK_NO_THROW(call_sha3(0));
+      BOOST_CHECK(call_blake2_f(false) != call_blake2_f(true));
+      BOOST_CHECK(call_sha3(false) != call_sha3(true));
    });
 } FC_LOG_AND_RETHROW() }
 #endif
@@ -411,7 +401,12 @@ BOOST_FIXTURE_TEST_CASE(output_overlap_aborts_as_wasm_and_natively, value_tester
    constexpr value_case kv_size_at{"kv_it_read", "(param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)",
                                    "(drop (call $f (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 8) "
                                    "(i32.const 72) (i32.const 8) (i32.const {}) (i32.const 96)))"};
+   // The seek is an input: it may not lie over the key size, an output.
+   constexpr value_case kv_seek_at{"kv_it_lower_bound", "(param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)",
+                                   "(drop (call $f (i32.const 0) (i32.const {}) (i32.const 4) (i32.const 128) "
+                                   "(i32.const 8) (i32.const 136) (i32.const 8) (i32.const 96) (i32.const 100)))"};
    BOOST_CHECK_EXCEPTION(run(kv_size_at.with(76)), wasm_exception, overlap);
+   BOOST_CHECK_EXCEPTION(run(kv_seek_at.with(94)), wasm_exception, overlap);
    BOOST_CHECK_EXCEPTION(run(resource_limits_at.with(64)), wasm_exception, overlap);
    run(resource_limits_at.with(72));
    BOOST_CHECK_EXCEPTION(run(assert_sha256_at.with(96)), crypto_api_exception, mismatch);

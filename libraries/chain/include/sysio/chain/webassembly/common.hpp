@@ -76,12 +76,24 @@ namespace sysio { namespace chain {
                  expected, actual);
    }
 
+   /// What a variable-size reader returns for a buffer that is not empty. For an empty buffer every reader returns the
+   /// full size.
+   enum class reader_result {
+      full_size,   ///< the full size of the result
+      bytes_copied ///< the bytes copied, `min(buffer size, full size)`: read_action_data, read_transaction and
+                   ///< get_active_producers, which return what Antelope returns
+   };
+
    /// Copies a variable-size result into a caller buffer under the one output rule every intrinsic follows: a zero-size
-   /// buffer skips the copy, a short buffer receives the prefix, and the full size is returned either way.
-   inline uint32_t copy_to_buffer(std::span<const char> result, std::span<char> buffer) {
+   /// buffer skips the copy and a short buffer receives the prefix. Returns the full size for an empty buffer, and
+   /// otherwise what `returns` names.
+   inline uint32_t copy_to_buffer(std::span<const char> result, std::span<char> buffer,
+                                  reader_result returns = reader_result::full_size) {
       const size_t copy_size = std::min(result.size(), buffer.size());
       if (copy_size > 0)
          std::memcpy(buffer.data(), result.data(), copy_size);
+      if (returns == reader_result::bytes_copied && !buffer.empty())
+         return static_cast<uint32_t>(copy_size);
       return static_cast<uint32_t>(result.size());
    }
 
@@ -98,22 +110,12 @@ namespace sysio { namespace chain {
       SYS_VM_FROM_WASM(memcpy_params, (vm::wasm_ptr_t dst, vm::wasm_ptr_t src, vm::wasm_size_t size)) {
          auto d = this->template validate_pointer<char>(dst, size);
          auto s = this->template validate_pointer<char>(src, size);
-         this->template validate_pointer<char>(dst, 1);
          return { d, s, size };
       }
 
       SYS_VM_FROM_WASM(memset_params, (vm::wasm_ptr_t dst, int32_t val, vm::wasm_size_t size)) {
          auto d = this->template validate_pointer<char>(dst, size);
-         this->template validate_pointer<char>(dst, 1);
          return { d, val, size };
-      }
-
-      template <typename T>
-      auto from_wasm(vm::wasm_ptr_t ptr) const
-         -> std::enable_if_t< std::is_pointer_v<T>,
-                              vm::argument_proxy<T> > {
-         auto p = this->template validate_pointer<std::remove_pointer_t<T>>(ptr, 1);
-         return {p};
       }
 
       template <typename T>

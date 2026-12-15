@@ -187,22 +187,12 @@ struct sys_vm_oc_type_converter : public sysio::vm::type_converter<webassembly::
    SYS_VM_FROM_WASM(memcpy_params, (vm::wasm_ptr_t dst, vm::wasm_ptr_t src, vm::wasm_size_t size)) {
       auto d = array_ptr_impl<char>(dst, size);
       auto s = array_ptr_impl<char>(src, size);
-      array_ptr_impl<char>(dst, 1);
       return { d, s, size };
    }
 
    SYS_VM_FROM_WASM(memset_params, (vm::wasm_ptr_t dst, int32_t val, vm::wasm_size_t size)) {
      auto d = array_ptr_impl<char>(dst, size);
-     array_ptr_impl<char>(dst, 1);
      return { d, val, size };
-   }
-
-   template <typename T>
-   auto from_wasm(vm::wasm_ptr_t ptr) const
-      -> std::enable_if_t< std::is_pointer_v<T>,
-                           vm::argument_proxy<T> > {
-      void* p = array_ptr_impl<std::remove_pointer_t<T>>(ptr, 1);
-      return {p};
    }
 
    template <typename T>
@@ -210,14 +200,6 @@ struct sys_vm_oc_type_converter : public sysio::vm::type_converter<webassembly::
       -> std::enable_if_t<vm::is_span_type_v<T>, T> {
       void* p = array_ptr_impl<typename T::value_type>(ptr, len);
       return {static_cast<typename T::pointer>(p), len};
-   }
-
-   template <typename T>
-   auto from_wasm(vm::wasm_ptr_t ptr, vm::wasm_size_t len, vm::tag<T> = {}) const
-      -> std::enable_if_t< vm::is_argument_proxy_type_v<T> &&
-                           vm::is_span_type_v<typename T::proxy_type>, T> {
-      void* p = array_ptr_impl<typename T::pointee_type>(ptr, len);
-      return {p, len};
    }
 
    template <typename T>

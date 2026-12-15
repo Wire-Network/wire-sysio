@@ -37,8 +37,12 @@ namespace sysio::chain::webassembly {
    /// Most bytes the bytes arguments of one print_fmt call hold together; their hex form is twice as long.
    inline constexpr size_t max_print_bytes_total = max_print_output / 2;
 
-   /// Most that the fields with a precision of one print_fmt call count together: a floating-point field counts its
-   /// precision, and a field that quotes text (`{:.8?}`) counts its whole argument, up to the output limit.
-   inline constexpr size_t max_print_precision_total = max_print_output;
+   /// Most that the fields of one print_fmt call count together: a field that quotes text counts its argument, up to
+   /// the output limit, and twice with a width or precision; a floating-point field counts its precision, and in `f`
+   /// notation also its digits before the point, and 6 without a precision.
+   inline constexpr size_t max_print_field_work = max_print_output;
+
+   /// Largest integer `{:c}` prints.
+   inline constexpr uint64_t max_print_char_code = 0xff;
 
 } // namespace sysio::chain::webassembly

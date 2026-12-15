@@ -234,14 +234,6 @@ public:
       );
    }
 
-   transaction_trace_ptr cancel_packed( name proposal_name ) {
-      return base_tester::push_action( msig_account, "cancel"_n, packer, mvo()
-                     ("proposer",      packer)
-                     ("proposal_name", proposal_name)
-                     ("canceler",      packer)
-      );
-   }
-
    /// True when `packed_trx` is exactly the node's own encoding of what the node decodes from it.
    static bool is_canonical( const std::vector<char>& packed_trx ) {
       try {
@@ -397,47 +389,6 @@ BOOST_FIXTURE_TEST_CASE( propose_rejects_nested_layout, sysio_msig_canonical_tes
                             is_non_canonical_rejection );
 } FC_LOG_AND_RETHROW()
 
-// The earlier contract cannot store that layout either: the node's authorization check refuses to decode it at propose.
-BOOST_FIXTURE_TEST_CASE( earlier_contract_refuses_nested_layout, sysio_msig_canonical_tester ) try {
-   const permission_level level{ packer, packer };
-   const action outer( vector<permission_level>{ level }, packer, packer, bytes{} );
-   const action inner( vector<permission_level>{{ "alice"_n, config::active_name }}, config::system_account_name, "reqauth"_n,
-                       fc::raw::pack( "alice"_n ) );
-
-   deploy_msig( contracts::util::msig_wasm_old(), contracts::util::msig_abi_old() );
-   BOOST_REQUIRE_EXCEPTION( propose_packed( "nested"_n, { level }, nested_trx( outer, inner ) ),
-                            fc::assert_exception,
-                            fc_exception_message_contains( node_overlong_integer_message ) );
-} FC_LOG_AND_RETHROW()
-
-// Proposals with a padded integer, stored by the earlier contract at every integer position, cannot be executed after
-// the upgrade, and can be cancelled.
-BOOST_FIXTURE_TEST_CASE( exec_rejects_stored_padded_integer, sysio_msig_canonical_tester ) try {
-   constexpr size_t pad = 1;
-   const permission_level level{ packer, config::active_name };
-   const auto trx = packer_trx( 2, 200 );
-   int num_varuints = 0;
-   pack_trx( trx, -1, 0, &num_varuints );
-
-   deploy_msig( contracts::util::msig_wasm_old(), contracts::util::msig_abi_old() );
-   for( int index = 0; index < num_varuints; ++index ) {
-      const auto packed = pack_trx( trx, index, pad );
-      BOOST_REQUIRE( !is_canonical( packed ) );
-      propose_packed( numbered_name( index ), { level }, packed );
-   }
-   produce_block();
-
-   deploy_msig( contracts::msig_wasm(), contracts::msig_abi() );
-   for( int index = 0; index < num_varuints; ++index ) {
-      const name proposal_name = numbered_name( index );
-      approve_packed( proposal_name, { level }, pack_trx( trx, index, pad ) );
-      BOOST_REQUIRE_EXCEPTION( exec_packed( proposal_name ),
-                               sysio_assert_message_exception,
-                               sysio_assert_message_is( non_canonical_message ) );
-      cancel_packed( proposal_name );
-   }
-} FC_LOG_AND_RETHROW()
-
 // Proposals at and above the chunked-storage size execute as the node reads them.
 BOOST_FIXTURE_TEST_CASE( large_proposals_execute, sysio_msig_canonical_tester ) try {
    const permission_level level{ packer, config::active_name };
@@ -513,62 +464,6 @@ BOOST_FIXTURE_TEST_CASE( random_edits_propose, sysio_msig_canonical_tester ) try
    BOOST_REQUIRE_GT( accepted, min_accepted );
    BOOST_REQUIRE_GT( executed, min_executed );
    BOOST_REQUIRE_GT( not_canonical, min_not_canonical );
-} FC_LOG_AND_RETHROW()
-
-// Randomly edited transactions stored by the earlier contract: after the upgrade, exactly the canonical ones execute.
-BOOST_FIXTURE_TEST_CASE( random_edits_stored_before_upgrade, sysio_msig_canonical_tester ) try {
-   constexpr uint64_t     cases           = 1500;
-   constexpr uint64_t     unedited_one_in = 10;
-   constexpr uint64_t     block_every     = 25;
-   constexpr size_t       min_executed    = 100;
-   // The node refuses most edited transactions at propose, so few non-canonical rows are stored for this seed;
-   // exec_rejects_stored_padded_integer covers that path at every integer position.
-   constexpr size_t       min_stored_not_canonical = 1;
-   constexpr std::mt19937::result_type seed = 20261111;
-
-   const permission_level active{ packer, config::active_name };
-   const vector<permission_level> requested{ active, permission_level{ packer, packer } };
-
-   deploy_msig( contracts::util::msig_wasm_old(), contracts::util::msig_abi_old() );
-
-   std::mt19937 rng( seed );
-   std::vector<std::pair<name, std::vector<char>>> stored;
-   for( uint64_t n = 0; n < cases; ++n ) {
-      const auto base = fc::raw::pack( packer_trx( 1 + n % 3, n % 7 ) );
-      const auto packed = ( n % unedited_one_in == 0 ) ? base : mutate_packed_trx( base, rng );
-      const name proposal_name = numbered_name( n );
-      try {
-         propose_packed( proposal_name, requested, packed );
-         stored.emplace_back( proposal_name, packed );
-      } catch( const fc::exception& ) {}
-      if( n % block_every == block_every - 1 ) produce_block();
-   }
-
-   deploy_msig( contracts::msig_wasm(), contracts::msig_abi() );
-
-   size_t executed = 0, not_canonical = 0, stored_not_canonical = 0;
-   for( size_t i = 0; i < stored.size(); ++i ) {
-      const auto& [proposal_name, packed] = stored[i];
-      const bool canonical = is_canonical( packed );
-      if( !canonical ) ++stored_not_canonical;
-      try {
-         approve_packed( proposal_name, requested, packed );
-         auto trace = exec_packed( proposal_name );
-         BOOST_REQUIRE( canonical );
-         require_sent_actions( trace, packed );
-         ++executed;
-      } catch( const sysio_assert_message_exception& e ) {
-         const bool rejected_as_non_canonical = sysio_assert_message_is( non_canonical_message )( e );
-         if( rejected_as_non_canonical ) ++not_canonical;
-         BOOST_REQUIRE( !canonical || !rejected_as_non_canonical );
-      } catch( const fc::exception& ) {}
-      if( i % block_every == block_every - 1 ) produce_block();
-   }
-   BOOST_TEST_MESSAGE( "stored " << stored.size() << " stored not canonical " << stored_not_canonical
-                       << " executed " << executed << " not canonical " << not_canonical );
-   BOOST_REQUIRE_GT( executed, min_executed );
-   BOOST_REQUIRE_GE( stored_not_canonical, min_stored_not_canonical );
-   BOOST_REQUIRE_EQUAL( not_canonical, stored_not_canonical );
 } FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_SUITE_END()

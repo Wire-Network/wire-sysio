@@ -1,12 +1,20 @@
+#include <sysio/chain/account_object.hpp>
+#include <sysio/chain/chain_config.hpp>
 #include <sysio/chain/config.hpp>
 #include <sysio/chain/exceptions.hpp>
 #include <sysio/chain/genesis_intrinsics.hpp>
+#include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/transaction_context.hpp>
+#include <sysio/chain/wasm_sysio_constraints.hpp>
 #include <sysio/testing/tester.hpp>
 
 #include "test_utils.hpp"
 
 #include <fc/crypto/hex.hpp>
+#include <fc/crypto/ripemd160.hpp>
+#include <fc/crypto/sha1.hpp>
+#include <fc/crypto/sha256.hpp>
+#include <fc/crypto/sha512.hpp>
 #include <fc/io/raw.hpp>
 #include <fmt/format.h>
 
@@ -15,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -22,7 +31,8 @@
 
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
    #include <sysio/chain/webassembly/native-module/native_context_stack.hpp>
-/// The privileged native exports a contract built as a shared library calls.
+/// The native exports of the privileged intrinsics and the public reads, as a contract built as a shared library calls
+/// them.
 extern "C" {
 void     preactivate_feature(const char* feature_digest, uint32_t len);
 void     set_resource_limits(uint64_t account, int64_t ram_bytes, int64_t net_weight, int64_t cpu_weight);
@@ -34,7 +44,7 @@ void     set_wasm_parameters_packed(const char* data, uint32_t datalen);
 void     set_proposed_producers(const char* data, uint32_t datalen);
 bool     is_privileged(uint64_t account);
 void     set_privileged(uint64_t account, bool is_priv);
-void     set_finalizers(uint64_t packed_finalizer_format, const char* data, size_t datalen);
+void     set_finalizers(uint64_t packed_finalizer_format, const char* data, uint32_t datalen);
 }
 #endif
 
@@ -246,26 +256,31 @@ std::string sized_wast(const fixed_size_call& call) {
                                               stride, drop_result(call.name, fmt::format("(call $f{})", arguments))));
 }
 
-/// A host function that needs a privileged account, and a call to it.
-struct privileged_call {
+/// A host function, and a call to it.
+struct host_call {
    std::string_view name;
    std::string_view call;
-   bool             writes; ///< refused in a read-only transaction
 };
 
 // The buffers are zeroed memory, which is an empty list to the functions that take one.
-constexpr privileged_call privileged_calls[] = {
-   {"get_parameters_packed", "(call $f (i32.const 64) (i32.const 1) (i32.const 128) (i32.const 8))", false},
-   {"get_resource_limits", "(call $f (get_local $0) (i32.const 64) (i32.const 72) (i32.const 80))", false},
-   {"get_wasm_parameters_packed", "(call $f (i32.const 128) (i32.const 256) (i32.const 0))", false},
-   {"is_privileged", "(call $f (get_local $0))", false},
-   {"preactivate_feature", "(call $f (i32.const 64) (i32.const 32))", true},
-   {"set_finalizers", "(call $f (i64.const 0) (i32.const 64) (i32.const 9))", true},
-   {"set_parameters_packed", "(call $f (i32.const 64) (i32.const 1))", true},
-   {"set_privileged", "(call $f (get_local $0) (i32.const 1))", true},
-   {"set_proposed_producers", "(call $f (i32.const 64) (i32.const 1))", true},
-   {"set_resource_limits", "(call $f (get_local $0) (i64.const -1) (i64.const -1) (i64.const -1))", true},
-   {"set_wasm_parameters_packed", "(call $f (i32.const 64) (i32.const 48))", true},
+
+/// The functions that change chain state: each needs a privileged account and a writable transaction.
+constexpr host_call privileged_calls[] = {
+   {"preactivate_feature", "(call $f (i32.const 64) (i32.const 32))"},
+   {"set_finalizers", "(call $f (i64.const 0) (i32.const 64) (i32.const 9))"},
+   {"set_parameters_packed", "(call $f (i32.const 64) (i32.const 1))"},
+   {"set_privileged", "(call $f (get_local $0) (i32.const 1))"},
+   {"set_proposed_producers", "(call $f (i32.const 64) (i32.const 1))"},
+   {"set_resource_limits", "(call $f (get_local $0) (i64.const -1) (i64.const -1) (i64.const -1))"},
+   {"set_wasm_parameters_packed", "(call $f (i32.const 64) (i32.const 48))"},
+};
+
+/// The functions that read what the privileged ones set: any contract may call them.
+constexpr host_call public_reads[] = {
+   {"get_parameters_packed", "(call $f (i32.const 64) (i32.const 1) (i32.const 128) (i32.const 8))"},
+   {"get_resource_limits", "(call $f (get_local $0) (i32.const 64) (i32.const 72) (i32.const 80))"},
+   {"get_wasm_parameters_packed", "(call $f (i32.const 128) (i32.const 256) (i32.const 0))"},
+   {"is_privileged", "(call $f (get_local $0))"},
 };
 
 struct host_tester : validating_tester {
@@ -325,6 +340,64 @@ bytes counting_bytes(size_t size) {
 /// Bytes a host function hashes before it checks the deadline again.
 constexpr size_t hash_block = config::hashing_checktime_block_size;
 static_assert(hash_block == 10240, "the blake2b_256 digests below are for data around this size");
+
+/// Appends `more` to `to`.
+void append(bytes& to, const bytes& more) { to.insert(to.end(), more.begin(), more.end()); }
+
+/// What a variable-size reader returns for a buffer that is not empty.
+enum class reader_returns {
+   full_size,   ///< the full size of its result
+   bytes_copied ///< the bytes it copied
+};
+
+/// One chain parameter: its id, and the field of chain_config it names.
+struct config_parameter {
+   uint32_t                                  id;
+   std::function<bytes(const chain_config&)> packed; ///< the value of the field, packed
+   std::function<void(chain_config&)>        step;   ///< adds `id + 1` to the field, a change no other id makes
+};
+
+template <typename T>
+config_parameter parameter(uint32_t id, T chain_config::*field) {
+   return {id, [field](const chain_config& config) { return fc::raw::pack(config.*field); },
+           [id, field](chain_config& config) { config.*field += static_cast<T>(id + 1); }};
+}
+
+/// Every parameter id with the field it names, written out here rather than taken from the chain's own switch.
+std::vector<config_parameter> config_parameters() {
+   return {
+      parameter(chain_config::max_block_net_usage_id, &chain_config::max_block_net_usage),
+      parameter(chain_config::target_block_net_usage_pct_id, &chain_config::target_block_net_usage_pct),
+      parameter(chain_config::max_transaction_net_usage_id, &chain_config::max_transaction_net_usage),
+      parameter(chain_config::net_usage_leeway_id, &chain_config::net_usage_leeway),
+      parameter(chain_config::max_block_cpu_usage_id, &chain_config::max_block_cpu_usage),
+      parameter(chain_config::target_block_cpu_usage_pct_id, &chain_config::target_block_cpu_usage_pct),
+      parameter(chain_config::max_transaction_cpu_usage_id, &chain_config::max_transaction_cpu_usage),
+      parameter(chain_config::min_transaction_cpu_usage_id, &chain_config::min_transaction_cpu_usage),
+      parameter(chain_config::max_transaction_lifetime_id, &chain_config::max_transaction_lifetime),
+      parameter(chain_config::max_inline_action_size_id, &chain_config::max_inline_action_size),
+      parameter(chain_config::max_inline_action_depth_id, &chain_config::max_inline_action_depth),
+      parameter(chain_config::max_authority_depth_id, &chain_config::max_authority_depth),
+      parameter(chain_config::max_action_return_value_size_id, &chain_config::max_action_return_value_size),
+      parameter(chain_config::max_kv_key_size_id, &chain_config::max_kv_key_size),
+      parameter(chain_config::max_kv_value_size_id, &chain_config::max_kv_value_size),
+      parameter(chain_config::max_kv_secondary_key_size_id, &chain_config::max_kv_secondary_key_size),
+      parameter(chain_config::notify_cpu_stipend_id, &chain_config::notify_cpu_stipend),
+   };
+}
+
+/// The packed list of parameter ids get_parameters_packed reads.
+bytes pack_ids(const std::vector<uint32_t>& ids) {
+   const std::vector<fc::unsigned_int> list(ids.begin(), ids.end());
+   return fc::raw::pack(list);
+}
+
+/// One id and value pair as get_parameters_packed writes and set_parameters_packed reads it.
+bytes pack_entry(uint32_t id, const bytes& value) {
+   bytes entry = fc::raw::pack(fc::unsigned_int(id));
+   append(entry, value);
+   return entry;
+}
 
 } // namespace
 
@@ -396,7 +469,7 @@ BOOST_FIXTURE_TEST_CASE(fixed_size_buffers_are_exact, host_tester) { try {
 
 // The same contract that an ordinary account may not run gets past the privilege check on a privileged account.
 BOOST_FIXTURE_TEST_CASE(privileged_functions_need_a_privileged_account, host_tester) { try {
-   for (const privileged_call& function : privileged_calls) {
+   for (const host_call& function : privileged_calls) {
       BOOST_TEST_CONTEXT(function.name) {
          const std::string wast = wast_calling(function.name, drop_result(function.name, function.call));
          deploy(contract, wast);
@@ -414,31 +487,50 @@ BOOST_FIXTURE_TEST_CASE(privileged_functions_need_a_privileged_account, host_tes
 } FC_LOG_AND_RETHROW() }
 
 BOOST_FIXTURE_TEST_CASE(privileged_writes_need_a_writable_transaction, host_tester) { try {
-   for (const privileged_call& function : privileged_calls) {
+   for (const host_call& function : privileged_calls) {
       BOOST_TEST_CONTEXT(function.name) {
          deploy(privileged_contract, wast_calling(function.name, drop_result(function.name, function.call)));
-         if (function.writes) {
-            BOOST_CHECK_EXCEPTION(call_read_only(privileged_contract), wasm_execution_error,
-                                  fc_exception_message_is(
-                                     fmt::format("{} not allowed in a readonly transaction", function.name)));
-         } else {
-            BOOST_CHECK_NO_THROW(call_read_only(privileged_contract));
-         }
+         BOOST_CHECK_EXCEPTION(call_read_only(privileged_contract), wasm_execution_error,
+                               fc_exception_message_is(
+                                  fmt::format("{} not allowed in a readonly transaction", function.name)));
       }
    }
 } FC_LOG_AND_RETHROW() }
 
+// The reads run for an account that is not privileged, in a read-only transaction too.
+BOOST_FIXTURE_TEST_CASE(reads_need_no_privilege, host_tester) { try {
+   for (const host_call& function : public_reads) {
+      BOOST_TEST_CONTEXT(function.name) {
+         deploy(contract, wast_calling(function.name, drop_result(function.name, function.call)));
+         BOOST_CHECK_NO_THROW(call(contract));
+         BOOST_CHECK_NO_THROW(call_read_only(contract));
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
+// is_privileged reports the flag of the account it names. An account that does not exist is not privileged.
+BOOST_FIXTURE_TEST_CASE(is_privileged_reports_the_flag, host_tester) { try {
+   deploy(contract, wast_calling("is_privileged", R"=====(
+  (drop (call $read_action_data (i32.const 0) (i32.const 8)))
+  (i32.store (i32.const 8) (call $f (i64.load (i32.const 0))))
+  (call $return (i32.const 8) (i32.const 4)))====="));
+   const auto is_privileged = [&](account_name account) {
+      return fc::raw::unpack<uint32_t>(call(contract, fc::raw::pack(account)));
+   };
+   BOOST_CHECK_EQUAL(is_privileged(privileged_contract), 1u);
+   BOOST_CHECK_EQUAL(is_privileged(config::system_account_name), 1u);
+   BOOST_CHECK_EQUAL(is_privileged(contract), 0u);
+   BOOST_CHECK_EQUAL(is_privileged(alice), 0u);
+   BOOST_CHECK_EQUAL(is_privileged("nobody"_n), 0u);
+} FC_LOG_AND_RETHROW() }
+
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
-// A contract run natively meets the same privilege check.
+// A contract run natively meets the same privilege check, and its reads need none.
 BOOST_FIXTURE_TEST_CASE(privileged_native_exports_need_a_privileged_account, host_tester) { try {
    const uint64_t         account = contract.to_uint64_t();
    std::array<char, 256>  buffer{};
    std::array<int64_t, 3> limits{};
    const std::vector<std::pair<std::string_view, std::function<void()>>> calls = {
-      {"get_parameters_packed", [&] { ::get_parameters_packed(buffer.data(), 1, buffer.data() + 8, 8); }},
-      {"get_resource_limits", [&] { ::get_resource_limits(account, &limits[0], &limits[1], &limits[2]); }},
-      {"get_wasm_parameters_packed", [&] { ::get_wasm_parameters_packed(buffer.data(), buffer.size(), 0); }},
-      {"is_privileged", [&] { ::is_privileged(account); }},
       {"preactivate_feature", [&] { ::preactivate_feature(buffer.data(), 32); }},
       {"set_finalizers", [&] { ::set_finalizers(0, buffer.data(), 9); }},
       {"set_parameters_packed", [&] { ::set_parameters_packed(buffer.data(), 1); }},
@@ -448,6 +540,13 @@ BOOST_FIXTURE_TEST_CASE(privileged_native_exports_need_a_privileged_account, hos
       {"set_wasm_parameters_packed", [&] { ::set_wasm_parameters_packed(buffer.data(), 48); }},
    };
    BOOST_REQUIRE_EQUAL(calls.size(), std::size(privileged_calls));
+   const std::vector<std::pair<std::string_view, std::function<void()>>> reads = {
+      {"get_parameters_packed", [&] { ::get_parameters_packed(buffer.data(), 1, buffer.data() + 8, 8); }},
+      {"get_resource_limits", [&] { ::get_resource_limits(account, &limits[0], &limits[1], &limits[2]); }},
+      {"get_wasm_parameters_packed", [&] { ::get_wasm_parameters_packed(buffer.data(), buffer.size(), 0); }},
+      {"is_privileged", [&] { ::is_privileged(account); }},
+   };
+   BOOST_REQUIRE_EQUAL(reads.size(), std::size(public_reads));
 
    for (const account_name caller : {contract, privileged_contract}) {
       test_utils::with_interface(*this, make_transaction(caller), [&](webassembly::interface& host, auto&) {
@@ -463,6 +562,11 @@ BOOST_FIXTURE_TEST_CASE(privileged_native_exports_need_a_privileged_account, hos
                   // An empty list or a zero digest, refused after the privilege check.
                }
                BOOST_CHECK_EQUAL(refused, caller == contract);
+            }
+         }
+         for (const auto& [name, read] : reads) {
+            BOOST_TEST_CONTEXT(name) {
+               BOOST_CHECK_NO_THROW(read());
             }
          }
       });
@@ -556,7 +660,28 @@ BOOST_FIXTURE_TEST_CASE(long_calls_check_the_deadline, host_tester) { try {
          BOOST_CHECK_THROW(host.sha3(longer, digest, keccak), deadline_exception);
       }
 
-      constexpr uint32_t          many_rounds = 1000;
+      // The assert forms compare with the digest of the input, so only the deadline can stop them.
+      const auto check_hash = [&](auto digest_type, std::string_view name, auto hash, auto assert_hash) {
+         using Digest = typename decltype(digest_type)::type;
+         BOOST_TEST_CONTEXT(name) {
+            std::array<char, sizeof(Digest)> out{};
+            const Digest one_block_digest = Digest::hash(one_block.data(), one_block.size());
+            const Digest longer_digest    = Digest::hash(longer.data(), longer.size());
+            const span<const char> one_block_expected{one_block_digest.data(), sizeof(Digest)};
+            const span<const char> longer_expected{longer_digest.data(), sizeof(Digest)};
+            BOOST_CHECK_NO_THROW((host.*hash)(one_block, out));
+            BOOST_CHECK_THROW((host.*hash)(longer, out), deadline_exception);
+            BOOST_CHECK_NO_THROW((host.*assert_hash)(one_block, one_block_expected));
+            BOOST_CHECK_THROW((host.*assert_hash)(longer, longer_expected), deadline_exception);
+         }
+      };
+      using webassembly::interface;
+      check_hash(std::type_identity<fc::sha1>{}, "sha1", &interface::sha1, &interface::assert_sha1);
+      check_hash(std::type_identity<fc::sha256>{}, "sha256", &interface::sha256, &interface::assert_sha256);
+      check_hash(std::type_identity<fc::sha512>{}, "sha512", &interface::sha512, &interface::assert_sha512);
+      check_hash(std::type_identity<fc::ripemd160>{}, "ripemd160", &interface::ripemd160, &interface::assert_ripemd160);
+
+      // blake2_f checks the deadline after its first round, then after every hundredth.
       const std::array<char, 64>  state{};
       const std::array<char, 128> message{};
       const std::array<char, 8>   offset{};
@@ -564,8 +689,267 @@ BOOST_FIXTURE_TEST_CASE(long_calls_check_the_deadline, host_tester) { try {
       const auto blake2_f = [&](uint32_t rounds) {
          host.blake2_f(rounds, state, message, offset, offset, true, result);
       };
-      BOOST_CHECK_NO_THROW(blake2_f(1));
-      BOOST_CHECK_THROW(blake2_f(many_rounds), deadline_exception);
+      BOOST_CHECK_NO_THROW(blake2_f(0));
+      BOOST_CHECK_THROW(blake2_f(1), deadline_exception);
+   });
+} FC_LOG_AND_RETHROW() }
+
+// require_recipient notifies an account that exists, and refuses one that does not when it is called.
+BOOST_FIXTURE_TEST_CASE(require_recipient_needs_an_account, host_tester) { try {
+   deploy(contract, wast_calling("require_recipient", R"=====(
+  (drop (call $read_action_data (i32.const 0) (i32.const 8)))
+  (call $f (i64.load (i32.const 0))))====="));
+   signed_transaction          trx   = make_transaction(contract, fc::raw::pack(alice));
+   const transaction_trace_ptr trace = push_transaction(trx);
+   produce_block();
+   BOOST_REQUIRE_EQUAL(trace->action_traces.size(), 2u);
+   BOOST_CHECK_EQUAL(trace->action_traces[1].receiver, alice);
+
+   BOOST_CHECK_EXCEPTION(call(contract, fc::raw::pack("nobody"_n)), action_validate_exception,
+                         fc_exception_message_is("require_recipient: account nobody does not exist"));
+} FC_LOG_AND_RETHROW() }
+
+// check_transaction_authorization answers false for an action that names a permission that does not exist, as it does
+// for one the keys do not satisfy. Input it cannot read still aborts.
+BOOST_FIXTURE_TEST_CASE(check_transaction_authorization_of_a_missing_permission, host_tester) { try {
+   const bytes keys = fc::raw::pack(flat_set<public_key_type>{get_public_key(alice, "active")});
+   const auto  packed_trx = [&](const permission_level& level) {
+      transaction trx;
+      trx.actions.emplace_back(std::vector<permission_level>{level}, contract, ""_n, bytes{});
+      return fc::raw::pack(trx);
+   };
+   test_utils::with_interface(*this, make_transaction(contract), [&](webassembly::interface& host, auto&) {
+      const auto authorized = [&](const permission_level& level) {
+         return host.check_transaction_authorization(packed_trx(level), keys, {});
+      };
+      BOOST_CHECK(authorized({alice, config::active_name}));
+      BOOST_CHECK(!authorized({bob, config::active_name}));
+      BOOST_CHECK(!authorized({alice, "missing"_n}));
+
+      bytes trailing = packed_trx({alice, config::active_name});
+      trailing.push_back(0);
+      BOOST_CHECK_EXCEPTION(host.check_transaction_authorization(trailing, keys, {}), wasm_execution_error,
+                            fc_exception_message_is(
+                               "check_transaction_authorization: 1 trailing bytes after the packed argument"));
+   });
+} FC_LOG_AND_RETHROW() }
+
+// memcpy, memmove and memset that copy nothing take addresses from 0 to the end of memory, as every other buffer does,
+// also when the module has no pages. One byte past the end aborts.
+BOOST_FIXTURE_TEST_CASE(empty_memory_calls_take_the_end_of_memory, host_tester) { try {
+   const auto memory_wast = [](uint32_t pages, std::string_view body) {
+      return fmt::format(R"=====(
+(module
+ (import "env" "memcpy" (func $memcpy (param i32 i32 i32) (result i32)))
+ (import "env" "memmove" (func $memmove (param i32 i32 i32) (result i32)))
+ (import "env" "memset" (func $memset (param i32 i32 i32) (result i32)))
+ (memory $0 {})
+ (export "apply" (func $apply))
+ (func $apply (param $0 i64) (param $1 i64) (param $2 i64)
+  {}
+ )
+)
+)=====",
+                         pages, body);
+   };
+   /// The empty calls with `at` as each address in turn, the other address 0. A set, since they coincide for 0.
+   const auto empty_calls = [](uint32_t at) {
+      return std::set<std::string>{
+         fmt::format("(drop (call $memcpy (i32.const {}) (i32.const 0) (i32.const 0)))", at),
+         fmt::format("(drop (call $memcpy (i32.const 0) (i32.const {}) (i32.const 0)))", at),
+         fmt::format("(drop (call $memmove (i32.const {}) (i32.const 0) (i32.const 0)))", at),
+         fmt::format("(drop (call $memmove (i32.const 0) (i32.const {}) (i32.const 0)))", at),
+         fmt::format("(drop (call $memset (i32.const {}) (i32.const 0) (i32.const 0)))", at),
+      };
+   };
+   for (const uint32_t pages : {0u, 1u}) {
+      const uint32_t end = pages * wasm_constraints::wasm_page_size;
+      for (const std::string& body : empty_calls(end)) {
+         BOOST_TEST_CONTEXT(pages << " pages: " << body) {
+            deploy(contract, memory_wast(pages, body));
+            BOOST_CHECK_NO_THROW(call(contract));
+         }
+      }
+      for (const std::string& body : empty_calls(end + 1)) {
+         BOOST_TEST_CONTEXT(pages << " pages: " << body) {
+            deploy(contract, memory_wast(pages, body));
+            BOOST_CHECK_THROW(call(contract), wasm_execution_error);
+         }
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
+// The message of sysio_assert_message is cut at 1024 bytes.
+BOOST_FIXTURE_TEST_CASE(assert_message_is_cut_at_1024_bytes, host_tester) { try {
+   constexpr size_t  kept = 1024;
+   const std::string message = std::string(kept, 'a') + "b";
+   const std::string expected = "assertion failure with message: " + std::string(kept, 'a');
+   test_utils::with_interface(*this, make_transaction(contract), [&](webassembly::interface& host, auto&) {
+      BOOST_CHECK_EXCEPTION(host.sysio_assert_message({message.data(), kept}), sysio_assert_message_exception,
+                            fc_exception_message_is(expected));
+      BOOST_CHECK_EXCEPTION(host.sysio_assert_message({message.data(), message.size()}),
+                            sysio_assert_message_exception, fc_exception_message_is(expected));
+   });
+} FC_LOG_AND_RETHROW() }
+
+// set_resource_limits takes -1 for no limit and refuses anything lower.
+BOOST_FIXTURE_TEST_CASE(resource_limits_below_minus_one_abort, host_tester) { try {
+   test_utils::with_interface(*this, make_transaction(contract), [&](webassembly::interface& host, auto&) {
+      constexpr int64_t below = -2;
+      BOOST_CHECK_EXCEPTION(host.set_resource_limits(alice, below, -1, -1), wasm_execution_error,
+                            fc_exception_message_is("invalid value for ram resource limit expected [-1,INT64_MAX]"));
+      BOOST_CHECK_EXCEPTION(host.set_resource_limits(alice, -1, below, -1), wasm_execution_error,
+                            fc_exception_message_is("invalid value for net resource weight expected [-1,INT64_MAX]"));
+      BOOST_CHECK_EXCEPTION(host.set_resource_limits(alice, -1, -1, below), wasm_execution_error,
+                            fc_exception_message_is("invalid value for cpu resource weight expected [-1,INT64_MAX]"));
+      BOOST_CHECK_NO_THROW(host.set_resource_limits(alice, -1, -1, -1));
+   });
+} FC_LOG_AND_RETHROW() }
+
+// Each variable-size reader copies the prefix of its result into a short buffer and leaves the bytes after it alone.
+// For an empty buffer every reader returns the full size. Otherwise read_action_data, read_transaction and
+// get_active_producers return the bytes copied, as on Antelope, and the other readers the full size.
+BOOST_FIXTURE_TEST_CASE(short_buffers_receive_the_prefix, host_tester) { try {
+   constexpr size_t         action_data_size = 20;
+   const signed_transaction trx              = make_transaction(contract, counting_bytes(action_data_size));
+   const auto&              metadata         = control->db().get<account_metadata_object, by_name>(contract);
+   bytes code_hash_result = fc::raw::pack(fc::unsigned_int(0));
+   append(code_hash_result, fc::raw::pack(metadata.code_sequence));
+   append(code_hash_result, fc::raw::pack(metadata.code_hash));
+   append(code_hash_result, fc::raw::pack(metadata.vm_type));
+   append(code_hash_result, fc::raw::pack(metadata.vm_version));
+   bytes wasm_parameters = fc::raw::pack(uint32_t{0});
+   append(wasm_parameters, fc::raw::pack(control->get_global_properties().wasm_configuration));
+
+   test_utils::with_interface(*this, trx, [&](webassembly::interface& host, auto&) {
+      constexpr char canary = '\x5a';
+      const auto     check_reader = [&](std::string_view name, const bytes& expected, reader_returns returns,
+                                    const std::function<int64_t(span<char>)>& read) {
+         BOOST_TEST_CONTEXT(name) {
+            BOOST_REQUIRE_GT(expected.size(), 2u);
+            for (const size_t size : {size_t{0}, size_t{1}, expected.size() / 2, expected.size() - 1, expected.size(),
+                                      expected.size() + 1}) {
+               BOOST_TEST_CONTEXT(size << "-byte buffer") {
+                  bytes          buffer(expected.size() + 2, canary);
+                  const int64_t  result = read(span<char>{buffer.data(), size});
+                  const size_t   copied = std::min(size, expected.size());
+                  const bool     full   = size == 0 || returns == reader_returns::full_size;
+                  BOOST_CHECK_EQUAL(result, static_cast<int64_t>(full ? expected.size() : copied));
+                  BOOST_CHECK(std::equal(expected.begin(), expected.begin() + copied, buffer.begin()));
+                  BOOST_CHECK(std::all_of(buffer.begin() + copied, buffer.end(), [](char c) { return c == canary; }));
+               }
+            }
+         }
+      };
+
+      const std::vector<account_name> active = host.get_context().get_active_producers();
+      bytes producers(active.size() * sizeof(account_name));
+      std::memcpy(producers.data(), active.data(), producers.size());
+
+      check_reader("read_action_data", trx.actions.front().data, reader_returns::bytes_copied,
+                   [&](span<char> out) { return host.read_action_data(out); });
+      check_reader("read_transaction", fc::raw::pack(static_cast<const transaction&>(trx)),
+                   reader_returns::bytes_copied, [&](span<char> out) { return host.read_transaction(out); });
+      check_reader("get_active_producers", producers, reader_returns::bytes_copied,
+                   [&](span<char> out) { return host.get_active_producers(out); });
+      check_reader("get_action", fc::raw::pack(trx.actions.front()), reader_returns::full_size,
+                   [&](span<char> out) { return host.get_action(0, out); });
+      check_reader("get_code_hash", code_hash_result, reader_returns::full_size,
+                   [&](span<char> out) { return host.get_code_hash(contract, 0, out); });
+      check_reader("get_wasm_parameters_packed", wasm_parameters, reader_returns::full_size,
+                   [&](span<char> out) { return host.get_wasm_parameters_packed(out, 0); });
+   });
+} FC_LOG_AND_RETHROW() }
+
+// recover_key and get_action write nothing when they return -1.
+BOOST_FIXTURE_TEST_CASE(failed_readers_write_nothing, host_tester) { try {
+   const digest_type digest    = digest_type::hash(std::string("failed readers"));
+   const bytes       signature = fc::raw::pack(get_private_key(alice, "active").sign(digest));
+   const auto        edited    = [&](size_t at, char value) {
+      bytes result = signature;
+      result[at]   = value;
+      return result;
+   };
+   bytes trailing = signature;
+   trailing.push_back(0);
+   constexpr size_t recovery_byte = 1; ///< after the variant tag
+   const std::vector<std::pair<std::string_view, bytes>> signatures = {
+      {"empty", {}},
+      {"variant tag only", bytes(signature.begin(), signature.begin() + 1)},
+      {"unknown variant", edited(0, '\x7f')},
+      {"recovery byte out of range", edited(recovery_byte, 0)},
+      {"trailing byte", trailing},
+   };
+
+   test_utils::with_interface(*this, make_transaction(contract), [&](webassembly::interface& host, auto&) {
+      constexpr char canary = '\x5a';
+      const bytes    untouched(128, canary);
+      bytes          buffer = untouched;
+      BOOST_REQUIRE_GT(host.recover_key({digest.data(), digest.data_size()}, signature, buffer), 0);
+      for (const auto& [name, sig] : signatures) {
+         BOOST_TEST_CONTEXT(name) {
+            buffer = untouched;
+            BOOST_CHECK_EQUAL(host.recover_key({digest.data(), digest.data_size()}, sig, buffer), -1);
+            BOOST_CHECK(buffer == untouched);
+         }
+      }
+
+      constexpr uint32_t past_the_actions = 1;
+      buffer                              = untouched;
+      BOOST_CHECK_EQUAL(host.get_action(past_the_actions, buffer), -1);
+      BOOST_CHECK(buffer == untouched);
+   });
+} FC_LOG_AND_RETHROW() }
+
+// Each parameter id reads and writes its own field, compared by value. A repeated id fails both calls.
+BOOST_FIXTURE_TEST_CASE(parameter_ids_name_their_fields, host_tester) { try {
+   const std::vector<config_parameter> parameters = config_parameters();
+   BOOST_REQUIRE_EQUAL(parameters.size(), static_cast<size_t>(chain_config::PARAMS_COUNT));
+
+   test_utils::with_interface(*this, make_transaction(contract), [&](webassembly::interface& host, auto&) {
+      const auto live = [&]() -> const chain_config& { return control->get_global_properties().configuration; };
+      const auto get  = [&](const std::vector<uint32_t>& ids) {
+         const bytes          packed_ids = pack_ids(ids);
+         std::array<char, 64> out{};
+         const uint32_t       size = host.get_parameters_packed(packed_ids, out);
+         BOOST_REQUIRE_LE(size, out.size());
+         return bytes(out.begin(), out.begin() + size);
+      };
+      const auto check_get = [&](const chain_config& config) {
+         for (const config_parameter& p : parameters) {
+            BOOST_TEST_CONTEXT("id " << p.id) {
+               bytes expected = fc::raw::pack(fc::unsigned_int(1));
+               append(expected, pack_entry(p.id, p.packed(config)));
+               BOOST_CHECK(get({p.id}) == expected);
+            }
+         }
+      };
+      check_get(live());
+
+      chain_config expected = live();
+      bytes        all      = fc::raw::pack(fc::unsigned_int(parameters.size()));
+      for (const config_parameter& p : parameters) {
+         p.step(expected);
+         append(all, pack_entry(p.id, p.packed(expected)));
+      }
+      host.set_parameters_packed(all);
+      for (const config_parameter& p : parameters) {
+         BOOST_TEST_CONTEXT("id " << p.id) {
+            BOOST_CHECK(p.packed(live()) == p.packed(expected));
+         }
+      }
+      BOOST_CHECK(live() == expected);
+      check_get(expected);
+
+      const config_parameter& first = parameters.front();
+      std::array<char, 64>    out{};
+      BOOST_CHECK_EXCEPTION(host.get_parameters_packed(pack_ids({first.id, first.id}), out), config_parse_error,
+                            fc_exception_message_is(fmt::format("duplicate id provided: {}", first.id)));
+      bytes repeated = fc::raw::pack(fc::unsigned_int(2));
+      append(repeated, pack_entry(first.id, first.packed(expected)));
+      append(repeated, pack_entry(first.id, first.packed(expected)));
+      BOOST_CHECK_EXCEPTION(host.set_parameters_packed(repeated), config_parse_error,
+                            fc_exception_message_is(fmt::format("duplicate id provided: {}", first.id)));
    });
 } FC_LOG_AND_RETHROW() }
 

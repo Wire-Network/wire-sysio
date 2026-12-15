@@ -319,7 +319,7 @@ inline DataStream &operator>>(DataStream &s, sysio::chain::data_entry<sysio::cha
 
 /**
  * @brief Packs config stream in the following format:
- * |uint32_t:sequence_length | uint32_t:parameter_id | <various>:parameter_value | ... 
+ * |varuint32:sequence_length | varuint32:parameter_id | <various>:parameter_value | ... 
  * @param s datastream
  * @param selection contains ids range to pack
  * @throws config_parse_error on duplicate or unknown id in selection
@@ -348,7 +348,7 @@ inline DataStream& operator<<( DataStream& s, const sysio::chain::data_range<T, 
 
 /**
  * @brief Unpacks config stream in the following format:
- * |uint32_t:sequence_length | uint32_t:parameter_id | <various>:parameter_value | ... 
+ * |varuint32:sequence_length | varuint32:parameter_id | <various>:parameter_value | ... 
  * @param s datastream
  * @param selection contains config reference where values will be unpacked
  * @throws config_parse_error on duplicate or unknown id in stream

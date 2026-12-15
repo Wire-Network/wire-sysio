@@ -97,7 +97,7 @@ int32_t get_permission_lower_bound( uint64_t account, uint64_t permission,
                                     char* buffer, uint32_t buffer_size );
 
 __attribute__((sysio_wasm_import))
-int32_t get_active_producers( void* producers, uint32_t datalen );
+uint32_t get_active_producers( void* producers, uint32_t datalen );
 __attribute__((sysio_wasm_import))
 void set_proposed_producers( const char* data, uint32_t datalen );
 
@@ -989,8 +989,8 @@ public:
    //
    // Covers the value_ptr<int64_t> out-param path (get_resource_limits), the
    // span<const char> producer paths, and the privileged_check gating on each
-   // set_* op. Small-buffer probes pin the "returns the full size, does not
-   // overflow the caller" rule every variable-size reader follows.
+   // set_* op. Small-buffer probes pin what each variable-size reader returns
+   // and that it does not overflow the caller.
    // =============================================================================
 
    // get_resource_limits with 3 aligned out-pointers -> host writes 3 int64_t
@@ -1054,25 +1054,25 @@ public:
                     "unaccessible_api" );
    }
 
-   // get_active_producers with a buffer sized for at least one producer.
-   // Host returns bytes written, capped by buffer capacity.
+   // get_active_producers returns the bytes it copies: all of the names into a buffer with room for them, the first
+   // byte into a one-byte buffer.
    [[sysio::action]]
    void actprdok() {
       uint64_t buf[64] = {};   // 64 slots * 8 bytes = 512 bytes
-      int32_t rc = get_active_producers( buf, sizeof(buf) );
-      check( rc >= 0, "get_active_producers returned negative size" );
-      check( static_cast<uint32_t>(rc) <= sizeof(buf),
-             "get_active_producers returned more than buffer capacity" );
+      const uint32_t size = get_active_producers( nullptr, 0 );
+      check( size <= sizeof(buf), "more producers than the probe buffer holds" );
+      check( get_active_producers( buf, sizeof(buf) ) == size,
+             "get_active_producers must return the bytes it copied" );
+      check( get_active_producers( buf, 1 ) == 1, "get_active_producers into a one-byte buffer must return 1" );
    }
 
-   // get_active_producers with size=0 -> host returns required bytes without
-   // touching the buffer. Pins the "report required size via zero-size query"
-   // contract.
+   // get_active_producers with size=0 -> host returns the size of the names, a whole number of them, without touching
+   // the buffer.
    [[sysio::action]]
    void actprdsm() {
-      int32_t rc = get_active_producers( nullptr, 0 );
-      check( rc >= 0, "get_active_producers(nullptr, 0) must return required "
-                      "size without writing" );
+      const uint32_t size = get_active_producers( nullptr, 0 );
+      check( size > 0 && size % sizeof(uint64_t) == 0,
+             "get_active_producers(nullptr, 0) must return the size of the names" );
    }
 
    // set_proposed_producers from a non-privileged account -> throws
@@ -1138,7 +1138,8 @@ public:
    //
    // raw::print_fmt takes a format span and a packed-arguments span; the asserts take no condition and always abort.
    // The variable-size readers (read_action_data, raw::get_action, raw::read_transaction) follow the one output rule:
-   // a zero-size buffer skips the copy, a short buffer gets the prefix, and the full size is returned.
+   // a zero-size buffer skips the copy and returns the full size, and a short buffer gets the prefix. For a buffer that
+   // is not empty, read_action_data and raw::read_transaction return the bytes copied, raw::get_action the full size.
    // =============================================================================
 
    // raw::print_fmt with plain text and with an empty format: no arguments, nothing to decode.
@@ -1214,7 +1215,7 @@ public:
       check( raw::get_action( 99, buf, sizeof(buf) ) == -1, "raw::get_action(index=99) must return -1" );
    }
 
-   // raw::read_transaction with adequate buffer. The host returns bytes written.
+   // raw::read_transaction with adequate buffer. The host returns the bytes copied, all of them.
    [[sysio::action]]
    void rtxok() {
       char buf[2048] = {};

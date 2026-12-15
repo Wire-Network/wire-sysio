@@ -14,6 +14,7 @@
 #include <bit>
 #include <climits>
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,19 +27,102 @@
 
 namespace sysio { namespace chain { namespace webassembly {
    namespace {
+      /// A `char` argument. fmt quotes one above 0x7f as an escape only where `char` is signed; its formatter below
+      /// makes `{:?}` of one the same on every target.
+      struct print_char {
+         uint8_t value = 0;
+      };
+
+      /// The largest ASCII character.
+      constexpr uint8_t max_ascii = 0x7f;
+
+      /// Hex digits of a `{:?}` escape.
+      constexpr char hex_digits[] = "0123456789abcdef";
+   } // namespace
+}}} // ns sysio::chain::webassembly
+
+/// Formats a print_char as fmt formats a `char`. For `{:?}` of one above 0x7f it formats `\x01`, which fmt escapes on
+/// every target, with the same spec, and puts the char's hex digits in place of `01`.
+template <>
+struct fmt::formatter<sysio::chain::webassembly::print_char> : fmt::formatter<char> {
+   constexpr auto parse(fmt::format_parse_context& ctx) -> const char* {
+      const char* begin = ctx.begin();
+      const char* end   = fmt::formatter<char>::parse(ctx);
+      quoted_ = end != begin && end[-1] == '?';
+      return end;
+   }
+
+   template <typename Context>
+   auto format(sysio::chain::webassembly::print_char c, Context& ctx) const -> decltype(ctx.out()) {
+      using sysio::chain::webassembly::hex_digits;
+      if (!quoted_ || c.value <= sysio::chain::webassembly::max_ascii)
+         return fmt::formatter<char>::format(static_cast<char>(c.value), ctx);
+      constexpr char             placeholder = '\x01';
+      constexpr std::string_view escape      = "\\x01'";
+      fmt::memory_buffer         text;
+      Context                    text_ctx(fmt::appender(text), ctx.args(), ctx.locale());
+      fmt::formatter<char>::format(placeholder, text_ctx);
+      const size_t at = std::string_view(text.data(), text.size()).find(escape);
+      if (at != std::string_view::npos) {
+         text[at + 2] = hex_digits[c.value >> 4];
+         text[at + 3] = hex_digits[c.value & 0x0f];
+      }
+      return std::copy(text.begin(), text.end(), ctx.out());
+   }
+
+ private:
+   bool quoted_ = false;
+};
+
+namespace sysio { namespace chain { namespace webassembly {
+   namespace {
       /// A content problem in a print_fmt call. Caught inside print_fmt, which prints the reason as a marker.
       struct print_error {
          std::string reason;
       };
+
+      /// fmt's precision for `f` notation without one.
+      constexpr size_t default_fixed_precision = 6;
+
+      /// Decimal digits before the point of a floating-point value in `f` notation, from its biased binary exponent: a
+      /// finite value below 2^(e+1) has at most floor((e + 1) * log10 2) + 1 of them. None for infinity or NaN.
+      constexpr size_t integer_digits(uint64_t biased_exponent, uint64_t max_biased_exponent, uint64_t bias) {
+         constexpr uint64_t log10_2_numerator   = 30103; // log10 2, rounded up
+         constexpr uint64_t log10_2_denominator = 100000;
+         if (biased_exponent == max_biased_exponent)
+            return 0;
+         if (biased_exponent < bias)
+            return 1;
+         return (biased_exponent - bias + 1) * log10_2_numerator / log10_2_denominator + 1;
+      }
+
+      /// Digits before the point of a `float` in `f` notation; see integer_digits.
+      constexpr size_t float_integer_digits(uint32_t bits) {
+         constexpr uint32_t mantissa_bits = 23, exponent_mask = 0xff, bias = 127;
+         return integer_digits((bits >> mantissa_bits) & exponent_mask, exponent_mask, bias);
+      }
+
+      /// Digits before the point of a `double` in `f` notation; see integer_digits.
+      constexpr size_t double_integer_digits(uint64_t bits) {
+         constexpr uint64_t mantissa_bits = 52, exponent_mask = 0x7ff, bias = 1023;
+         return integer_digits((bits >> mantissa_bits) & exponent_mask, exponent_mask, bias);
+      }
+
+      static_assert(double_integer_digits(0x7fefffffffffffff) == 309); // the largest double
+      static_assert(double_integer_digits(0x3ff0000000000000) == 1);   // 1.0
+      static_assert(double_integer_digits(0x408f380000000000) == 4);   // 999.0
+      static_assert(float_integer_digits(0x7f7fffff) == 39);           // the largest float
 
       constexpr char print_error_prefix[] = "<print_fmt error: ";
       constexpr char print_error_suffix[] = ">";
 
       /// What the format check needs to know of an argument.
       struct arg_info {
-         std::optional<uint64_t> integer;       ///< its value, if a dynamic width or precision may use it
-         size_t                  text_size = 0; ///< bytes of text it prints as, up to the output limit
-         bool                    is_float  = false;
+         std::optional<uint64_t> integer;                    ///< its value, if a dynamic width or precision may use it
+         size_t                  text_size          = 0;     ///< bytes of text it prints as, up to the output limit
+         bool                    is_float           = false;
+         size_t                  integer_digits     = 0;     ///< of a floating-point argument in `f` notation
+         bool                    outside_char_range = false; ///< an integer outside [0, 255], which `{:c}` refuses
       };
       using arg_infos = std::vector<arg_info>;
 
@@ -102,8 +186,8 @@ namespace sysio { namespace chain { namespace webassembly {
          while (!reader.done()) {
             if (infos.size() == max_print_args)
                throw print_error{fmt::format("more than {} arguments", max_print_args)};
-            const uint8_t tag_byte = reader.read_byte();
-            const auto tag = magic_enum::enum_cast<print_arg_type>(tag_byte);
+            const uint8_t                       tag_byte = reader.read_byte();
+            const std::optional<print_arg_type> tag      = magic_enum::enum_cast<print_arg_type>(tag_byte);
             if (!tag)
                throw print_error{fmt::format("unknown argument tag {}", tag_byte)};
             arg_info info;
@@ -114,35 +198,44 @@ namespace sysio { namespace chain { namespace webassembly {
             };
             switch (*tag) {
                case print_arg_type::i64: {
-                  const auto v = static_cast<int64_t>(reader.read_le<uint64_t>());
+                  const int64_t v = static_cast<int64_t>(reader.read_le<uint64_t>());
                   if (v >= 0)
                      info.integer = static_cast<uint64_t>(v);
+                  info.outside_char_range = v < 0 || v > static_cast<int64_t>(max_print_char_code);
                   store.push_back(v);
                   break;
                }
                case print_arg_type::u64: {
                   const uint64_t v = reader.read_le<uint64_t>();
-                  info.integer = v;
+                  info.integer            = v;
+                  info.outside_char_range = v > max_print_char_code;
                   store.push_back(v);
                   break;
                }
                case print_arg_type::i128: {
-                  const auto v = static_cast<__int128>(reader.read_le<unsigned __int128>());
+                  const __int128 v = static_cast<__int128>(reader.read_le<unsigned __int128>());
+                  info.outside_char_range = v < 0 || v > static_cast<__int128>(max_print_char_code);
                   store.push_back(v);
                   break;
                }
                case print_arg_type::u128: {
-                  store.push_back(reader.read_le<unsigned __int128>());
+                  const unsigned __int128 v = reader.read_le<unsigned __int128>();
+                  info.outside_char_range = v > max_print_char_code;
+                  store.push_back(v);
                   break;
                }
                case print_arg_type::f32: {
-                  info.is_float = true;
-                  store.push_back(std::bit_cast<float>(reader.read_le<uint32_t>()));
+                  const uint32_t bits = reader.read_le<uint32_t>();
+                  info.is_float       = true;
+                  info.integer_digits = float_integer_digits(bits);
+                  store.push_back(std::bit_cast<float>(bits));
                   break;
                }
                case print_arg_type::f64: {
-                  info.is_float = true;
-                  store.push_back(std::bit_cast<double>(reader.read_le<uint64_t>()));
+                  const uint64_t bits = reader.read_le<uint64_t>();
+                  info.is_float       = true;
+                  info.integer_digits = double_integer_digits(bits);
+                  store.push_back(std::bit_cast<double>(bits));
                   break;
                }
                case print_arg_type::f128: {
@@ -151,8 +244,10 @@ namespace sysio { namespace chain { namespace webassembly {
                   const unsigned __int128 bits = reader.read_le<unsigned __int128>();
                   static_assert(sizeof(f) == sizeof(bits));
                   std::memcpy(&f, &bits, sizeof(f));
-                  info.is_float = true;
-                  store.push_back(from_softfloat64(f128M_to_f64(&f)));
+                  const softfloat64_t as_double = f128M_to_f64(&f);
+                  info.is_float       = true;
+                  info.integer_digits = double_integer_digits(as_double.v);
+                  store.push_back(from_softfloat64(as_double));
                   break;
                }
                case print_arg_type::boolean: {
@@ -163,7 +258,7 @@ namespace sysio { namespace chain { namespace webassembly {
                   break;
                }
                case print_arg_type::character: {
-                  store.push_back(static_cast<char>(reader.read_byte()));
+                  store.push_back(print_char{reader.read_byte()});
                   break;
                }
                case print_arg_type::string: {
@@ -189,8 +284,9 @@ namespace sysio { namespace chain { namespace webassembly {
          }
       }
 
-      /// Refuses what fmt would do too much work for: widths and precisions above max_print_width, and fields with a
-      /// precision that count more than max_print_precision_total together. Drops the locale flag `L` so output never
+      /// Refuses what fmt would do too much work for: widths and precisions above max_print_width, and fields that count
+      /// more than max_print_field_work together (see count_field). Refuses `{:c}` of an integer outside [0, 255].
+      /// Drops the locale flag `L` so output never
       /// depends on a node's locale. Walks the replacement fields with the std::format grammar; a field it cannot read
       /// is refused.
       class format_limit_checker {
@@ -278,15 +374,23 @@ namespace sysio { namespace chain { namespace webassembly {
             return is_digit(peek()) ? number() : 0;
          }
 
-         /// Counts what fmt computes for a field with a precision before the precision cuts it: all of a quoted text,
-         /// and the digits of a floating-point number.
-         void add_precision_field(size_t id, size_t precision, bool quoted) {
+         /// Counts the work fmt does for a field beyond what it prints: a field that quotes text escapes all of its
+         /// argument, twice with a width or precision; a floating-point field computes the digits of its precision, and
+         /// in `f` notation also those before the point, with a precision of 6 when it has none.
+         void count_field(size_t id, bool has_width, bool has_precision, size_t precision, char type) {
             if (id >= infos_.size())
                return;
-            precision_total_ += quoted ? infos_[id].text_size : infos_[id].is_float ? precision : 0;
-            if (precision_total_ > max_print_precision_total)
-               throw print_error{fmt::format("fields with a precision above {} bytes in total",
-                                             max_print_precision_total)};
+            const arg_info& info = infos_[id];
+            if (type == '?') {
+               field_work_ += info.text_size * (has_width || has_precision ? 2 : 1);
+            } else if (info.is_float) {
+               field_work_ += has_precision ? precision : 0;
+               if (type == 'f' || type == 'F')
+                  field_work_ += info.integer_digits + (has_precision ? 0 : default_fixed_precision);
+            }
+            if (field_work_ > max_print_field_work)
+               throw print_error{fmt::format("quoted text and float digits above {} bytes in total",
+                                             max_print_field_work)};
          }
 
          /// Length of the UTF-8 code point at `at`, for the fill character. The top bits of its lead byte give it.
@@ -297,7 +401,7 @@ namespace sysio { namespace chain { namespace webassembly {
                size_t        length;  ///< bytes in the code point
             };
             constexpr lead_pattern patterns[] = {{7, 0b0, 1}, {5, 0b110, 2}, {4, 0b1110, 3}, {3, 0b11110, 4}};
-            const auto lead = static_cast<unsigned char>(fmt_[at]);
+            const unsigned char lead = static_cast<unsigned char>(fmt_[at]);
             for (const lead_pattern& p : patterns)
                if ((lead >> p.shift) == p.bits)
                   return p.length;
@@ -322,6 +426,7 @@ namespace sysio { namespace chain { namespace webassembly {
             if (sign_chars.find(peek()) != std::string_view::npos && peek() != '\0') ++pos_;
             if (peek() == '#') ++pos_;
             if (peek() == '0') ++pos_;
+            const bool has_width = peek() == '{' || is_digit(peek());
             width_or_precision();
             const bool has_precision = peek() == '.';
             size_t     precision     = 0;
@@ -332,9 +437,11 @@ namespace sysio { namespace chain { namespace webassembly {
                precision = width_or_precision();
             }
             if (peek() == 'L') { locale_flags_.push_back(pos_); ++pos_; }
-            if (has_precision)
-               add_precision_field(id, precision, peek() == '?');
-            if (peek() != '\0' && type_chars.find(peek()) != std::string_view::npos) ++pos_;
+            const char type = peek() != '\0' && type_chars.find(peek()) != std::string_view::npos ? peek() : '\0';
+            count_field(id, has_width, has_precision, precision, type);
+            if (type == 'c' && id < infos_.size() && infos_[id].outside_char_range)
+               throw print_error{fmt::format("{{:c}} needs an integer in [0, {}]", max_print_char_code)};
+            if (type != '\0') ++pos_;
             if (peek() != '}')
                throw print_error{"unsupported format spec"};
             ++pos_;
@@ -344,9 +451,11 @@ namespace sysio { namespace chain { namespace webassembly {
          const arg_infos&    infos_;
          size_t              pos_ = 0;
          size_t              next_automatic_ = 0;
-         size_t              precision_total_ = 0;  ///< see add_precision_field
+         size_t              field_work_ = 0;  ///< see count_field
          std::vector<size_t> locale_flags_;  ///< positions of `L` flags to drop
       };
+
+      static_assert(FMT_VERSION == 120000, "print_fmt formats with fmt 12.0.0, the version the CDT's native tester bundles");
 
       /// fmt's output, up to the output limit. A write past it fills the buffer and then throws a print_error, through
       /// fmt's ordinary error path.

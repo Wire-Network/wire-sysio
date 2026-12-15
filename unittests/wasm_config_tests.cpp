@@ -899,13 +899,16 @@ static const char access_biggest_memory_wast[] = R"=====(
 )
 )=====";
 
+// Grows memory by the pages the action name holds, then copies nothing to one byte past the end of memory: an empty
+// copy may start anywhere up to the end, so this checks the address against the grown size.
 static const char intrinsic_biggest_memory_wast[] = R"=====(
 (module
   (import "env" "memcpy" (func $memcpy (param i32 i32 i32) (result i32)))
   (memory 0)
   (func (export "apply") (param i64 i64 i64)
     (drop (grow_memory (i32.wrap/i64 (get_local 2))))
-    (drop (call $memcpy (i32.mul (i32.wrap/i64 (get_local 2)) (i32.const 65536)) (i32.const 0) (i32.const 0)))
+    (drop (call $memcpy (i32.add (i32.mul (i32.wrap/i64 (get_local 2)) (i32.const 65536)) (i32.const 1))
+                        (i32.const 0) (i32.const 0)))
   )
 )
 )=====";
@@ -1338,10 +1341,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( get_wasm_parameters_test, T, validating_testers )
       chain.push_transaction(trx);
    };
 
-   BOOST_CHECK_THROW(check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config(original_params))), unaccessible_api);
-
-   chain.set_privileged("test"_n);
-
+   // The account is not privileged: any contract may read the parameters.
    check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config(original_params)));
    // Extra space is left unmodified
    check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config(original_params), static_cast<unsigned char>(0xFF)));

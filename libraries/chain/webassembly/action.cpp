@@ -3,11 +3,11 @@
 #include <sysio/chain/global_property_object.hpp>
 
 namespace sysio { namespace chain { namespace webassembly {
-   int32_t interface::read_action_data(span<char> memory) const {
-      return copy_to_buffer( context.get_action().data, memory );
+   uint32_t interface::read_action_data(span<char> memory) const {
+      return copy_to_buffer( context.get_action().data, memory, reader_result::bytes_copied );
    }
 
-   int32_t interface::action_data_size() const {
+   uint32_t interface::action_data_size() const {
       return context.get_action().data.size();
    }
 

@@ -115,4 +115,26 @@ BOOST_AUTO_TEST_CASE(compress) try {
 
 } FC_LOG_AND_RETHROW();
 
+// The compression yields after its first round and after every hundredth one from there, so a caller's deadline check
+// runs for any number of rounds but zero.
+BOOST_AUTO_TEST_CASE(compress_yields_every_hundred_rounds) try {
+    constexpr size_t state_size  = 64;
+    constexpr size_t offset_size = 8;
+    const bytes      state(state_size);
+    const bytes      message(blake2b_wrapper::BLAKE2B_BLOCKBYTES);
+    const bytes      offset(offset_size);
+
+    const std::vector<std::pair<uint32_t, uint32_t>> rounds_and_yields = {
+        {0, 0}, {1, 1}, {99, 1}, {100, 1}, {101, 2}, {200, 2}, {201, 3}, {1000, 10},
+    };
+    for (const auto& [rounds, yields] : rounds_and_yields) {
+        BOOST_TEST_CONTEXT(rounds << " rounds") {
+            uint32_t         count = 0;
+            yield_function_t yield = [&count]() { ++count; };
+            BOOST_CHECK(std::holds_alternative<bytes>(blake2b(rounds, state, message, offset, offset, true, yield)));
+            BOOST_CHECK_EQUAL(count, yields);
+        }
+    }
+} FC_LOG_AND_RETHROW();
+
 BOOST_AUTO_TEST_SUITE_END()

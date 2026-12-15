@@ -5,6 +5,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <variant>
 
@@ -253,30 +255,34 @@ BOOST_AUTO_TEST_CASE(validate_accepts_well_formed_policy) try {
    BOOST_CHECK_NO_THROW(pol.validate());
 } FC_LOG_AND_RETHROW()
 
-// proposer_policy::validate() caps producer count at config::max_producers.
-// Tested directly against validate() rather than through set_producer_schedule
-// because creating > max_producers accounts in one test exhausts block CPU
-// budget. The intrinsic wiring is already exercised by the other tests in this
+// proposer_policy::validate() caps producer count at config::max_producers: exactly that many validate, one more does
+// not. Tested directly against validate() rather than through set_producer_schedule because creating > max_producers
+// accounts in one test exhausts block CPU budget. The intrinsic wiring is already exercised by the other tests in this
 // suite; this test verifies the specific branch in validate().
 BOOST_AUTO_TEST_CASE(validate_rejects_too_many_producers) try {
-   proposer_policy pol;
-   const size_t n = config::max_producers + 1;
-   pol.proposer_schedule.version = 1;
-   pol.proposer_schedule.producers.reserve(n);
-   // Build deterministic valid account names ("paa", "pab", ..., "pzz", ...).
-   for (size_t i = 0; i < n; ++i) {
-      std::string nm = "p";
-      for (size_t v = i; nm.size() < 12; ) {
-         nm.push_back(static_cast<char>('a' + (v % 26)));
-         v /= 26;
-         if (v == 0) break;
+   static_assert(config::max_producers == 125, "the producer limit this test pins");
+   const auto policy_of = [](size_t n) {
+      proposer_policy pol;
+      pol.proposer_schedule.version = 1;
+      pol.proposer_schedule.producers.reserve(n);
+      // Build deterministic valid account names ("pa", "pb", ..., "pab", ...).
+      for (size_t i = 0; i < n; ++i) {
+         std::string nm = "p";
+         for (size_t v = i; nm.size() < 12; ) {
+            nm.push_back(static_cast<char>('a' + (v % 26)));
+            v /= 26;
+            if (v == 0) break;
+         }
+         pol.proposer_schedule.producers.push_back(
+            producer_authority{ account_name{nm},
+                                block_signing_authority_v0{ 1, {{ get_public_key(account_name{nm}, "bs1"), 1 }} } });
       }
-      pol.proposer_schedule.producers.push_back(
-         producer_authority{ account_name{nm},
-                             block_signing_authority_v0{ 1, {{ get_public_key(account_name{nm}, "bs1"), 1 }} } });
-   }
-   BOOST_CHECK_EXCEPTION(pol.validate(), producer_schedule_exception,
-      fc_exception_message_contains("exceeds max"));
+      return pol;
+   };
+   BOOST_CHECK_NO_THROW(policy_of(config::max_producers).validate());
+   BOOST_CHECK_EXCEPTION(policy_of(config::max_producers + 1).validate(), producer_schedule_exception,
+      fc_exception_message_is(fmt::format("producer count ({}) exceeds max ({})", config::max_producers + 1,
+                                          config::max_producers)));
 } FC_LOG_AND_RETHROW()
 
 // One block may carry a signature for every key named by its producer authority. Bound that

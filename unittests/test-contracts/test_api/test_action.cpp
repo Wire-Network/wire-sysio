@@ -24,10 +24,10 @@ void test_action::read_action_normal() {
    total = read_action_data( buffer, 100 );
    sysio_assert(total == sizeof(dummy_action) , "read_action(100)" );
 
-   // A short buffer gets the prefix, and the full size comes back.
+   // A short buffer gets the prefix, and the bytes copied come back.
    memset( buffer, 0xff, sizeof(buffer) );
    total = read_action_data(buffer, 5);
-   sysio_assert( total == sizeof(dummy_action) , "read_action(5)" );
+   sysio_assert( total == 5 , "read_action(5)" );
    sysio_assert( static_cast<unsigned char>(buffer[5]) == 0xff, "read_action(5) copies 5 bytes" );
 
    total = read_action_data(buffer, sizeof(dummy_action) );

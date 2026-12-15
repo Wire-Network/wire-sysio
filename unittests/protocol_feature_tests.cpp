@@ -1758,9 +1758,8 @@ BOOST_AUTO_TEST_CASE( get_parameters_packed_test ) { try {
                                   alice_account,
                                   action_name(),
                                   {} );
-   //ensure priviledged intrinsic cannot be called by regular account
-   BOOST_REQUIRE_EQUAL(c.push_action(std::move(action_non_priv), alice_account.to_uint64_t()),
-                       c.error("alice does not have permission to call this API"));
+   // get_parameters_packed only reads, so an account that is not privileged may call it too
+   BOOST_REQUIRE_EQUAL(c.push_action(std::move(action_non_priv), alice_account.to_uint64_t()), c.success());
 
 } FC_LOG_AND_RETHROW() }
 

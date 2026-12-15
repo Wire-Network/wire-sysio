@@ -52,7 +52,9 @@ namespace sysio { namespace chain { namespace webassembly {
                                       false
                                     );
          return true;
-      } catch( const authorization_exception& e ) {}
+      } catch( const authorization_exception& ) {
+      } catch( const permission_query_exception& ) { // an action names a permission that does not exist
+      }
 
       return false;
    }

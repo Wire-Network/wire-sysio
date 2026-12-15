@@ -223,9 +223,10 @@ void test_transaction::test_read_transaction() {
    std::vector<char> buf( size );
    const uint32_t read = sysio::read_transaction( buf.data(), size );
    sysio_assert( size == read, "read_transaction failed");
-   // A short buffer receives the prefix, and the full size is still returned.
+   // A short buffer receives the prefix, and the bytes copied are returned.
    char prefix[4];
-   sysio_assert( sysio::read_transaction( prefix, sizeof(prefix) ) == size, "short read must return the full size" );
+   sysio_assert( sysio::read_transaction( prefix, sizeof(prefix) ) == sizeof(prefix),
+                 "short read must return the bytes copied" );
    sysio_assert( std::memcmp( prefix, buf.data(), sizeof(prefix) ) == 0, "short read must copy the prefix" );
    print( sysio::sha256( buf.data(), read ) );
 }

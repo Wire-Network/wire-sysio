@@ -301,16 +301,16 @@ struct host_function_registrator {
    }                                                                                                                   \
    inline static auto NAME##_registrator = NAME##_registrator_impl();
 
-// privileged api
+// privileged api: the functions that change chain state need a privileged account; the reads are open to every contract
 REGISTER_HOST_FUNCTION(preactivate_feature, privileged_check);
 REGISTER_HOST_FUNCTION(set_resource_limits, privileged_check);
-REGISTER_HOST_FUNCTION(get_resource_limits, privileged_check);
-REGISTER_HOST_FUNCTION(get_parameters_packed, privileged_check);
+REGISTER_HOST_FUNCTION(get_resource_limits);
+REGISTER_HOST_FUNCTION(get_parameters_packed);
 REGISTER_HOST_FUNCTION(set_parameters_packed, privileged_check);
-REGISTER_HOST_FUNCTION(get_wasm_parameters_packed, privileged_check);
+REGISTER_HOST_FUNCTION(get_wasm_parameters_packed);
 REGISTER_HOST_FUNCTION(set_wasm_parameters_packed, privileged_check);
 REGISTER_HOST_FUNCTION(set_proposed_producers, privileged_check);
-REGISTER_HOST_FUNCTION(is_privileged, privileged_check);
+REGISTER_HOST_FUNCTION(is_privileged);
 REGISTER_HOST_FUNCTION(set_privileged, privileged_check);
 REGISTER_HOST_FUNCTION(set_finalizers, privileged_check);
 

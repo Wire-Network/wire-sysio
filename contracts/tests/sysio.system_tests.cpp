@@ -209,7 +209,7 @@ BOOST_FIXTURE_TEST_CASE( producer_wtmsig, sysio_system_tester ) try {
       {.key = get_public_key("alice1111111"_n, "many5"), .weight = 1});
    alice_producer_authority.authority = alice_signing_authority;
    BOOST_REQUIRE_EQUAL(
-      error("assertion failure with message: producer authority cannot contain more than 5 keys"),
+      error("assertion failure with message: invalid producer authority"),
       push_action( "alice1111111"_n, "regproducer2"_n, mvo()
                    ("producer",  "alice1111111")
                    ("producer_authority", alice_producer_authority.get_abi_variant()["authority"])

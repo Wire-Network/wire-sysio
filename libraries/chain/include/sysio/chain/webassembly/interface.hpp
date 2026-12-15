@@ -39,7 +39,7 @@ namespace webassembly {
 
          /**
           * Get the resource limits of an account. They are all zero for a retired account whose resources the
-          * retireacct action released.
+          * retireacct action released. Any contract may call it.
           *
           * @ingroup privileged
           *
@@ -93,6 +93,8 @@ namespace webassembly {
            *
            * - max_call_depth
            * The maximum number of functions that may be on the stack. Enforced when an action is executed.
+           *
+           * Any contract may call it.
            *
            * @ingroup privileged
            *
@@ -150,13 +152,13 @@ namespace webassembly {
 
          /**
           * Retrieve the blockchain config parameters.
-          * The input buffer is a packed data stream which represents an encoded sequence of parameter_id pairs with the following format:
+          * The input buffer is a packed sequence of parameter ids:
           * |varuint32:sequence_length | varuint32:parameter_id | ...
-          * The output buffer is a packed data stream which represents an encoded sequence of parameter_id:paramter_value pairs with the following format:
+          * The output buffer is a packed sequence of parameter_id:parameter_value pairs, one for each id of the input
+          * and in the same order:
           * |varuint32:sequence_length | varuint32:parameter_id | <various>:parameter_value | ...
-          * The encoding of parameter_values should be specific to the parameter being set
-          * The output buffer format should be valid input for set_parameters_packed.
-          * For each known parameter_id in the input sequence there should be an associated entry in the output sequence with the current encoded parameter_value.
+          * Each parameter_value is packed as the type of its chain_config field. The output is valid input for
+          * set_parameters_packed. Any contract may call it.
           *
           * @brief Retrieve the blockchain config parameters.
           * @ingroup privileged
@@ -190,7 +192,7 @@ namespace webassembly {
          void set_parameters_packed( span<const char> packed_parameters );
 
          /**
-          * Check if an account is privileged.
+          * Check if an account is privileged. Any contract may call it.
           *
           * @ingroup privileged
           * @param account - name of the account to be checked.
@@ -276,9 +278,10 @@ namespace webassembly {
           * @param[out] producers - output byte buffer receiving the 8-byte names of the current active producers. A
           *    short buffer receives the prefix.
           *
-          * @return the full size of the names in bytes.
+          * @return the bytes copied, `min(producers.size(), full size)`, or the full size of the names in bytes when
+          *    the buffer is empty.
          */
-         int32_t get_active_producers(span<char> producers) const;
+         uint32_t get_active_producers(span<char> producers) const;
 
          /**
           * Tests a given public key with the recovered public key from digest and signature.
@@ -401,7 +404,7 @@ namespace webassembly {
           *                     Trailing bytes abort.
           *
           * @retval true if transaction is authorized.
-          * @retval false otherwise.
+          * @retval false otherwise, including when an action names a permission that does not exist.
          */
          bool check_transaction_authorization(span<const char> trx_data, span<const char> pubkeys_data, span<const char> perms_data) const;
 
@@ -466,7 +469,8 @@ namespace webassembly {
           * Add the specified account to set of accounts to be notified.
           *
           * @ingroup authorization
-          * @param recipient - account to be notified.
+          * @param recipient - account to be notified. An account that does not exist aborts with
+          *    action_validate_exception.
          */
          void require_recipient(account_name recipient);
 
@@ -584,9 +588,10 @@ namespace webassembly {
           * @ingroup action
           * @param memory - receives the action data. A short buffer receives the prefix.
           *
-          * @return the full size of the action data.
+          * @return the bytes copied, `min(memory.size(), full size)`, or the full size of the action data when the
+          *    buffer is empty.
          */
-         int32_t read_action_data(span<char> memory) const;
+         uint32_t read_action_data(span<char> memory) const;
 
          /**
           * Get the length of the current action's data field. This method is useful for dynamically sized actions.
@@ -594,7 +599,7 @@ namespace webassembly {
           * @ingroup action
           * @return the length of the current action's data field
          */
-         int32_t action_data_size() const;
+         uint32_t action_data_size() const;
 
          /**
           * Get the current receiver of the action.
@@ -643,6 +648,9 @@ namespace webassembly {
          // Reads copy into caller buffers. A zero-size buffer skips the copy and a short buffer truncates it. When a
          // row is found, the size reported is the field's full size either way, so a contract can size a buffer from
          // it. Offsets exist on value reads only: an offset at or past the end copies nothing.
+         //
+         // An output, a buffer or a size, may not overlap any other argument: the call aborts with wasm_exception
+         // "pointers not allowed to alias". Inputs may overlap each other. Address 0 is an ordinary address.
          //
          // Writes apply to the executing contract's (`receiver`) tables. The RAM check is per action, for unprivileged
          // receivers, and a payer other than the receiver must authorize with sysio.payer. Payer 0 (the CDT
@@ -759,7 +767,7 @@ namespace webassembly {
           * @param key - destination for the key
           * @param value - destination for the value
           * @param key_size - [out] full key size, 0 at end
-          * @param value_size - [out] full value size, 0 at end. Must not overlap any other argument
+          * @param value_size - [out] full value size, 0 at end
           * @return kv_status: ok or end
           */
          int32_t  kv_it_next(int32_t handle, span<char> key, span<char> value,
@@ -772,7 +780,7 @@ namespace webassembly {
           * @param key - destination for the key
           * @param value - destination for the value
           * @param key_size - [out] full key size, 0 at end
-          * @param value_size - [out] full value size, 0 at end. Must not overlap any other argument
+          * @param value_size - [out] full value size, 0 at end
           * @return kv_status: ok or end
           */
          int32_t  kv_it_prev(int32_t handle, span<char> key, span<char> value,
@@ -786,7 +794,7 @@ namespace webassembly {
           * @param key - destination for the key
           * @param value - destination for the value
           * @param key_size - [out] full key size, 0 at end
-          * @param value_size - [out] full value size, 0 at end. Must not overlap any other argument
+          * @param value_size - [out] full value size, 0 at end
           * @return kv_status: ok or end
           */
          int32_t  kv_it_lower_bound(int32_t handle, span<const char> seek, span<char> key, span<char> value,
@@ -800,7 +808,7 @@ namespace webassembly {
           * @param key - destination for the key
           * @param value - destination for the value
           * @param key_size - [out] full key size, 0 unless the status is ok
-          * @param value_size - [out] full value size, 0 unless the status is ok. Must not overlap any other argument
+          * @param value_size - [out] full value size, 0 unless the status is ok
           * @return kv_status: ok; end; no_row if no row is stored at the current key
           */
          int32_t  kv_it_read(int32_t handle, uint32_t offset, span<char> key, span<char> value,
@@ -838,7 +846,7 @@ namespace webassembly {
           * @param sec_key - destination for the secondary key
           * @param pri_key - destination for the primary key
           * @param sec_size - [out] full secondary key size, 0 at end
-          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap any other argument
+          * @param pri_size - [out] full primary key size, 0 at end
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_next(int32_t handle, span<char> sec_key, span<char> pri_key,
@@ -851,7 +859,7 @@ namespace webassembly {
           * @param sec_key - destination for the secondary key
           * @param pri_key - destination for the primary key
           * @param sec_size - [out] full secondary key size, 0 at end
-          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap any other argument
+          * @param pri_size - [out] full primary key size, 0 at end
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_prev(int32_t handle, span<char> sec_key, span<char> pri_key,
@@ -865,7 +873,7 @@ namespace webassembly {
           * @param sec_key - destination for the secondary key
           * @param pri_key - destination for the primary key
           * @param sec_size - [out] full secondary key size, 0 at end
-          * @param pri_size - [out] full primary key size, 0 at end. Must not overlap any other argument
+          * @param pri_size - [out] full primary key size, 0 at end
           * @return kv_status: ok or end
           */
          int32_t  kv_idx_lower_bound(int32_t handle, span<const char> seek, span<char> sec_key, span<char> pri_key,
@@ -878,8 +886,7 @@ namespace webassembly {
           * @param sec_key - destination for the secondary key
           * @param pri_key - destination for the primary key
           * @param sec_size - [out] full secondary key size, 0 unless the status is ok
-          * @param pri_size - [out] full primary key size, 0 unless the status is ok. Must not overlap any other
-          *    argument
+          * @param pri_size - [out] full primary key size, 0 unless the status is ok
           * @return kv_status: ok; end; no_row if no entry is stored at the current position
           */
          int32_t  kv_idx_read(int32_t handle, span<char> sec_key, span<char> pri_key,
@@ -924,9 +931,10 @@ namespace webassembly {
           * @ingroup transaction
           * @param[out] data - receives the packed transaction. A short buffer receives the prefix.
           *
-          * @return the full packed size of the transaction.
+          * @return the bytes copied, `min(data.size(), full size)`, or the full packed size of the transaction when the
+          *    buffer is empty.
          */
-         int32_t read_transaction(span<char> data) const;
+         uint32_t read_transaction(span<char> data) const;
 
          /**
           * Retrieve the indicated action from the active transaction.
@@ -983,8 +991,8 @@ namespace webassembly {
           * @param base        - BASE, at most config::max_mod_exp_operand_size bytes; larger aborts.
           * @param exp         - EXPONENT.
           * @param modulus     - MODULUS, at most config::max_mod_exp_operand_size bytes; larger aborts.
-          * @param[out] out    - the result (BASE**EXPONENT) % MODULUS. Must be the size of modulus.
-          * @return              -1 for a zero-length modulus, 0 otherwise
+          * @param[out] out    - the result (BASE**EXPONENT) % MODULUS. A size other than the size of modulus aborts.
+          * @return              -1 for an empty modulus, 0 otherwise
           * @note The computation calls checktime between steps, so the transaction deadline bounds the exponent.
          */
          int32_t mod_exp(span<const char> base, span<const char> exp, span<const char> modulus, span<char> out) const;

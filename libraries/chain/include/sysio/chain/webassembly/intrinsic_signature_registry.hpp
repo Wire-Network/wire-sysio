@@ -62,7 +62,7 @@ SYS_PIN_INTRINSIC( set_privileged,
 // Producers
 // =============================================================================
 SYS_PIN_INTRINSIC( get_active_producers,
-                   int32_t (interface::*)(span<char>) const );
+                   uint32_t (interface::*)(span<char>) const );
 
 // =============================================================================
 // Crypto -- hashes + signature recovery
@@ -136,9 +136,9 @@ SYS_PIN_INTRINSIC( sysio_exit,
 // Action
 // =============================================================================
 SYS_PIN_INTRINSIC( read_action_data,
-                   int32_t (interface::*)(span<char>) const );
+                   uint32_t (interface::*)(span<char>) const );
 SYS_PIN_INTRINSIC( action_data_size,
-                   int32_t (interface::*)() const );
+                   uint32_t (interface::*)() const );
 SYS_PIN_INTRINSIC( current_receiver,
                    name (interface::*)() const );
 SYS_PIN_INTRINSIC( set_action_return_value,
@@ -211,7 +211,7 @@ SYS_PIN_INTRINSIC( memset,
 SYS_PIN_INTRINSIC( send_inline,
                    void (interface::*)(span<const char>) );
 SYS_PIN_INTRINSIC( read_transaction,
-                   int32_t (interface::*)(span<char>) const );
+                   uint32_t (interface::*)(span<char>) const );
 SYS_PIN_INTRINSIC( get_action,
                    int32_t (interface::*)(uint32_t, span<char>) const );
 

@@ -9,12 +9,12 @@
             "fields": [
                 {
                     "name": "cfg",
-                    "type": "wasm_config"
+                    "type": "wasm_parameters"
                 }
             ]
         },
         {
-            "name": "wasm_config",
+            "name": "wasm_parameters",
             "base": "",
             "fields": [
                 {

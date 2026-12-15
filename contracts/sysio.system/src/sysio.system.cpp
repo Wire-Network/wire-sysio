@@ -49,26 +49,11 @@ namespace sysiosystem {
       set_blockchain_parameters( params );
    }
 
-   // The limits on contract WebAssembly modules
-   struct wasm_parameters
-   {
-      uint32_t max_mutable_global_bytes;
-      uint32_t max_table_elements;
-      uint32_t max_section_elements;
-      uint32_t max_linear_memory_init;
-      uint32_t max_func_local_bytes;
-      uint32_t max_nested_structures;
-      uint32_t max_symbol_bytes;
-      uint32_t max_module_bytes;
-      uint32_t max_code_bytes;
-      uint32_t max_pages;
-      uint32_t max_call_depth;
-   };
-
    /// Largest wasm module, and largest function body, `setcode` accepts under every preset.
    static constexpr uint32_t max_wasm_bytes = 4*1024*1024;
 
-   static constexpr wasm_parameters default_limits = {
+   /// The wasm limits `wasmcfg` sets for "default" and "low".
+   static constexpr sysio::wasm_parameters default_limits = {
        .max_mutable_global_bytes = 1024,
        .max_table_elements = 1024,
        .max_section_elements = 8192,
@@ -82,7 +67,8 @@ namespace sysiosystem {
        .max_call_depth = 251
    };
 
-   static constexpr wasm_parameters high_limits = {
+   /// The wasm limits `wasmcfg` sets for "high".
+   static constexpr sysio::wasm_parameters high_limits = {
        .max_mutable_global_bytes = 8192,
        .max_table_elements = 8192,
        .max_section_elements = 8192,
@@ -96,25 +82,16 @@ namespace sysiosystem {
        .max_call_depth = 1024
    };
 
-   extern "C" [[sysio::wasm_import]] void set_wasm_parameters_packed( const void*, size_t );
-
-   void set_wasm_parameters( const wasm_parameters& params )
-   {
-      char buf[sizeof(uint32_t) + sizeof(params)] = {};
-      memcpy(buf + sizeof(uint32_t), &params, sizeof(params));
-      set_wasm_parameters_packed( buf, sizeof(buf) );
-   }
-
    void system_contract::wasmcfg( const name& settings )
    {
       require_auth( get_self() );
       if( settings == "default"_n || settings == "low"_n )
       {
-         set_wasm_parameters( default_limits );
+         sysio::set_wasm_parameters( default_limits );
       }
       else if( settings == "high"_n )
       {
-         set_wasm_parameters( high_limits );
+         sysio::set_wasm_parameters( high_limits );
       }
       else
       {
