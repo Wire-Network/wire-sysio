@@ -1,4 +1,5 @@
 #include <array>
+#include <map>
 #include <utility>
 
 #include <sysio/chain/abi_serializer.hpp>
@@ -26,6 +27,8 @@
 #include <fc/io/incbin.h>
 #include <fc/io/json.hpp>
 #include <fc/variant_object.hpp>
+
+#include <magic_enum/magic_enum.hpp>
 
 #include <test_common.hpp>
 #include "test_wasts.hpp"
@@ -1243,6 +1246,125 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( check_table_maximum, T, validating_testers ) try 
 
    //an element that is out of range and has no mmap access permission either (should be a trapped segv)
    BOOST_CHECK_EXCEPTION(chain.push_transaction(trx), sysio::chain::wasm_execution_error, [](const sysio::chain::wasm_execution_error &e) {return true;});
+   }
+} FC_LOG_AND_RETHROW()
+
+namespace {
+
+/// Result of the wasm function in table entry 2.
+constexpr uint64_t indirect_wasm_i32_result = 7;
+/// Result of the wasm function in table entry 3.
+constexpr uint64_t indirect_wasm_i64_result = 11;
+
+/// Table entries 0 and 1 are the host functions is_account (i32 result) and current_receiver (i64 result); entries 2
+/// and 3 are wasm functions with i32 and i64 results. Each action calls one entry through call_indirect and returns
+/// the result as 8 bytes.
+const char call_indirect_result_type_wast[] = R"=====(
+(module
+ (import "env" "set_action_return_value" (func $set_action_return_value (param i32 i32)))
+ (import "env" "is_account" (func $is_account (param i64) (result i32)))
+ (import "env" "current_receiver" (func $current_receiver (result i64)))
+ (type $i64_to_i32 (func (param i64) (result i32)))
+ (type $i64_to_i64 (func (param i64) (result i64)))
+ (type $to_i32 (func (result i32)))
+ (type $to_i64 (func (result i64)))
+ (memory 1)
+ (table 4 anyfunc)
+ (elem (i32.const 0) $is_account $current_receiver $wasm_i32 $wasm_i64)
+ (func $wasm_i32 (type $to_i32) (result i32) (i32.const 7))
+ (func $wasm_i64 (type $to_i64) (result i64) (i64.const 11))
+ (export "apply" (func $apply))
+ (func $apply (param $receiver i64) (param $account i64) (param $action i64)
+  (if (i64.eq (get_local $action) (i64.const 0))
+   (then (i64.store (i32.const 0) (call_indirect (type $i64_to_i64) (get_local $receiver) (i32.const 0)))))
+  (if (i64.eq (get_local $action) (i64.const 1))
+   (then (i32.store (i32.const 0) (call_indirect (type $to_i32) (i32.const 1)))))
+  (if (i64.eq (get_local $action) (i64.const 2))
+   (then (i64.store (i32.const 0) (call_indirect (type $to_i64) (i32.const 2)))))
+  (if (i64.eq (get_local $action) (i64.const 3))
+   (then (i32.store (i32.const 0) (call_indirect (type $to_i32) (i32.const 3)))))
+  (if (i64.eq (get_local $action) (i64.const 4))
+   (then (i64.store (i32.const 0)
+                    (i64.extend_u/i32 (call_indirect (type $i64_to_i32) (get_local $receiver) (i32.const 0))))))
+  (if (i64.eq (get_local $action) (i64.const 5))
+   (then (i64.store (i32.const 0) (call_indirect (type $to_i64) (i32.const 1)))))
+  (if (i64.eq (get_local $action) (i64.const 6))
+   (then (i64.store (i32.const 0) (i64.extend_u/i32 (call_indirect (type $to_i32) (i32.const 2))))))
+  (if (i64.eq (get_local $action) (i64.const 7))
+   (then (i64.store (i32.const 0) (call_indirect (type $to_i64) (i32.const 3)))))
+  (call $set_action_return_value (i32.const 0) (i32.const 8))
+ )
+)
+)=====";
+
+/// Actions of call_indirect_result_type_wast, by the raw value of the action name.
+enum class indirect_call : uint64_t {
+   host_i32_as_i64, ///< is_account through a type with an i64 result
+   host_i64_as_i32, ///< current_receiver through a type with an i32 result
+   wasm_i32_as_i64, ///< the i32 wasm function through a type with an i64 result
+   wasm_i64_as_i32, ///< the i64 wasm function through a type with an i32 result
+   host_i32,        ///< is_account through its own type
+   host_i64,        ///< current_receiver through its own type
+   wasm_i32,        ///< the i32 wasm function through its own type
+   wasm_i64,        ///< the i64 wasm function through its own type
+};
+
+} // namespace
+
+// call_indirect checks the result type of the called function, for wasm and host functions, on every runtime
+BOOST_AUTO_TEST_CASE_TEMPLATE( call_indirect_checks_result_type, T, validating_testers ) try {
+   T chain;
+   const name account = "indirect"_n;
+
+   chain.create_accounts( {account} );
+   chain.produce_block();
+   chain.set_code(account, call_indirect_result_type_wast);
+   chain.produce_block();
+
+   // Return values of the actions the validating node applies, by transaction id
+   std::map<transaction_id_type, bytes> validator_results;
+   const boost::signals2::scoped_connection validator_connection = chain.validating_node->applied_transaction().connect(
+      [&](std::tuple<const transaction_trace_ptr&, const packed_transaction_ptr&> applied) {
+         const transaction_trace_ptr& trace = std::get<0>(applied);
+         if (!trace->action_traces.empty() && trace->action_traces.front().receiver == account)
+            validator_results[trace->id] = trace->action_traces.front().return_value;
+      });
+
+   const auto make_transaction = [&](indirect_call call) {
+      signed_transaction trx;
+      trx.actions.emplace_back(vector<permission_level>{{account, config::active_name}}, account,
+                               name(magic_enum::enum_integer(call)), bytes{});
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key(account, "active"), chain.get_chain_id());
+      return trx;
+   };
+
+   // A function type that differs only in the result type does not match
+   for (const indirect_call call : {indirect_call::host_i32_as_i64, indirect_call::host_i64_as_i32,
+                                    indirect_call::wasm_i32_as_i64, indirect_call::wasm_i64_as_i32}) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(call)) {
+         signed_transaction trx = make_transaction(call);
+         BOOST_CHECK_THROW(chain.push_transaction(trx), wasm_execution_error);
+      }
+      chain.produce_block();
+   }
+
+   // The function's own type matches, and both nodes return its result
+   const std::array<std::pair<indirect_call, uint64_t>, 4> matching = {{
+      {indirect_call::host_i32, 1}, // the receiver is an account
+      {indirect_call::host_i64, account.to_uint64_t()},
+      {indirect_call::wasm_i32, indirect_wasm_i32_result},
+      {indirect_call::wasm_i64, indirect_wasm_i64_result},
+   }};
+   for (const auto& [call, expected] : matching) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(call)) {
+         signed_transaction trx = make_transaction(call);
+         const transaction_trace_ptr trace = chain.push_transaction(trx);
+         chain.produce_block();
+         BOOST_CHECK_EQUAL(fc::raw::unpack<uint64_t>(trace->action_traces.at(0).return_value), expected);
+         BOOST_REQUIRE(validator_results.contains(trx.id()));
+         BOOST_CHECK_EQUAL(fc::raw::unpack<uint64_t>(validator_results.at(trx.id())), expected);
+      }
    }
 } FC_LOG_AND_RETHROW()
 
