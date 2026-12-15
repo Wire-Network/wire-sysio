@@ -32,6 +32,7 @@
 #include <sysio/chain/finalizer.hpp>
 #include <sysio/chain/finalizer_policy.hpp>
 #include <sysio/chain/qc.hpp>
+#include <sysio/chain/qc_batch_verifier.hpp>
 #include <sysio/chain/vote_message.hpp>
 #include <sysio/chain/vote_processor.hpp>
 #include <sysio/chain/peer_keys_db.hpp>
@@ -44,6 +45,7 @@
 #include <fc/thread_utils.hpp>
 #include <fc/variant_object.hpp>
 
+#include <deque>
 #include <future>
 #include <new>
 #include <shared_mutex>
@@ -56,6 +58,9 @@ constexpr auto missing_database_header_message =
    "State database has no version header: the launch that created it did not complete startup. "
    "Rerun once with --delete-all-blocks.";
 }
+
+static_assert(qc_batch_config::default_min_block_age == block_state::recent_block_max_age,
+              "blocks are staged exactly when they are too old to vote on");
 
 using resource_limits::resource_limits_manager;
 
@@ -817,6 +822,30 @@ struct controller_impl {
                                    [this](const block_id_type& id) -> block_state_ptr {
                                       return fork_db_.get_block(id);
                                    }};
+
+   /// Checks the QCs of staged blocks together, on the chain thread pool (conf.qc_batch). Destroyed after
+   /// ~controller stops thread_pool, as qc_batch_verifier requires.
+   qc_batch_verifier qc_verifier{conf.qc_batch.max_batch_size, thread_pool.get_executor(),
+                                 qc_batch_config::workers_for(conf.chain_thread_pool_size)};
+
+   /// A block accept_block staged: checked and built as on accept but for its QC signature, which waits for its
+   /// chunk, and not in the fork database yet.
+   struct staged_block_t {
+      block_state_ptr                                bsp;
+      std::optional<qc_batch_verifier::qc_check_t> check; ///< its QC, if it carries one
+   };
+   /// A chunk of staged blocks whose QCs are being checked on the thread pool.
+   struct checking_chunk_t {
+      std::vector<staged_block_t>        blocks;
+      std::vector<size_t>                check_block; ///< index in blocks of the block of each QC checked
+      std::future<std::optional<size_t>> verdict;     ///< the first QC that failed, if any
+   };
+   /// Serializes accepting blocks while blocks are staged. The staged blocks form one chain, each building on the one
+   /// before: first the chunks being checked, oldest first, then the blocks staged since; the first builds on a block
+   /// in the fork database.
+   std::mutex                   staged_mtx;
+   std::deque<checking_chunk_t> checking; ///< guarded by staged_mtx
+   std::vector<staged_block_t>  staged;   ///< guarded by staged_mtx
 
    protocol_feature_activation_set_ptr head_activated_protocol_features() const {
       return chain_head.internal()->get_activated_protocol_features();
@@ -1606,6 +1635,9 @@ struct controller_impl {
             }
          }
       }
+
+      if (const qc_batch_metrics m = qc_verifier.metrics(); m.qcs_verified + m.qcs_failed > 0)
+         qc_verifier.log_summary();
 
       //only log this not just if configured to, but also if initialization made it to the point we'd log the startup too
       if(okay_to_print_integrity_hash_on_stop && conf.integrity_hash_on_stop)
@@ -2964,19 +2996,10 @@ struct controller_impl {
       return verify_basic_proper_block_invariants(id, b, prev);
    }
 
-   // thread safe, expected to be called from thread other than the main thread
-   // tuple<bool best_head, block_handle new_block_handle>
-   controller::accepted_block_result create_block_state_i( const block_id_type& id, const signed_block_ptr& b, const block_state& prev,
-                                                           fc::time_point received_time ) {
-      std::optional<qc_t> qc = verify_basic_block_invariants(id, b, prev);
-      fc::log_and_drop_future<void> verify_qc_future;
-      if (qc) {
-         verify_qc_future = fc::post_async_task(thread_pool.get_executor(), [&qc, &prev] {
-            // do both signature verification and basic checks in the async task
-            prev.verify_qc(*qc);
-         });
-      }
-
+   /// Checks the transaction merkle root and builds the block state, which checks the producer signature and the
+   /// protocol features. Thread safe.
+   block_state_ptr make_block_state( const block_id_type& id, const signed_block_ptr& b, const block_state& prev,
+                                     fc::time_point received_time ) {
       auto trx_mroot = calculate_trx_merkle( b->transactions );
       SYS_ASSERT( b->transaction_mroot == trx_mroot,
                   block_validate_exception,
@@ -2999,11 +3022,12 @@ struct controller_impl {
                   "provided id {} does not match block id {}", id, bsp->id() );
 
       bsp->received_time = received_time;
+      return bsp;
+   }
 
-      assert(!!qc == verify_qc_future.valid());
-      if (qc) {
-         verify_qc_future.get();
-      }
+   /// Adds a block whose QC has been checked to the fork database, after recording its QC as received and
+   /// considering voting on it. Thread safe.
+   fork_db_add_t add_checked_block( const block_state_ptr& bsp ) {
       integrate_received_qc_to_block(bsp); // Save the received QC as soon as possible, no matter whether the block itself is valid or not
 
       if (async_voting == async_t::yes) {
@@ -3021,17 +3045,216 @@ struct controller_impl {
       // added the kept copy notifies the vote processor.
       if (add_result != fork_db_add_t::duplicate)
          vote_processor.notify_new_block(bsp, async_aggregation);
+      return add_result;
+   }
 
+   // thread safe, expected to be called from thread other than the main thread
+   // tuple<bool best_head, block_handle new_block_handle>
+   controller::accepted_block_result create_block_state_i( const block_id_type& id, const signed_block_ptr& b, const block_state& prev,
+                                                           fc::time_point received_time ) {
+      std::optional<qc_t> qc = verify_basic_block_invariants(id, b, prev);
+      fc::log_and_drop_future<void> verify_qc_future;
+      if (qc) {
+         verify_qc_future = fc::post_async_task(thread_pool.get_executor(), [&qc, &prev] {
+            // do both signature verification and basic checks in the async task
+            prev.verify_qc(*qc);
+         });
+      }
+
+      auto bsp = make_block_state(id, b, prev, received_time);
+
+      assert(!!qc == verify_qc_future.valid());
+      if (qc) {
+         verify_qc_future.get();
+      }
+
+      fork_db_add_t add_result = add_checked_block(bsp);
       return controller::accepted_block_result{add_result, block_handle{std::move(bsp)}};
+   }
+
+   /// Whether a block with `timestamp` is old enough to be staged now (conf.qc_batch.min_block_age).
+   bool is_old_enough_to_stage( block_timestamp_type timestamp ) const {
+      return fc::time_point::now() - timestamp.to_time_point() >= conf.qc_batch.min_block_age;
+   }
+
+   /// Staged blocks whose QCs are checked together: a batch's worth.
+   size_t staged_chunk_size() const { return conf.qc_batch.max_batch_size; }
+
+   /// Most chunks checked at once: qc_batch_config::chunks_checking_per_worker for each QC worker.
+   size_t max_chunks_checking() const {
+      return qc_batch_config::chunks_checking_per_worker * qc_batch_config::workers_for(conf.chain_thread_pool_size);
+   }
+
+   /// The last block staged, in a chunk being checked or after them; null if none.
+   block_state_ptr last_staged() const {
+      if (!staged.empty())
+         return staged.back().bsp;
+      return checking.empty() ? block_state_ptr{} : checking.back().blocks.back().bsp;
+   }
+
+   /// Staged block `id`, in a chunk being checked or after them; null if not staged.
+   block_state_ptr find_staged( const block_id_type& id ) const {
+      auto in = [&id](const std::vector<staged_block_t>& blocks) -> block_state_ptr {
+         for (const staged_block_t& s : blocks) {
+            if (s.bsp->id() == id)
+               return s.bsp;
+         }
+         return {};
+      };
+      if (block_state_ptr bsp = in(staged))
+         return bsp;
+      for (const checking_chunk_t& chunk : checking) {
+         if (block_state_ptr bsp = in(chunk.blocks))
+            return bsp;
+      }
+      return {};
+   }
+
+   /// Stages a block: checks and builds it as create_block_state_i does, but for its QC signature, and holds it out of
+   /// the fork database. Once a chunk is staged, its QCs start being checked. The chunks whose checks have finished are
+   /// added, oldest first, waiting for the oldest while more than max_chunks_checking() are checked. Requires
+   /// staged_mtx. @return fork_db_add_t::staged, also for a block staged already, or the outcome of a block in the fork
+   ///         database already or that does not link
+   controller::accepted_block_result stage_block( const block_id_type& id, const signed_block_ptr& b,
+                                                  fc::time_point received_time ) {
+      if (auto bsp = fork_db_.get_block(id, include_root_t::yes))
+         return controller::accepted_block_result{.add_result = fork_db_add_t::duplicate, .block{block_handle{std::move(bsp)}}};
+      if (block_state_ptr bsp = find_staged(id)) // staged already: not added yet, its QC not checked yet
+         return controller::accepted_block_result{.add_result = fork_db_add_t::staged, .block{block_handle{std::move(bsp)}}};
+      // the staged blocks form one chain: a block that does not extend it goes after them
+      block_state_ptr prev = last_staged();
+      if (prev && prev->id() != b->previous) {
+         commit_staged();
+         prev.reset();
+      }
+      if (!prev)
+         prev = fork_db_.get_block(b->previous, include_root_t::yes);
+      if (!prev) // unlinkable
+         return controller::accepted_block_result{.add_result = fork_db_add_t::failure, .block{}};
+
+      std::optional<qc_batch_verifier::qc_check_t> check;
+      if (std::optional<qc_t> qc = verify_basic_block_invariants(id, b, *prev)) {
+         finalizer_policies_t policies = prev->get_finalizer_policies(qc->block_num); // policies at the claimed block
+         qc->verify_basic(policies);
+         check.emplace(qc_batch_verifier::qc_check_t{.qc = std::move(*qc), .policies = std::move(policies)});
+      }
+      block_state_ptr bsp = make_block_state(id, b, *prev, received_time);
+      staged.push_back(staged_block_t{.bsp = bsp, .check = std::move(check)});
+      if (staged.size() >= staged_chunk_size())
+         checking.push_back(start_checking(std::exchange(staged, {})));
+      while (!checking.empty() && (checking.size() > max_chunks_checking() ||
+                                   checking.front().verdict.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
+         add_checked_chunk(take_checking());
+      return controller::accepted_block_result{.add_result = fork_db_add_t::staged, .block{block_handle{std::move(bsp)}}};
+   }
+
+   /// Starts checking the QCs of `blocks` on the thread pool.
+   checking_chunk_t start_checking( std::vector<staged_block_t> blocks ) {
+      checking_chunk_t chunk{.blocks = std::move(blocks), .check_block = {}, .verdict = {}};
+      std::vector<qc_batch_verifier::qc_check_t> checks;
+      for (size_t i = 0; i < chunk.blocks.size(); ++i) {
+         if (chunk.blocks[i].check) {
+            checks.push_back(std::move(*chunk.blocks[i].check));
+            chunk.check_block.push_back(i);
+         }
+      }
+      chunk.verdict = qc_verifier.start(std::move(checks));
+      return chunk;
+   }
+
+   /// The oldest chunk being checked, which stops being held. Requires staged_mtx.
+   checking_chunk_t take_checking() {
+      checking_chunk_t chunk = std::move(checking.front());
+      checking.pop_front();
+      return chunk;
+   }
+
+   /// Waits for the checks of `chunk`, the oldest, and adds its blocks to the fork database in order, up to the first
+   /// whose QC failed; that block, the rest of the chunk and every block staged after it are dropped, and
+   /// invalid_qc_signature is thrown. Requires staged_mtx.
+   /// @return the most consequential add result (a fork switch, else a new head) and the last block added
+   controller::accepted_block_result add_checked_chunk( checking_chunk_t chunk ) {
+      std::optional<size_t> failed;
+      try {
+         failed = chunk.verdict.get();
+      } catch (...) {
+         drop_staged(); // they build on the chunk, which is dropped
+         throw;
+      }
+      const size_t added = failed ? chunk.check_block[*failed] : chunk.blocks.size();
+
+      fork_db_add_t result = fork_db_add_t::duplicate;
+      try {
+         for (size_t i = 0; i < added; ++i)
+            result = more_consequential(result, add_checked_block(chunk.blocks[i].bsp));
+      } catch (...) {
+         drop_staged(); // they build on the chunk, which was not all added
+         throw;
+      }
+      if (failed) {
+         const size_t dropped = chunk.blocks.size() - added - 1 + drop_staged();
+         const block_state_ptr& bad = chunk.blocks[added].bsp;
+         SYS_THROW( invalid_qc_signature,
+                    "QC of staged block {} {} failed its signature check; dropped it and the {} blocks staged after it",
+                    bad->block_num(), bad->id(), dropped );
+      }
+      return controller::accepted_block_result{.add_result = result, .block{block_handle{chunk.blocks.back().bsp}}};
+   }
+
+   /// Drops every staged block, whatever its checks. Requires staged_mtx. @return the number dropped
+   size_t drop_staged() {
+      size_t dropped = staged.size();
+      for (const checking_chunk_t& chunk : checking)
+         dropped += chunk.blocks.size();
+      staged.clear();
+      checking.clear(); // their checks finish on the pool unheeded
+      return dropped;
+   }
+
+   /// Of two add results, the one that matters more to the caller: a fork switch, then a new head.
+   static fork_db_add_t more_consequential( fork_db_add_t a, fork_db_add_t b ) {
+      if (a == fork_db_add_t::fork_switch || b == fork_db_add_t::fork_switch)
+         return fork_db_add_t::fork_switch;
+      if (a == fork_db_add_t::appended_to_head || b == fork_db_add_t::appended_to_head)
+         return fork_db_add_t::appended_to_head;
+      return a == fork_db_add_t::duplicate ? b : a;
+   }
+
+   /// Adds every staged block: the chunks being checked, then the blocks staged after them, checked now. A failed QC
+   /// throws as add_checked_chunk() does. Requires staged_mtx.
+   /// @return the most consequential add result and the last block added; duplicate with no block if none was staged
+   controller::accepted_block_result commit_staged() {
+      fork_db_add_t               result = fork_db_add_t::duplicate;
+      std::optional<block_handle> last;
+      auto add = [&](checking_chunk_t chunk) {
+         controller::accepted_block_result r = add_checked_chunk(std::move(chunk));
+         result = more_consequential(result, r.add_result);
+         last   = std::move(r.block);
+      };
+      while (!checking.empty())
+         add(take_checking());
+      if (!staged.empty())
+         add(start_checking(std::exchange(staged, {})));
+      return controller::accepted_block_result{.add_result = result, .block = std::move(last)};
    }
 
    // thread safe, expected to be called from thread other than the main thread
    controller::accepted_block_result create_block_handle( const block_id_type& id, const signed_block_ptr& b,
-                                                          fc::time_point received_time ) {
+                                                          fc::time_point received_time, bool stage ) {
       SYS_ASSERT( b, block_validate_exception, "null block" );
 
-      if (auto bsp = fork_db_.get_block(id, include_root_t::yes))
+      std::lock_guard g( staged_mtx );
+      if (stage && is_old_enough_to_stage(b->timestamp))
+         return stage_block( id, b, received_time );
+      // The staged blocks go first, checked and added. If one fails, this throws for the block being accepted: its
+      // caller stages blocks of one sender at a time (net_plugin commits on a change of sender).
+      controller::accepted_block_result committed = commit_staged();
+
+      if (auto bsp = fork_db_.get_block(id, include_root_t::yes)) {
+         if (committed.block && committed.block->id() == id) // staged, and added just now
+            return committed;
          return controller::accepted_block_result{.add_result = fork_db_add_t::duplicate, .block{std::optional<block_handle>{std::move(bsp)}}};
+      }
       // previous not found, means it is unlinkable
       auto prev = fork_db_.get_block( b->previous, include_root_t::yes );
       if( !prev )
@@ -4079,8 +4302,17 @@ boost::asio::io_context& controller::get_thread_pool() {
 }
 
 controller::accepted_block_result controller::accept_block( const block_id_type& id, const signed_block_ptr& b,
-                                                             fc::time_point received_time ) const {
-   return my->create_block_handle( id, b, received_time );
+                                                             fc::time_point received_time, bool stage ) const {
+   return my->create_block_handle( id, b, received_time, stage );
+}
+
+controller::accepted_block_result controller::commit_staged_blocks() {
+   std::lock_guard g( my->staged_mtx );
+   return my->commit_staged();
+}
+
+qc_batch_metrics controller::qc_batch_metrics() const {
+   return my->qc_verifier.metrics();
 }
 
 transaction_trace_ptr controller::push_transaction( const transaction_metadata_ptr& trx,
