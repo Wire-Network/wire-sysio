@@ -10,8 +10,8 @@
     {
       "kind": "git",
       "repository": "https://github.com/wire-network/wire-vcpkg-registry",
-      "baseline": "362b164020cf679084d59376125fcff62acd6b0f",
-      "reference": "362b164020cf679084d59376125fcff62acd6b0f",
+      "baseline": "487ae9faa3ff800db3c4081a71b99ebc27e6dc41",
+      "reference": "487ae9faa3ff800db3c4081a71b99ebc27e6dc41",
       "packages": [
         "boost",
         "softfloat",
