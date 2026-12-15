@@ -639,7 +639,9 @@ BOOST_FIXTURE_TEST_CASE( cold_module_load_takes_none_of_the_stipend, receiver_cp
    auto receipt = entries( trace );
    BOOST_REQUIRE_EQUAL( receipt.size(), 2u );
    BOOST_TEST( receipt[1] == 0u );
-   BOOST_TEST( trace->elapsed.count() - trace->total_cpu_usage_us.value > stipend_us ); // the load, billed to no one
+   // A WASM runtime's load runs past the stipend. native-module's is a dlopen of a prebuilt library, far shorter.
+   if( get_config().wasm_runtime != wasm_interface::vm_type::native_module )
+      BOOST_TEST( trace->elapsed.count() - trace->total_cpu_usage_us.value > stipend_us ); // the load, billed to no one
    check_billed( before, { token_account } );
    produce_and_check_validator( { token_account, alice, cold } );
 } FC_LOG_AND_RETHROW()
