@@ -67,6 +67,25 @@ message NodeOwnerRegistration {
   // and `key` is the raw key bytes (no variant-index prefix). The depot builds the on-chain
   // sysio::public_key from (key_type, key).
   sysio.opp.types.WireKey      wire_pub_key   = 9;
+  bytes                        commit_id      = 10; // 32-byte BAR commitment ID; required for V2
+}
+
+enum NodeOwnerRejectReason {
+  NODE_OWNER_REJECT_REASON_NONE                 = 0; // Registration accepted.
+  NODE_OWNER_REJECT_REASON_NAME_INVALID         = 1; // Claimed name fails the tier's naming rules.
+  NODE_OWNER_REJECT_REASON_OWNER_NOT_ACCOUNT    = 2; // The owner account was not found (unused).
+  NODE_OWNER_REJECT_REASON_ACCOUNT_KEY_MISMATCH = 3; // The account authority did not match the wallet key (unused).
+  NODE_OWNER_REJECT_REASON_DUPLICATE            = 4; // The account is already registered as a node owner.
+  NODE_OWNER_REJECT_REASON_LINK_KEY_MISMATCH    = 5; // A trusted AuthEx link for the chosen name uses another key.
+  NODE_OWNER_REJECT_REASON_TIER_CAP_REACHED     = 6; // The tier has no registration slots left.
+  NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS       = 7; // The chosen WIRE account already exists.
+  NODE_OWNER_REJECT_REASON_INVALID_COMMIT       = 9; // A tracked commitment carries an invalid registration payload.
+}
+
+message NodeOwnerResult {
+  bytes                 commit_id = 1;
+  bool                  accepted  = 2;
+  NodeOwnerRejectReason reason    = 3;
 }
 
 // ---------------------------------------------------------------------------

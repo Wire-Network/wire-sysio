@@ -1894,11 +1894,6 @@ fc::sha256 parse_sha256_hex(std::string text) {
    return fc::sha256(text);
 }
 
-/// The head block time of the node, in milliseconds since the Unix epoch.
-uint64_t head_block_time_ms() {
-   return get_info().head_block_time.time_since_epoch().count() / fc::milliseconds(1).count();
-}
-
 /// `sign em_digest`: sign a 32-byte sha256 digest with an EM key the way nodeop checks an EM transaction signature.
 struct sign_em_digest_subcommand {
    string digest_hex;
@@ -2014,7 +2009,7 @@ constexpr auto action_createlink = "createlink"_n;
 } // namespace authex
 
 /// `system createlink`: link an Ethereum or Solana key to an account. createlink accepts a link only with that key's
-/// signature over `<public key>|<account>|<chain kind>|<nonce>|createlink auth`; this signs it the way the key's
+/// signature over `<public key>|<account>|<chain kind>|<nonce>|<WIRE chain ID>|createlink auth v2`; this signs it the way the key's
 /// wallet would (MetaMask personal_sign for EM, Solana signMessage for ED), through the host helper the contract
 /// tests share, and sends createlink authorized by the account.
 struct createlink_subcommand {
@@ -2042,11 +2037,13 @@ struct createlink_subcommand {
          const auto pub = key.get_public_key();
          // createlink pairs only EM with EVM and ED with SVM: any other key type is refused here, before sending.
          const auto chain_kind = authex_link::chain_kind_for(pub);
-         const uint64_t proof_nonce = nonce_opt->count() > 0 ? nonce : head_block_time_ms();
+         const auto info = get_info();
+         const uint64_t proof_nonce = nonce_opt->count() > 0 ? nonce
+            : info.head_block_time.time_since_epoch().count() / fc::milliseconds(1).count();
          const auto args = fc::mutable_variant_object()
             ("chain_kind", sysio::opp::types::ChainKind_Name(chain_kind))
             ("account", account)
-            ("sig", authex_link::sign(key, account.to_string(), chain_kind, proof_nonce).to_string({}, true))
+            ("sig", authex_link::sign(key, account.to_string(), chain_kind, proof_nonce, info.chain_id).to_string({}, true))
             ("pub_key", pub.to_string({}, true))
             ("nonce", proof_nonce);
          const auto permissions = get_account_permissions(tx_permission, {account, config::active_name});

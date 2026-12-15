@@ -150,6 +150,11 @@ WIRE-352 adds separate inline edges whose failure behavior depends on the caller
 | Caller | Callee/action | Required order | Mixed-state behavior |
 |---|---|---|---|
 | `sysio.msgch` node-owner dispatch | `sysio.roa::nodeownreg` | Deploy `sysio.msgch` and `sysio.roa` as one compatibility-coupled set. | WIRE-352 adds the required `eth_address` field. An old caller underflows the new action decoder; the inverse pairing is also unsupported. Node-owner delivery can abort. |
+| `sysio.msgch` tracked Ethereum node-owner dispatch | `sysio.roa::regnodev2`, `sysio.roa::rejectnode` | Deploy both contracts before enabling tracked BAR commitments. | Valid registrations and malformed tracked payloads with a usable commitment ID each need a terminal outcome. A missing action can abort inbound envelope dispatch. |
+| AuthEx and Ethereum wallet role proof verification | `sysio.chains::depotid` | Initialize the identity before the first link or verified role change, and before network genesis. | `createlink`, `setevmpayout` and `setevmopkey` refuse proofs without the depot identity. |
+| DClaim imports and wallet-addressed syndication | `sysio.authex::funding` | Deploy together with the funding-account table. | The funding row selects which WIRE account receives an Ethereum wallet's credits when several accounts link that wallet. |
+| Ethereum roster construction | `sysio.opreg::evmopsigners` | Deploy `sysio.epoch` and `sysio.opreg` together. | The roster reads the operator's reserved signer for that outpost. |
+| Ethereum node-owner reply lane in `sysio.msgch::buildenv` | `sysio.roa::noderesults` | Deploy the result producer and reader as a coupled set before accepting tracked commitments. | The reply lane reads terminal outcomes by sequence, then sends each result to the matching Ethereum commitment. |
 | `sysio.roa::nodeownreg` | `sysio.authex::recordlink` | Deploy `sysio.roa` and `sysio.authex` as the same compatibility-coupled set. | WIRE-352 adds the required `native_address` field. An old caller underflows the new action decoder; the inverse pairing is also unsupported. Node-owner delivery can abort. |
 | `sysio.authex::createlink` | `sysio.dclaim::linkswept` | Deploy `sysio.dclaim` before the first user-created external-key link. | A missing or non-privileged callee aborts before link insertion. Any inline failure rolls the transaction back, so the user can submit a fresh retry. |
 | `sysio.authex::recordlink` | `sysio.dclaim::linkswept` | Prefer deploying `sysio.dclaim` before trusted node-owner dispatch begins. | A missing or non-privileged callee skips the sweep but preserves the trusted link; governance can retry it after bootstrap with an identical `recordlink` submitted as `sysio.authex@active`. |
@@ -169,8 +174,16 @@ Production deployment through `sysio.roa::setsyscode` privileges `sysio.dclaim`
 as part of the deploy, so there is no separate privilege step. The durable
 precondition is ordering: deploy DClaim before any link action can execute.
 
-On a fresh deployment, finish the DClaim import before the first `createlink` or
-`recordlink`: fund `sysio.dclaim` with the total of the credits, push every
+On a fresh deployment, after installing privileged `sysio.chains` and before
+the first link, derive the expected WIRE chain ID with
+`sys-util chain-state genesis-id <genesis.json>`. Supply the same
+`--genesis-timestamp` override as nodeop when one was used. Compare the result
+with `get_info.chain_id`. If they agree, push `sysio.chains::setdepotid` as
+`sysio.chains@active` and verify the `depotid` row matches the expected ID.
+The action accepts a nonzero ID once, during bootstrap. Network genesis closes
+that window, so finish this step before `sysio.msgch::bootstrap`.
+
+Finish the DClaim import before the first `createlink` or `recordlink`: fund `sysio.dclaim` with the total of the credits, push every
 `importseed` batch, reconcile the `unmapped` rows against the export, and only
 then seal the import with `importdone`. The LCO import in the cluster bootstrap
 (`LcoImportSteps` in wire-tools-ts) runs these steps in the bootstrap window and
@@ -178,9 +191,11 @@ stops before the seal when a row differs. A link sweeps only the credits already
 in `unmapped`, and its holder cannot trigger the sweep again: `createlink`
 accepts one link per account and chain, and only `sysio.authex` may send
 `linkswept`. `linkswept` moves the `unmapped` row matching the supplied chain and
-address to the supplied account without consulting the link, so recovering a
-credit imported after its key was linked is for governance, through `sysio.msig`
-as `sysio.authex@active`. The `links` row keeps only the account, chain and
+address to the supplied account without consulting the link. For Ethereum,
+`importseed` checks `sysio.authex::funding` and credits an already-bound wallet's
+funding account directly. A late Solana import after its link was created may
+still need a governance sweep through `sysio.msig` as `sysio.authex@active`.
+The `links` row keeps only the account, chain and
 public key, not the native address, so governance derives the address from the
 stored key (SVM: the raw 32-byte ED key; EVM: the canonical 20-byte address of
 the stored EM key, the trailing 20 bytes of `keccak256(X || Y)` over the 64-byte

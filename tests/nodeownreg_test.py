@@ -20,9 +20,10 @@ import urllib.request
 
 from TestHarness import Account, Cluster, TestHelper, Utils, WalletMgr
 
-# nodeownerreg reg_status + reject_reason values (mirror sysio.roa.hpp).
+# nodeownerreg status and ABI enum names as returned by get_table_rows.
 CONFIRMED, REJECTED = 0, 1
-R_NAME_INVALID, R_DUPLICATE, R_ACCOUNT_EXISTS = 1, 4, 7
+R_DUPLICATE = "NODE_OWNER_REJECT_REASON_DUPLICATE"
+R_ACCOUNT_EXISTS = "NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS"
 
 
 # ---------------------------------------------------------------------------
@@ -142,7 +143,7 @@ try:
     assert get_nodeowner(node, owner2) is None, "owner2 must not be registered"
     audit2 = get_audit(node, owner2)
     assert audit2 is not None and int(audit2["status"]) == REJECTED \
-        and int(audit2["reason"]) == R_ACCOUNT_EXISTS, f"expected ACCOUNT_EXISTS, got {audit2}"
+        and audit2["reason"] == R_ACCOUNT_EXISTS, f"expected ACCOUNT_EXISTS, got {audit2}"
     Utils.Print("  Correctly soft-failed ACCOUNT_EXISTS")
 
     # ---- Test 3: re-register the owner -> soft-fail DUPLICATE ----
@@ -156,7 +157,7 @@ try:
     assert push_nodeownreg(node, owner, 2, replay_eth_address, replay_eth_key, wire_key)[0], \
         "nodeownreg replay should soft-fail, not abort"
     audit_dup = get_audit(node, owner)
-    assert int(audit_dup["status"]) == REJECTED and int(audit_dup["reason"]) == R_DUPLICATE, \
+    assert int(audit_dup["status"]) == REJECTED and audit_dup["reason"] == R_DUPLICATE, \
         f"expected DUPLICATE, got {audit_dup}"
     Utils.Print("  Correctly soft-failed DUPLICATE")
 
