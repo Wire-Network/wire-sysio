@@ -9,6 +9,7 @@
 #include <sysio/net_plugin/queued_buffer.hpp>
 #include <sysio/net_plugin/net_logger.hpp>
 #include <sysio/net_plugin/net_utils.hpp>
+#include <sysio/net_plugin/abandoned_sync_peers.hpp>
 #include <sysio/net_plugin/auto_bp_peering.hpp>
 #include <sysio/net_plugin/local_txn_cache.hpp>
 #include <sysio/net_plugin/message_rate_limiter.hpp>
@@ -483,10 +484,9 @@ namespace sysio {
       /// add them, so a failure is laid to that sender, which is then rejected. Dispatcher strand.
       /// @return false if they failed: sync starts over, and a block building on them would not link
       bool commit_blocks_staged_by_other( connection_id_t cid );
-      /// The sync source closed when blocks staged from another sender failed. Its blocks already on their way build on
-      /// the dropped ones, so until one of its blocks links again, one that does not link is dropped without penalty.
-      /// Dispatcher strand only.
-      std::optional<connection_id_t>        abandoned_source;
+      /// Peers whose blocks on their way build on blocks dropped by the last failed handoff: until one of a peer's
+      /// blocks links again, one that does not link is dropped without penalty. Dispatcher strand only.
+      abandoned_sync_peers                  abandoned_peers;
 
       alignas(hardware_destructive_interference_sz)
       fc::mutex                             expire_timer_mtx;
@@ -4457,7 +4457,7 @@ namespace sysio {
                   });
                   return;
                }
-               if( my_impl->abandoned_source == cid ) {
+               if( my_impl->abandoned_peers.is_abandoned( cid ) ) {
                   fc_dlog( p2p_blk_log, "dropping block {} {}..., of a sync range abandoned when staged blocks "
                                         "failed, connection - {}", ptr->block_num(), id.short_id(), cid );
                   return;
@@ -4473,8 +4473,7 @@ namespace sysio {
          }
 
          assert(obh);
-         if( my_impl->abandoned_source == cid ) // it links again: its sync range is no longer the abandoned one
-            my_impl->abandoned_source.reset();
+         my_impl->abandoned_peers.linked( cid ); // it links: its sync range is no longer the abandoned one
          if( fork_db_add_result == fork_db_add_t::staged ) {
             // not in the fork database until its QC is checked with the blocks staged with it
             c->block_status_monitor_.accepted();
@@ -4628,8 +4627,10 @@ namespace sysio {
       }
       producer_plug->process_blocks(); // the blocks before the failed one were added
       // sync starts over whether or not the sender is still connected; the lookup only rejects it
-      if( const connection_ptr source = sync_master->staged_blocks_dropped( sender ) )
-         abandoned_source = source->connection_id;
+      const connection_ptr source = sync_master->staged_blocks_dropped( sender );
+      // blocks on their way from this block's sender, and from the sync source closed, build on the dropped ones; this
+      // sender is marked even when its range just ended and it is no longer the sync source
+      abandoned_peers.abandon( cid, source ? std::optional{source->connection_id} : std::nullopt );
       const uint32_t blk_num = cc.fork_db_head().block_num() + 1; // for the rejection, past the blocks added
       connections.any_of_connections( [sender, blk_num]( const connection_ptr& c ) {
          if( c->connection_id != sender )
