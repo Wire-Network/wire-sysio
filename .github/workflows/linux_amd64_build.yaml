@@ -406,8 +406,10 @@ jobs:
           DOCKER_CONTEXT: ${{ env.DOCKER_CONTEXT }}
         run: |
           cd build
-          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 1000 \
-            --output-junit "$RUNNER_TEMP/parallel.xml"
+          # A JUnit write error can mask failed tests in CTest. Capture stdout separately.
+          set -o pipefail
+          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 1000 |
+            tee "$RUNNER_TEMP/parallel.log" || exit "${PIPESTATUS[0]}"
 
       - name: Run Sharded NP/LR Tests
         if: ${{ steps.build.outcome == 'success' && matrix.run_sharded_np_lr && !cancelled() }}
@@ -419,8 +421,10 @@ jobs:
           # that should remain visible instead of being hidden by an artificial cap.
           test_jobs="$(nproc)"
           echo "Running sharded NP/LR tests with ${test_jobs} jobs"
-          ctest --output-on-failure -j "${test_jobs}" -L "(nonparallelizable_tests|long_running_tests)" --timeout 2700 \
-            --output-junit "$RUNNER_TEMP/sharded.xml"
+          # As above, return CTest's status even if tee cannot write the metrics log.
+          set -o pipefail
+          ctest --output-on-failure -j "${test_jobs}" -L "(nonparallelizable_tests|long_running_tests)" --timeout 2700 |
+            tee "$RUNNER_TEMP/sharded.log" || exit "${PIPESTATUS[0]}"
 
       - name: Save CTest cost data
         if: ${{ always() && hashFiles('build/Testing/Temporary/CTestCostData.txt') != '' }}
@@ -569,7 +573,7 @@ jobs:
             build/wire-sysio-system-contracts-*.tar.gz
             build/build-metadata.json
 
-      # Observe failures too. Only the compact report is uploaded, never raw JUnit or job logs.
+      # Observe failures too. Only the compact report is uploaded, never raw test or job logs.
       - name: Summarize Linux CI performance
         id: metrics
         if: ${{ !cancelled() }}

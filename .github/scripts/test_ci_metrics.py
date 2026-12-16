@@ -1,13 +1,57 @@
 """Exercise Linux metrics with local fixtures only."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
 import ci_metrics
+
+
+class CTestWorkflowTests(unittest.TestCase):
+    """Run both workflow commands with real, isolated CTest projects."""
+
+    def test_should_preserve_ctest_exit_status_even_when_capture_is_unwritable(self):
+        """Exercise success and failure without a second attempt or a writable report requirement."""
+        workflow = Path(__file__).resolve().parents[1] / "workflows/linux_amd64_build.yaml"
+        for step, phase in (("Run Parallel Tests", "parallel"), ("Run Sharded NP/LR Tests", "sharded")):
+            block = workflow.read_text().split(f"      - name: {step}\n", 1)[1].split("\n      - ", 1)[0]
+            script = textwrap.dedent(block.split("        run: |\n", 1)[1])
+            for writable in (True, False):
+                for failure in (True, False):
+                    with self.subTest(phase=phase, writable=writable, failure=failure):
+                        self.check_phase(script, phase, writable, failure)
+
+    def check_phase(self, script, phase, writable, failure):
+        """A file in place of RUNNER_TEMP rejects writes even for a privileged container."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = root / "build"
+            build.mkdir()
+            temp = root / "reports"
+            if writable:
+                temp.mkdir()
+            else:
+                temp.touch()
+            (build / "CTestTestfile.cmake").write_text(
+                f'add_test(parallel "sh" "-c" "echo parallel >> calls; exit {int(failure)}")\n'
+                f'add_test(sharded "sh" "-c" "echo sharded >> calls; exit {int(failure)}")\n'
+                'set_tests_properties(sharded PROPERTIES LABELS "long_running_tests")\n'
+            )
+            result = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", script], cwd=root, capture_output=True, text=True,
+                env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(temp)},
+            )
+            self.assertEqual(result.returncode, 8 if failure else 0, result.stdout + result.stderr)
+            self.assertEqual((build / "calls").read_text().splitlines(), [phase])
+            if writable:
+                counts = ci_metrics.tests((temp / f"{phase}.log").read_text())
+                self.assertEqual(counts["failed"], int(failure))
+                self.assertEqual(counts["passed"], int(not failure))
 
 
 class MetricsTests(unittest.TestCase):
@@ -22,14 +66,13 @@ class MetricsTests(unittest.TestCase):
             )
             (root / "cmake-times").write_text("12 34\n")
             (root / "jobs.json").write_text("truncated")
-            (root / "parallel.xml").write_text(
-                '<testsuite tests="5">'
-                '<testcase status="run" name="ok" time="1"><system-out>PRIVATE</system-out></testcase>'
-                '<testcase status="notrun" name="skip" time="0"><skipped/></testcase>'
-                '<testcase status="disabled" name="off" time="0"/>'
-                '<testcase status="fail" name="bad" time="3"><failure message="Failed"/></testcase>'
-                '<testcase status="fail" name="slow" time="9"><failure message="Timeout"/></testcase>'
-                '</testsuite>'
+            (root / "parallel.log").write_text(
+                "1/5 Test #3: off ........***Not Run (Disabled)   0.00 sec\n"
+                "2/5 Test #1: ok .........   Passed    1.00 sec\n"
+                "3/5 Test #2: bad ........***Failed    3.00 sec\nPRIVATE\n"
+                "4/5 Test #4: skip .......***Skipped   0.00 sec\n"
+                "5/5 Test #5: slow .......***Timeout   9.00 sec\n"
+                "50% tests passed, 2 tests failed out of 4\n"
             )
             env = {
                 "RUNNER_TEMP": directory, "GITHUB_STEP_SUMMARY": str(root / "summary"),
@@ -78,4 +121,19 @@ class MetricsTests(unittest.TestCase):
 
     def test_should_reject_incomplete_test_counts(self):
         """A truncated suite cannot prove a green test run."""
-        self.assertIsNone(ci_metrics.tests('<testsuite tests="1"/>'))
+        case = "1/2 Test #1: ok ....   Passed    0.01 sec\n"
+        summary = "100% tests passed, 0 tests failed out of 2\n"
+        self.assertIsNone(ci_metrics.tests(case + summary))
+        self.assertIsNone(ci_metrics.tests(case + case + summary))
+        self.assertIsNone(ci_metrics.tests(case.replace("1/2", "1/1")))
+        self.assertIsNone(ci_metrics.tests(case + "2/2 Test #2: bad ....***Failed   0.02 sec\n" + summary))
+
+    def test_should_count_exceptions_and_unexpected_non_execution_as_failures(self):
+        """Only explicit skips and disabled cases may be excluded from the failure count."""
+        counts = ci_metrics.tests(
+            "1/2 Test #1: crash ....***Exception: SegFault   0.10 sec\n"
+            "2/2 Test #2: missing ..***Not Run   0.00 sec\n"
+            "0% tests passed, 2 tests failed out of 2\n"
+        )
+        self.assertEqual(counts["failed"], 2)
+        self.assertEqual(counts["skipped"], 0)

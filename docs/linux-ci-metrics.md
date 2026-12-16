@@ -2,8 +2,8 @@
 
 Use the matrix job summary to spot expensive builds. Each completed, uncancelled
 job also attempts to publish `linux-ci-metrics-<platform>-<attempt>` for seven days.
-The artifact contains only `ci-metrics.json`. Raw JUnit, job metadata and install
-logs stay out of it. Existing failure diagnostics are unchanged.
+The artifact contains only `ci-metrics.json`. Raw test output, job metadata and
+install logs stay out of it. Existing failure diagnostics are unchanged.
 
 Compare like platforms, events and attempts. Use the report to check whether a
 cache change reduces compilation time while the same tests still run.
@@ -16,7 +16,11 @@ cache change reduces compilation time while the same tests still run.
   reported install time is part of configuration. Avoid adding overlapping times.
 - `tests` separates parallel and sharded CTest results. Timeouts are included in
   failures. Compare selected counts and outcomes within each phase. The slowest
-  five cases help explain changes in elapsed time.
+  five cases help explain changes in elapsed time. Each step copies CTest stdout
+  with `tee` and returns CTest's own exit status even if the copy fails. The
+  report omits counts when the case list is incomplete or disagrees with CTest's
+  summary. Keep JUnit generation out of the required commands because a failed
+  report write can mask a test failure.
 - CPU affinity, physical memory, cgroup peak and free workspace disk describe
   the runner environment. A cgroup peak can include other processes.
 

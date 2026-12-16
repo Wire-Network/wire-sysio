@@ -4,7 +4,7 @@ import json
 import os
 import re
 import shutil
-import xml.etree.ElementTree as ET
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -13,7 +13,7 @@ def read(path, parse=int):
     """Keep absent or malformed observations distinct from measured zeroes."""
     try:
         return parse(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, ET.ParseError):
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
 
 
@@ -43,19 +43,26 @@ def vcpkg(text):
 
 
 def tests(text):
-    """Count each JUnit case once. Timeouts are a subset of failures."""
-    suite = ET.fromstring(text)
-    cases = suite.findall("testcase")
-    if len(cases) != int(suite.attrib["tests"]):
+    """Accept only a complete CTest transcript whose case counts agree with its summary."""
+    cases = re.findall(
+        r"^ *(\d+)/(\d+) Test +#\d+: (.+?) \.{2,} *"
+        r"(Passed|\*\*\*Skipped|\*\*\*Not Run \(Disabled\)|\*\*\*Failed|\*\*\*Exception:|\*\*\*Timeout|\*\*\*Not Run)"
+        r"[^\n]*? +(\d+\.\d+) sec *$", text, re.M
+    )
+    if not cases or any(int(row[0]) != i or int(row[1]) != len(cases) for i, row in enumerate(cases, 1)):
         return None
-    statuses = [case.attrib["status"] for case in cases]
-    if set(statuses) - {"run", "fail", "notrun", "disabled"}:
+    statuses = Counter(row[3] for row in cases)
+    # CTest excludes disabled cases from its total, but includes runtime skips.
+    disabled = statuses["***Not Run (Disabled)"]
+    total = len(cases) - disabled
+    failed = total - statuses["Passed"] - statuses["***Skipped"]
+    summaries = re.findall(r"^\d+% tests passed, (\d+) tests failed out of (\d+)$", text, re.M)
+    if summaries != [(str(failed), str(total))]:
         return None
-    durations = [(float(case.attrib["time"]), case.attrib["name"]) for case in cases]
+    durations = [(float(seconds), name) for _, _, name, _, seconds in cases]
     return {
-        "selected": len(cases), "passed": statuses.count("run"), "failed": statuses.count("fail"),
-        "skipped": statuses.count("notrun"), "disabled": statuses.count("disabled"),
-        "timeouts": len(suite.findall("testcase/failure[@message='Timeout']")),
+        "selected": len(cases), "passed": statuses["Passed"], "failed": failed,
+        "skipped": statuses["***Skipped"], "disabled": disabled, "timeouts": statuses["***Timeout"],
         "slowest": [
             {"name": name, "seconds": seconds} for seconds, name in sorted(durations, reverse=True)[:5]
         ],
@@ -110,7 +117,7 @@ def main():
         "compiler": read(temp / "ccache-stats", ccache),
         "vcpkg": read(Path("build/vcpkg-manifest-install.log"), vcpkg),
         "step_seconds": read(temp / "jobs.json", lambda text: timing(text, platform)),
-        "tests": {phase: read(temp / f"{phase}.xml", tests) for phase in ("parallel", "sharded")},
+        "tests": {phase: read(temp / f"{phase}.log", tests) for phase in ("parallel", "sharded")},
     }
     times = read(temp / "cmake-times", lambda text: list(map(int, text.split())))
     if times and len(times) == 2:
