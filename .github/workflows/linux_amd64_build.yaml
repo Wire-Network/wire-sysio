@@ -301,7 +301,6 @@ jobs:
       - name: Build
         id: build
         env:
-          SYSIO_METRICS_DIR: ${{ runner.temp }}
           SYSIO_PLATFORM_NAME: ${{ matrix.platform }}
           SYSIO_BUILD_SYSTEM_CONTRACTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'ON' || 'OFF' }}
           SYSIO_BUILD_TEST_CONTRACTS: "OFF"
@@ -312,7 +311,8 @@ jobs:
           VCPKG_HOST_TRIPLET: x64-linux-release
         run: |
           chown -R "$(id -u):$(id -g)" "$PWD"
-          bash .github/scripts/build-sysio.sh "${{ matrix.build_jobs }}"
+          # Resolve the temp directory inside the job container.
+          SYSIO_METRICS_DIR="$RUNNER_TEMP" bash .github/scripts/build-sysio.sh "${{ matrix.build_jobs }}"
 
       # Saved immediately after the build script populated vcpkg-binary-cache, and
       # only on an exact-key miss -- GitHub Actions caches are immutable, so saving
@@ -406,7 +406,7 @@ jobs:
           DOCKER_CONTEXT: ${{ env.DOCKER_CONTEXT }}
         run: |
           cd build
-          # A JUnit write error can mask failed tests in CTest. Capture stdout separately.
+          # Keep CTest's exit status even if tee cannot write the metrics log.
           set -o pipefail
           ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 1000 |
             tee "$RUNNER_TEMP/parallel.log" || exit "${PIPESTATUS[0]}"
@@ -598,11 +598,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # An unavailable timing API must not prevent local cache and test reporting.
-          curl -qfsS --max-time 5 -H "Authorization: Bearer $GH_TOKEN" \
-            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
-            -o "$RUNNER_TEMP/jobs.json" || echo "::warning::Job timings unavailable"
+          timeout 5s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            > "$RUNNER_TEMP/jobs.json" || echo "::warning::Job timings unavailable"
           unset GH_TOKEN
           python3 .github/scripts/ci_metrics.py
+          echo "report=$RUNNER_TEMP/ci-metrics.json" >> "$GITHUB_OUTPUT"
 
       - name: Upload Linux CI metrics
         if: ${{ !cancelled() && steps.metrics.outcome == 'success' }}
@@ -611,7 +611,7 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # actions/upload-artifact@v6
         with:
           name: linux-ci-metrics-${{ matrix.platform }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-metrics.json
+          path: ${{ steps.metrics.outputs.report }}
           retention-days: 7
 
   v:

@@ -12,15 +12,36 @@ from pathlib import Path
 import ci_metrics
 
 
-class CTestWorkflowTests(unittest.TestCase):
-    """Run both workflow commands with real, isolated CTest projects."""
+def step_script(name):
+    """Read one Linux workflow shell block for offline checks."""
+    workflow = Path(__file__).resolve().parents[1] / "workflows/linux_amd64_build.yaml"
+    block = workflow.read_text().split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+    return textwrap.dedent(block.split("        run: |\n", 1)[1])
+
+
+class WorkflowTests(unittest.TestCase):
+    """Exercise the Linux workflow commands in isolated directories."""
+
+    def test_should_send_build_metrics_to_the_container_temp_directory(self):
+        """The runner host path is unavailable inside the build container."""
+        script = step_script("Build").replace("${{ matrix.build_jobs }}", "2")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            temp = root / "container temp"
+            temp.mkdir()
+            scripts = root / ".github/scripts"
+            scripts.mkdir(parents=True)
+            (scripts / "build-sysio.sh").write_text('echo "5 15" > "$SYSIO_METRICS_DIR/cmake-times"\n')
+            (root / "chown").symlink_to("/usr/bin/true")
+            env = {"PATH": directory + os.pathsep + os.environ["PATH"],
+                   "RUNNER_TEMP": str(temp), "SYSIO_METRICS_DIR": str(root / "host")}
+            subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, check=True)
+            self.assertEqual((temp / "cmake-times").read_text(), "5 15\n")
 
     def test_should_preserve_ctest_exit_status_even_when_capture_is_unwritable(self):
         """Exercise success and failure without a second attempt or a writable report requirement."""
-        workflow = Path(__file__).resolve().parents[1] / "workflows/linux_amd64_build.yaml"
         for step, phase in (("Run Parallel Tests", "parallel"), ("Run Sharded NP/LR Tests", "sharded")):
-            block = workflow.read_text().split(f"      - name: {step}\n", 1)[1].split("\n      - ", 1)[0]
-            script = textwrap.dedent(block.split("        run: |\n", 1)[1])
+            script = step_script(step)
             for writable in (True, False):
                 for failure in (True, False):
                     with self.subTest(phase=phase, writable=writable, failure=failure):

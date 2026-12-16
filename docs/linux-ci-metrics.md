@@ -19,8 +19,7 @@ cache change reduces compilation time while the same tests still run.
   five cases help explain changes in elapsed time. Each step copies CTest stdout
   with `tee` and returns CTest's own exit status even if the copy fails. The
   report omits counts when the case list is incomplete or disagrees with CTest's
-  summary. Keep JUnit generation out of the required commands because a failed
-  report write can mask a test failure.
+  summary.
 - CPU affinity, physical memory, cgroup peak and free workspace disk describe
   the runner environment. A cgroup peak can include other processes.
 
