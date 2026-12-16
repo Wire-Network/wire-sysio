@@ -20,6 +20,18 @@ on:
         description: 'Explicit wire-cdt RELEASE tag to build against (e.g. v1.0.0-rc2). Its channel is then derived from the release itself. When omitted, a tag build resolves the highest published wire-cdt release in the same channel as the version being built, at or below its <major>.<minor> line.'
         type: string
 
+# Only automatic first attempts compete for a PR's runners. A deliberate rerun of
+# an older revision must not displace the current check. Pushes (including tags)
+# and manual builds must finish independently for release artifact resolution.
+concurrency:
+  group: >-
+    sysio-linux-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1'
+      && format('pr-{0}', github.event.pull_request.number)
+      || format('run-{0}-{1}', github.run_id, github.run_attempt)
+    }}
+  cancel-in-progress: true
+
 permissions:
   actions: read
   packages: read
@@ -700,7 +712,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Send Notification
-        if: always()
+        # A superseded run has no result to announce. Keep real failure notifications.
+        if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') }}
         uses: Wire-Network/notification-action@1c7a5e0e881f7560c4fab64db9676036bf8b017f # Wire-Network/notification-action@v1
         with:
           webhook-url: ${{ secrets.WEBHOOK_URL }}
@@ -719,9 +732,11 @@ jobs:
 
       - name: Fail when any required job did not succeed
         if: >-
-          needs.platform-cache.result != 'success'
+          always() && (
+          cancelled()
+          || needs.platform-cache.result != 'success'
           || needs.v.result != 'success'
           || needs.build-test-package.result != 'success'
           || needs.root-node-tooling.result != 'success'
-          || needs.verify-packages.result != 'success'
+          || needs.verify-packages.result != 'success')
         run: false
