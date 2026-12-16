@@ -3,16 +3,19 @@
 #include <chainbase/chainbase.hpp>
 #include <fc/exception/exception.hpp>
 #include <fc/filesystem.hpp>
+#include <sysio/chain/kv_store.hpp>
 #include <sysio/chain/kv_table_objects.hpp>
 
 #include <chrono>
 #include <iomanip>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <vector>
 
-// Times kv_object operations directly against chainbase, with no WASM or intrinsic layer.
+// Times kv_object index calls on chainbase, then the kv_store engine that apply_context uses.
 //
 //    benchmark/benchmark -f kv_chainbase
 
@@ -136,7 +139,7 @@ void chainbase_micro_benchmark() {
          });
       }, N);
 
-      std::cout << std::setw(25) << "Update"
+      std::cout << std::setw(25) << "Update (find + modify)"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_update) << "\n";
 
@@ -148,7 +151,7 @@ void chainbase_micro_benchmark() {
          db.remove(*itr);
       }, N);
 
-      std::cout << std::setw(25) << "Erase"
+      std::cout << std::setw(25) << "Erase (find + remove)"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_erase) << "\n";
 
@@ -160,17 +163,20 @@ void chainbase_micro_benchmark() {
    std::cout << "=================================================\n\n";
 }
 
-void full_intrinsic_path_benchmark() {
+/// Times the KV engine that apply_context uses, through the kv_store interface.
+void kv_store_benchmark() {
    fc::temp_directory dir;
    chainbase::database db(dir.path(), chainbase::database::read_write, bench_db_size);
 
    db.add_index<kv_index>();
+   db.add_index<kv_index_index>();
+   const std::shared_ptr<kv_store> kv = make_chainbase_kv_store(db);
 
    std::mt19937 rng(42);
 
    const std::vector<int> row_counts = {100, 1000, 10000};
 
-   std::cout << "\n===== KV Full Intrinsic Path Benchmark =====\n";
+   std::cout << "\n================ KV Store Engine ================\n";
    std::cout << std::left << std::setw(25) << "Operation"
              << std::setw(10) << "Rows"
              << std::setw(15) << "ns/op" << "\n";
@@ -179,76 +185,54 @@ void full_intrinsic_path_benchmark() {
    for (int N : row_counts) {
       auto session = db.start_undo_session(true);
 
-      auto value = random_bytes(rng, 128);
-      auto new_value = random_bytes(rng, 128);
-
-      // --- KV STORE: direct composite key lookup + create ---
-      auto& kv_idx = db.get_index<kv_index, by_code_key>();
+      const std::vector<char> value     = random_bytes(rng, 128);
+      const std::vector<char> new_value = random_bytes(rng, 128);
       std::vector<std::vector<char>> kv_keys(N);
 
-      double kv_store = measure_ns([&](int i) {
-         // KV: single composite key check + create
+      double kv_insert = measure_ns([&](int i) {
          char key_buf[8];
          uint64_t k = static_cast<uint64_t>(i);
          for (int j = 7; j >= 0; --j) { key_buf[j] = static_cast<char>(k & 0xFF); k >>= 8; }
          kv_keys[i].assign(key_buf, key_buf + 8);
-         auto sv = std::string_view(key_buf, 8);
 
-         // Check if exists (what kv_set does)
-         (void)kv_idx.find(boost::make_tuple(name("kvbench"), bench_table_id, sv));
-         // Create new
-         db.create<kv_object>([&](auto& o) {
-            o.code = "kvbench"_n;
-            o.table_id = bench_table_id;
-            o.set_key(key_buf, 8);
-            o.set_value({value.data(), value.size()});
-         });
+         const std::optional<kv_row> row = kv->insert_row("kvbench"_n, bench_table_id, "kvbench"_n,
+                                                          {key_buf, 8}, {value.data(), value.size()});
+         FC_ASSERT(row);
       }, N);
 
-      std::cout << std::setw(25) << "Store (full path)"
+      std::cout << std::setw(25) << "insert_row"
                 << std::setw(10) << N
-                << std::setw(15) << fmt_ns(kv_store) << "\n";
+                << std::setw(15) << fmt_ns(kv_insert) << "\n";
 
-      // --- FIND benchmark ---
       double kv_find = measure_ns([&](int i) {
-         int idx = i % N;
-         auto sv = std::string_view(kv_keys[idx].data(), kv_keys[idx].size());
-         auto itr = kv_idx.find(boost::make_tuple(name("kvbench"), bench_table_id, sv));
-         FC_ASSERT(itr != kv_idx.end());
+         const std::vector<char>& key = kv_keys[i % N];
+         const std::optional<kv_row> row = kv->find_row("kvbench"_n, bench_table_id, {key.data(), key.size()});
+         FC_ASSERT(row);
       }, N);
 
-      std::cout << std::setw(25) << "Find (full path)"
+      std::cout << std::setw(25) << "find_row"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_find) << "\n";
 
-      // --- UPDATE benchmark ---
       double kv_update = measure_ns([&](int i) {
-         int idx = i % N;
-         auto sv = std::string_view(kv_keys[idx].data(), kv_keys[idx].size());
-         auto itr = kv_idx.find(boost::make_tuple(name("kvbench"), bench_table_id, sv));
-         // Compute delta on value size (simulating intrinsic path)
-         int64_t old_size = static_cast<int64_t>(itr->value_view().size());
-         int64_t new_size = static_cast<int64_t>(new_value.size());
-         volatile int64_t delta = new_size - old_size;
-         (void)delta;
-         db.modify(*itr, [&](auto& o) {
-            o.set_value({new_value.data(), new_value.size()});
-         });
+         const std::vector<char>& key = kv_keys[i % N];
+         const std::optional<kv_row> row = kv->find_row("kvbench"_n, bench_table_id, {key.data(), key.size()});
+         FC_ASSERT(row);
+         kv->update_row(*row, row->payer, {new_value.data(), new_value.size()});
       }, N);
 
-      std::cout << std::setw(25) << "Update (full path)"
+      std::cout << std::setw(25) << "find_row + update_row"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_update) << "\n";
 
-      // --- ERASE benchmark ---
       double kv_erase = measure_ns([&](int i) {
-         auto sv = std::string_view(kv_keys[i].data(), kv_keys[i].size());
-         auto itr = kv_idx.find(boost::make_tuple(name("kvbench"), bench_table_id, sv));
-         FC_ASSERT(itr != kv_idx.end());
-         db.remove(*itr);
+         const std::vector<char>& key = kv_keys[i];
+         const std::optional<kv_row> row = kv->find_row("kvbench"_n, bench_table_id, {key.data(), key.size()});
+         FC_ASSERT(row);
+         kv->erase_row(*row);
       }, N);
 
-      std::cout << std::setw(25) << "Erase (full path)"
+      std::cout << std::setw(25) << "find_row + erase_row"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_erase) << "\n";
 
@@ -263,8 +247,10 @@ void full_intrinsic_path_benchmark() {
 } // namespace
 
 void kv_chainbase_benchmarking() {
+   std::cout << "These timings exclude WASM execution, intrinsic calls and resource billing.\n"
+                "Use -f kv_table to benchmark a deployed WASM contract.\n";
    chainbase_micro_benchmark();
-   full_intrinsic_path_benchmark();
+   kv_store_benchmark();
 }
 
 } // namespace sysio::benchmark
