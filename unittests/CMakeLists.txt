@@ -113,11 +113,17 @@ boost_test_discover_tests(unit_test
 # One entry per suite per runtime, <suite without _tests>_unit_test_<runtime>, discovered from the built executable.
 # To run unit_test with all log from blockchain displayed, put "--verbose" after "--", i.e. "unit_test -- --verbose".
 # COST starts the longest suites first, even on a fresh run before ctest has measured them.
+set(UNIT_TEST_RUNTIME_EXCLUDE
+    "${UNIT_TEST_NO_RUNTIME_SUITES}|${UNIT_TEST_NO_RUNTIME_TIMED_SUITES}|${UNIT_TEST_TIMED_SUITES}")
+if("native-module" IN_LIST SYSIO_WASM_RUNTIMES AND NOT BUILD_SYSTEM_CONTRACTS)
+  # native_overlay_tests loads the native contract .so files, which only a system contract build produces.
+  string(APPEND UNIT_TEST_RUNTIME_EXCLUDE "|^native_overlay_tests$")
+endif()
 boost_test_discover_tests(unit_test
         NAME @NAME@_unit_test_@RUNTIME@
         NAME_STRIP "s$" "_test$"
         RUNTIMES ${UNIT_TEST_RUNTIMES}
-        EXCLUDE "${UNIT_TEST_NO_RUNTIME_SUITES}|${UNIT_TEST_NO_RUNTIME_TIMED_SUITES}|${UNIT_TEST_TIMED_SUITES}"
+        EXCLUDE "${UNIT_TEST_RUNTIME_EXCLUDE}"
         ARGS ${UNIT_TEST_ARGS}
         COST_BY_NAME "^(api_part[1-3]|wasm_part[1-3]|wasm_config_part[1-5])$" 5000
              "^(snapshot_part[12]|finality)$" 4000
