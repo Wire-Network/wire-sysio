@@ -196,9 +196,9 @@ commitment deliberately — follow that precedent.
 the budget counts only the extras, not the ~13 IDL-declared accounts or the
 compute-budget pre-instruction. The deleted SEC-94 fixture measured exactly this.
 Restore a terminal-shape equivalent asserting static accounts + N extras ≤ 1232
-bytes, and derive the constant from it rather than asserting it. Per the "no
-magic literals" invariant in `wire-sysio/CLAUDE.md`, the derived bound lives
-behind a named `constexpr`.
+bytes, and derive the constant from it rather than asserting it. Per the "named
+constants" invariant in `wire-sysio/CLAUDE.md`, the derived bound lives behind
+a named `constexpr`.
 
 The always-take-one rule stays (a single oversized attestation must make progress
 rather than wedge), but its justifying comment at `:936-937` is wrong twice — an
