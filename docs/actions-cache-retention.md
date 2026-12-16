@@ -1,9 +1,9 @@
 # Actions cache retention
 
-Linux and macOS PRs restore shared compiler caches. Non-PR jobs save a new
-compiler archive after successful compilation on an exact-key miss. A later test
-failure still fails the job and leaves the completed compilation reusable.
-Cancelled jobs and incomplete builds skip that save.
+Linux and macOS PRs restore shared compiler caches. Non-PR jobs save on an
+exact-key miss unless cancelled. ccache writes each completed object atomically,
+so a follow-up build can reuse work from a failed compile. Build and test
+failures still fail the job.
 
 [Actions cache cleanup](../.github/workflows/actions_cache_cleanup.yaml) runs
 daily. It drops PR-scoped compiler archives and keeps up to two other archives
