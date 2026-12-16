@@ -128,20 +128,6 @@ index_status check_index(const std::filesystem::path& stem, bool full, const pro
 std::pair<uint32_t, uint32_t> build_index(const std::filesystem::path& stem, const progress_func& progress = {});
 
 /**
- * Trim the end of a bundle in place so that @p last_block_to_keep is its final block.
- *
- * The log file is truncated at the end of the latest entry written for @p last_block_to_keep and
- * the index is shrunk (or rebuilt when it was unusable) to match. Refuses pruned logs. The kept
- * prefix is not re-validated when the existing index is usable -- run smoke-test for that.
- *
- * @return bytes removed from the log file
- * @throws chain::plugin_exception if the block is outside the log's range or the log's endpoints
- *         are damaged
- */
-uint64_t truncate_log(const std::filesystem::path& stem, uint32_t last_block_to_keep,
-                      const progress_func& progress = {});
-
-/**
  * Copy blocks [@p first_block, @p last_block] of @p src_stem into a freshly created bundle at
  * @p dst_stem, rewriting each copied entry's position trailer for its new offset and building the
  * new bundle's index. The source is not modified. Refuses pruned logs; the destination files must
@@ -154,17 +140,23 @@ uint64_t extract_blocks(const std::filesystem::path& src_stem, const std::filesy
                         uint32_t first_block, uint32_t last_block, const progress_func& progress = {});
 
 /**
- * Trim the front of a bundle in place so that @p first_block_to_keep is its first block.
+ * Trim a bundle in place so that it spans blocks [@p first_block_to_keep, @p last_block_to_keep]. An
+ * endpoint left empty, or equal to the log's own, keeps that end of the log. Refuses pruned logs
+ * (vacuum them first).
  *
- * Implemented as extract_blocks() into temporary files in the bundle's directory followed by an
- * atomic rename over the originals, so roughly the retained tail's size in free disk space is
- * required. Refuses pruned logs (vacuum them first).
+ * Both endpoints are checked against the log before either file changes. A tail-only trim truncates the
+ * log after the latest entry written for @p last_block_to_keep and shrinks the index (or rebuilds it
+ * when it was unusable); the kept prefix is not re-validated when the existing index is usable -- run
+ * smoke-test for that. A front trim is extract_blocks() of the kept range into temporary files in the
+ * bundle's directory followed by a rename over the originals, so roughly the kept range's size in free
+ * disk space is required.
  *
  * @return bytes removed from the log file
- * @throws chain::plugin_exception if the block is outside the log's range or the log is damaged
+ * @throws chain::plugin_exception, before changing anything, if an endpoint is outside the log's range,
+ *         the first endpoint is after the last, or the log's endpoints are damaged
  */
-uint64_t trim_front(const std::filesystem::path& stem, uint32_t first_block_to_keep,
-                    const progress_func& progress = {});
+uint64_t trim_log(const std::filesystem::path& stem, std::optional<uint32_t> first_block_to_keep,
+                  std::optional<uint32_t> last_block_to_keep, const progress_func& progress = {});
 
 /**
  * Split a bundle into retained-style bundles named `<stem>-<first>-<last>` in @p dst_dir, plus a
