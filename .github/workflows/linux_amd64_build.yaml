@@ -118,8 +118,11 @@ jobs:
         include:
           - build_jobs: 11
             run_sharded_np_lr: true
+            native_module_runtime: false
           - platform: asan
             run_sharded_np_lr: false
+          - platform: asserton
+            native_module_runtime: true
           - platform: gcc
             build_jobs: 8
         # ubuntu26 runs only on master pushes and manual dispatches.
@@ -301,6 +304,9 @@ jobs:
           SYSIO_PLATFORM_NAME: ${{ matrix.platform }}
           SYSIO_BUILD_SYSTEM_CONTRACTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'ON' || 'OFF' }}
           SYSIO_BUILD_TEST_CONTRACTS: "OFF"
+          # Off on tag builds: with the system contracts built, it would also build the native contract modules and run
+          # every unit suite on the native-module runtime.
+          SYSIO_ENABLE_NATIVE_MODULE_RUNTIME: ${{ matrix.native_module_runtime && !startsWith(github.ref, 'refs/tags/v') && 'ON' || 'OFF' }}
           VCPKG_TARGET_TRIPLET: x64-linux-release
           VCPKG_HOST_TRIPLET: x64-linux-release
         run: |
