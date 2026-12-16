@@ -1,6 +1,7 @@
 #pragma once
 #include <sysio/chain/block_state.hpp>
 #include <sysio/chain/block_handle.hpp>
+#include <sysio/chain/qc_batch_config.hpp>
 #include <sysio/chain/block_log.hpp>
 #include <sysio/chain/kv_store.hpp>
 #include <sysio/chain/trace.hpp>
@@ -175,6 +176,10 @@ namespace sysio::chain {
             uint32_t                 greylist_limit         = chain::config::maximum_elastic_resource_multiplier;
 
             flat_set<account_name>   profile_accounts;
+
+            /// Staged QC verification of blocks accepted during sync (accept_block), on the chain thread pool. Not
+            /// node options.
+            qc_batch_config          qc_batch;
          };
 
          enum class block_status {
@@ -255,8 +260,29 @@ namespace sysio::chain {
          // received_time, if set, is the wall-clock time the block was first received off the wire; recorded on the
          // block_state for diagnostic logging. Default-init for callers that aren't network-receiving the block (replay,
          // tests, locally-produced blocks).
+         /**
+          * @param stage whether blocks building on this one are due right after it, during sync. A block at least
+          *        qc_batch_config::min_block_age old is then staged: checked and built as on accept but for its QC
+          *        signature, and kept out of the fork database (fork_db_add_t::staged). Each chunk of staged blocks,
+          *        qc_batch_config's batch size, has its QCs checked together on the chain thread pool while later
+          *        chunks are staged; the chunks whose checks have finished are added in order, waiting for the oldest
+          *        when qc_batch_config::chunks_checking_per_worker per QC worker are checked. An accept without
+          *        `stage`, or commit_staged_blocks(), adds every staged block first. The result is this block's: a
+          *        staged block, or one staged already, is fork_db_add_t::staged, though staged blocks before it may
+          *        have been added. If a QC fails, the blocks before its block are added, its block and every block
+          *        staged after it are dropped, and invalid_qc_signature is thrown.
+          */
          accepted_block_result accept_block( const block_id_type& id, const signed_block_ptr& b,
-                                             fc::time_point received_time = fc::time_point() ) const;
+                                             fc::time_point received_time = fc::time_point(),
+                                             bool stage = false ) const;
+
+         /// Checks the QCs of the blocks staged by accept_block and adds them, as accept_block does once a chunk is
+         /// staged. @return the result of the blocks added; fork_db_add_t::duplicate with no block if none was staged.
+         /// @throw invalid_qc_signature if a QC fails, after adding the blocks before its block. thread-safe
+         accepted_block_result commit_staged_blocks();
+
+         /// Counters of the staged QC checks. thread-safe
+         chain::qc_batch_metrics qc_batch_metrics() const;
 
          /// Apply any blocks that are ready from the fork_db
          struct apply_blocks_result_t {

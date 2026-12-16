@@ -158,6 +158,28 @@
             ]
         },
         {
+            "name": "desyndevm",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "quantity",
+                    "type": "asset"
+                },
+                {
+                    "name": "max_fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "expected_address",
+                    "type": "bytes"
+                }
+            ]
+        },
+        {
             "name": "desyndicate",
             "base": "",
             "fields": [
@@ -279,6 +301,32 @@
                 },
                 {
                     "name": "bounty_returned",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "evm_payout",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "address",
+                    "type": "bytes"
+                },
+                {
+                    "name": "pubkey",
+                    "type": "bytes"
+                },
+                {
+                    "name": "nonce",
                     "type": "uint64"
                 }
             ]
@@ -769,6 +817,20 @@
             ]
         },
         {
+            "name": "payout_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "holder",
+                    "type": "name"
+                }
+            ]
+        },
+        {
             "name": "pool_row",
             "base": "",
             "fields": [
@@ -1039,6 +1101,32 @@
             ]
         },
         {
+            "name": "setevmpayout",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "address",
+                    "type": "bytes"
+                },
+                {
+                    "name": "proof",
+                    "type": "signature"
+                },
+                {
+                    "name": "nonce",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "sweep",
             "base": "",
             "fields": [
@@ -1260,6 +1348,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "desyndevm",
+            "type": "desyndevm",
+            "ricardian_contract": ""
+        },
+        {
             "name": "desyndicate",
             "type": "desyndicate",
             "ricardian_contract": ""
@@ -1350,6 +1443,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "setevmpayout",
+            "type": "setevmpayout",
+            "ricardian_contract": ""
+        },
+        {
             "name": "sweep",
             "type": "sweep",
             "ricardian_contract": ""
@@ -1386,6 +1484,14 @@
             "key_names": ["chain_code","token_code","epoch_index"],
             "key_types": ["uint64","uint64","uint32"],
             "table_id": 45555
+        },
+        {
+            "name": "evmpayouts",
+            "type": "evm_payout",
+            "index_type": "i64",
+            "key_names": ["chain_code","holder"],
+            "key_types": ["slug_name","name"],
+            "table_id": 56981
         },
         {
             "name": "feepot",

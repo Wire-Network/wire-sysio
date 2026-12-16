@@ -127,7 +127,8 @@ public:
    static constexpr auto DCLAIM = "sysio.dclaim"_n;
    static constexpr auto MSGCH = "sysio.msgch"_n;
 
-   sysio_authex_tester() {
+   explicit sysio_authex_tester(std::optional<uint32_t> max_inline_size = {}, bool initialize_identity = true)
+      : tester(setup_policy::full, db_read_mode::HEAD, max_inline_size) {
       produce_blocks( 2 );
 
       create_accounts( { MSGCH, "alice"_n, "bob"_n, "carol"_n, } );
@@ -137,7 +138,17 @@ public:
       set_abi( AUTHEX, contracts::authex_abi().data() );
       set_privileged( AUTHEX );
 
+      constexpr auto chains = "sysio.chains"_n;
+      create_account(chains);
+      set_code(chains, contracts::chains_wasm());
+      set_abi(chains, contracts::chains_abi().data());
+      set_privileged(chains);
       produce_blocks();
+      if (initialize_identity) {
+         abi_serializer registry_abi;
+         sysio_system::test_support::load_account_abi(*this, chains, registry_abi);
+         sysio_system::test_support::initialize_depot_identity(*this, registry_abi);
+      }
 
       const auto* accnt = control->find_account_metadata( AUTHEX );
       BOOST_REQUIRE( accnt != nullptr );
@@ -255,7 +266,7 @@ public:
    em_link_data make_eth_link(const std::string& account, uint64_t nonce) {
       auto priv = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
       auto pub  = priv.get_public_key();
-      auto msg  = build_link_message(pub, account, ChainKind::CHAIN_KIND_EVM, nonce);
+      auto msg  = build_link_message(pub, account, ChainKind::CHAIN_KIND_EVM, nonce, get_chain_id());
 
       // keccak(msg) → 32 bytes, same as what the contract computes
       auto msg_hash = fc::crypto::keccak256::hash(msg);
@@ -274,6 +285,36 @@ public:
 
 BOOST_AUTO_TEST_SUITE(sysio_authex_tests)
 
+BOOST_AUTO_TEST_CASE(createlink_requires_initialized_wire_chain_id) try {
+   sysio_authex_tester chain({}, false);
+   chain.deploy_dclaim();
+   const auto link = chain.make_eth_link("alice", chain.now_ms());
+   BOOST_REQUIRE_EQUAL(chain.error("assertion failure with message: WIRE chain ID is not initialized"),
+      chain.createlink("alice"_n, ChainKind::CHAIN_KIND_EVM, "alice", link.sig, link.pub, link.nonce));
+   BOOST_CHECK(chain.get_link(0).is_null());
+} FC_LOG_AND_RETHROW()
+
+// Keep account names, transaction authority and nonce valid on both networks.
+BOOST_FIXTURE_TEST_CASE(createlink_refuses_ethereum_and_solana_proofs_from_another_wire_chain, sysio_authex_tester) try {
+   sysio_authex_tester target(tester::default_genesis().initial_configuration.max_inline_action_size + 1);
+   BOOST_REQUIRE(get_chain_id() != target.get_chain_id());
+   deploy_dclaim();
+   target.deploy_dclaim();
+   const uint64_t nonce = now_ms();
+   using key_type = fc::crypto::private_key::key_type;
+   for (const auto& [kind, curve] : {
+        std::pair{ChainKind::CHAIN_KIND_EVM, key_type::em},
+        std::pair{ChainKind::CHAIN_KIND_SVM, key_type::ed}}) {
+      const auto key = fc::crypto::private_key::generate(curve);
+      const auto pub = key.get_public_key();
+      const auto proof = sign_createlink(key, "alice", kind, nonce, get_chain_id());
+      BOOST_REQUIRE_EQUAL(success(), createlink("alice"_n, kind, "alice", proof, pub, nonce));
+      BOOST_REQUIRE(target.createlink("alice"_n, kind, "alice", proof, pub, nonce) != success());
+      const auto target_proof = sign_createlink(key, "alice", kind, nonce, target.get_chain_id());
+      BOOST_REQUIRE_EQUAL(success(), target.createlink("alice"_n, kind, "alice", target_proof, pub, nonce));
+   }
+} FC_LOG_AND_RETHROW()
+
 // ——— createlink: auth failures ———
 
 BOOST_FIXTURE_TEST_CASE( createlink_requires_account_auth, sysio_authex_tester ) try {
@@ -291,7 +332,7 @@ BOOST_FIXTURE_TEST_CASE( createlink_invalid_chain, sysio_authex_tester ) try {
    auto priv = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
    auto pub  = priv.get_public_key();
    uint64_t nonce = now_ms();
-   auto msg = build_link_message(pub, "alice", ChainKind::CHAIN_KIND_WIRE, nonce);
+   auto msg = build_link_message(pub, "alice", ChainKind::CHAIN_KIND_WIRE, nonce, get_chain_id());
    auto msg_hash = fc::crypto::keccak256::hash(msg);
    auto sig = priv.sign(fc::sha256(reinterpret_cast<const char*>(msg_hash.data()), 32));
 
@@ -345,7 +386,7 @@ BOOST_FIXTURE_TEST_CASE( createlink_rejects_k1_signature_for_em_key, sysio_authe
    // Without the type gate, recovery would accept this signature without EIP-191 wrapping.
    auto k1_priv = fc::crypto::private_key::regenerate<fc::ecc::private_key_shim>(
       link.priv.get<fc::em::private_key_shim>().serialize());
-   const auto msg = build_link_message(link.pub, "alice", ChainKind::CHAIN_KIND_EVM, link.nonce);
+   const auto msg = build_link_message(link.pub, "alice", ChainKind::CHAIN_KIND_EVM, link.nonce, get_chain_id());
    const auto hash = fc::crypto::keccak256::hash(msg);
    const auto k1_sig = k1_priv.sign(fc::sha256(reinterpret_cast<const char*>(hash.data()), 32));
    BOOST_REQUIRE_EQUAL(
@@ -450,7 +491,7 @@ BOOST_FIXTURE_TEST_CASE( createlink_preserves_old_prelink_dclaim_rewards,
    produce_block(fc::seconds(years_without_link_sec));
    // Refresh the link proof's nonce after the wait; the reward itself remains old.
    link.nonce = now_ms();
-   const auto message = build_link_message(link.pub, "alice", ChainKind::CHAIN_KIND_EVM, link.nonce);
+   const auto message = build_link_message(link.pub, "alice", ChainKind::CHAIN_KIND_EVM, link.nonce, get_chain_id());
    const auto message_hash = fc::crypto::keccak256::hash(message);
    link.sig = link.priv.sign(fc::sha256(reinterpret_cast<const char*>(message_hash.data()), 32));
 
@@ -481,7 +522,7 @@ BOOST_FIXTURE_TEST_CASE( createlink_svm_sweeps_prelink_dclaim_rewards, sysio_aut
       native_address, 8000, ChainKind::CHAIN_KIND_SVM));
 
    const auto nonce = now_ms();
-   const auto sig = sign_createlink(private_key, "carol", ChainKind::CHAIN_KIND_SVM, nonce);
+   const auto sig = sign_createlink(private_key, "carol", ChainKind::CHAIN_KIND_SVM, nonce, get_chain_id());
    BOOST_REQUIRE_EQUAL(success(), createlink(
       "carol"_n, ChainKind::CHAIN_KIND_SVM, "carol", sig, public_key, nonce));
    produce_blocks();
@@ -564,10 +605,14 @@ BOOST_FIXTURE_TEST_CASE( recordlink_curve_check_matches_libsecp256k1, sysio_auth
       for (size_t b = 1; b < key_bytes.size(); ++b) key_bytes[b] = static_cast<char>(random());
       const auto account = name("acct" + std::string(1, static_cast<char>('a' + i / 5)) +
                                 std::string(1, static_cast<char>('a' + i % 5)));
+      create_accounts({account});
+      const bool valid = secp256k1::is_point(key_bytes);
+      const auto key = em_public_key(key_bytes);
+      const auto address = valid ? evm_address_of(key) : std::vector<char>(evm_address_size, char{0});
       BOOST_REQUIRE_EQUAL(success(), push_raw_action(AUTHEX, "recordlink"_n, pack_recordlink(
-         account, ChainKind::CHAIN_KIND_EVM, em_public_key(key_bytes), std::vector<char>(evm_address_size, char{0}))));
+         account, ChainKind::CHAIN_KIND_EVM, key, address)));
       const bool linked = !get_link(accepted).is_null();
-      BOOST_REQUIRE_EQUAL(linked, secp256k1::is_point(key_bytes));
+      BOOST_REQUIRE_EQUAL(linked, valid);
       if (linked) {
          BOOST_REQUIRE_EQUAL(get_link(accepted)["username"].as<name>(), account);
          ++accepted;
@@ -575,6 +620,17 @@ BOOST_FIXTURE_TEST_CASE( recordlink_curve_check_matches_libsecp256k1, sysio_auth
    }
    BOOST_REQUIRE_GT(accepted, 0u);
    BOOST_REQUIRE_LT(accepted, sample_count);
+
+   // x=0 is off-curve: 7 has no square root in the field. If decompression
+   // omits its root check, the even candidate nevertheless hashes to this address.
+   fc::em::public_key_data off_curve{};
+   off_curve[0] = 0x02;
+   BOOST_REQUIRE(!secp256k1::is_point(off_curve));
+   const auto candidate_address = fc::from_hex("3c9cdb5dee9691c5f93a3dda302f558fd6c8e50a");
+   BOOST_REQUIRE_EQUAL(success(), push_raw_action(AUTHEX, "recordlink"_n, pack_recordlink(
+      "bob"_n, ChainKind::CHAIN_KIND_EVM, em_public_key(off_curve),
+      std::vector<char>(candidate_address.begin(), candidate_address.end()))));
+   BOOST_REQUIRE(get_link(accepted).is_null());
 } FC_LOG_AND_RETHROW()
 
 /// recordlink never records an SVM link: every SVM key reaches the OPERATORS roster through
@@ -613,15 +669,24 @@ BOOST_FIXTURE_TEST_CASE( recordlink_records_link_when_dclaim_is_missing, sysio_a
    BOOST_REQUIRE_EQUAL(link["pub_key"].as<fc::crypto::public_key>(), public_key);
 } FC_LOG_AND_RETHROW()
 
-BOOST_FIXTURE_TEST_CASE( recordlink_records_link_when_native_address_is_malformed,
+BOOST_FIXTURE_TEST_CASE( recordlink_rejects_incorrect_native_address,
                          sysio_authex_tester ) try {
    const auto public_key = fc::crypto::private_key::generate(
       fc::crypto::private_key::key_type::em).get_public_key();
    const std::vector<char> malformed_address(19, char{0x01});
 
    BOOST_REQUIRE_EQUAL(success(), recordlink(AUTHEX, "bob", public_key, malformed_address));
-   produce_blocks();
+   BOOST_REQUIRE(get_link(0).is_null());
 
+   const auto address_bytes = fc::crypto::ethereum::address_to_bytes(public_key);
+   const std::vector<char> native_address(address_bytes.begin(), address_bytes.end());
+   auto wrong_address = native_address;
+   wrong_address.back() ^= char{1};
+   BOOST_REQUIRE_EQUAL(success(), recordlink(AUTHEX, "bob", public_key, wrong_address));
+   BOOST_REQUIRE(get_link(0).is_null());
+
+   BOOST_REQUIRE_EQUAL(success(), recordlink(AUTHEX, "bob", public_key, native_address));
+   produce_blocks();
    auto link = get_link(0);
    BOOST_REQUIRE(!link.is_null());
    BOOST_REQUIRE_EQUAL(link["username"].as<name>(), "bob"_n);
@@ -668,21 +733,29 @@ BOOST_FIXTURE_TEST_CASE( recordlink_eth_sweeps_prelink_dclaim_rewards, sysio_aut
    BOOST_REQUIRE_EQUAL(pending["balance"].as<asset>().get_amount(), 7000);
 } FC_LOG_AND_RETHROW()
 
-BOOST_FIXTURE_TEST_CASE( recordlink_identical_retry_resweeps_dclaim_rewards, sysio_authex_tester ) try {
+BOOST_FIXTURE_TEST_CASE( recordlink_shared_wallet_keeps_first_funding_account, sysio_authex_tester ) try {
    deploy_dclaim();
    const auto public_key = fc::crypto::private_key::generate(
       fc::crypto::private_key::key_type::em).get_public_key();
    const auto address_bytes = fc::crypto::ethereum::address_to_bytes(public_key);
    const std::vector<char> native_address(address_bytes.begin(), address_bytes.end());
 
-   BOOST_REQUIRE_EQUAL(success(), recordlink(AUTHEX, "bob", public_key, native_address));
-   BOOST_REQUIRE_EQUAL(success(), import_credit(native_address, 9000));
+   BOOST_REQUIRE_EQUAL(success(), import_credit(native_address, 4000));
+   BOOST_REQUIRE_EQUAL(success(), recordlink(AUTHEX, "missing", public_key, native_address));
+   BOOST_REQUIRE_EQUAL(get_link(0)["username"].as<name>(), "missing"_n);
    BOOST_REQUIRE(!get_dclaim_row("unmapped"_n, "unmapped_token", 1).is_null());
-
    BOOST_REQUIRE_EQUAL(success(), recordlink(AUTHEX, "bob", public_key, native_address));
+   BOOST_REQUIRE_EQUAL(success(), recordlink(AUTHEX, "carol", public_key, native_address));
+   BOOST_REQUIRE_EQUAL(success(), import_credit(native_address, 5000));
+   BOOST_REQUIRE_EQUAL(success(), recordlink(AUTHEX, "carol", public_key, native_address));
    produce_blocks();
 
+   BOOST_REQUIRE_EQUAL(get_link(1)["username"].as<name>(), "bob"_n);
+   BOOST_REQUIRE_EQUAL(get_link(2)["username"].as<name>(), "carol"_n);
+   BOOST_REQUIRE(get_link(3).is_null());
    BOOST_REQUIRE(get_dclaim_row("unmapped"_n, "unmapped_token", 1).is_null());
+   BOOST_REQUIRE(get_dclaim_row("unmapped"_n, "unmapped_token", 2).is_null());
+   BOOST_REQUIRE(get_dclaim_row("pclaims"_n, "pending_claim", "carol"_n.to_uint64_t()).is_null());
    auto pending = get_dclaim_row("pclaims"_n, "pending_claim", "bob"_n.to_uint64_t());
    BOOST_REQUIRE(!pending.is_null());
    BOOST_REQUIRE_EQUAL(pending["balance"].as<asset>().get_amount(), 9000);
@@ -720,7 +793,7 @@ BOOST_FIXTURE_TEST_CASE( createlink_duplicate_pubkey, sysio_authex_tester ) try 
 
    // Bob tries to link the same pubkey
    uint64_t nonce2 = now_ms();
-   auto msg2 = build_link_message(link1.pub, "bob", ChainKind::CHAIN_KIND_EVM, nonce2);
+   auto msg2 = build_link_message(link1.pub, "bob", ChainKind::CHAIN_KIND_EVM, nonce2, get_chain_id());
    auto hash2 = fc::crypto::keccak256::hash(msg2);
    auto sig2 = link1.priv.sign(fc::sha256(reinterpret_cast<const char*>(hash2.data()), 32));
 
@@ -743,7 +816,7 @@ BOOST_FIXTURE_TEST_CASE( createlink_opposite_parity_cannot_duplicate_verified_ke
    const auto opposite_pub = fc::crypto::public_key{
       fc::crypto::public_key::storage_type{fc::em::public_key_shim{opposite_bytes}}};
    const uint64_t nonce = now_ms();
-   const auto msg = build_link_message(opposite_pub, "bob", ChainKind::CHAIN_KIND_EVM, nonce);
+   const auto msg = build_link_message(opposite_pub, "bob", ChainKind::CHAIN_KIND_EVM, nonce, get_chain_id());
    const auto hash = fc::crypto::keccak256::hash(msg);
    const auto sig = link.priv.sign(fc::sha256(reinterpret_cast<const char*>(hash.data()), 32));
 

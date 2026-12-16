@@ -1,4 +1,5 @@
 add_executable( test_net_plugin
+        abandoned_sync_peers_unittest.cpp
         auto_bp_peering_unittest.cpp
         block_from_the_future_unittest.cpp
         block_nack_default_unittest.cpp

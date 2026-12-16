@@ -9,6 +9,7 @@
 #include <sysio/system.hpp>
 #include <sysio/opp/attestations/attestations.pb.hpp>
 #include <sysio.authex/sysio.authex.hpp>
+#include <sysio.opp.common/evm_wallet_proof.hpp>
 #include <sysio.bond/sysio.bond.hpp>
 #include <sysio.chains/sysio.chains.hpp>
 #include <sysio.epoch/sysio.epoch.hpp>
@@ -338,14 +339,9 @@ synd::parked_key parked_key_of(sysio::slug_name token_code, ChainKind chain_kind
                            .pubkey     = pubkey};
 }
 
-/// The account `pubkey` has linked on `chain_kind`, or an empty name. Never throws.
-name linked_account(ChainKind chain_kind, const std::vector<char>& pubkey) {
-   const auto pk = public_key_from_op_address(chain_kind, pubkey);
-   if (!pk) return name{};   // no link could hold these bytes
-   sysio::authex::links_t links(synd::AUTHEX_ACCOUNT);
-   auto                   by_pubkey = links.get_index<"bypubkey"_n>();
-   const auto             it        = by_pubkey.find(pubkey_to_checksum256(*pk));
-   return it == by_pubkey.end() ? name{} : it->username;
+/// The WIRE account that receives wallet-addressed credits, or an empty name.
+name funding_account(ChainKind chain_kind, const std::vector<char>& pubkey) {
+   return authex::funding_account_by_key(synd::AUTHEX_ACCOUNT, chain_kind, pubkey);
 }
 
 /// The pubkey `account` has linked on `chain_kind`, or `std::nullopt`. Never throws.
@@ -530,7 +526,7 @@ synd::bucket_row tick_bucket(name self, sysio::slug_name chain_code, sysio::slug
 /// Linked accounts receive a ledger credit, including contracts and this custodian itself.
 /// No recipient code executes; only genuinely unlinked identities need parked principal.
 name deliverable_account(name self, ChainKind chain_kind, const std::vector<char>& pubkey) {
-   const name account = linked_account(chain_kind, pubkey);
+   const name account = funding_account(chain_kind, pubkey);
    return account != name{} && is_account(account) ? account : name{};
 }
 
@@ -1581,7 +1577,9 @@ void synd::sweep(name account, ChainKind chain_kind) {
    andon::check_clear(andon::ANDON_ACCOUNT);
    const auto pubkey = linked_pubkey(account, chain_kind);
    check(pubkey.has_value(), no_link_message.data());
-   deliver_parked(account, chain_kind, *pubkey);
+   const name primary = deliverable_account(get_self(), chain_kind, *pubkey);
+   check(primary != name{}, no_link_message.data());
+   deliver_parked(primary, chain_kind, *pubkey);
 }
 
 void synd::linkswept(name account, ChainKind chain_kind, std::vector<char> pubkey) {
@@ -1594,7 +1592,9 @@ void synd::linkswept(name account, ChainKind chain_kind, std::vector<char> pubke
       sysio::print(std::string(frozen_linkswept_note));
       return;
    }
-   deliver_parked(account, chain_kind, pubkey);
+   const name recipient = chain_kind == ChainKind::CHAIN_KIND_EVM
+      ? deliverable_account(get_self(), chain_kind, pubkey) : account;
+   if (recipient != name{}) deliver_parked(recipient, chain_kind, pubkey);
 }
 
 // ---------------------------------------------------------------------------
@@ -1605,7 +1605,29 @@ synd::desynd_quote synd::quotedesynd(slug_name chain_code, slug_name token_code,
    return assert_desynd_fee(assert_desynd_config(get_self(), chain_code, token_code, quantity), quantity);
 }
 
+void synd::setevmpayout(name holder, sysio::slug_name chain_code, std::vector<char> address,
+                        const signature& proof, uint64_t nonce) {
+   require_auth(holder);
+   check(outpost_kind(chain_code) == ChainKind::CHAIN_KIND_EVM, "payout destination requires an EVM outpost");
+   evm_payouts_t payouts(get_self());
+   const payout_key key{chain_code, holder};
+   const auto current = payouts.try_get(key);
+   check(!current || nonce > current->nonce, "payout proof nonce must increase");
+   const auto pubkey = opp::verify_evm_wallet(get_self(), "setevmpayout"_n, holder, chain_code, address, proof, nonce);
+   payouts.set(holder, key, evm_payout{chain_code, holder, std::move(address),
+                                      std::vector<char>(pubkey.begin(), pubkey.end()), nonce});
+}
+
 void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
+   desyndicate_to(holder, quantity, max_fee, nullptr);
+}
+
+void synd::desyndevm(name holder, asset quantity, uint64_t max_fee, std::vector<char> expected_address) {
+   desyndicate_to(holder, quantity, max_fee, &expected_address);
+}
+
+void synd::desyndicate_to(name holder, asset quantity, uint64_t max_fee,
+                          const std::vector<char>* expected_address) {
    const permission_level holder_authority = opp::forwarded_authority(holder);
    andon::check_clear(andon::ANDON_ACCOUNT);
    check(quantity.is_valid() && quantity.amount > 0, quantity_message.data());
@@ -1616,7 +1638,20 @@ void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
 
    const auto kind = outpost_kind(st.chain_code);
    check(kind.has_value(), not_outpost_message.data());
-   const auto pubkey = linked_pubkey(holder, *kind);
+   auto pubkey = linked_pubkey(holder, *kind);
+   if (*kind == ChainKind::CHAIN_KIND_EVM) {
+      const auto payout = evm_payouts_t(get_self()).try_get(payout_key{st.chain_code, holder});
+      if (expected_address) {
+         check(payout && payout->address == *expected_address, "Ethereum payout destination changed or is unset");
+         pubkey = payout->pubkey;
+      } else {
+         check(!payout, "use desyndevm with the expected Ethereum payout address");
+         check(!pubkey || funding_account(*kind, *pubkey) == holder,
+               "set an explicit Ethereum payout destination for this node account");
+      }
+   } else {
+      check(!expected_address, "an Ethereum payout requires an EVM outpost");
+   }
    check(pubkey.has_value(), holder_unlinked_msg.data());
 
    // The pair's desyndication bucket, ticked to now, must hold the whole quantity;
@@ -1860,7 +1895,7 @@ void synd::deliver_parked(name account, ChainKind chain_kind, const std::vector<
 
 void synd::credit_by_pubkey(sysio::slug_name token_code, symbol_code sym, ChainKind chain_kind,
                             const std::vector<char>& pubkey, uint64_t amount) {
-   const name account = linked_account(chain_kind, pubkey);
+   const name account = deliverable_account(get_self(), chain_kind, pubkey);
    if (account != name{}) {
       action(active_of(get_self()), LIQ_ACCOUNT, mint_action, std::make_tuple(account, token_code, amount)).send();
       return;

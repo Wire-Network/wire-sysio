@@ -1,5 +1,6 @@
 #include <sysio/chain_plugin/table_read.hpp>
 #include <sysio/chain_plugin/chain_plugin.hpp>
+#include <sysio/chain/genesis_timestamp.hpp>
 #include <sysio/chain_plugin/mebibytes.hpp>
 #include <sysio/chain_plugin/trx_retry_db.hpp>
 #include <sysio/chain_plugin/tracked_votes.hpp>
@@ -824,16 +825,12 @@ fc::time_point calculate_genesis_timestamp( string tstr ) {
       genesis_timestamp = time_point::from_iso_string( tstr );
    }
 
-   auto epoch_us = genesis_timestamp.time_since_epoch().count();
-   auto diff_us = epoch_us % config::block_interval_us;
-   if (diff_us > 0) {
-      auto delay_us = (config::block_interval_us - diff_us);
-      genesis_timestamp += fc::microseconds(delay_us);
-      dlog("pausing {} microseconds to the next interval", delay_us);
-   }
+   const auto aligned = align_genesis_timestamp_override(genesis_timestamp);
+   if (aligned != genesis_timestamp)
+      dlog("pausing {} microseconds to the next interval", (aligned - genesis_timestamp).count());
 
-   ilog( "Adjusting genesis timestamp to {}", genesis_timestamp );
-   return genesis_timestamp;
+   ilog( "Adjusting genesis timestamp to {}", aligned );
+   return aligned;
 }
 
 void clear_directory_contents( const std::filesystem::path& p ) {

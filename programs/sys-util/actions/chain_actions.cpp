@@ -7,6 +7,8 @@
 #include <chainbase/environment.hpp>
 #include <sysio/chain/app.hpp>
 #include <sysio/chain/config.hpp>
+#include <sysio/chain/genesis_state.hpp>
+#include <sysio/chain/genesis_timestamp.hpp>
 
 using namespace sysio::chain;
 
@@ -23,6 +25,23 @@ void chain_actions::setup(CLI::App& app) {
   )->capture_default_str();
   sub->require_subcommand();
   sub->fallthrough();
+
+  auto* genesis_id = sub->add_subcommand("genesis-id", "Print the transaction-signing chain ID of a genesis file");
+  genesis_id->add_option("genesis-file", opt->genesis_file)->required()->check(CLI::ExistingFile);
+  genesis_id->add_option("--genesis-timestamp", opt->genesis_timestamp,
+                        "Apply the same fixed ISO timestamp override as nodeop");
+  genesis_id->callback([&] {
+    try {
+      auto genesis = fc::json::from_file(opt->genesis_file).as<genesis_state>();
+      if (!opt->genesis_timestamp.empty())
+        genesis.initial_timestamp = align_genesis_timestamp_override(
+           fc::time_point::from_iso_string(opt->genesis_timestamp));
+      std::cout << genesis.compute_chain_id().str() << '\n';
+    } catch (const fc::exception& e) {
+      std::cerr << "Unable to read chain genesis: " << e.top_message() << '\n';
+      throw CLI::RuntimeError(1);
+    }
+  });
 
   auto* build_info = sub->add_subcommand("build-info", "extract build environment information as JSON");
   build_info->add_option("--output-file,-o", opt->build_output_file, "write into specified file")->

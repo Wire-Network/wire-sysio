@@ -1,8 +1,7 @@
-/// Address-validation coverage for `sysio.chains`. The registration SEMANTICS
+/// Depot identity and address-validation coverage for `sysio.chains`. The registration SEMANTICS
 /// (code/kind reservation, EVM external_chain_id uniqueness, SVM cardinality,
 /// metadata bounds) are covered by the `regchain_*` cases in
-/// `sysio.epoch_tests.cpp`; this suite covers only the remote outpost contract
-/// identities that `regchain` and `setoutpost` carry.
+/// `sysio.epoch_tests.cpp`.
 
 #include <boost/test/unit_test.hpp>
 #include <sysio/testing/tester.hpp>
@@ -55,7 +54,7 @@ public:
       chains_abi.set_abi(std::move(abi), fixture_abi_yield_function());
    }
 
-   action_result push_chains(name action_name, const fc::variant_object& data) {
+   action_result push_chains(name action_name, const fc::variant_object& data, name actor = CHAINS_ACCOUNT) {
       try {
          const std::string action_type = chains_abi.get_action_type(action_name);
          action act;
@@ -63,12 +62,12 @@ public:
          act.name    = action_name;
          act.data    = chains_abi.variant_to_binary(action_type, data,
                           fixture_abi_yield_function());
-         act.authorization = std::vector<permission_level>{{CHAINS_ACCOUNT, config::active_name}};
+         act.authorization = std::vector<permission_level>{{actor, config::active_name}};
 
          signed_transaction trx;
          trx.actions.emplace_back(std::move(act));
          set_transaction_headers(trx);
-         trx.sign(get_private_key(CHAINS_ACCOUNT, "active"), control->get_chain_id());
+         trx.sign(get_private_key(actor, "active"), control->get_chain_id());
          push_transaction(trx);
          produce_block();
          return success();
@@ -113,6 +112,24 @@ public:
 };
 
 BOOST_AUTO_TEST_SUITE(sysio_chains_tests)
+
+BOOST_FIXTURE_TEST_CASE(depot_identity_is_nonzero_and_write_once, sysio_chains_tester) {
+   const auto initialize = [&](const fc::sha256& id) {
+      return push_chains("setdepotid"_n, mvo()("chain_id", id));
+   };
+   BOOST_CHECK_EQUAL(error("missing authority of sysio.chains"),
+                     push_chains("setdepotid"_n, mvo()("chain_id", get_chain_id()), EPOCH_ACCOUNT));
+   BOOST_CHECK_EQUAL(error("assertion failure with message: sysio.chains: depot chain ID must be nonzero"),
+                     initialize(fc::sha256{}));
+   BOOST_REQUIRE_EQUAL(success(), initialize(get_chain_id()));
+   BOOST_CHECK_EQUAL(error("assertion failure with message: sysio.chains: depot identity already initialized"),
+                     initialize(fc::sha256::hash("another WIRE genesis")));
+   const auto data = get_row_by_id(CHAINS_ACCOUNT, CHAINS_ACCOUNT, "depotid"_n, 0);
+   BOOST_REQUIRE(!data.empty());
+   const auto row = chains_abi.binary_to_variant("depot_identity", data, fixture_abi_yield_function());
+   BOOST_CHECK_EQUAL(row["chain_id"].as_string(), get_chain_id().str());
+}
+
 
 // ── EVM: both contract addresses are accepted and stored verbatim ──
 BOOST_FIXTURE_TEST_CASE(regchain_evm_addresses_stored, sysio_chains_tester) { try {

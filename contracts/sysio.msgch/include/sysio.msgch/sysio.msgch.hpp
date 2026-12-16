@@ -552,6 +552,15 @@ namespace sysio {
       };
 
       using att_seq_t = sysio::kv::table<"attseq"_n, att_seq_key, att_seq_entry>;
+      /// Tracks the first terminal registration result still owed to Ethereum.
+      struct [[sysio::table("nodereplycur")]] node_reply_cursor {
+         uint64_t id;     // always 0 (singleton row)
+         uint64_t next;   // first node registration result sequence not yet shipped
+
+         SYSLIB_SERIALIZE(node_reply_cursor, (id)(next))
+      };
+
+      using node_reply_cursor_t = sysio::kv::table<"nodereplycur"_n, att_seq_key, node_reply_cursor>;
 
       /// Audit-trail row for the durable envelope log. Pure metadata —
       /// `endpoints` (start/end ChainId pair from the inbound or outbound
