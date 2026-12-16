@@ -163,12 +163,14 @@ int blocklog_actions::make_index() {
 }
 
 int blocklog_actions::trim_blocklog() {
-   if(opt->last_block != std::numeric_limits<uint32_t>::max()) {
-      if(trim_blocklog_end(opt->blocks_dir, opt->last_block) != 0) return -1;
-   }
-   if(opt->first_block != 0) {
-      if(!trim_blocklog_front(opt->blocks_dir, opt->first_block)) return -1;
-   }
+   report_time rt("trimming blocklog");
+   // --first 0 and --last 4294967295 keep that end of the log
+   const std::optional<uint32_t> first =
+      opt->first_block == 0 ? std::nullopt : std::optional<uint32_t>(opt->first_block);
+   const std::optional<uint32_t> last =
+      opt->last_block == std::numeric_limits<uint32_t>::max() ? std::nullopt : std::optional<uint32_t>(opt->last_block);
+   block_log::trim_blocklog(opt->blocks_dir, std::filesystem::path(opt->blocks_dir) / "old", first, last);
+   rt.report();
    return 0;
 }
 
@@ -214,24 +216,8 @@ int blocklog_actions::do_genesis() {
    return 0;
 }
 
-int blocklog_actions::trim_blocklog_end(std::filesystem::path block_dir, uint32_t n) {//n is last block to keep (remove later blocks)
-   report_time rt("trimming blocklog end");
-   using namespace std;
-   int ret = block_log::trim_blocklog_end(block_dir, n);
-   rt.report();
-   return ret;
-}
-
-bool blocklog_actions::trim_blocklog_front(std::filesystem::path block_dir, uint32_t n) {//n is first block to keep (remove prior blocks)
-   report_time rt("trimming blocklog start");
-   const bool status = block_log::trim_blocklog_front(block_dir, block_dir / "old", n);
-   rt.report();
-   return status;
-}
-
 void blocklog_actions::extract_block_range(std::filesystem::path block_dir, std::filesystem::path output_dir, uint32_t start, uint32_t last) {
    report_time rt("extracting block range");
-   SYS_ASSERT(last > start, block_log_exception, "extract range end must be greater than start");
    block_log::extract_block_range(block_dir, output_dir, start, last);
    rt.report();
 }

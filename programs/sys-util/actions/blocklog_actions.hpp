@@ -29,8 +29,6 @@ public:
 
 protected:
    void initialize();
-   int trim_blocklog_end(std::filesystem::path block_dir, uint32_t n);
-   bool trim_blocklog_front(std::filesystem::path block_dir, uint32_t n);
    void extract_block_range(std::filesystem::path block_dir, std::filesystem::path output_dir, uint32_t start, uint32_t last);
 
    int make_index();

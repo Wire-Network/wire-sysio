@@ -365,6 +365,25 @@ namespace sysio { namespace chain {
                   "{} says it has {} blocks which disagrees with {} indicated by {}",
                   block_file_name.generic_string(), log_num_blocks, index_num_blocks, index_file_name.generic_string());
          }
+
+         /// First and last block of the log; throws if it holds no blocks.
+         std::pair<uint32_t, uint32_t> block_range() {
+            SYS_ASSERT(log_data.num_blocks() > 0, block_log_exception, "{} holds no blocks",
+                       block_file_name.generic_string());
+            return { log_data.first_block_num(), log_data.last_block_num() };
+         }
+
+         /// Throws unless the log holds every block from `first` through `last`, and `first` is not after `last`.
+         void validate_block_range(uint32_t first, uint32_t last) {
+            const auto [log_first, log_last] = block_range();
+            SYS_ASSERT(log_first <= first && first <= log_last, block_log_exception,
+                       "first block {} is outside the {}-{} range of {}", first, log_first, log_last,
+                       block_file_name.generic_string());
+            SYS_ASSERT(log_first <= last && last <= log_last, block_log_exception,
+                       "last block {} is outside the {}-{} range of {}", last, log_first, log_last,
+                       block_file_name.generic_string());
+            SYS_ASSERT(first <= last, block_log_exception, "first block {} is after last block {}", first, last);
+         }
       };
 
       /// Used to traverse the block position (i.e. the last 8 bytes in each block log entry) of the blocks.log file
@@ -1679,8 +1698,9 @@ namespace sysio { namespace chain {
       return detail::is_pruned_log_and_mask_version(version);
    }
 
+   /// Writes blocks `first_block_num` through `last_block_num`, all held by `log_bundle`, to a new log and index.
    void extract_blocklog_i(block_log_bundle& log_bundle, const std::filesystem::path& new_block_filename, const std::filesystem::path& new_index_filename,
-                           uint32_t first_block_num, uint32_t num_blocks) {
+                           uint32_t first_block_num, uint32_t last_block_num) {
 
       auto position_for_block = [&log_bundle](uint64_t block_num) {
          uint64_t block_order = block_num - log_bundle.log_data.first_block_num();
@@ -1689,16 +1709,13 @@ namespace sysio { namespace chain {
          return log_bundle.log_data.size();
       };
 
-      first_block_num = std::max(first_block_num, log_bundle.log_data.first_block_num());
-      num_blocks      = std::min(num_blocks, log_bundle.log_data.num_blocks());
-
-      const auto     num_blocks_to_skip   = first_block_num - log_bundle.log_data.first_block_num();
+      const uint32_t num_blocks           = last_block_num - first_block_num + 1;
+      const uint32_t num_blocks_to_skip   = first_block_num - log_bundle.log_data.first_block_num();
       const uint64_t first_kept_block_pos = position_for_block(first_block_num);
       const uint64_t nbytes_to_trim =
             num_blocks_to_skip == 0 ? 0 : first_kept_block_pos - block_log_preamble::nbytes_with_chain_id;
-      const uint64_t last_block_num      = first_block_num + num_blocks;
-      const uint64_t last_block_pos      = position_for_block(last_block_num);
-      const auto     new_block_file_size = last_block_pos - nbytes_to_trim;
+      const uint64_t last_block_pos      = position_for_block(static_cast<uint64_t>(last_block_num) + 1);
+      const uint64_t new_block_file_size = last_block_pos - nbytes_to_trim;
 
       fc::datastream<fc::cfile> new_block_file;
       new_block_file.set_file_path(new_block_filename.generic_string());
@@ -1727,6 +1744,55 @@ namespace sysio { namespace chain {
       adjust_block_positions(index, new_block_file, block_log_preamble::nbytes_with_chain_id, -nbytes_to_trim);
    }
 
+   /// Replaces the log and index of `log_bundle` with its blocks `first_block_num` through `last_block_num`, built in
+   /// `temp_dir`, which keeps the replaced files as old.log and old.index.
+   void replace_with_block_range(block_log_bundle& log_bundle, const std::filesystem::path& temp_dir,
+                                 uint32_t first_block_num, uint32_t last_block_num) {
+      std::filesystem::create_directories(temp_dir);
+      const std::filesystem::path new_block_filename = temp_dir / "blocks.log";
+      const std::filesystem::path new_index_filename = temp_dir / "blocks.index";
+
+      extract_blocklog_i(log_bundle, new_block_filename, new_index_filename, first_block_num, last_block_num);
+
+      std::filesystem::rename(log_bundle.block_file_name, temp_dir / "old.log");
+      std::filesystem::rename(new_block_filename, log_bundle.block_file_name);
+      std::filesystem::rename(log_bundle.index_file_name, temp_dir / "old.index");
+      std::filesystem::rename(new_index_filename, log_bundle.index_file_name);
+   }
+
+   /// Truncates the log and index of `log_bundle` after block `last_block_num`, which must precede its last block.
+   void truncate_after_block(block_log_bundle& log_bundle, uint32_t last_block_num) {
+      const uint32_t to_trim_block_index    = last_block_num + 1 - log_bundle.log_data.first_block_num();
+      const uint64_t to_trim_block_position = log_bundle.log_index.nth_block_position(to_trim_block_index);
+      const uint64_t index_file_size        = to_trim_block_index * sizeof(uint64_t);
+
+      std::filesystem::resize_file(log_bundle.block_file_name, to_trim_block_position);
+      std::filesystem::resize_file(log_bundle.index_file_name, index_file_size);
+      ilog("blocks.index has been trimmed to {} bytes", index_file_size);
+   }
+
+   // static
+   void block_log::trim_blocklog(const std::filesystem::path& block_dir, const std::filesystem::path& temp_dir,
+                                 std::optional<uint32_t> first, std::optional<uint32_t> last) {
+      SYS_ASSERT(block_dir != temp_dir, block_log_exception, "block_dir and temp_dir need to be different directories");
+
+      block_log_bundle log_bundle(block_dir);
+
+      const auto [log_first, log_last] = log_bundle.block_range();
+      const uint32_t keep_first        = first.value_or(log_first);
+      const uint32_t keep_last         = last.value_or(log_last);
+      log_bundle.validate_block_range(keep_first, keep_last);
+
+      ilog("In directory {} will keep blocks {} through {} of blocks {} through {}", block_dir.generic_string(),
+           keep_first, keep_last, log_first, log_last);
+
+      // a front trim copies the kept blocks, so it drops any trimmed tail in the same pass
+      if (keep_first > log_first)
+         replace_with_block_range(log_bundle, temp_dir, keep_first, keep_last);
+      else if (keep_last < log_last)
+         truncate_after_block(log_bundle, keep_last);
+   }
+
    // static
    bool block_log::trim_blocklog_front(const std::filesystem::path& block_dir, const std::filesystem::path& temp_dir,
                                        uint32_t truncate_at_block) {
@@ -1747,21 +1813,7 @@ namespace sysio { namespace chain {
          return false;
       }
 
-      // ****** create the new block log file and write out the header for the file
-      std::filesystem::create_directories(temp_dir);
-      std::filesystem::path new_block_filename = temp_dir / "blocks.log";
-      std::filesystem::path new_index_filename = temp_dir / "blocks.index";
-
-      extract_blocklog_i(log_bundle, new_block_filename, new_index_filename, truncate_at_block,
-                         log_bundle.log_data.last_block_num() - truncate_at_block + 1);
-
-      std::filesystem::path old_log = temp_dir / "old.log";
-      rename(log_bundle.block_file_name, old_log);
-      rename(new_block_filename, log_bundle.block_file_name);
-      std::filesystem::path old_ind = temp_dir / "old.index";
-      rename(log_bundle.index_file_name, old_ind);
-      rename(new_index_filename, log_bundle.index_file_name);
-
+      replace_with_block_range(log_bundle, temp_dir, truncate_at_block, log_bundle.log_data.last_block_num());
       return true;
    }
 
@@ -1784,13 +1836,7 @@ namespace sysio { namespace chain {
       if (n == log_bundle.log_data.last_block_num())
          return 0;
 
-      const auto to_trim_block_index    = n + 1 - log_bundle.log_data.first_block_num();
-      const auto to_trim_block_position = log_bundle.log_index.nth_block_position(to_trim_block_index);
-      const auto index_file_size        = to_trim_block_index * sizeof(uint64_t);
-
-      std::filesystem::resize_file(log_bundle.block_file_name, to_trim_block_position);
-      std::filesystem::resize_file(log_bundle.index_file_name, index_file_size);
-      ilog("blocks.index has been trimmed to {} bytes", index_file_size);
+      truncate_after_block(log_bundle, n);
       return 0;
    }
 
@@ -1818,10 +1864,12 @@ namespace sysio { namespace chain {
       }
    }
 
-   std::pair<std::filesystem::path, std::filesystem::path> blocklog_files(const std::filesystem::path& dir, uint32_t start_block_num, uint32_t num_blocks) {
+   /// Paths of blocks-<first_block_num>-<last_block_num>.log and .index in `dir`.
+   std::pair<std::filesystem::path, std::filesystem::path>
+   blocklog_files(const std::filesystem::path& dir, uint32_t first_block_num, uint32_t last_block_num) {
       const int bufsize = 64;
       char      buf[bufsize];
-      snprintf(buf, bufsize, "blocks-%u-%u.log", start_block_num, start_block_num + num_blocks - 1);
+      snprintf(buf, bufsize, "blocks-%u-%u.log", first_block_num, last_block_num);
       std::filesystem::path new_block_filename = dir / buf;
       std::filesystem::path new_index_filename(new_block_filename);
       new_index_filename.replace_extension(".index");
@@ -1835,37 +1883,40 @@ namespace sysio { namespace chain {
 
       block_log_bundle log_bundle(block_dir);
 
-      SYS_ASSERT(start_block_num >= log_bundle.log_data.first_block_num(), block_log_exception,
-                 "The first available block is block {}.",
-                 log_bundle.log_data.first_block_num());
+      const block_num_type extract_last_block_num = std::min(last_block_num, log_bundle.block_range().second);
+      log_bundle.validate_block_range(start_block_num, extract_last_block_num);
 
       if (!std::filesystem::exists(dest_dir))
          std::filesystem::create_directories(dest_dir);
 
-      uint32_t num_blocks = last_block_num - start_block_num + 1;
+      auto [new_block_filename, new_index_filename] =
+            blocklog_files(dest_dir, start_block_num, extract_last_block_num);
 
-      auto [new_block_filename, new_index_filename] = blocklog_files(dest_dir, start_block_num, num_blocks);
-
-      extract_blocklog_i(log_bundle, new_block_filename, new_index_filename, start_block_num, num_blocks);
+      extract_blocklog_i(log_bundle, new_block_filename, new_index_filename, start_block_num, extract_last_block_num);
    }
 
    // static
    void block_log::split_blocklog(const std::filesystem::path& block_dir, const std::filesystem::path& dest_dir, uint32_t stride) {
+      SYS_ASSERT(stride > 0, block_log_exception, "stride must be non-zero");
 
       block_log_bundle log_bundle(block_dir);
-      const uint32_t   first_block_num = log_bundle.log_data.first_block_num();
-      const uint32_t   last_block_num  = log_bundle.log_data.last_block_num();
+      const auto [first_block_num, last_block_num] = log_bundle.block_range();
 
       if (!std::filesystem::exists(dest_dir))
          std::filesystem::create_directories(dest_dir);
 
-      for (uint32_t i = (first_block_num - 1) / stride; i < (last_block_num + stride - 1) / stride; ++i) {
-         uint32_t start_block_num = std::max(i * stride + 1, first_block_num);
-         uint32_t num_blocks      = std::min((i + 1) * stride, last_block_num) - start_block_num + 1;
+      for (uint32_t start_block_num = first_block_num;;) {
+         // in 64 bits, so a large stride cannot wrap
+         const uint64_t stride_end_block_num = (static_cast<uint64_t>(start_block_num - 1) / stride + 1) * stride;
+         const uint32_t end_block_num = static_cast<uint32_t>(std::min<uint64_t>(stride_end_block_num, last_block_num));
 
-         auto [new_block_filename, new_index_filename] = blocklog_files(dest_dir, start_block_num, num_blocks);
+         auto [new_block_filename, new_index_filename] = blocklog_files(dest_dir, start_block_num, end_block_num);
 
-         extract_blocklog_i(log_bundle, new_block_filename, new_index_filename, start_block_num, num_blocks);
+         extract_blocklog_i(log_bundle, new_block_filename, new_index_filename, start_block_num, end_block_num);
+
+         if (end_block_num == last_block_num)
+            break;
+         start_block_num = end_block_num + 1;
       }
    }
 
@@ -1873,7 +1924,7 @@ namespace sysio { namespace chain {
 
    void move_blocklog_files(const std::filesystem::path& src_dir, const std::filesystem::path& dest_dir, uint32_t start_block,
                             uint32_t end_block) {
-      auto [log_filename, index_filename] = blocklog_files(dest_dir, start_block, end_block - start_block + 1);
+      auto [log_filename, index_filename] = blocklog_files(dest_dir, start_block, end_block);
       std::filesystem::rename(src_dir / "blocks.log", log_filename);
       std::filesystem::rename(src_dir / "blocks.index", index_filename);
    }

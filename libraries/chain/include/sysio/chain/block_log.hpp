@@ -140,8 +140,21 @@ namespace sysio { namespace chain {
 
          static bool is_pruned_log(const std::filesystem::path& data_dir);
 
+         /**
+          * Write blocks `start` through `end` of the log in `block_dir` to blocks-<start>-<last>.log and .index in
+          * `output_dir`, where <last> is `end` capped at the log's last block. Throws before creating any output unless
+          * `start` lies in the log and is not after `end`.
+          */
          static void extract_block_range(const std::filesystem::path& block_dir, const std::filesystem::path&output_dir, block_num_type start, block_num_type end);
 
+         /**
+          * Trim blocks.log and blocks.index in `block_dir` to blocks `first` through `last`; an endpoint left empty
+          * keeps the log's own. Throws, changing nothing, unless both endpoints lie in the log and `first` is not after
+          * `last`. A front trim builds the new files in `temp_dir` and moves the replaced ones there as old.log and
+          * old.index.
+          */
+         static void trim_blocklog(const std::filesystem::path& block_dir, const std::filesystem::path& temp_dir,
+                                   std::optional<uint32_t> first, std::optional<uint32_t> last);
          static bool trim_blocklog_front(const std::filesystem::path& block_dir, const std::filesystem::path& temp_dir, uint32_t truncate_at_block);
          static int  trim_blocklog_end(const std::filesystem::path& block_dir, uint32_t n);
 
@@ -155,6 +168,10 @@ namespace sysio { namespace chain {
           */
          static void smoke_test(const std::filesystem::path& block_dir, uint32_t n);
 
+         /**
+          * Split the log in `block_dir` into blocks-<first>-<last>.log and .index files in `dest_dir`, one for each run
+          * of blocks k*stride+1 through (k+1)*stride it holds. `stride` must not be zero.
+          */
          static void split_blocklog(const std::filesystem::path& block_dir, const std::filesystem::path& dest_dir, uint32_t stride);
          static void merge_blocklogs(const std::filesystem::path& block_dir, const std::filesystem::path& dest_dir);
    private:
