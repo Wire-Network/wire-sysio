@@ -453,8 +453,7 @@ void swap::cancelyield(name from) {
     require_auth( from );
     yieldfunds funds( get_self() );
     const funder_key funder{ from };
-    check( funds.contains( funder ), "no pending fundyield" );
-    funds.erase( funder );
+    funds.erase( funder, "no pending fundyield" );
 }
 
 void swap::accrueyield(symbol_code pair_token) {
