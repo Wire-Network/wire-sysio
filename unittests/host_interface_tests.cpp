@@ -822,8 +822,8 @@ BOOST_FIXTURE_TEST_CASE(short_buffers_receive_the_prefix, host_tester) { try {
    append(wasm_parameters, fc::raw::pack(control->get_global_properties().wasm_configuration));
 
    test_utils::with_interface(*this, trx, [&](webassembly::interface& host, auto&) {
-      constexpr char canary = '\x5a';
-      const auto     check_reader = [&](std::string_view name, const bytes& expected, reader_returns returns,
+      static constexpr char canary = '\x5a';
+      const auto            check_reader = [&](std::string_view name, const bytes& expected, reader_returns returns,
                                     const std::function<int64_t(span<char>)>& read) {
          BOOST_TEST_CONTEXT(name) {
             BOOST_REQUIRE_GT(expected.size(), 2u);
