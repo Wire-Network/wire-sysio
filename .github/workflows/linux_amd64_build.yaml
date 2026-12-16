@@ -712,8 +712,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Send Notification
-        # A superseded run has no result to announce. Keep real failure notifications.
-        if: ${{ !cancelled() && !contains(needs.*.result, 'cancelled') }}
+        # Only PR runs supersede each other. Keep notifications for cancelled push and tag jobs.
+        if: ${{ github.event_name != 'pull_request' || !contains(needs.*.result, 'cancelled') }}
         uses: Wire-Network/notification-action@1c7a5e0e881f7560c4fab64db9676036bf8b017f # Wire-Network/notification-action@v1
         with:
           webhook-url: ${{ secrets.WEBHOOK_URL }}
@@ -732,11 +732,9 @@ jobs:
 
       - name: Fail when any required job did not succeed
         if: >-
-          always() && (
-          cancelled()
-          || needs.platform-cache.result != 'success'
+          needs.platform-cache.result != 'success'
           || needs.v.result != 'success'
           || needs.build-test-package.result != 'success'
           || needs.root-node-tooling.result != 'success'
-          || needs.verify-packages.result != 'success')
+          || needs.verify-packages.result != 'success'
         run: false
