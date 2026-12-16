@@ -5598,17 +5598,13 @@ namespace sysio {
       auto from = from_connection.lock();
       std::shared_lock g(connections_mtx);
       const auto& index = connections.get<by_connection>();
-      size_t num_clients = 0, num_peers = 0, num_bp_peers = 0;
+      net_plugin::p2p_connection_counts counts;
       net_plugin::p2p_per_connection_metrics per_connection(index.size());
       for (auto it = index.begin(); it != index.end(); ++it) {
          const connection_ptr& c = it->c;
-         if(c->bp_connection != connection::bp_connection_type::non_bp) {
-            ++num_bp_peers;
-         } else if(c->incoming()) {
-            ++num_clients;
-         } else {
-            ++num_peers;
-         }
+         counts.add({.connected      = c->connected(),
+                     .incoming       = c->incoming(),
+                     .block_producer = c->bp_connection != connection::bp_connection_type::non_bp});
          fc::unique_lock g_conn(c->conn_mtx);
          if (c->unique_conn_node_id.empty()) { // still connecting, use temp id so that non-connected peers are reported
             if (!c->p2p_address.empty()) {
@@ -5648,7 +5644,7 @@ namespace sysio {
          });
       }
       g.unlock();
-      update_p2p_connection_metrics({num_peers+num_bp_peers, num_clients, std::move(per_connection)});
+      update_p2p_connection_metrics({counts, std::move(per_connection)});
       start_conn_timer( connector_period, {}, timer_type::stats );
    }
 } // namespace sysio

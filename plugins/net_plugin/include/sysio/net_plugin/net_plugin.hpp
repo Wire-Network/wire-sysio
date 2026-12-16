@@ -85,20 +85,43 @@ namespace sysio {
             p2p_per_connection_metrics& operator=(const p2p_per_connection_metrics&) = delete;
             std::vector<connection_metric> peers;
         };
+        /// Connected p2p connections by direction, with block producer connections also counted on their own.
+        struct p2p_connection_counts {
+           /// What decides how one connection is counted.
+           struct record {
+              bool connected      = false; ///< socket open and peer handshake received
+              bool incoming       = false; ///< accepted by this node rather than dialed by it
+              bool block_producer = false; ///< a connection with a block producer
+           };
+
+           std::size_t peers    = 0; ///< connected outgoing connections
+           std::size_t clients  = 0; ///< connected incoming connections
+           std::size_t bp_peers = 0; ///< connected block producer connections, either direction
+
+           /// Counts @p r in its direction, and in bp_peers when it is with a block producer. A connection that is not
+           /// connected (still connecting, closing or closed) is not counted.
+           void add(const record& r) {
+              if (!r.connected)
+                 return;
+              if (r.incoming)
+                 ++clients;
+              else
+                 ++peers;
+              if (r.block_producer)
+                 ++bp_peers;
+           }
+        };
         struct p2p_connections_metrics {
-           p2p_connections_metrics(std::size_t peers, std::size_t clients, p2p_per_connection_metrics&& statistics)
-              : num_peers{peers}
-              , num_clients{clients}
+           p2p_connections_metrics(const p2p_connection_counts& totals, p2p_per_connection_metrics&& statistics)
+              : counts{totals}
               , stats{std::move(statistics)}
            {}
            p2p_connections_metrics(p2p_connections_metrics&& statistics)
-              : num_peers{std::move(statistics.num_peers)}
-              , num_clients{std::move(statistics.num_clients)}
+              : counts{statistics.counts}
               , stats{std::move(statistics.stats)}
            {}
            p2p_connections_metrics(const p2p_connections_metrics&) = delete;
-           std::size_t num_peers   = 0;
-           std::size_t num_clients = 0;
+           p2p_connection_counts      counts;
            p2p_per_connection_metrics stats;
         };
 

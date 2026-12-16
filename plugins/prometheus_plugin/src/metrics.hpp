@@ -59,6 +59,7 @@ struct catalog_type {
    struct p2p_connection_metrics {
       Gauge& num_peers;
       Gauge& num_clients;
+      Gauge& num_bp_peers;
 
       prometheus::Family<Gauge>& port;
       prometheus::Family<Gauge>& connection_number;
@@ -86,7 +87,7 @@ struct catalog_type {
    std::unordered_map<std::string, std::vector<std::pair<prometheus::Family<Gauge>*, Gauge*>>> tracked_p2p_series;
 
    prometheus::Family<Counter>& cpu_usage_us;
-   prometheus::Family<Counter>& net_usage_us;
+   prometheus::Family<Counter>& net_usage_bytes;
 
    Gauge& last_irreversible;
    Gauge& head_block_num;
@@ -106,13 +107,12 @@ struct catalog_type {
    };
 
    // produced blocks
-   Counter& unapplied_transactions_total;
    Counter& subjective_bill_account_size_total;
    Counter& trxs_produced_total;
    Counter& cpu_usage_us_produced_block;
    Counter& total_elapsed_time_us_produced_block;
    Counter& total_time_us_produced_block;
-   Counter& net_usage_us_produced_block;
+   Counter& net_usage_bytes_produced_block;
    block_metrics produced_metrics;
 
    // speculative blocks
@@ -123,7 +123,7 @@ struct catalog_type {
    Counter& cpu_usage_us_incoming_block;
    Counter& total_elapsed_time_us_incoming_block;
    Counter& total_time_us_incoming_block;
-   Counter& net_usage_us_incoming_block;
+   Counter& net_usage_bytes_incoming_block;
    Counter& latency_us_incoming_block;
    Counter& blocks_incoming;
 
@@ -156,6 +156,8 @@ struct catalog_type {
        , p2p_metrics{
               .num_peers{build<Gauge>("nodeop_p2p_peers", "current number of connected outgoing peers")}
             , .num_clients{build<Gauge>("nodeop_p2p_clients", "current number of connected incoming clients")}
+            , .num_bp_peers{build<Gauge>("nodeop_p2p_bp_peers",
+                                         "current number of connected block producer peers, either direction")}
             , .port{family<Gauge>("nodeop_p2p_port", "port")}
             , .connection_number{family<Gauge>("nodeop_p2p_connection_number", "monatomic increasing connection number")}
             , .accepting_blocks{family<Gauge>("nodeop_p2p_accepting_blocks", "accepting blocks on connection")}
@@ -175,18 +177,16 @@ struct catalog_type {
             , .peer_score{family<Gauge>("nodeop_p2p_peer_score", "peer quality score")}
          }
        , cpu_usage_us(family<Counter>("nodeop_cpu_usage_us_total", "total cpu usage in microseconds for blocks"))
-       , net_usage_us(family<Counter>("nodeop_net_usage_us_total", "total net usage in microseconds for blocks"))
+       , net_usage_bytes(family<Counter>("nodeop_net_usage_bytes_total", "total net usage in bytes for blocks"))
        , last_irreversible(build<Gauge>("nodeop_last_irreversible", "last irreversible block number"))
        , head_block_num(build<Gauge>("nodeop_head_block_num", "head block number"))
-       , unapplied_transactions_total(build<Counter>("nodeop_unapplied_transactions_total",
-                                                     "total number of unapplied transactions from produced blocks"))
        , subjective_bill_account_size_total(build<Counter>(
              "nodeop_subjective_bill_account_size_total", "total number of subjective bill account size from produced blocks"))
        , trxs_produced_total(build<Counter>("nodeop_trxs_produced_total", "number of transactions produced"))
        , cpu_usage_us_produced_block(cpu_usage_us.Add({{"block_type", "produced"}}))
        , total_elapsed_time_us_produced_block(build<Counter>("nodeop_produced_elapsed_us_total", "total produced blocks elapsed time"))
        , total_time_us_produced_block(build<Counter>("nodeop_produced_us_total", "total produced blocks total time"))
-       , net_usage_us_produced_block(net_usage_us.Add({{"block_type", "produced"}}))
+       , net_usage_bytes_produced_block(net_usage_bytes.Add({{"block_type", "produced"}}))
        , produced_metrics{ .num_blocks_created{build<Counter>("nodeop_blocks_produced", "number of blocks produced")}
                          , .current_block_num{build<Gauge>("nodeop_block_num", "current block number")}
                          , .block_total_time_us_block{build<Counter>("nodeop_total_time_us_produced_block", "total time for produced block")}
@@ -213,7 +213,7 @@ struct catalog_type {
        , cpu_usage_us_incoming_block(cpu_usage_us.Add({{"block_type", "incoming"}}))
        , total_elapsed_time_us_incoming_block(build<Counter>("nodeop_incoming_elapsed_us_total", "total incoming blocks elapsed time"))
        , total_time_us_incoming_block(build<Counter>("nodeop_incoming_us_total", "total incoming blocks total time"))
-       , net_usage_us_incoming_block(net_usage_us.Add({{"block_type", "incoming"}}))
+       , net_usage_bytes_incoming_block(net_usage_bytes.Add({{"block_type", "incoming"}}))
        , latency_us_incoming_block(build<Counter>("nodeop_incoming_us_block_latency", "total incoming block latency"))
        , blocks_incoming(build<Counter>("nodeop_blocks_incoming", "number of incoming blocks"))
        , bytes_transferred(build<Counter>("exposer_transferred_bytes_total",
@@ -259,8 +259,9 @@ struct catalog_type {
    }
 
    void update(const net_plugin::p2p_connections_metrics& metrics) {
-      p2p_metrics.num_peers.Set(metrics.num_peers);
-      p2p_metrics.num_clients.Set(metrics.num_clients);
+      p2p_metrics.num_peers.Set(metrics.counts.peers);
+      p2p_metrics.num_clients.Set(metrics.counts.clients);
+      p2p_metrics.num_bp_peers.Set(metrics.counts.bp_peers);
 
       // Per-connection series are keyed by {remote_ip, connection_id}: the real socket peer IP and the node's
       // own monotonic connection counter. Both are observed locally, never values the remote peer supplies in
@@ -318,48 +319,41 @@ struct catalog_type {
       }
    }
 
-   void update(block_metrics& blk_metrics, const speculative_block_metrics& metrics) {
+   /// Adds one block's time metrics to @p blk_metrics, the produced or the speculative set.
+   void update(block_metrics& blk_metrics, const producer_plugin::block_time_metrics& metrics) {
       blk_metrics.num_blocks_created.Increment(1);
       blk_metrics.current_block_num.Set(metrics.block_num);
-      blk_metrics.block_total_time_us_block.Increment(metrics.block_total_time_us);
-      blk_metrics.block_idle_time_us_block.Increment(metrics.block_idle_us);
+      blk_metrics.block_total_time_us_block.Increment(metrics.block_total_time.count());
+      blk_metrics.block_idle_time_us_block.Increment(metrics.block_idle_time.count());
       blk_metrics.block_num_success_trx_block.Increment(metrics.num_success_trx);
-      blk_metrics.block_success_trx_time_us_block.Increment(metrics.success_trx_time_us);
+      blk_metrics.block_success_trx_time_us_block.Increment(metrics.success_trx_time.count());
       blk_metrics.block_num_failed_trx_block.Increment(metrics.num_fail_trx);
-      blk_metrics.block_fail_trx_time_us_block.Increment(metrics.fail_trx_time_us);
+      blk_metrics.block_fail_trx_time_us_block.Increment(metrics.fail_trx_time.count());
       blk_metrics.block_num_transient_trx_block.Increment(metrics.num_transient_trx);
-      blk_metrics.block_transient_trx_time_us_block.Increment(metrics.transient_trx_time_us);
-      blk_metrics.block_other_time_us_block.Increment(metrics.block_other_time_us);
+      blk_metrics.block_transient_trx_time_us_block.Increment(metrics.transient_trx_time.count());
+      blk_metrics.block_other_time_us_block.Increment(metrics.block_other_time.count());
    }
 
    void update(const produced_block_metrics& metrics) {
-      unapplied_transactions_total.Increment(metrics.unapplied_transactions_total);
       subjective_bill_account_size_total.Increment(metrics.subjective_bill_account_size_total);
       trxs_produced_total.Increment(metrics.trxs_produced_total);
-      cpu_usage_us_produced_block.Increment(metrics.cpu_usage_us);
-      total_elapsed_time_us_produced_block.Increment(metrics.total_elapsed_time_us);
-      total_time_us_produced_block.Increment(metrics.total_time_us);
-      net_usage_us_produced_block.Increment(metrics.net_usage_us);
-
-      update(produced_metrics, metrics);
-      update(speculative_metrics, metrics);
+      cpu_usage_us_produced_block.Increment(metrics.cpu_usage.count());
+      total_elapsed_time_us_produced_block.Increment(metrics.total_elapsed_time.count());
+      total_time_us_produced_block.Increment(metrics.total_time.count());
+      net_usage_bytes_produced_block.Increment(metrics.net_usage_bytes);
 
       last_irreversible.Set(metrics.last_irreversible);
       head_block_num.Set(metrics.head_block_num);
    }
 
-   void update(const speculative_block_metrics& metrics) {
-      update(speculative_metrics, metrics);
-   }
-
    void update(const incoming_block_metrics& metrics) {
       trxs_incoming_total.Increment(metrics.trxs_incoming_total);
       blocks_incoming.Increment(1);
-      cpu_usage_us_incoming_block.Increment(metrics.cpu_usage_us);
-      total_elapsed_time_us_incoming_block.Increment(metrics.total_elapsed_time_us);
-      total_time_us_incoming_block.Increment(metrics.total_time_us);
-      net_usage_us_incoming_block.Increment(metrics.net_usage_us);
-      latency_us_incoming_block.Increment(metrics.block_latency_us);
+      cpu_usage_us_incoming_block.Increment(metrics.cpu_usage.count());
+      total_elapsed_time_us_incoming_block.Increment(metrics.total_elapsed_time.count());
+      total_time_us_incoming_block.Increment(metrics.total_time.count());
+      net_usage_bytes_incoming_block.Increment(metrics.net_usage_bytes);
+      latency_us_incoming_block.Increment(metrics.block_latency.count());
 
       last_irreversible.Set(metrics.last_irreversible);
       head_block_num.Set(metrics.head_block_num);
@@ -395,10 +389,14 @@ struct catalog_type {
       });
 
       auto& producer = app().get_plugin<producer_plugin>();
+      producer.register_update_produced_block_time_metrics(
+         [&strand, this](const producer_plugin::block_time_metrics& metrics) {
+            boost::asio::post(strand, [metrics, this]() { update(produced_metrics, metrics); });
+         });
       producer.register_update_speculative_block_metrics(
-              [&strand, this](const speculative_block_metrics& metrics) {
-                 boost::asio::post(strand,[metrics, this]() { update(metrics); });
-              });
+         [&strand, this](const producer_plugin::block_time_metrics& metrics) {
+            boost::asio::post(strand, [metrics, this]() { update(speculative_metrics, metrics); });
+         });
 
       auto& chain = app().get_plugin<chain_plugin>().chain();
       chain.register_update_produced_block_metrics(
