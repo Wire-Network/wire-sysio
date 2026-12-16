@@ -24,15 +24,6 @@ namespace {
 constexpr uint16_t bench_table_id = 1;
 constexpr uint64_t bench_db_size  = 1024 * 1024 * 256; // 256 MB
 
-constexpr auto chainbase_description =
-   "Direct chainbase operations exclude WASM execution, intrinsic calls and resource billing.\n"
-   "Use -f kv_table to benchmark a deployed WASM contract.\n";
-constexpr auto modeled_heading = "\n===== Modeled KV Operations on Chainbase =====\n";
-constexpr auto store_label = "Store (find + create)";
-constexpr auto find_label = "Find";
-constexpr auto update_label = "Update (find + modify)";
-constexpr auto erase_label = "Erase (find + remove)";
-
 // Helper: measure execution time
 template<typename Func>
 double measure_ns(Func&& f, int iterations) {
@@ -180,7 +171,7 @@ void modeled_chainbase_benchmark() {
 
    const std::vector<int> row_counts = {100, 1000, 10000};
 
-   std::cout << modeled_heading;
+   std::cout << "\n===== Modeled KV Operations on Chainbase =====\n";
    std::cout << std::left << std::setw(25) << "Operation"
              << std::setw(10) << "Rows"
              << std::setw(15) << "ns/op" << "\n";
@@ -214,7 +205,7 @@ void modeled_chainbase_benchmark() {
          });
       }, N);
 
-      std::cout << std::setw(25) << store_label
+      std::cout << std::setw(25) << "Store (find + create)"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_store) << "\n";
 
@@ -226,7 +217,7 @@ void modeled_chainbase_benchmark() {
          FC_ASSERT(itr != kv_idx.end());
       }, N);
 
-      std::cout << std::setw(25) << find_label
+      std::cout << std::setw(25) << "Find"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_find) << "\n";
 
@@ -245,7 +236,7 @@ void modeled_chainbase_benchmark() {
          });
       }, N);
 
-      std::cout << std::setw(25) << update_label
+      std::cout << std::setw(25) << "Update (find + modify)"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_update) << "\n";
 
@@ -257,7 +248,7 @@ void modeled_chainbase_benchmark() {
          db.remove(*itr);
       }, N);
 
-      std::cout << std::setw(25) << erase_label
+      std::cout << std::setw(25) << "Erase (find + remove)"
                 << std::setw(10) << N
                 << std::setw(15) << fmt_ns(kv_erase) << "\n";
 
@@ -272,7 +263,8 @@ void modeled_chainbase_benchmark() {
 } // namespace
 
 void kv_chainbase_benchmarking() {
-   std::cout << chainbase_description;
+   std::cout << "Direct chainbase operations exclude WASM execution, intrinsic calls and resource billing.\n"
+                "Use -f kv_table to benchmark a deployed WASM contract.\n";
    chainbase_micro_benchmark();
    modeled_chainbase_benchmark();
 }
