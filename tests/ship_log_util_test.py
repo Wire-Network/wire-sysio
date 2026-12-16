@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import filecmp
 import os
 import re
 import shutil
@@ -226,8 +227,8 @@ try:
     copyBundle(workStem, savedStem)
 
     def assertWorkUnchanged(what):
-        assert Utils.compareFiles(workStem + ".log", savedStem + ".log", mode="rb"), f"{what} changed the log"
-        assert Utils.compareFiles(workStem + ".index", savedStem + ".index", mode="rb"), f"{what} changed the index"
+        assert filecmp.cmp(workStem + ".log", savedStem + ".log", shallow=False), f"{what} changed the log"
+        assert filecmp.cmp(workStem + ".index", savedStem + ".index", shallow=False), f"{what} changed the index"
 
     # the work bundle now starts at trimFirst, well above block 1
     for rangeArgs in (["--first", trimFirst - 1, "--last", trimLast - 1],  # first below the log, last inside
