@@ -5507,7 +5507,8 @@ namespace sysio {
 
    // called from any thread
    void connections_manager::connection_monitor(const std::weak_ptr<connection>& from_connection) {
-      size_t num_rm = 0, num_clients = 0, num_peers = 0, num_bp_peers = 0;
+      size_t num_rm = 0;
+      net_plugin::p2p_connection_counts counts;
       // bp peer addresses whose producers have left scheduling proximity: outbound connections to
       // them are pruned below (a supplied peer is never pruned). Always empty when auto bp
       // peering is not enabled — a config check, no locks — so nodes not participating in bp
@@ -5541,7 +5542,7 @@ namespace sysio {
             cleanup(std::move(reconnecting), std::move(removing));
             fc_dlog( p2p_conn_log, "Exiting connection monitor early, ran out of time: {}", max_time - fc::time_point::now() );
             fc_ilog( p2p_conn_log, "p2p client connections: {}/{}, peer connections: {}/{}",
-                    num_clients, max_client_count, num_peers, supplied_peers.size() );
+                    counts.clients, max_client_count, counts.peers, supplied_peers.size() );
             start_conn_timer( std::chrono::milliseconds( 1 ), wit, timer_type::check ); // avoid exhausting
             return;
          }
@@ -5561,20 +5562,12 @@ namespace sysio {
                continue;
             }
          }
-         if (c->bp_connection != connection::bp_connection_type::non_bp) {
-            ++num_bp_peers;
-         } else if (c->incoming()) {
-            ++num_clients;
-         } else {
-            ++num_peers;
-         }
+         counts.add(*c);
 
          if (!c->socket_is_open() && c->state() != connection::connection_state::connecting) {
             if (!c->incoming()) {
-               --num_peers;
                reconnecting.push_back(c);
             } else {
-               --num_clients;
                ++num_rm;
                removing.push_back(c);
             }
@@ -5584,9 +5577,9 @@ namespace sysio {
       g.unlock();
       cleanup(std::move(reconnecting), std::move(removing));
 
-      if( num_clients > 0 || num_peers > 0 ) {
+      if( counts.clients > 0 || counts.peers > 0 ) {
          fc_ilog(p2p_conn_log, "p2p client connections: {}/{}, peer connections: {}/{} block producer peers: {}",
-                 num_clients, max_client_count, num_peers, supplied_peers.size(), num_bp_peers);
+                 counts.clients, max_client_count, counts.peers, supplied_peers.size(), counts.bp_peers);
       }
       fc_dlog( p2p_conn_log, "connection monitor, removed {} connections", num_rm );
       start_conn_timer( connector_period, {}, timer_type::check );
@@ -5602,9 +5595,7 @@ namespace sysio {
       net_plugin::p2p_per_connection_metrics per_connection(index.size());
       for (auto it = index.begin(); it != index.end(); ++it) {
          const connection_ptr& c = it->c;
-         counts.add({.connected      = c->connected(),
-                     .incoming       = c->incoming(),
-                     .block_producer = c->bp_connection != connection::bp_connection_type::non_bp});
+         counts.add(*c);
          fc::unique_lock g_conn(c->conn_mtx);
          if (c->unique_conn_node_id.empty()) { // still connecting, use temp id so that non-connected peers are reported
             if (!c->p2p_address.empty()) {

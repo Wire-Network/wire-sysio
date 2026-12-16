@@ -124,7 +124,7 @@ A Prometheus scraper's plain `GET` works: `http_plugin` dispatches on the URL pa
 | `nodeop_p2p_failed_connections` | Counter | -- | Total number of failed outgoing p2p connections |
 | `nodeop_p2p_dropped_trxs_total` | Counter | -- | Total number of transactions dropped by `net_plugin` |
 | `nodeop_p2p_peers` / `nodeop_p2p_clients` | Gauge | -- | Current connected outgoing peers / incoming clients, block producers included |
-| `nodeop_p2p_bp_peers` | Gauge | -- | Current connected block producer peers, either direction |
+| `nodeop_p2p_bp_peers` | Gauge | -- | Current connected block producer peers, either direction, whose producer is configured or validated by gossip |
 | `nodeop_p2p_port`, `nodeop_p2p_connection_number`, `nodeop_p2p_accepting_blocks`, `nodeop_p2p_last_received_block`, `nodeop_p2p_first_available_block`, `nodeop_p2p_last_available_block`, `nodeop_p2p_unique_first_block_count`, `nodeop_p2p_latency`, `nodeop_p2p_bytes_received`, `nodeop_p2p_last_bytes_received`, `nodeop_p2p_bytes_sent`, `nodeop_p2p_last_bytes_sent`, `nodeop_p2p_block_sync_bytes_received`, `nodeop_p2p_block_sync_bytes_sent`, `nodeop_p2p_block_sync_throttling`, `nodeop_p2p_connection_start_time`, `nodeop_p2p_peer_score` | Gauge | `remote_ip`, `connection_id` | One series per live p2p connection; removed when the connection leaves the snapshot |
 | `nodeop_cpu_usage_us_total` | Counter | `block_type` (`produced`, `incoming`) | Total cpu usage in microseconds for blocks |
 | `nodeop_net_usage_bytes_total` | Counter | `block_type` (`produced`, `incoming`) | Total net usage in bytes for blocks |

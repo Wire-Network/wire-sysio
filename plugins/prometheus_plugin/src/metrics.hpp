@@ -157,7 +157,7 @@ struct catalog_type {
               .num_peers{build<Gauge>("nodeop_p2p_peers", "current number of connected outgoing peers")}
             , .num_clients{build<Gauge>("nodeop_p2p_clients", "current number of connected incoming clients")}
             , .num_bp_peers{build<Gauge>("nodeop_p2p_bp_peers",
-                                         "current number of connected block producer peers, either direction")}
+                                         "current number of connected configured or validated block producer peers")}
             , .port{family<Gauge>("nodeop_p2p_port", "port")}
             , .connection_number{family<Gauge>("nodeop_p2p_connection_number", "monatomic increasing connection number")}
             , .accepting_blocks{family<Gauge>("nodeop_p2p_accepting_blocks", "accepting blocks on connection")}

@@ -87,27 +87,25 @@ namespace sysio {
         };
         /// Connected p2p connections by direction, with block producer connections also counted on their own.
         struct p2p_connection_counts {
-           /// What decides how one connection is counted.
-           struct record {
-              bool connected      = false; ///< socket open and peer handshake received
-              bool incoming       = false; ///< accepted by this node rather than dialed by it
-              bool block_producer = false; ///< a connection with a block producer
-           };
-
            std::size_t peers    = 0; ///< connected outgoing connections
            std::size_t clients  = 0; ///< connected incoming connections
-           std::size_t bp_peers = 0; ///< connected block producer connections, either direction
+           std::size_t bp_peers = 0; ///< connected connections with a configured or validated block producer
 
-           /// Counts @p r in its direction, and in bp_peers when it is with a block producer. A connection that is not
-           /// connected (still connecting, closing or closed) is not counted.
-           void add(const record& r) {
-              if (!r.connected)
+           /// Counts @p c in its direction, and in bp_peers when its block producer is configured or validated. A
+           /// connection that is not connected (still connecting, closing or closed) is not counted.
+           /// @tparam Connection net_plugin's connection, or a test double with the same members
+           template <typename Connection>
+           void add(const Connection& c) {
+              using bp_type = typename Connection::bp_connection_type;
+              if (!c.connected())
                  return;
-              if (r.incoming)
+              if (c.incoming())
                  ++clients;
               else
                  ++peers;
-              if (r.block_producer)
+              // a gossip connection still validating may not be with a block producer at all
+              const bp_type bp = c.bp_connection;
+              if (bp == bp_type::bp_config || bp == bp_type::bp_gossip)
                  ++bp_peers;
            }
         };
