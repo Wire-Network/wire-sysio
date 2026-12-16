@@ -32,13 +32,13 @@ Example: `check_deadline` used to live verbatim in both `outpost_ethereum_client
 
 ### 2. Named constants
 
-A string used in one place stays inline at that place: output text, log and error messages, labels, a field name read once. Do not move it to a `constexpr` at the top of the file; that only sends the reader away from the code that uses it.
+A string used in one place stays inline at that place: output text, log and error messages, labels, a field of an RPC response or config read once. Do not move it to a `constexpr` at the top of the file; that only sends the reader away from the code that uses it. Contract identifiers are the one exception (last bullet below).
 
 Name a value only when:
 
 - **It repeats** and the copies must change together. File-local: `constexpr` in the anonymous namespace of the `.cpp`. Shared: `inline constexpr` in a header.
 - **It is a number whose meaning the code does not show:** a limit, size, timeout or protocol value. `0`, `1`, indexes and loop bounds stay inline.
-- **It identifies a contract** (account, table, action, secondary-index or field name): group by contract in a nested `namespace`, e.g.
+- **It identifies a contract** (account, table, action, secondary-index or field name), even if used only once: group by contract in a nested `namespace`, e.g.
   ```cpp
   namespace msgch {
      constexpr auto account          = "sysio.msgch";
