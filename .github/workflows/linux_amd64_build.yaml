@@ -426,8 +426,11 @@ jobs:
           path: build/Testing/Temporary/CTestCostData.txt
           key: ctest-cost-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # Never publish a partial compiler cache. Later test failures do not invalidate a completed build.
       - name: Save ccache
-        if: ${{ always() && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true' }}
+        if: >-
+          ${{ !cancelled() && steps.build.outcome == 'success' &&
+              github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/.ccache
