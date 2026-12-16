@@ -42,7 +42,7 @@ jobs:
       - name: Validate coredump isolation policy
         run: python3 .github/scripts/check-coredump-policy.py
 
-      - name: Test the release version parser
+      - name: Test CI scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
       # Only a prepare-release bump PR changes the version. A forward merge from a
@@ -301,6 +301,7 @@ jobs:
       - name: Build
         id: build
         env:
+          SYSIO_METRICS_DIR: ${{ runner.temp }}
           SYSIO_PLATFORM_NAME: ${{ matrix.platform }}
           SYSIO_BUILD_SYSTEM_CONTRACTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'ON' || 'OFF' }}
           SYSIO_BUILD_TEST_CONTRACTS: "OFF"
@@ -389,6 +390,7 @@ jobs:
           rm -f build/debug_write_test || true
 
       - name: Restore CTest cost data
+        id: restore-ctest
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           # CTest uses this file to schedule higher-cost tests first when running with -j.
@@ -404,7 +406,8 @@ jobs:
           DOCKER_CONTEXT: ${{ env.DOCKER_CONTEXT }}
         run: |
           cd build
-          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 1000
+          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 1000 \
+            --output-junit "$RUNNER_TEMP/parallel.xml"
 
       - name: Run Sharded NP/LR Tests
         if: ${{ steps.build.outcome == 'success' && matrix.run_sharded_np_lr && !cancelled() }}
@@ -416,7 +419,8 @@ jobs:
           # that should remain visible instead of being hidden by an artificial cap.
           test_jobs="$(nproc)"
           echo "Running sharded NP/LR tests with ${test_jobs} jobs"
-          ctest --output-on-failure -j "${test_jobs}" -L "(nonparallelizable_tests|long_running_tests)" --timeout 2700
+          ctest --output-on-failure -j "${test_jobs}" -L "(nonparallelizable_tests|long_running_tests)" --timeout 2700 \
+            --output-junit "$RUNNER_TEMP/sharded.xml"
 
       - name: Save CTest cost data
         if: ${{ always() && hashFiles('build/Testing/Temporary/CTestCostData.txt') != '' }}
@@ -564,6 +568,47 @@ jobs:
             build/wire-sysio-*-x86_64.tar.gz
             build/wire-sysio-system-contracts-*.tar.gz
             build/build-metadata.json
+
+      # Observe failures too. Only the compact report is uploaded, never raw JUnit or job logs.
+      - name: Summarize Linux CI performance
+        id: metrics
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RESULT: ${{ job.status }}
+          # An unavailable service can return false without a matched key. Keep that unknown.
+          CCACHE_RESTORE: >-
+            ${{ steps.restore-ccache.outcome == 'success' &&
+                (steps.restore-ccache.outputs.cache-matched-key && steps.restore-ccache.outputs.cache-hit ||
+                 steps.restore-ccache.outputs.cache-hit == '' && 'miss') || 'unknown' }}
+          VCPKG_RESTORE: >-
+            ${{ steps.restore-vcpkg.outcome == 'success' &&
+                (steps.restore-vcpkg.outputs.cache-matched-key && steps.restore-vcpkg.outputs.cache-hit ||
+                 steps.restore-vcpkg.outputs.cache-hit == '' && 'miss') || 'unknown' }}
+          CTEST_RESTORE: >-
+            ${{ steps.restore-ctest.outcome == 'success' &&
+                (steps.restore-ctest.outputs.cache-matched-key && steps.restore-ctest.outputs.cache-hit ||
+                 steps.restore-ctest.outputs.cache-hit == '' && 'miss') || 'unknown' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # An unavailable timing API must not prevent local cache and test reporting.
+          curl -qfsS --max-time 5 -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            -o "$RUNNER_TEMP/jobs.json" || echo "::warning::Job timings unavailable"
+          unset GH_TOKEN
+          python3 .github/scripts/ci_metrics.py
+
+      - name: Upload Linux CI metrics
+        if: ${{ !cancelled() && steps.metrics.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # actions/upload-artifact@v6
+        with:
+          name: linux-ci-metrics-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-metrics.json
+          retention-days: 7
 
   v:
     name: Discover Versions
