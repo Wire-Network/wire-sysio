@@ -289,6 +289,13 @@ static int32_t it_value(int32_t handle, uint32_t offset, void* dest, uint32_t de
    return kv_it_read(handle, offset, nullptr, 0, dest, dest_size, &key_size, value_size);
 }
 
+/// Linear-memory address 0, through a value the compiler cannot fold. The contract's own data lives there, so a probe
+/// that writes a size to it saves and restores those bytes.
+static char* address_zero() {
+   volatile uintptr_t zero = 0;
+   return reinterpret_cast<char*>(zero);
+}
+
 static int32_t idx_find(uint64_t code, uint32_t table_id, const void* sec_key, uint32_t sec_key_size) {
    return kv_idx_find(table_id, code, nullptr, 0, sec_key, sec_key_size);
 }
@@ -2362,10 +2369,10 @@ public:
       must(kv_idx_erase(tid_rdrules_ix, "pppp", 4, "ss", 2));
    }
 
-   // A read copies the key, then the value, then the sizes. Each size pointer here is aligned, so the host writes
-   // through it in that order. Two size pointers over each other are refused.
+   // An output may not overlap another argument. Case 0 shares one buffer between the key and value outputs; case 1 puts
+   // the size outputs inside the value buffer. Both abort before anything is read.
    [[sysio::action]]
-   void rdoverlap() {
+   void rdoverlap(uint32_t which) {
       const uint64_t self = get_self().value;
       must(put_row(tid_rdrules, self, "KKK", 3, "vvvvvv", 6));
       const int32_t h = it_create(tid_rdrules, self, "KKK", 3);
@@ -2373,15 +2380,11 @@ public:
       uint32_t words[3] = {};
       char*    bytes    = reinterpret_cast<char*>(words);
       uint32_t key_size = 0, val_size = 0;
-
-      check(kv_it_read(h, 0, bytes, 3, bytes, 6, &key_size, &val_size) == KV_OK, "shared buffer");
-      check(memcmp(bytes, "vvvvvv", 6) == 0, "the value is copied after the key, over it");
-
-      check(kv_it_read(h, 0, nullptr, 0, bytes, sizeof(words), &words[0], &words[1]) == KV_OK, "sizes in the buffer");
-      check(words[0] == 3 && words[1] == 6, "the sizes are written after the value, over it");
-
-      kv_it_destroy(h);
-      must(kv_erase(tid_rdrules, "KKK", 3));
+      if (which == 0)
+         kv_it_read(h, 0, bytes, 3, bytes, 6, &key_size, &val_size);
+      else
+         kv_it_read(h, 0, nullptr, 0, bytes, sizeof(words), &words[0], &words[1]);
+      check(false, "rdoverlap: the overlapping read must abort");
    }
 
    // ==========================================================================
@@ -2919,8 +2922,9 @@ public:
    // Spans and size pointers in the corners.
    // ==========================================================================
 
-   // A size pointer is a reference, so null aborts on every one of the 16. `call` is one of the eight calls with size
-   // outputs and `which` is its first or second size, which the host test walks by position.
+   // A size output is a single wasm address with no null check, so address 0 is ordinary memory on every one of the 16.
+   // `call` is one of the eight calls with size outputs and `which` is its first or second size, which the host test
+   // walks by position. The other size goes to a separate local.
    [[sysio::action]]
    void rdnullsz(uint32_t call, uint32_t which) {
       const uint64_t self = get_self().value;
@@ -2932,6 +2936,8 @@ public:
       uint32_t  size   = 0;
       uint32_t* first  = which == 0 ? nullptr : &size;
       uint32_t* second = which == 0 ? &size : nullptr;
+      char      saved[sizeof(uint32_t)];
+      memcpy(saved, address_zero(), sizeof(saved));
       switch (call) {
          case 0: kv_it_read(h, 0, nullptr, 0, nullptr, 0, first, second); break;
          case 1: kv_it_next(h, nullptr, 0, nullptr, 0, first, second); break;
@@ -2943,76 +2949,68 @@ public:
          case 7: kv_idx_lower_bound(x, "ss", 2, nullptr, 0, nullptr, 0, first, second); break;
          default: check(false, "rdnullsz: unknown call");
       }
+      memcpy(address_zero(), saved, sizeof(saved));
+      kv_it_destroy(h);
+      kv_idx_destroy(x);
+      must(kv_erase(tid_rdrules, "abc", 3));
+      must(kv_idx_erase(tid_rdrules_ix, "pppp", 4, "ss", 2));
    }
 
-   // Every input is read before any output is written, so a key or seek may sit inside the buffer the call fills.
+   // A key or seek inside the buffer a call fills is an input overlapping an output, and aborts: case 0 is kv_get, case 1
+   // kv_it_lower_bound, case 2 kv_idx_lower_bound.
    [[sysio::action]]
-   void rdinoverlap() {
+   void rdinoverlap(uint32_t which) {
       const uint64_t self = get_self().value;
       must(put_row(tid_spans, self, "KKK", 3, "vvvvvv", 6));
       idx_put(tid_spans_sec, self, "ss", "pp");
       char     buf[8];
       uint32_t first = 0, second = 0;
 
-      memcpy(buf, "KKK", 3);
-      check(kv_get(tid_spans, self, buf, 3, 0, buf, sizeof(buf)) == 6, "kv_get, key inside the value buffer");
-      check(memcmp(buf, "vvvvvv", 6) == 0, "kv_get found the row, then wrote over its key");
-
-      const int32_t h = it_create(tid_spans, self, nullptr, 0);
-      memcpy(buf, "KKK", 3);
-      check(kv_it_lower_bound(h, buf, 3, nullptr, 0, buf, sizeof(buf), &first, &second) == KV_OK,
-            "kv_it_lower_bound, seek inside the value buffer");
-      check(first == 3 && second == 6 && memcmp(buf, "vvvvvv", 6) == 0, "the seek found the row, then the value landed");
-      kv_it_destroy(h);
-
-      const int32_t x = kv_idx_create(tid_spans_sec, self, nullptr, 0, nullptr, 0);
-      memcpy(buf, "ss", 2);
-      check(kv_idx_lower_bound(x, buf, 2, nullptr, 0, buf, sizeof(buf), &first, &second) == KV_OK,
-            "kv_idx_lower_bound, seek inside the primary key buffer");
-      check(first == 2 && second == 2 && memcmp(buf, "pp", 2) == 0, "the seek found the entry, then the key landed");
-      kv_idx_destroy(x);
-
-      must(kv_erase(tid_spans, "KKK", 3));
-      idx_del(tid_spans_sec, "ss", "pp");
+      switch (which) {
+         case 0:
+            memcpy(buf, "KKK", 3);
+            kv_get(tid_spans, self, buf, 3, 0, buf, sizeof(buf));
+            break;
+         case 1: {
+            const int32_t h = it_create(tid_spans, self, nullptr, 0);
+            memcpy(buf, "KKK", 3);
+            kv_it_lower_bound(h, buf, 3, nullptr, 0, buf, sizeof(buf), &first, &second);
+            break;
+         }
+         case 2: {
+            const int32_t x = kv_idx_create(tid_spans_sec, self, nullptr, 0, nullptr, 0);
+            memcpy(buf, "ss", 2);
+            kv_idx_lower_bound(x, buf, 2, nullptr, 0, buf, sizeof(buf), &first, &second);
+            break;
+         }
+         default: check(false, "rdinoverlap: unknown case");
+      }
+      check(false, "rdinoverlap: the overlapping call must abort");
    }
 
-   // Every call that fills two buffers copies the first field, then the second, so with one buffer the second wins.
+   // Two outputs sharing one buffer abort on every call that fills two buffers: cases 0-2 are kv_it_next, kv_it_prev
+   // and kv_it_lower_bound, cases 3-6 kv_idx_read, kv_idx_next, kv_idx_prev and kv_idx_lower_bound.
    [[sysio::action]]
-   void rdoutoverlap() {
+   void rdoutoverlap(uint32_t which) {
       const uint64_t self = get_self().value;
       must(put_row(tid_spans, self, "a", 1, "first", 5));
-      must(put_row(tid_spans, self, "b", 1, "second", 6));
       idx_put(tid_spans_sec, self, "aa", "11");
-      idx_put(tid_spans_sec, self, "bb", "22");
       char     buf[8];
       uint32_t first = 0, second = 0;
 
       const int32_t h = it_create(tid_spans, self, nullptr, 0);
-      check(kv_it_next(h, buf, sizeof(buf), buf, sizeof(buf), &first, &second) == KV_OK, "kv_it_next, one buffer");
-      check(memcmp(buf, "second", 6) == 0, "kv_it_next copies the value over the key");
-      check(kv_it_prev(h, buf, sizeof(buf), buf, sizeof(buf), &first, &second) == KV_OK, "kv_it_prev, one buffer");
-      check(memcmp(buf, "first", 5) == 0, "kv_it_prev copies the value over the key");
-      check(kv_it_lower_bound(h, "b", 1, buf, sizeof(buf), buf, sizeof(buf), &first, &second) == KV_OK,
-            "kv_it_lower_bound, one buffer");
-      check(memcmp(buf, "second", 6) == 0, "kv_it_lower_bound copies the value over the key");
-      kv_it_destroy(h);
-
       const int32_t x = kv_idx_create(tid_spans_sec, self, nullptr, 0, nullptr, 0);
-      check(kv_idx_read(x, buf, sizeof(buf), buf, sizeof(buf), &first, &second) == KV_OK, "kv_idx_read, one buffer");
-      check(memcmp(buf, "11", 2) == 0, "kv_idx_read copies the primary key over the secondary key");
-      check(kv_idx_next(x, buf, sizeof(buf), buf, sizeof(buf), &first, &second) == KV_OK, "kv_idx_next, one buffer");
-      check(memcmp(buf, "22", 2) == 0, "kv_idx_next copies the primary key over the secondary key");
-      check(kv_idx_prev(x, buf, sizeof(buf), buf, sizeof(buf), &first, &second) == KV_OK, "kv_idx_prev, one buffer");
-      check(memcmp(buf, "11", 2) == 0, "kv_idx_prev copies the primary key over the secondary key");
-      check(kv_idx_lower_bound(x, "bb", 2, buf, sizeof(buf), buf, sizeof(buf), &first, &second) == KV_OK,
-            "kv_idx_lower_bound, one buffer");
-      check(memcmp(buf, "22", 2) == 0, "kv_idx_lower_bound copies the primary key over the secondary key");
-      kv_idx_destroy(x);
-
-      must(kv_erase(tid_spans, "a", 1));
-      must(kv_erase(tid_spans, "b", 1));
-      idx_del(tid_spans_sec, "aa", "11");
-      idx_del(tid_spans_sec, "bb", "22");
+      switch (which) {
+         case 0: kv_it_next(h, buf, sizeof(buf), buf, sizeof(buf), &first, &second); break;
+         case 1: kv_it_prev(h, buf, sizeof(buf), buf, sizeof(buf), &first, &second); break;
+         case 2: kv_it_lower_bound(h, "a", 1, buf, sizeof(buf), buf, sizeof(buf), &first, &second); break;
+         case 3: kv_idx_read(x, buf, sizeof(buf), buf, sizeof(buf), &first, &second); break;
+         case 4: kv_idx_next(x, buf, sizeof(buf), buf, sizeof(buf), &first, &second); break;
+         case 5: kv_idx_prev(x, buf, sizeof(buf), buf, sizeof(buf), &first, &second); break;
+         case 6: kv_idx_lower_bound(x, "aa", 2, buf, sizeof(buf), buf, sizeof(buf), &first, &second); break;
+         default: check(false, "rdoutoverlap: unknown case");
+      }
+      check(false, "rdoutoverlap: the overlapping call must abort");
    }
 
    // A primary and a secondary key may overlap in memory, as a key and a value may. Both are stored as they were.

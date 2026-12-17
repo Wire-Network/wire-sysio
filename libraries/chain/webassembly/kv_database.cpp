@@ -31,12 +31,10 @@ namespace sysio { namespace chain { namespace webassembly {
                             second.data(), static_cast<uint32_t>(second.size())};
    }
 
-   /// Hands back a read's sizes and status, in that order, once its copies are done. The sizes must not overlap: a
-   /// misaligned pointer writes back when its proxy dies, in an order each compiler picks, so nodes could disagree.
-   static int32_t report(kv_status status, const kv_row_buffers& row, aligned_ptr<uint32_t>& first_size,
-                         aligned_ptr<uint32_t>& second_size) {
-      SYS_ASSERT(!is_aliasing(detail::to_span(first_size), detail::to_span(second_size)), wasm_exception,
-                 "pointers not allowed to alias");
+   /// Hands back a read's sizes and status, in that order, once its copies are done. The size outputs write back when
+   /// their proxies die, so core_precondition refuses any overlap among the outputs that would make that order matter.
+   static int32_t report(kv_status status, const kv_row_buffers& row, value_ptr<uint32_t>& first_size,
+                         value_ptr<uint32_t>& second_size) {
       *first_size  = row.first_size;
       *second_size = row.second_size;
       return magic_enum::enum_integer(status);
@@ -80,25 +78,25 @@ namespace sysio { namespace chain { namespace webassembly {
    }
 
    int32_t interface::kv_it_next(int32_t handle, span<char> key, span<char> value,
-                                 aligned_ptr<uint32_t> key_size, aligned_ptr<uint32_t> value_size) {
+                                 value_ptr<uint32_t> key_size, value_ptr<uint32_t> value_size) {
       auto row = to_buffers(key, value);
       return report(context.kv_it_next(handle, row), row, key_size, value_size);
    }
 
    int32_t interface::kv_it_prev(int32_t handle, span<char> key, span<char> value,
-                                 aligned_ptr<uint32_t> key_size, aligned_ptr<uint32_t> value_size) {
+                                 value_ptr<uint32_t> key_size, value_ptr<uint32_t> value_size) {
       auto row = to_buffers(key, value);
       return report(context.kv_it_prev(handle, row), row, key_size, value_size);
    }
 
    int32_t interface::kv_it_lower_bound(int32_t handle, span<const char> seek, span<char> key, span<char> value,
-                                        aligned_ptr<uint32_t> key_size, aligned_ptr<uint32_t> value_size) {
+                                        value_ptr<uint32_t> key_size, value_ptr<uint32_t> value_size) {
       auto row = to_buffers(key, value);
       return report(context.kv_it_lower_bound(handle, to_sv(seek), row), row, key_size, value_size);
    }
 
    int32_t interface::kv_it_read(int32_t handle, uint32_t offset, span<char> key, span<char> value,
-                                 aligned_ptr<uint32_t> key_size, aligned_ptr<uint32_t> value_size) {
+                                 value_ptr<uint32_t> key_size, value_ptr<uint32_t> value_size) {
       auto row = to_buffers(key, value);
       return report(context.kv_it_read(handle, offset, row), row, key_size, value_size);
    }
@@ -113,25 +111,25 @@ namespace sysio { namespace chain { namespace webassembly {
    }
 
    int32_t interface::kv_idx_next(int32_t handle, span<char> sec_key, span<char> pri_key,
-                                  aligned_ptr<uint32_t> sec_size, aligned_ptr<uint32_t> pri_size) {
+                                  value_ptr<uint32_t> sec_size, value_ptr<uint32_t> pri_size) {
       auto entry = to_buffers(sec_key, pri_key);
       return report(context.kv_idx_next(handle, entry), entry, sec_size, pri_size);
    }
 
    int32_t interface::kv_idx_prev(int32_t handle, span<char> sec_key, span<char> pri_key,
-                                  aligned_ptr<uint32_t> sec_size, aligned_ptr<uint32_t> pri_size) {
+                                  value_ptr<uint32_t> sec_size, value_ptr<uint32_t> pri_size) {
       auto entry = to_buffers(sec_key, pri_key);
       return report(context.kv_idx_prev(handle, entry), entry, sec_size, pri_size);
    }
 
    int32_t interface::kv_idx_lower_bound(int32_t handle, span<const char> seek, span<char> sec_key, span<char> pri_key,
-                                         aligned_ptr<uint32_t> sec_size, aligned_ptr<uint32_t> pri_size) {
+                                         value_ptr<uint32_t> sec_size, value_ptr<uint32_t> pri_size) {
       auto entry = to_buffers(sec_key, pri_key);
       return report(context.kv_idx_lower_bound(handle, to_sv(seek), entry), entry, sec_size, pri_size);
    }
 
    int32_t interface::kv_idx_read(int32_t handle, span<char> sec_key, span<char> pri_key,
-                                  aligned_ptr<uint32_t> sec_size, aligned_ptr<uint32_t> pri_size) {
+                                  value_ptr<uint32_t> sec_size, value_ptr<uint32_t> pri_size) {
       auto entry = to_buffers(sec_key, pri_key);
       return report(context.kv_idx_read(handle, entry), entry, sec_size, pri_size);
    }

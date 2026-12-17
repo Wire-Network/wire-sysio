@@ -68,7 +68,7 @@ When you run tests with `--native-module`:
 1. The test framework deploys WASM bytecode via `set_code()` (normal path)
 2. It also creates a symlink: `<temp_dir>/<sha256_of_wasm>.so -> sysio.bios_native.so`
 3. When a transaction triggers `apply()`, the native runtime does `dlopen(<hash>.so)` + `dlsym("apply")`
-4. The contract's native `apply()` calls intrinsics (`db_store_i64`, `require_auth`, etc.) which resolve to symbols exported from the test executable
+4. The contract's native `apply()` calls intrinsics (`kv_set`, `require_auth`, etc.) which resolve to symbols exported from the test executable
 5. You can set breakpoints anywhere in the contract source code
 
 ## How Native Compilation Works
@@ -82,9 +82,9 @@ The host `CXX` compiler (whatever is configured for the wire-sysio build) is use
 | Setting | Value |
 |---------|-------|
 | **Library type** | `MODULE` (dlopen-able `.so`, no `lib` prefix) |
-| **Compile definitions** | `__sysio_cdt_native__`, `SYSIO_NATIVE`, `uint128_t=unsigned __int128`, `int128_t=__int128` |
+| **Compile definitions** | `__sysio_cdt_native__`, `SYSIO_NATIVE` |
 | **Compile flags** | `-Wno-unknown-attributes`, `-fPIC`, `-ffunction-sections` |
-| **Force-included headers** | `cstdint`, `cstdlib`, `cstring`, `memory` (via `-include`) |
+| **Force-included headers** | `sysio/native_types.hpp` (which defines `uint128_t` and `int128_t`), `sysio/native_abort.hpp` (which includes `cstdlib`), `cstdint`, `cstring`, `memory` (via `-include`) |
 | **Linux linker flags** | `--allow-shlib-undefined` (intrinsics resolved at dlopen time), `--version-script` (export only `apply`), `--gc-sections` |
 | **macOS linker flags** | `-bundle -undefined dynamic_lookup` with `_native.so` suffix, `-exported_symbol _apply`, `-dead_strip` |
 | **Linux linked libraries** | Shared `libgcc_s`, `libstdc++` (for cross-`.so` exception unwinding) |
@@ -122,7 +122,7 @@ The dispatch file is regenerated whenever the ABI changes.
 
 ### Intrinsic Symbol Resolution
 
-The ~149 blockchain intrinsic symbols (`db_store_i64`, `require_auth`, `prints`, etc.) are **not** linked into the `.so` at build time. Instead:
+The blockchain intrinsic symbols (`kv_set`, `require_auth`, `print_fmt`, etc.) are **not** linked into the `.so` at build time. Instead:
 
 1. `native_intrinsic_exports.cpp` defines all intrinsic symbols in the test executable
 2. `cmake/native-exports.cmake` links them with the platform whole-archive mechanism and generates the linker export
@@ -133,7 +133,7 @@ On macOS, verify the host export list and exported executable symbols with:
 
 ```bash
 head build/macos-native-debug/native_intrinsic_exports.list
-nm -gU build/macos-native-debug/unittests/unit_test | rg '(_db_store_i64|_require_auth|_prints)'
+nm -gU build/macos-native-debug/unittests/unit_test | rg '(_kv_set|_require_auth|_print_fmt)'
 ```
 
 The export list should contain underscore-prefixed symbols such as `_require_auth`.

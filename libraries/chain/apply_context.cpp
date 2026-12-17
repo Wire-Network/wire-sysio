@@ -341,6 +341,8 @@ bool apply_context::has_recipient( account_name code )const {
 }
 
 void apply_context::require_recipient( account_name recipient ) {
+   SYS_ASSERT( is_account( recipient ), action_validate_exception,
+               "require_recipient: account {} does not exist", recipient );
    if( !has_recipient(recipient) ) {
       _notified.emplace_back(
          recipient,
@@ -460,32 +462,6 @@ void apply_context::update_db_usage( const account_name& payer, int64_t delta ) 
    add_ram_usage(payer, delta);
 }
 
-
-int apply_context::get_action( uint32_t type, uint32_t index, char* buffer, size_t buffer_size )const
-{
-   const auto& trx = trx_context.packed_trx.get_transaction();
-   const action* act_ptr = nullptr;
-
-   if( type == 0 ) {
-      if( index >= trx.context_free_actions.size() )
-         return -1;
-      act_ptr = &trx.context_free_actions[index];
-   }
-   else if( type == 1 ) {
-      if( index >= trx.actions.size() )
-         return -1;
-      act_ptr = &trx.actions[index];
-   }
-
-   SYS_ASSERT(act_ptr, action_not_found_exception, "action is not found" );
-
-   auto ps = fc::raw::pack_size( *act_ptr );
-   if( ps <= buffer_size ) {
-      fc::datastream<char*> ds(buffer, buffer_size);
-      fc::raw::pack( ds, *act_ptr );
-   }
-   return ps;
-}
 
 uint64_t apply_context::next_global_sequence() {
    const auto& p = control.get_dynamic_global_properties();

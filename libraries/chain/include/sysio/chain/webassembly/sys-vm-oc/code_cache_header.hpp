@@ -10,14 +10,14 @@
 
 namespace sysio::chain::sysvmoc {
 
-/// Native persistent cache header, retaining the packed SYSVMOC2 file layout.
+/// Native persistent cache header, retaining the packed SYSVMOC file layout.
 struct code_cache_header {
    /**
     * Cache magic for the current intrinsic table and generated-code layout.
     * Bump this together with current_codegen_version whenever intrinsic ordinals or the GS-region layout change:
     * persisted machine code embeds ordinal-derived dispatch offsets and cannot be reused across those changes.
     */
-   static constexpr uint64_t magic = 0x32434f4d56535953ULL; // "SYSVMOC2" little endian
+   static constexpr uint64_t magic = 0x33434f4d56535953ULL; // "SYSVMOC3" little endian
 
    uint64_t id = magic;
    bool dirty = false;

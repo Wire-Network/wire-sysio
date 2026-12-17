@@ -1,8 +1,14 @@
 #include <sysio/chain/webassembly/interface.hpp>
-#include <sysio/chain/webassembly/preconditions.hpp>
 #include <softfloat/softfloat.hpp>
 
 namespace sysio { namespace chain { namespace webassembly {
+   static bool is_nan( const softfloat32_t f ) {
+      return f32_is_nan( f );
+   }
+   static bool is_nan( const softfloat64_t f ) {
+      return f64_is_nan( f );
+   }
+
    static constexpr uint32_t inv_float_eps = 0x4B000000;
    static constexpr uint64_t inv_double_eps = 0x4330000000000000;
 

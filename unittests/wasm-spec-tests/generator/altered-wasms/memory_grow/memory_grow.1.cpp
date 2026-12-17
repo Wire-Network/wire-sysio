@@ -7,25 +7,25 @@ extern "C" {
 
    void sub_apply_0() {
       int32_t x1 = _grow((int32_t)0);
-      sysio::check(x1 == (int32_t)1, "_grow fail 1");
+      sysio::check(x1 == (int32_t)1, "_grow fail 1", 12);
 
       int32_t x2 = _grow((int32_t)1);
-      sysio::check(x2 == (int32_t)1, "_grow fail 2");
+      sysio::check(x2 == (int32_t)1, "_grow fail 2", 12);
 
       int32_t x3 = _grow((int32_t)0);
-      sysio::check(x3 == (int32_t)2, "_grow fail 3");
+      sysio::check(x3 == (int32_t)2, "_grow fail 3", 12);
 
       int32_t x4 = _grow((int32_t)2);
-      sysio::check(x4 == (int32_t)2, "_grow fail 4");
+      sysio::check(x4 == (int32_t)2, "_grow fail 4", 12);
 
       int32_t x5 = _grow((int32_t)523);
-      sysio::check(x5 == (int32_t)4, "_grow fail 5");
+      sysio::check(x5 == (int32_t)4, "_grow fail 5", 12);
 
       int32_t x6 = _grow((int32_t)1);
-      sysio::check(x6 == (int32_t)527, "_grow fail 6");
+      sysio::check(x6 == (int32_t)527, "_grow fail 6", 12);
 
       int32_t x7 = _grow((int32_t)0);
-      sysio::check(x7 == (int32_t)528, "_grow fail 7");
+      sysio::check(x7 == (int32_t)528, "_grow fail 7", 12);
    }
    void apply(uint64_t, uint64_t, uint64_t test_to_run) {
       volatile uint64_t* r = (uint64_t*)0;

@@ -13,12 +13,6 @@ namespace sysio { namespace chain { namespace webassembly {
       return (char *)std::memmove((char*)dest, (const char*)src, length);
    }
 
-   int32_t interface::memcmp( memcmp_params args ) const {
-      auto [dest, src, length] = args;
-      int32_t ret = std::memcmp((const char*)dest, (const char*)src, length);
-      return ret < 0 ? -1 : ret > 0 ? 1 : 0;
-   }
-
    void* interface::memset( memset_params args ) const {
       auto [dest, value, length] = args;
       return (char *)std::memset( (char*)dest, value, length );
