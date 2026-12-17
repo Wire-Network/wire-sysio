@@ -35,7 +35,7 @@ exactly one throw happens per request.
 **Swap action.** `swap_action(from, to, trx_priv_key, blk_priv_key, shutdown)` arms a one-shot block rewrite
 that requires Savanna to be active. On the next `accepted_block` containing a transaction with an action
 named `from`, the plugin clones the block, points it at the original as its previous block, drops the QC,
-advances the timestamp by one slot, renames the matching action to `to`, re-signs the transaction with
+advances the timestamp by one slot, renames every action named `from` to `to`, re-signs each changed transaction with
 `trx_priv_key`, recomputes the transaction merkle root, re-signs the block with `blk_priv_key`, and feeds the
 result back through `controller::accept_block`. The rewritten block is then broadcast through `net_plugin`.
 When `shutdown` is set the node quits immediately afterwards. The arming is cleared either way, so one
