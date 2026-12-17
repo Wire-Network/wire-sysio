@@ -1847,6 +1847,50 @@ BOOST_AUTO_TEST_SUITE(slice_tests)
       BOOST_CHECK(!std::get<1>(*b5));
    }
 
+   // Files that only share the index prefix -- a backup copy, a misaligned range, a wrong end height -- are not
+   // slices: they must not fill a missing slice, extend the recorded range or move the watermarks.
+   BOOST_FIXTURE_TEST_CASE(test_index_scans_skip_non_slice_files, test_fixture)
+   {
+      constexpr uint32_t width = 100;
+      fc::temp_directory tempdir;
+      {
+         store_provider sp(tempdir.path(), width, std::optional<uint32_t>(), std::optional<uint32_t>(), 0);
+         block_trace_v0 slice_two_block = block_trace1;
+         slice_two_block.number = 205;
+         sp.append(block_trace1);   // slice 0
+         sp.append(slice_two_block); // slice 2; slice 1 is missing
+      }
+
+      // A real index slice holding a later block, copied in under names that are not its slice name.
+      fc::temp_directory other_dir;
+      {
+         store_provider other(other_dir.path(), width, std::optional<uint32_t>(), std::optional<uint32_t>(), 0);
+         block_trace_v0 later_block = block_trace1;
+         later_block.number = 950;
+         other.append(later_block);
+      }
+      const std::filesystem::path later_index = other_dir.path() / "trace_index_0000000900-0000001000.log";
+      BOOST_REQUIRE(std::filesystem::exists(later_index));
+      for (const char* name : {"trace_index_0000000100-0000000200.backup.log",
+                               "trace_index_0000000150-0000000250.log",
+                               "trace_index_0000000100-0000000300.log",
+                               "trace_index_0000000900-0000001000.backup.log"}) {
+         std::filesystem::copy_file(later_index, tempdir.path() / name);
+      }
+
+      store_provider sp(tempdir.path(), width, std::optional<uint32_t>(), std::optional<uint32_t>(), 0);
+      const std::optional<std::pair<uint32_t, uint32_t>> gap = sp.find_index_slice_gap();
+      BOOST_REQUIRE(gap);
+      BOOST_CHECK_EQUAL(gap->first, 100u);
+      BOOST_CHECK_EQUAL(gap->second, 199u);
+
+      const std::optional<std::pair<uint32_t, uint32_t>> recorded = sp.first_and_last_recorded_blocks();
+      BOOST_REQUIRE(recorded);
+      BOOST_CHECK_EQUAL(recorded->first, 1u);
+      BOOST_CHECK_EQUAL(recorded->second, 205u);
+      BOOST_CHECK_EQUAL(sp.last_recorded_block(), 205u);
+   }
+
    // Build a single-transaction block trace whose only action is a recorded sysio::setabi - a
    // realistic reversible block whose ABI capture is also mirrored to the abi_log journal.
    block_trace_v0 make_setabi_block_trace(uint32_t number, chain::name target, uint64_t global_seq,
