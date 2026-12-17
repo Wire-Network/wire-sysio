@@ -770,7 +770,9 @@ namespace fc
                         : json::to_string( v, fc::time_point::maximum() );
       std::ofstream o(fi.generic_string().c_str());
       o.write( str.c_str(), str.size() );
-      return o.good();
+      // the stream buffers, so a write error can surface only when close() flushes it
+      o.close();
+      return !o.fail();
    }
    variant json::from_file( const std::filesystem::path& p, const json::parse_type ptype, const uint32_t max_depth )
    {

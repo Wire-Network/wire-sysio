@@ -106,12 +106,11 @@ int snapshot_actions::run_tojson() {
       control->startup(shutdown, check_shutdown, reader);
 
       ilog("Writing snapshot: {}", json_path.string());
-      auto snap_out = std::ofstream(json_path.generic_string(), (std::ios::out));
+      std::ofstream snap_out = open_output_file(json_path);
       auto writer = std::make_shared<ostream_json_snapshot_writer>(snap_out);
       control->write_snapshot(writer);
       writer->finalize();
-      snap_out.flush();
-      snap_out.close();
+      close_output_file(snap_out, json_path);
    } catch(const database_guard_exception& e) {
       std::cerr << "Database is not configured to have enough storage to handle provided snapshot, please increase storage and try again" << std::endl;
       control.reset();

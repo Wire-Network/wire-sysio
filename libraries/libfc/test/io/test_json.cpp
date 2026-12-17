@@ -2,6 +2,10 @@
 
 #include <fc/io/json.hpp>
 #include <fc/exception/exception.hpp>
+#include <fc/filesystem.hpp>
+#include <fc/variant_object.hpp>
+
+#include <filesystem>
 
 using namespace fc;
 
@@ -295,6 +299,22 @@ BOOST_AUTO_TEST_CASE(parse_escape_unicode_errors) {
    parse_throws(R"(\uD83D\u0041)");
    // high surrogate immediately followed by closing quote (end of string)
    parse_throws(R"(\uD83D)");
+}
+
+BOOST_AUTO_TEST_CASE(save_to_file_reports_failures) {
+   const fc::temp_directory dir;
+   const fc::variant value = fc::mutable_variant_object("key", 1);
+
+   const std::filesystem::path file = dir.path() / "out.json";
+   BOOST_TEST(json::save_to_file(value, file));
+   BOOST_TEST(json::from_file(file)["key"].as_uint64() == 1u);
+
+   BOOST_TEST(!json::save_to_file(value, dir.path() / "missing" / "out.json"));
+
+   // /dev/full accepts the open and the buffered write; the error surfaces only when the file is closed
+   const std::filesystem::path dev_full = "/dev/full";
+   if (std::filesystem::exists(dev_full))
+      BOOST_TEST(!json::save_to_file(value, dev_full));
 }
 
 BOOST_AUTO_TEST_CASE(parse_escape_lenient_fallback) {
