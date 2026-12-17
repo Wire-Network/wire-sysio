@@ -1614,7 +1614,7 @@ void synd::setevmpayout(name holder, sysio::slug_name chain_code, std::vector<ch
    const auto current = payouts.try_get(key);
    check(!current || nonce > current->nonce, "payout proof nonce must increase");
    const auto pubkey = opp::verify_evm_wallet(get_self(), "setevmpayout"_n, holder, chain_code, address, proof, nonce);
-   payouts.set(holder, key, evm_payout{chain_code, holder, std::move(address),
+   payouts.set(ram_payer, key, evm_payout{chain_code, holder, std::move(address),
                                       std::vector<char>(pubkey.begin(), pubkey.end()), nonce});
 }
 

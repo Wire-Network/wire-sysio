@@ -2001,12 +2001,20 @@ BOOST_FIXTURE_TEST_CASE(evm_payout_rotation_pins_accepted_destination_and_refuse
    BOOST_REQUIRE_EQUAL(success(), setconfig(ETH, LIQETH, {}));
    BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum payout destination changed or is unset"),
                        withdraw(std::vector<char>(20, 0)));
+   const auto& resources = control->get_resource_limits_manager();
+   const auto holder_ram = resources.get_account_ram_usage(holder);
+   const auto system_ram = resources.get_account_ram_usage(config::system_account_name);
    const auto old_address = set_destination(first);
+   BOOST_CHECK_EQUAL(resources.get_account_ram_usage(holder), holder_ram);
+   BOOST_CHECK_GT(resources.get_account_ram_usage(config::system_account_name), system_ram);
    BOOST_REQUIRE_EQUAL(wasm_assert_msg("use desyndevm with the expected Ethereum payout address"),
       push(SYND_ACCOUNT, synd_abi_ser, holder, "desyndicate"_n, mvo()
          ("holder", holder)("quantity", asset(amount, LIQETH_SYM))("max_fee", fee_cap)));
    BOOST_REQUIRE_EQUAL(success(), withdraw(old_address));
+   const auto system_ram_before_rotation = resources.get_account_ram_usage(config::system_account_name);
    const auto next_address = set_destination(second);
+   BOOST_CHECK_EQUAL(resources.get_account_ram_usage(holder), holder_ram);
+   BOOST_CHECK_EQUAL(resources.get_account_ram_usage(config::system_account_name), system_ram_before_rotation);
    BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum payout destination changed or is unset"), withdraw(old_address));
    BOOST_CHECK_EQUAL(liq_balance(holder, LIQETH_SYM), 90 * UNIT);
    BOOST_REQUIRE_EQUAL(success(), withdraw(next_address));
