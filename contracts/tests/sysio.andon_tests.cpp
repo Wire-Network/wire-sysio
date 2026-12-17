@@ -2,6 +2,9 @@
 #include "contracts.hpp"
 #include "contract_test_support.hpp"
 
+#include <array>
+#include <utility>
+
 using namespace sysio;
 using namespace sysio::chain;
 using namespace sysio::testing;
@@ -33,14 +36,20 @@ public:
       produce_block();
    }
 
+   /// Each action and the permission bootstrap links it to: both cords' pulls share `pull`, and both clears `clear`.
+   static constexpr std::array<std::pair<name, name>, 4> LINKS{{{"pull"_n, "pull"_n},
+                                                                {"clear"_n, "clear"_n},
+                                                                {"pullacct"_n, "pull"_n},
+                                                                {"clearacct"_n, "clear"_n}}};
+
    /// Link each action independently using the account owner's native authority.
    void configure() {
       grant("pull"_n, {PANIC, PULLER, config::system_account_name});
       grant("clear"_n, {PANIC, config::system_account_name});
       signed_transaction trx;
-      for (auto permission : {"pull"_n, "clear"_n})
+      for (auto [action_name, permission] : LINKS)
          trx.actions.emplace_back(std::vector<permission_level>{{ANDON, config::owner_name}},
-                                   linkauth{ANDON, ANDON, permission, permission});
+                                   linkauth{ANDON, ANDON, action_name, permission});
       set_transaction_headers(trx);
       trx.sign(get_private_key(ANDON, "owner"), control->get_chain_id());
       push_transaction(trx);
@@ -50,7 +59,7 @@ public:
    /// Declare an Andon permission while signing with the delegated account's key.
    action_result call(name action_name, name signer, name permission, const std::string& text = "test") {
       return support::push_contract_action_and_produce_block(*this, ANDON, ser, signer, action_name,
-         mvo()(action_name == "pull"_n ? "reason" : "note", text), {{ANDON, permission}});
+         mvo()(action_name == "pull"_n || action_name == "pullacct"_n ? "reason" : "note", text), {{ANDON, permission}});
    }
 
    /// Push one native permission action declared by `sysio.andon@declared` and signed with `signer`'s
@@ -66,6 +75,13 @@ public:
    /// Decode the public three-field emergency-stop state.
    fc::variant cord() {
       return ser.binary_to_variant("cord_state", bytes(), fixture_abi_yield_function());
+   }
+
+   /// Raw account-creation singleton bytes; empty until that cord is first pulled.
+   std::vector<char> account_cord_bytes() { return get_row_by_account(ANDON, ANDON, "acctcord"_n, "acctcord"_n); }
+   /// Decode the account-creation cord, which has the custody cord's three fields.
+   fc::variant account_cord() {
+      return ser.binary_to_variant("account_cord_state", account_cord_bytes(), fixture_abi_yield_function());
    }
 };
 
@@ -235,5 +251,82 @@ BOOST_FIXTURE_TEST_CASE(transitions_are_idempotent_and_text_is_bounded, sysio_an
    const auto cleared = bytes();
    BOOST_REQUIRE_EQUAL(success(), call("clear"_n, PANIC, "clear"_n, "ignored"));
    BOOST_REQUIRE(cleared == bytes());
+}
+
+/// Before custom links exist, only governance pulls and clears the account-creation cord.
+BOOST_FIXTURE_TEST_CASE(account_cord_default_authority_is_governance_only, sysio_andon_tester) {
+   support::require_refusal(call("pullacct"_n, PANIC, config::active_name), support::unsatisfied_authority_msg);
+   BOOST_REQUIRE(account_cord_bytes().empty());
+   BOOST_REQUIRE_EQUAL(success(), call("pullacct"_n, config::system_account_name, config::active_name));
+   BOOST_REQUIRE(account_cord()["pulled"].as_bool());
+   support::require_refusal(call("clearacct"_n, PANIC, config::active_name), support::unsatisfied_authority_msg);
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, config::system_account_name, config::active_name));
+   BOOST_REQUIRE(!account_cord()["pulled"].as_bool());
+}
+
+/// The account-creation cord follows the custody cord's permission model: whoever satisfies `sysio.andon@pull`
+/// pulls it and whoever satisfies `sysio.andon@clear` clears it, and nobody else does either.
+BOOST_FIXTURE_TEST_CASE(account_cord_uses_the_pull_and_clear_permissions, sysio_andon_tester) {
+   configure();
+   support::require_refusal(call("pullacct"_n, ALICE, "pull"_n), support::unsatisfied_authority_msg);
+   BOOST_REQUIRE_EQUAL(success(), call("pullacct"_n, PULLER, "pull"_n));
+   BOOST_REQUIRE(account_cord()["pulled"].as_bool());
+   support::require_refusal(call("clearacct"_n, PULLER, "clear"_n), support::unsatisfied_authority_msg);
+   support::require_refusal(call("clearacct"_n, PULLER, "pull"_n), support::irrelevant_authority_msg);
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, PANIC, "clear"_n));
+   BOOST_REQUIRE(!account_cord()["pulled"].as_bool());
+   BOOST_REQUIRE_EQUAL(success(), call("pullacct"_n, PANIC, "pull"_n));
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, config::system_account_name, "clear"_n));
+   BOOST_REQUIRE(!account_cord()["pulled"].as_bool());
+
+   // Rotating the delegates on the shared permissions rotates them for both cords.
+   grant("pull"_n, {ALICE, config::system_account_name});
+   grant("clear"_n, {ALICE, config::system_account_name});
+   support::require_refusal(call("pullacct"_n, PANIC, "pull"_n), support::unsatisfied_authority_msg);
+   BOOST_REQUIRE_EQUAL(success(), call("pullacct"_n, ALICE, "pull"_n));
+   support::require_refusal(call("clearacct"_n, PANIC, "clear"_n), support::unsatisfied_authority_msg);
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, ALICE, "clear"_n));
+}
+
+/// Pulling or clearing one cord leaves the other exactly as it was.
+BOOST_FIXTURE_TEST_CASE(cords_are_independent, sysio_andon_tester) {
+   configure();
+   BOOST_REQUIRE_EQUAL(success(), call("pull"_n, PANIC, "pull"_n));
+   BOOST_REQUIRE(account_cord_bytes().empty());
+   BOOST_REQUIRE_EQUAL(success(), call("pullacct"_n, PANIC, "pull"_n, "accounts"));
+   BOOST_REQUIRE_EQUAL(success(), call("clear"_n, PANIC, "clear"_n));
+   BOOST_REQUIRE(!cord()["pulled"].as_bool());
+   BOOST_REQUIRE(account_cord()["pulled"].as_bool());
+   BOOST_REQUIRE_EQUAL("accounts", account_cord()["reason"].as_string());
+   const auto custody = bytes();
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, PANIC, "clear"_n));
+   BOOST_REQUIRE(!account_cord()["pulled"].as_bool());
+   BOOST_REQUIRE(custody == bytes());
+}
+
+/// Repeated account-creation pulls and clears keep the first transition, and recorded text is bounded.
+BOOST_FIXTURE_TEST_CASE(account_cord_transitions_are_idempotent_and_text_is_bounded, sysio_andon_tester) {
+   configure();
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, PANIC, "clear"_n));
+   BOOST_REQUIRE(account_cord_bytes().empty());
+   BOOST_REQUIRE_EQUAL(success(), call("pullacct"_n, PANIC, "pull"_n, std::string(300, 'p')));
+   BOOST_REQUIRE_EQUAL(std::string(256, 'p'), account_cord()["reason"].as_string());
+   BOOST_REQUIRE_EQUAL(4u, account_cord().get_object().size());
+   BOOST_REQUIRE_EQUAL(0u, account_cord()["clears"].as_uint64());
+   const auto pulled = account_cord_bytes();
+   BOOST_REQUIRE_EQUAL(success(), call("pullacct"_n, PULLER, "pull"_n, "ignored"));
+   BOOST_REQUIRE(pulled == account_cord_bytes());
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, PANIC, "clear"_n, std::string(300, 'c')));
+   BOOST_REQUIRE(!account_cord()["pulled"].as_bool());
+   BOOST_REQUIRE_EQUAL(std::string(256, 'c'), account_cord()["reason"].as_string());
+   BOOST_REQUIRE_EQUAL(1u, account_cord()["clears"].as_uint64());
+   const auto cleared = account_cord_bytes();
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, PANIC, "clear"_n, "ignored"));
+   BOOST_REQUIRE(cleared == account_cord_bytes());
+   // Each clear counts once: a pull adds nothing, the next clear adds one.
+   BOOST_REQUIRE_EQUAL(success(), call("pullacct"_n, PANIC, "pull"_n));
+   BOOST_REQUIRE_EQUAL(1u, account_cord()["clears"].as_uint64());
+   BOOST_REQUIRE_EQUAL(success(), call("clearacct"_n, PANIC, "clear"_n));
+   BOOST_REQUIRE_EQUAL(2u, account_cord()["clears"].as_uint64());
 }
 BOOST_AUTO_TEST_SUITE_END()
