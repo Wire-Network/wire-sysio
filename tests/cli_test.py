@@ -4,10 +4,13 @@
 # response to the `--help` option. It also contains a couple of additional
 # CLI-related checks as well as test cases for CLI bugfixes.
 
+import base64
 import datetime
+import hashlib
 import http.server
 import json
 import subprocess
+import tempfile
 import threading
 import re
 import os
@@ -188,6 +191,11 @@ def clio_get_block_info_range_test():
         assert completed.returncode != 0
         assert b'Invalid block num: ' + block_num.encode() in completed.stderr, completed.stderr.decode()
         assert b'Failed http request to nodeop' not in completed.stderr, completed.stderr.decode()
+
+def runClio(args):
+    """Run clio with `args` and return the completed process, stdout and stderr captured"""
+    return subprocess.run(['./programs/clio/clio', '--no-auto-kiod', *args],
+                          check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 def processClioCommand(cmd):
     outs = None
@@ -562,6 +570,125 @@ def clio_convert_name_test():
     assert completed.returncode != 0, "expected non-zero exit for invalid input"
     assert b'ERROR: Input is neither a valid sysio::name nor a uint64_t' in completed.stderr
 
+    # Digits are decimal whatever the leading zeros; only a 0x prefix selects hexadecimal. None of these is a name.
+    for number, value, as_name in (('010', 10, '............e'),
+                                   ('08', 8, '............c'),
+                                   ('00', 0, ''),
+                                   ('18446744073709551615', 18446744073709551615, 'zzzzzzzzzzzzj'),
+                                   ('0xffffffffffffffff', 18446744073709551615, 'zzzzzzzzzzzzj'),
+                                   ('0x0000000000000000a', 10, '............e'),
+                                   ('0XA', 10, '............e')):
+        completed = runClio(['convert', 'name', number])
+        assert completed.returncode == 0, (number, completed.stderr)
+        assert completed.stdout == f'As uint64_t    : {value} -> sysio::name: "{as_name}"\n'.encode(), \
+            (number, completed.stdout)
+
+    # Both a name and a decimal number.
+    completed = runClio(['convert', 'name', '11'])
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == (b'As sysio::name : "11" -> uint64_t: 594475150812905472\n'
+                                b'As uint64_t    : 11 -> sysio::name: "............f"\n'), completed.stdout
+
+    # Signs, whitespace, values past uint64_t and a bare or misplaced prefix are neither a name nor a number.
+    for bad in ('-1', '+1', ' 1', '1 ', '-0', '18446744073709551616', '0x10000000000000000', '0x', '0x-1', '00x1'):
+        completed = runClio(['convert', 'name', bad])
+        assert completed.returncode != 0, (bad, completed.stdout)
+        assert completed.stdout == b'', (bad, completed.stdout)
+        assert b'ERROR: Input is neither a valid sysio::name nor a uint64_t' in completed.stderr, \
+            (bad, completed.stderr)
+
+def clio_convert_wasm_to_hash_test():
+    """Test that `convert wasm_to_hash` prints the digest of a binary WASM file and fails on anything else"""
+    with tempfile.TemporaryDirectory() as tmp:
+        wasm = b'\x00asm\x01\x00\x00\x00'
+        wasm_path = os.path.join(tmp, 'empty.wasm')
+        Path(wasm_path).write_bytes(wasm)
+        completed = runClio(['convert', 'wasm_to_hash', wasm_path])
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stdout == f'WASM hash: {hashlib.sha256(wasm).hexdigest()}\n'.encode(), completed.stdout
+
+        wast_path = os.path.join(tmp, 'module.wast')
+        Path(wast_path).write_bytes(b'(module)')
+        completed = runClio(['convert', 'wasm_to_hash', wast_path])
+        assert completed.returncode != 0, completed.stdout
+        assert completed.stdout == b'', completed.stdout
+        assert f"ERROR: {wast_path} doesn't look like a binary WASM file".encode() in completed.stderr, completed.stderr
+
+def clio_convert_hex_test():
+    """Test that `convert pack_hex` and `convert unpack_hex` round-trip ABI and built-in types, and that a failed
+    conversion exits non-zero with nothing on stdout"""
+    def pack(type_name, value, *args):
+        completed = runClio(['convert', 'pack_hex', '--type', type_name, *args, json.dumps(value)])
+        assert completed.returncode == 0, (type_name, completed.stderr)
+        return json.loads(completed.stdout)
+
+    def unpack(packed, *args):
+        completed = runClio(['convert', 'unpack_hex', *args, packed])
+        assert completed.returncode == 0, (args, completed.stderr)
+        return json.loads(completed.stdout)
+
+    def assert_fails(command, *args):
+        completed = runClio(['convert', command, *args])
+        assert completed.returncode != 0, (command, args, completed.stdout)
+        assert completed.stdout == b'', (command, args, completed.stdout)
+        assert b'ERROR: Unable to convert' in completed.stderr, (command, args, completed.stderr)
+
+    # A type the ABI serializer knows without an ABI.
+    assert pack('uint16', 258) == '0201'
+    assert unpack('0201', '--type', 'uint16') == 258
+
+    # Built-in types the ABI serializer does not know.
+    action = {'account': 'sysio.token', 'name': 'transfer', 'authorization': [], 'data': 'abcd'}
+    action_hex = '00a6823403eab0c7000000572d3ccdcd0002abcd'
+    assert pack('action', action) == action_hex
+    assert unpack(action_hex, '--type', 'action') == action
+    trx = {'expiration': '2019-08-01T07:15:49', 'ref_block_num': 34881, 'ref_block_prefix': 2972818865,
+           'max_net_usage_words': 0, 'max_cpu_usage_ms': 0, 'delay_sec': 0, 'context_free_actions': [],
+           'actions': [dict(action, authorization=[{'actor': 'alice', 'permission': 'active'}])],
+           'transaction_extensions': []}
+    trx_hex = pack('transaction', trx)
+    assert unpack(trx_hex, '--type', 'transaction') == trx
+
+    # Without --type the first built-in type that unpacks is printed.
+    assert unpack(trx_hex) == trx
+
+    # A type an ABI file defines is used instead of the built-in type of the same name, even when only the built-in
+    # type can read the data.
+    with tempfile.TemporaryDirectory() as tmp:
+        abi_path = os.path.join(tmp, 'test.abi')
+        Path(abi_path).write_text(json.dumps({
+            'version': 'sysio::abi/1.2',
+            'structs': [{'name': 'action', 'base': '', 'fields': [{'name': 'who', 'type': 'name'}]}]}))
+        assert pack('action', {'who': 'alice'}, '--abi-file', abi_path) == '0000000000855c34'
+        assert unpack('0000000000855c34', '--type', 'action', '--abi-file', abi_path) == {'who': 'alice'}
+        assert unpack(action_hex, '--type', 'action', '--abi-file', abi_path) == {'who': 'sysio.token'}
+
+        long_abi_path = os.path.join(tmp, 'long.abi')
+        Path(long_abi_path).write_text(json.dumps({
+            'version': 'sysio::abi/1.2',
+            'structs': [{'name': 'action', 'base': '',
+                         'fields': [{'name': 'who', 'type': 'name'}, {'name': 'hash', 'type': 'checksum256'}]}]}))
+        assert_fails('pack_hex', '--type', 'action', '--abi-file', long_abi_path, json.dumps(action))
+        assert_fails('unpack_hex', '--type', 'action', '--abi-file', long_abi_path, action_hex)
+
+        # An ABI file the serializer rejects is an error, not a reason to use the built-in type.
+        bad_abi_path = os.path.join(tmp, 'bad.abi')
+        Path(bad_abi_path).write_text(json.dumps({
+            'version': 'sysio::abi/1.2',
+            'structs': [{'name': 'action', 'base': '', 'fields': [{'name': 'who', 'type': 'nosuchtype'}]}]}))
+        for command, data in (('pack_hex', json.dumps(action)), ('unpack_hex', action_hex)):
+            completed = runClio(['convert', command, '--type', 'action', '--abi-file', bad_abi_path, data])
+            assert completed.returncode != 0, (command, completed.stdout)
+            assert completed.stdout == b'', (command, completed.stdout)
+
+    # Unknown types and payloads the type cannot read fail.
+    assert_fails('pack_hex', '--type', 'impossible_type', '{}')
+    assert_fails('unpack_hex', '--type', 'impossible_type', '0201')
+    assert_fails('pack_hex', '--type', 'action', '{"account": "Not A Name"}')
+    assert_fails('unpack_hex', '--type', 'action', action_hex[:-2])
+    assert_fails('unpack_hex', '--type', 'transaction', action_hex)
+    assert_fails('unpack_hex', '00')
+
 def clio_retired_system_commands_test():
     """Test that `system claimrewards` and `system newaccount` are no longer subcommands"""
     for retired in (['claimrewards', 'producer'], ['newaccount', 'creator', 'name', 'key']):
@@ -596,14 +723,17 @@ def clio_query_argument_errors_test():
     assert b'Only one of the following flags can be set' in completed.stderr, completed.stderr
     assert b'Failed http request' not in completed.stderr, completed.stderr
 
-class FakeTraceNode:
+class FakeNode:
     """A stand-in nodeop on the lease's plugin HTTP peer port serving `get_info` and the trace API's `get_actions` over
     a chain whose blocks each hold `actions_per_block` actions. Scans are capped as the trace API caps them: at
     `max_block_range` blocks, at `last_recorded`, and at the block where the actions reach `max_actions_per_response`.
-    `configure` sets the chain for each case."""
+    `configure` sets the chain for each case. `get_raw_code_and_abi` and `get_raw_abi` return the bytes in `wasm` and
+    `abi` for any account."""
 
     def __init__(self):
         self.configure(head=0, last_recorded=0, max_block_range=1)
+        self.wasm = b''
+        self.abi = b''
         node = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -615,6 +745,12 @@ class FakeTraceNode:
                 elif self.path == '/v1/trace_api/get_actions':
                     node.requests.append(request)
                     response = node.get_actions(request)
+                elif self.path == '/v1/chain/get_raw_code_and_abi':
+                    response = {'account_name': request['account_name'],
+                                'wasm': base64.b64encode(node.wasm).decode(),
+                                'abi': base64.b64encode(node.abi).decode()}
+                elif self.path == '/v1/chain/get_raw_abi':
+                    response = {'account_name': request['account_name'], 'abi': base64.b64encode(node.abi).decode()}
                 else:
                     self.send_response(404)
                     self.end_headers()
@@ -689,7 +825,7 @@ def clio_trace_scan_window_test():
          dict(head=2200, last_recorded=2200, max_block_range=1000), ['--block-num-start', '7', '--block-num-end', '9'],
          (7, 9), 1),
     ]
-    fake = FakeTraceNode()
+    fake = FakeNode()
     try:
         for case, settings, args, (start, end), most_requests in cases:
             fake.configure(**settings)
@@ -703,6 +839,71 @@ def clio_trace_scan_window_test():
                 assert [(r['block_num_start'], r['block_num_end']) for r in fake.requests] == [(7, 9)], \
                     (case, fake.requests)
             assert len(fake.requests) <= most_requests, (case, len(fake.requests))
+    finally:
+        fake.close()
+
+def clio_get_code_abi_save_test():
+    """Test that `get code` and `get abi` save the node's WASM and ABI, and exit non-zero naming a file they cannot
+    open, write or close"""
+    abi = {'version': 'sysio::abi/1.2',
+           'structs': [{'name': 'greet', 'base': '', 'fields': [{'name': 'who', 'type': 'name'}]}],
+           'actions': [{'name': 'greet', 'type': 'greet', 'ricardian_contract': ''}]}
+    packed = runClio(['convert', 'pack_hex', '--type', 'abi_def', json.dumps(abi)])
+    assert packed.returncode == 0, packed.stderr
+
+    def get(*args):
+        return runClio(['-u', fake.url, 'get', *args])
+
+    def assert_saved_abi(path):
+        saved = json.loads(Path(path).read_text())
+        assert {key: saved[key] for key in abi} == abi, saved
+
+    def assert_save_fails(completed, message):
+        assert completed.returncode != 0, completed.stdout
+        assert message.encode() in completed.stderr, completed.stderr
+
+    fake = FakeNode()
+    # Every byte value, so a text-mode or truncated write shows.
+    fake.wasm = b'\x00asm\x01\x00\x00\x00' + bytes(range(256))
+    fake.abi = bytes.fromhex(json.loads(packed.stdout))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            wasm_path, abi_path = os.path.join(tmp, 'a.wasm'), os.path.join(tmp, 'a.abi')
+            completed = get('code', 'hello', '-c', wasm_path, '-a', abi_path)
+            assert completed.returncode == 0, completed.stderr
+            assert Path(wasm_path).read_bytes() == fake.wasm
+            assert_saved_abi(abi_path)
+
+            abi_only_path = os.path.join(tmp, 'b.abi')
+            completed = get('abi', 'hello', '-f', abi_only_path)
+            assert completed.returncode == 0, completed.stderr
+            assert_saved_abi(abi_only_path)
+
+            # A missing parent directory.
+            missing = os.path.join(tmp, 'missing')
+            assert_save_fails(get('code', 'hello', '-c', f'{missing}/a.wasm', '-a', f'{missing}/a.abi'),
+                              f'ERROR: Unable to open {missing}/a.wasm for writing')
+            assert_save_fails(get('abi', 'hello', '-f', os.path.join(missing, 'b.abi')),
+                              f'ERROR: Unable to open {missing}/b.abi for writing')
+            assert not os.path.exists(missing)
+
+            # One of two files fails: the WASM is saved, the ABI is not.
+            wasm_path = os.path.join(tmp, 'c.wasm')
+            assert_save_fails(get('code', 'hello', '-c', wasm_path, '-a', os.path.join(missing, 'c.abi')),
+                              f'ERROR: Unable to open {missing}/c.abi for writing')
+            assert Path(wasm_path).read_bytes() == fake.wasm
+
+            # The WASM fails: the command stops before the ABI.
+            abi_path = os.path.join(tmp, 'd.abi')
+            assert_save_fails(get('code', 'hello', '-c', os.path.join(missing, 'd.wasm'), '-a', abi_path),
+                              f'ERROR: Unable to open {missing}/d.wasm for writing')
+            assert not os.path.exists(abi_path)
+
+        # A full device opens, and the write fails when the file is flushed and closed.
+        if os.path.exists('/dev/full'):
+            assert_save_fails(get('code', 'hello', '-c', '/dev/full'), 'ERROR: Unable to write /dev/full')
+            assert_save_fails(get('code', 'hello', '-a', '/dev/full'), 'ERROR: Unable to write /dev/full')
+            assert_save_fails(get('abi', 'hello', '-f', '/dev/full'), 'ERROR: Unable to write /dev/full')
     finally:
         fake.close()
 
@@ -720,10 +921,13 @@ clio_sign_test()
 clio_zlib_packed_trx_test()
 
 clio_convert_name_test()
+clio_convert_wasm_to_hash_test()
+clio_convert_hex_test()
 clio_get_block_info_range_test()
 clio_retired_system_commands_test()
 clio_query_argument_errors_test()
 clio_trace_scan_window_test()
+clio_get_code_abi_save_test()
 
 clio_abi_file_test()
 clio_protobuf_abi_test()
