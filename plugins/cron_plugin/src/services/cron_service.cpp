@@ -65,7 +65,7 @@ struct decomposed_time {
    unsigned millisecond; // 0-59999 (ms within the minute)
 };
 
-decomposed_time decompose(std::chrono::system_clock::time_point tp) {
+decomposed_time decompose(std::chrono::sys_time<std::chrono::milliseconds> tp) {
    using namespace std::chrono;
 
    auto tp_days = floor<days>(tp);
@@ -202,8 +202,13 @@ cron_service::next_fire_time(const job_schedule& sched, time_point after) {
    if (months_set.empty() || hours_set.empty() || minutes_set.empty() || ms_set.empty() || dow_set.empty())
       return std::nullopt;
 
-   // Candidates are whole milliseconds, so the first one not before `start` is strictly after `after`.
-   const decomposed_time start = decompose(after + milliseconds{1});
+   // Candidates are whole milliseconds: `first` is the earliest one strictly after `after`, counted in milliseconds so
+   // it cannot overflow system_clock's duration, and `last` is the latest one system_clock can hold.
+   const sys_time<milliseconds> first = floor<milliseconds>(after) + milliseconds{1};
+   const sys_time<milliseconds> last  = floor<milliseconds>(time_point::max());
+   if (first > last)
+      return std::nullopt;
+   const decomposed_time start = decompose(first);
 
    for (int y = start.year; y <= start.year + gregorian_cycle_years; ++y) {
       const bool start_year = y == start.year;
@@ -234,8 +239,7 @@ cron_service::next_fire_time(const job_schedule& sched, time_point after) {
                      continue;
 
                   const sys_time<milliseconds> fire = compose({y, mo, d, 0, h, mi, static_cast<unsigned>(*ms)});
-                  // Stop a millisecond short of system_clock's range so the next `after + 1ms` cannot overflow.
-                  if (fire >= floor<milliseconds>(time_point::max()))
+                  if (fire > last)
                      return std::nullopt;
                   return time_point{fire};
                }

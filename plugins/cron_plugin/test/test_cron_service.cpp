@@ -610,15 +610,25 @@ BOOST_AUTO_TEST_SUITE(cron_service)
                                            .month        = exact({1}),
                                            .day_of_week  = exact({4})};
     BOOST_CHECK(svc::next_fire_time(jan_1_thursday, jan_31) == sys_days{year{2032} / 1 / 1});
+  } FC_LOG_AND_RETHROW();
 
-    // No fire time at or past the end of a nanosecond system_clock (2262). A microsecond clock (libc++) outlasts
-    // std::chrono::year, so the limit is not reachable there.
+  BOOST_AUTO_TEST_CASE(next_fire_time_at_clock_limit) try {
+    using namespace std::chrono;
+    const sys_time<milliseconds> last = floor<milliseconds>(svc::time_point::max());
+    // Fires once a minute, at the millisecond of the minute that the clock's last millisecond falls on.
+    const svc::job_schedule at_last_ms{
+      .milliseconds = exact({static_cast<std::uint64_t>((last - floor<minutes>(last)).count())})};
+
+    // Nothing after the clock's last millisecond, and no overflow on the way.
+    BOOST_CHECK(!svc::next_fire_time(at_last_ms, last));
+    BOOST_CHECK(!svc::next_fire_time(at_last_ms, svc::time_point::max()));
+
+    // The last millisecond is itself a fire time. A microsecond clock (libc++) ends past std::chrono::year's range,
+    // so only a nanosecond clock (libstdc++, ending in 2262) has a calendar date there.
     if constexpr (std::is_same_v<svc::clock_t::duration, nanoseconds>) {
-      const svc::time_point last_minute = floor<minutes>(svc::time_point::max());
-      const svc::job_schedule every_minute{};
-      BOOST_CHECK(svc::next_fire_time(every_minute, last_minute - minutes{1}) == last_minute);
-      BOOST_CHECK(!svc::next_fire_time(every_minute, last_minute));
-      BOOST_CHECK_EQUAL(svc::compute_next_n_triggers(every_minute, last_minute - minutes{3}, 8).size(), 3u);
+      BOOST_CHECK(svc::next_fire_time(at_last_ms, last - milliseconds{1}) == last);
+      BOOST_CHECK(svc::next_fire_time(at_last_ms, last - minutes{1}) == last);
+      BOOST_CHECK_EQUAL(svc::compute_next_n_triggers(at_last_ms, last - minutes{3}, 8).size(), 3u);
     }
   } FC_LOG_AND_RETHROW();
 
