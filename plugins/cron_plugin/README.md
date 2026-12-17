@@ -32,7 +32,9 @@ minute, at millisecond 0.
 
 Each field is a set of three value kinds, mirroring crontab syntax: `exact_value` (a single value, crontab
 `30`), `step_value` (every N, crontab `*/15`), and `range_value` (crontab `1-5`). Values outside the field's
-range are discarded during expansion, and a `step_value` of 0 contributes nothing.
+range are discarded during expansion, and a `step_value` of 0 contributes nothing. A non-empty field matches only
+its values in range, so `day_of_month = {31}` skips shorter months. `add` rejects a schedule that never fires,
+such as February 30.
 
 Two things differ from crontab. Schedules are evaluated in **UTC**, not local time -- the candidate time is
 decomposed straight from `system_clock` with no timezone applied. And when both `day_of_month` and
@@ -51,7 +53,7 @@ wait until the earliest upcoming trigger (or until woken by add/cancel/stop)
 Two behaviors matter to anyone reading the log:
 
 - **`one_at_a_time` metadata.** When set, a trigger is *skipped* while a previous invocation of the same job is
-  still running; the job does not queue up behind itself. When unset, invocations may overlap.
+  still queued or running; the job does not queue up behind itself. When unset, invocations may overlap.
 - **A throwing job never stops the scheduler.** Every invocation is wrapped in a catch-all that logs the failure
   against the job id and moves on.
 
@@ -67,10 +69,8 @@ a service is never left running behind a dropped owner.
 `cancel_job(id)`, `cancel_all_jobs()`, and `cron_service()` for direct access.
 
 A plugin that needs its own isolated pool does not have to share this one. `cron_service::create(options)`
-builds a standalone service, and `cron_service_manager` manages a named set of them
-(`create`, `get_or_create`, `get`, `contains`, `stop`, `stop_all`, `all`, `all_names`, `size`, `empty`).
-`batch_operator_plugin` uses this: it creates a private `cron_service` sized from the number of outposts it
-discovered, so its OPP polling jobs do not contend with anything else on the shared pool.
+builds a standalone service. `batch_operator_plugin` uses this: it creates a private `cron_service` sized from
+the number of outposts it discovered, so its OPP polling jobs do not contend with anything else on the shared pool.
 
 ## Enabling / configuration
 
@@ -100,7 +100,7 @@ Note that `--cron-threads` sizes only this plugin's shared service. A private se
 
 | Option | Default | Meaning |
 |---|---|---|
-| `cron-threads` | `1` | Number of worker threads to use for cron job processing. |
+| `cron-threads` | `1` | Number of worker threads to use for cron job processing. Must be greater than 0. |
 
 The option is registered into the `config.ini` options description, so it is accepted both in `config.ini` and
 on the command line. It is read once in `plugin_initialize`; changing it requires a restart.
@@ -140,8 +140,10 @@ ninja -C build/debug test_cron_plugin
 The `cron_service` suite covers the service end to end without a running node: construction with options and
 basic `add`, millisecond-field triggers firing within the same second, `cancel_all` across multiple jobs, the
 destructor stopping the service cleanly, independent jobs progressing in parallel, `list` filtering by job id,
-`expand_field` for exact/step/range/wildcard, step and range schedules, the `next_fire_time` algorithm,
-trigger pre-computation, the scheduler waking when a new job is added, and day-of-week schedules.
+`expand_field` for exact/step/range/wildcard, step and range schedules, the `next_fire_time` algorithm, short
+months, leap days and sparse or impossible calendars, trigger pre-computation, the scheduler waking when a new job
+is added, day-of-week schedules, `one_at_a_time` skipping triggers while an invocation is queued, running, throwing
+or cancelled, and the worker-count check, including `--cron-threads 0`.
 
 ## Related plugins
 

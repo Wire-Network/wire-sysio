@@ -165,7 +165,7 @@ progress (see [Underwriter](#underwriter)).
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--batch-operator-account` | — | WIRE account name for this operator. Configuring it enables the relay |
-| `--batch-epoch-poll-ms` | 15000 | Longest interval between the relay's polls of a chain (see [Cadence](#cadence)), and the interval of the depot cranks and the underwriter's poll (ms) |
+| `--batch-epoch-poll-ms` | 15000 | Longest interval between the relay's polls of a chain (see [Cadence](#cadence)), and the interval of the depot cranks and the underwriter's poll (ms). Must be at least 1 |
 | `--batch-outpost-follow-ms` | 4000 | How often each outpost relay follows what its outpost emits, elected or not (ms). Following reads from a block cursor, so this bounds only how stale the relay's view may be; no block is skipped at any spacing. Must be at least 1 |
 | `--batch-yield-tick-interval-ms` | 60000 | Minimum spacing between this operator's `sysio.swap::tickyield` pushes per yield pool (ms) |
 | `--batch-underwriter-account` | none | `account` or `account@permission` (default `active`) the underwriter bonds from. Configuring it enables the underwriter |

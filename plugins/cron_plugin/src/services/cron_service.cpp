@@ -90,7 +90,7 @@ decomposed_time decompose(std::chrono::system_clock::time_point tp) {
    };
 }
 
-std::chrono::system_clock::time_point compose(const decomposed_time& dt) {
+std::chrono::sys_time<std::chrono::milliseconds> compose(const decomposed_time& dt) {
    using namespace std::chrono;
 
    auto ymd = year{dt.year} / month{dt.month} / day{dt.day};
@@ -99,19 +99,22 @@ std::chrono::system_clock::time_point compose(const decomposed_time& dt) {
           milliseconds{dt.millisecond};
 }
 
-// Return the set of valid values for a field, or all values in [min,max] if
-// the field is a wildcard (empty).
+// The values a field allows within [min_val, max_val]: all of them for an empty (wildcard) field, otherwise its
+// expansion, which is empty when none of its values is in range.
 std::set<std::uint64_t> field_values(const std::set<schedule_value>& field,
                                      std::uint64_t min_val,
                                      std::uint64_t max_val) {
-   auto expanded = cron_service::job_schedule::expand_field(field, min_val, max_val);
-   if (expanded.empty()) {
-      // wildcard: all values in range
-      for (auto i = min_val; i <= max_val; ++i)
-         expanded.insert(i);
-   }
-   return expanded;
+   if (!field.empty())
+      return cron_service::job_schedule::expand_field(field, min_val, max_val);
+   std::set<std::uint64_t> all;
+   for (std::uint64_t i = min_val; i <= max_val; ++i)
+      all.insert(i);
+   return all;
 }
+
+// The Gregorian calendar, weekdays included, repeats every 400 years, so a schedule with no match in that span never
+// fires.
+constexpr int gregorian_cycle_years = 400;
 
 // How many days in a given year/month.
 unsigned days_in_month(int year, unsigned month) {
@@ -132,81 +135,115 @@ bool day_of_week_matches(int year, unsigned month, unsigned day_val,
    return dow_set.contains(enc) || (enc == 0 && dow_set.contains(7));
 }
 
+/// One invocation of a job, counted in `job::in_flight` from dispatch until destroyed, whether it ran, found the job
+/// cancelled, or was dropped by a stopping pool.
+class invocation {
+public:
+   /// Reserve an invocation of `j`, or std::nullopt for a `one_at_a_time` job that already has one in flight.
+   static std::optional<invocation> reserve(std::shared_ptr<cron_service::job> j) {
+      if (j->metadata.one_at_a_time) {
+         int idle = 0;
+         if (!j->in_flight.compare_exchange_strong(idle, 1))
+            return std::nullopt;
+      } else {
+         j->in_flight.fetch_add(1);
+      }
+      return invocation{std::move(j)};
+   }
+
+   invocation(invocation&&) noexcept = default;
+
+   ~invocation() {
+      if (_job)
+         _job->in_flight.fetch_sub(1);
+   }
+
+   void run() const {
+      if (_job->cancelled)
+         return;
+      const cron_service::job_id_t job_id = _job->id;
+      try {
+         _job->fn();
+      } catch (const fc::exception& e) {
+         elog("JOB_ID({}) FAILED: {}", job_id, e.to_detail_string());
+      } catch (const boost::exception& e) {
+         elog("JOB_ID({}) FAILED: {}", job_id, boost::diagnostic_information(e));
+      } catch (const std::runtime_error& e) {
+         elog("JOB_ID({}) FAILED: {}", job_id, e.what());
+      } catch (const std::exception& e) {
+         elog("JOB_ID({}) FAILED: {}", job_id, e.what());
+      } catch (...) {
+         elog("JOB_ID({}) unknown exception", job_id);
+      }
+   }
+
+private:
+   explicit invocation(std::shared_ptr<cron_service::job> j)
+      : _job(std::move(j)) {}
+
+   std::shared_ptr<cron_service::job> _job;
+};
+
 } // namespace
 
-cron_service::time_point
+std::optional<cron_service::time_point>
 cron_service::next_fire_time(const job_schedule& sched, time_point after) {
    using namespace std::chrono;
 
-   // Advance by 1ms so we find a time strictly after `after`.
-   auto candidate_tp = after + milliseconds{1};
-   auto dt = decompose(candidate_tp);
-
-   auto months_set  = field_values(sched.month, 1, 12);
-   auto hours_set   = field_values(sched.hours, 0, 23);
-   auto minutes_set = field_values(sched.minutes, 0, 59);
+   const std::set<std::uint64_t> months_set  = field_values(sched.month, 1, 12);
+   const std::set<std::uint64_t> hours_set   = field_values(sched.hours, 0, 23);
+   const std::set<std::uint64_t> minutes_set = field_values(sched.minutes, 0, 59);
    // An empty milliseconds field matches only 0, the start of the minute, so a
    // schedule fires once per matching minute rather than every millisecond of it.
-   auto ms_set = cron_service::job_schedule::expand_field(sched.milliseconds, 0, 59999);
-   if (ms_set.empty())
-      ms_set.insert(0);
-   auto dow_set     = field_values(sched.day_of_week, 0, 7);
+   const std::set<std::uint64_t> ms_set =
+      sched.milliseconds.empty() ? std::set<std::uint64_t>{0}
+                                 : cron_service::job_schedule::expand_field(sched.milliseconds, 0, 59999);
+   const std::set<std::uint64_t> dow_set = field_values(sched.day_of_week, 0, 7);
+   if (months_set.empty() || hours_set.empty() || minutes_set.empty() || ms_set.empty() || dow_set.empty())
+      return std::nullopt;
 
-   // Cap at 4 years of scanning to prevent infinite loops.
-   int start_year = dt.year;
-   int max_year   = start_year + 4;
+   // Candidates are whole milliseconds, so the first one not before `start` is strictly after `after`.
+   const decomposed_time start = decompose(after + milliseconds{1});
 
-   for (int y = dt.year; y <= max_year; ++y) {
-      unsigned month_start = (y == dt.year) ? dt.month : 1;
+   for (int y = start.year; y <= start.year + gregorian_cycle_years; ++y) {
+      const bool start_year = y == start.year;
       for (unsigned mo : months_set) {
-         if (y == dt.year && mo < month_start)
+         if (start_year && mo < start.month)
             continue;
+         const bool start_month = start_year && mo == start.month;
 
-         auto dom_set = field_values(sched.day_of_month, 1, days_in_month(y, mo));
-
-         unsigned day_start = (y == dt.year && mo == dt.month) ? dt.day : 1;
-         for (unsigned d : dom_set) {
-            if (y == dt.year && mo == dt.month && d < day_start)
+         for (unsigned d : field_values(sched.day_of_month, 1, days_in_month(y, mo))) {
+            if (start_month && d < start.day)
                continue;
-
-            // Validate day_of_week constraint
             if (!day_of_week_matches(y, mo, d, dow_set))
                continue;
+            const bool start_day = start_month && d == start.day;
 
-            unsigned hour_start = (y == dt.year && mo == dt.month && d == dt.day) ? dt.hour : 0;
             for (unsigned h : hours_set) {
-               if (y == dt.year && mo == dt.month && d == dt.day && h < hour_start)
+               if (start_day && h < start.hour)
                   continue;
+               const bool start_hour = start_day && h == start.hour;
 
-               unsigned min_start = (y == dt.year && mo == dt.month && d == dt.day && h == dt.hour)
-                                       ? dt.minute : 0;
                for (unsigned mi : minutes_set) {
-                  if (y == dt.year && mo == dt.month && d == dt.day && h == dt.hour && mi < min_start)
+                  if (start_hour && mi < start.minute)
+                     continue;
+                  const bool start_minute = start_hour && mi == start.minute;
+
+                  const auto ms = start_minute ? ms_set.lower_bound(start.millisecond) : ms_set.begin();
+                  if (ms == ms_set.end())
                      continue;
 
-                  unsigned ms_start =
-                     (y == dt.year && mo == dt.month && d == dt.day &&
-                      h == dt.hour && mi == dt.minute) ? dt.millisecond : 0;
-
-                  for (unsigned ms : ms_set) {
-                     if (ms < ms_start)
-                        continue;
-
-                     decomposed_time result{y, mo, d, 0, h, mi, ms};
-                     auto tp = compose(result);
-                     if (tp > after)
-                        return tp;
-                  }
+                  const sys_time<milliseconds> fire = compose({y, mo, d, 0, h, mi, static_cast<unsigned>(*ms)});
+                  // Stop a millisecond short of system_clock's range so the next `after + 1ms` cannot overflow.
+                  if (fire >= floor<milliseconds>(time_point::max()))
+                     return std::nullopt;
+                  return time_point{fire};
                }
             }
          }
       }
-      // Reset dt fields for subsequent years so we scan from the start.
-      dt = {y + 1, 1, 1, 0, 0, 0, 0};
    }
-
-   // Fallback: push far into the future.
-   return after + hours{24};
+   return std::nullopt;
 }
 
 std::vector<cron_service::time_point>
@@ -214,9 +251,12 @@ cron_service::compute_next_n_triggers(const job_schedule& sched,
                                       time_point from, std::size_t n) {
    std::vector<time_point> triggers;
    triggers.reserve(n);
-   auto cursor = from;
-   for (std::size_t i = 0; i < n; ++i) {
-      cursor = next_fire_time(sched, cursor);
+   time_point cursor = from;
+   while (triggers.size() < n) {
+      const std::optional<time_point> next = next_fire_time(sched, cursor);
+      if (!next)
+         break;
+      cursor = *next;
       triggers.push_back(cursor);
    }
    return triggers;
@@ -238,6 +278,7 @@ cron_service::~cron_service() {
 
 cron_service::cron_service(const cron_service::options& options)
    : _options(options) {
+   FC_ASSERT(options.num_threads > 0, "cron_service {} needs at least one worker thread", options.name);
    ilog("cron_service starting");
    if (options.autostart)
       start();
@@ -366,38 +407,10 @@ void cron_service::dispatch_ready_jobs() {
       while (!j->upcoming_triggers.empty() && j->upcoming_triggers.front() <= now) {
          j->upcoming_triggers.erase(j->upcoming_triggers.begin());
 
-         auto job_work = j;
-         auto job_id = j->id;
-         boost::asio::post(*_pool, [job_work, job_id] {
-            if (job_work->cancelled)
-               return;
-
-            bool should_run = true;
-            if (job_work->metadata.one_at_a_time) {
-               int expected = 0;
-               should_run = job_work->running.compare_exchange_strong(expected, 1);
-            } else {
-               job_work->running.fetch_add(1);
-            }
-
-            if (!should_run)
-               return;
-
-            try {
-               job_work->fn();
-            } catch (const fc::exception& e) {
-               elog("JOB_ID({}) FAILED: {}", job_id, e.to_detail_string());
-            } catch (const boost::exception& e) {
-               elog("JOB_ID({}) FAILED: {}", job_id, boost::diagnostic_information(e));
-            } catch (const std::runtime_error& e) {
-               elog("JOB_ID({}) FAILED: {}", job_id, e.what());
-            } catch (const std::exception& e) {
-               elog("JOB_ID({}) FAILED: {}", job_id, e.what());
-            } catch (...) {
-               elog("JOB_ID({}) unknown exception", job_id);
-            }
-            job_work->running.fetch_sub(1);
-         });
+         std::optional<invocation> reserved = invocation::reserve(j);
+         if (!reserved)
+            continue;
+         boost::asio::post(*_pool, [inv = std::move(*reserved)] { inv.run(); });
       }
    }
 }
@@ -435,18 +448,16 @@ void cron_service::wake_scheduler() {
 
 cron_service::job_id_t cron_service::add(const job_schedule& sched, job_fn_t fn,
                                          const std::optional<job_metadata_t>& metadata) {
+   // start() recomputes these for a job added before the service runs.
+   std::vector<time_point> triggers = compute_next_n_triggers(sched, clock_t::now(), schedule_trigger_count);
+   FC_ASSERT(!triggers.empty(), "cron_service {} schedule never fires", _options.name);
+
    auto j = std::make_shared<job>();
    j->id = _next_id++;
    j->schedule = sched;
    j->metadata = metadata.value_or(job_metadata_t{});
    j->fn = std::move(fn);
-
-   if (is_running()) {
-      auto now = clock_t::now();
-      std::scoped_lock tlock(j->triggers_mutex);
-      j->upcoming_triggers = compute_next_n_triggers(
-         sched, now, schedule_trigger_count);
-   }
+   j->upcoming_triggers = std::move(triggers);
 
    {
       auto jobs = _jobs.writeable();
