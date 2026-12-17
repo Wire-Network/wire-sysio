@@ -153,8 +153,8 @@ try:
 
     isRelaunchSuccess = shipNode.relaunch()
     assert isRelaunchSuccess, "Failed to relaunch shipNode"
-    assert Utils.compareFiles(stateHistoryLog, origStateHistoryLog, mode="rb") # log unchanged
-    assert Utils.compareFiles(stateHistoryIndex, origStateHistoryIndex, mode="rb") # index regenerated
+    assert Utils.compareFiles(stateHistoryLog, origStateHistoryLog) # log unchanged
+    assert Utils.compareFiles(stateHistoryIndex, origStateHistoryIndex) # index regenerated
 
     shipNode.kill(signal.SIGTERM) # shut down ship node for next test
 
@@ -171,8 +171,8 @@ try:
 
     isRelaunchSuccess = shipNode.relaunch()
     assert isRelaunchSuccess, "Failed to relaunch shipNode"
-    assert Utils.compareFiles(stateHistoryLog, origStateHistoryLog, mode="rb")
-    assert Utils.compareFiles(stateHistoryIndex, origStateHistoryIndex, mode="rb")
+    assert Utils.compareFiles(stateHistoryLog, origStateHistoryLog)
+    assert Utils.compareFiles(stateHistoryIndex, origStateHistoryIndex)
     '''
 
     #-------- Truncate index file. It should be regenerated
@@ -190,8 +190,8 @@ try:
 
     isRelaunchSuccess = shipNode.relaunch()
     assert isRelaunchSuccess, "Failed to relaunch shipNode"
-    assert Utils.compareFiles(stateHistoryLog, origStateHistoryLog, mode="rb") # log file unchanged
-    assert Utils.compareFiles(stateHistoryIndex, origStateHistoryIndex, mode="rb") # index file regenerated
+    assert Utils.compareFiles(stateHistoryLog, origStateHistoryLog) # log file unchanged
+    assert Utils.compareFiles(stateHistoryIndex, origStateHistoryIndex) # index file regenerated
 
     shipNode.kill(signal.SIGTERM) # shut down it for next test
 
@@ -209,8 +209,8 @@ try:
 
     isRelaunchSuccess = shipNode.relaunch()
     assert isRelaunchSuccess, "Failed to relaunch shipNode"
-    assert Utils.compareFiles(stateHistoryLog, origStateHistoryLog, mode="rb") # log file not changed
-    assert Utils.compareFiles(stateHistoryIndex, origStateHistoryIndex, mode="rb") # index file regenerated
+    assert Utils.compareFiles(stateHistoryLog, origStateHistoryLog) # log file not changed
+    assert Utils.compareFiles(stateHistoryIndex, origStateHistoryIndex) # index file regenerated
 
     shipNode.kill(signal.SIGTERM) # shut down it for next test
 

@@ -176,7 +176,7 @@ try:
     Print("make-index byte-equality test")
     os.remove(traceIndex)
     shipLogUtil("make-index", "--state-history-dir", shipDir, "--log", "trace_history")
-    assert Utils.compareFiles(traceIndex, origTraceIndex, mode="rb"), "rebuilt trace index differs from nodeop's"
+    assert Utils.compareFiles(traceIndex, origTraceIndex), "rebuilt trace index differs from nodeop's"
 
     # -------- repair a torn tail write (the classic crash case)
     Print("repair truncated-tail test")
@@ -191,8 +191,8 @@ try:
     assert rc > 0, f"block-id crashed (signal {-rc}) on a damaged log instead of reporting it:\n{bidOut}"
     assert "damaged" in bidOut.lower(), f"block-id did not report the damage on a corrupt log:\n{bidOut}"
     shipLogUtil("repair", "--state-history-dir", shipDir, "--log", "chain_state_history")
-    assert Utils.compareFiles(chainStateLog, origChainStateLog, mode="rb"), "repair did not restore the exact log"
-    assert Utils.compareFiles(chainStateIndex, origChainStateIndex, mode="rb"), "repair did not rebuild the index"
+    assert Utils.compareFiles(chainStateLog, origChainStateLog), "repair did not restore the exact log"
+    assert Utils.compareFiles(chainStateIndex, origChainStateIndex), "repair did not rebuild the index"
 
     Print("SHiP node relaunches on the repaired log")
     assert shipNode.relaunch(), "Failed to relaunch shipNode after repair"
@@ -274,7 +274,7 @@ try:
     assert shipNode.relaunch(chainArg="--state-history-force-write"), \
         "SHiP node should start with state-history-force-write"
     shipNode.kill(signal.SIGTERM)
-    assert Utils.compareFiles(chainStateIndex, origChainStateIndex, mode="rb"), \
+    assert Utils.compareFiles(chainStateIndex, origChainStateIndex), \
         "force-write should have regenerated the index"
     assert not [f for f in os.listdir(shipDir) if "-corrupt-" in f], \
         "an index disagreement must not orphan the log"

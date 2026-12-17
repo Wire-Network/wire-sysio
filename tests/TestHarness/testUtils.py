@@ -1,5 +1,6 @@
 import re
 import errno
+import itertools
 import subprocess
 import time
 import os
@@ -755,25 +756,20 @@ class Utils:
         return "comparison of %s type is not supported, context=%s" % (typeName,context)
 
     @staticmethod
-    def compareFiles(file1: str, file2: str, mode="r"):
-        f1 = open(file1, mode)
-        f2 = open(file2, mode)
-
-        i = 0
-        same = True
-        for line1 in f1:
-            i += 1
-            for line2 in f2:
+    def compareFiles(file1: str, file2: str) -> bool:
+        """Return whether the two files hold identical bytes. With Debug on, print the first line that differs."""
+        with open(file1, "rb") as f1, open(file2, "rb") as f2:
+            offset = 0
+            # The file that ends first yields b"", which never equals a line of the other file.
+            for lineNum, (line1, line2) in enumerate(itertools.zip_longest(f1, f2, fillvalue=b""), start=1):
                 if line1 != line2:
-                    if Utils.Debug: Utils.Print("Diff line ", i, ":")
-                    if Utils.Debug: Utils.Print("\tFile 1: ", line1)
-                    if Utils.Debug: Utils.Print("\tFile 2: ", line2)
-                    same = False
-                break
-
-        f1.close()
-        f2.close()
-        return same
+                    if Utils.Debug:
+                        Utils.Print(f"{file1} and {file2} differ at line {lineNum}, starting at byte {offset}:")
+                        Utils.Print(f"\tFile 1: {line1!r}")
+                        Utils.Print(f"\tFile 2: {line2!r}")
+                    return False
+                offset += len(line1)
+        return True
 
     @staticmethod
     def addAmount(assetStr: str, deltaStr: str) -> str:
