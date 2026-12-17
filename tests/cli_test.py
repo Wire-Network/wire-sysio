@@ -658,10 +658,16 @@ def clio_convert_hex_test():
         abi_path = os.path.join(tmp, 'test.abi')
         Path(abi_path).write_text(json.dumps({
             'version': 'sysio::abi/1.2',
-            'structs': [{'name': 'action', 'base': '', 'fields': [{'name': 'who', 'type': 'name'}]}]}))
-        assert pack('action', {'who': 'alice'}, '--abi-file', abi_path) == '0000000000855c34'
-        assert unpack('0000000000855c34', '--type', 'action', '--abi-file', abi_path) == {'who': 'alice'}
-        assert unpack(action_hex, '--type', 'action', '--abi-file', abi_path) == {'who': 'sysio.token'}
+            'structs': [{'name': 'action', 'base': '', 'fields': [{'name': 'who', 'type': 'name'},
+                                                                  {'name': 'what', 'type': 'name'},
+                                                                  {'name': 'extra', 'type': 'uint16'}]}]}))
+        # These bytes are also a built-in action with no authorization and no data.
+        abi_action = {'who': 'sysio.token', 'what': 'transfer', 'extra': 0}
+        abi_action_hex = '00a6823403eab0c7000000572d3ccdcd0000'
+        assert unpack(abi_action_hex, '--type', 'action') == dict(action, data='')
+        assert pack('action', abi_action, '--abi-file', abi_path) == abi_action_hex
+        assert unpack(abi_action_hex, '--type', 'action', '--abi-file', abi_path) == abi_action
+        assert_fails('unpack_hex', '--type', 'action', '--abi-file', abi_path, action_hex)
 
         long_abi_path = os.path.join(tmp, 'long.abi')
         Path(long_abi_path).write_text(json.dumps({
@@ -688,6 +694,19 @@ def clio_convert_hex_test():
     assert_fails('unpack_hex', '--type', 'action', action_hex[:-2])
     assert_fails('unpack_hex', '--type', 'transaction', action_hex)
     assert_fails('unpack_hex', '00')
+
+    # Bytes left after the value fail on every path.
+    assert_fails('unpack_hex', '--type', 'uint16', '020100')
+    assert_fails('unpack_hex', '--type', 'action', action_hex + '00')
+    assert_fails('unpack_hex', '--type', 'transaction', trx_hex + '00')
+    assert_fails('unpack_hex', trx_hex + '00')
+
+    # An odd number of hex digits is rejected before any type is tried.
+    for args in (['--type', 'uint16', '0201f'], ['0201f']):
+        completed = runClio(['convert', 'unpack_hex', *args])
+        assert completed.returncode != 0, (args, completed.stdout)
+        assert completed.stdout == b'', (args, completed.stdout)
+        assert b'Packed HEX has an odd number of digits' in completed.stderr, (args, completed.stderr)
 
 def clio_retired_system_commands_test():
     """Test that `system claimrewards` and `system newaccount` are no longer subcommands"""

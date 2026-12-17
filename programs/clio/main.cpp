@@ -2869,8 +2869,23 @@ int main( int argc, char** argv ) {
    unpack_hex->add_option("--abi-file", abi_file, localized("The abi file that contains --type for unpacking"));
    unpack_hex->callback([&] {
       SYS_ASSERT( packed_hex.size() >= 2, misc_exception, "No packed HEX data found" );
+      SYS_ASSERT( packed_hex.size() % 2 == 0, misc_exception, "Packed HEX has an odd number of digits" );
       vector<char> packed_blob(packed_hex.size()/2);
       fc::from_hex(packed_hex, packed_blob.data(), packed_blob.size());
+      // Reads one value from the whole payload with `unpack`; bytes left after it fail the conversion.
+      auto unpack_whole = [&](const auto& unpack) -> fc::variant {
+         fc::datastream<const char*> ds(packed_blob.data(), packed_blob.size());
+         fc::variant value = unpack(ds);
+         FC_ASSERT( ds.remaining() == 0, "{} bytes left after the value", ds.remaining() );
+         return value;
+      };
+      auto print_builtin = [&]<typename Type>() {
+         std::cout << fc::json::to_pretty_string(unpack_whole([](fc::datastream<const char*>& ds) {
+            Type value;
+            fc::raw::unpack(ds, value);
+            return fc::variant(value);
+         })) << std::endl;
+      };
       bool success = false;
       if (!type.empty()) {
          std::optional<abi_def> abi;
@@ -2883,21 +2898,20 @@ int main( int argc, char** argv ) {
          // A built-in type of the same name is used only when the ABI does not define the type.
          if (s.is_type(type, abi_serializer_max_time)) {
             try {
-               auto v = s.binary_to_variant(type, packed_blob, fc::microseconds::maximum());
+               const fc::variant v = unpack_whole([&](fc::datastream<const char*>& ds) {
+                  return s.binary_to_variant(type, ds, fc::microseconds::maximum());
+               });
                std::cout << fc::json::to_pretty_string(v) << std::endl;
                success = true;
             } catch (...) {}
          } else {
-            success = try_type_named(try_types{}, type, [&]<typename Type>() {
-               std::cout << fc::json::to_pretty_string(fc::raw::unpack<Type>(packed_blob)) << std::endl;
-            });
+            success = try_type_named(try_types{}, type, print_builtin);
          }
       } else {
          SYS_ASSERT( abi_file.empty(), misc_exception, "--type required if --abi-file specified");
          success = try_each_type(try_types{}, [&]<typename Type>(){
             try {
-               auto v = fc::raw::unpack<Type>( packed_blob );
-               std::cout << fc::json::to_pretty_string(v) << std::endl;
+               print_builtin.template operator()<Type>();
                return true;
             } catch(...) {}
             return false;
