@@ -526,16 +526,16 @@ BOOST_FIXTURE_TEST_CASE( stipend_follows_setparams, receiver_cpu_tester ) try {
    check_billed( before, { token_account, game } );
    produce_and_check_validator( { token_account, alice, game } );
 
-   // 0 turns the stipend off: a handler that returns at once bills the game, and a contract with no CPU cannot
-   // receive.
+   // 0 turns the stipend off: a short handler bills the game, and a contract with no CPU cannot receive. The handlers
+   // spin, as one that returns at once can measure 0 us and bill nothing.
    set_notify_cpu_stipend( 0 );
    before  = cpu_windows( { token_account, alice, game } );
-   trace   = transfer( alice, game, amount, "" );
+   trace   = transfer( alice, game, amount, spin_memo );
    receipt = entries( trace );
    BOOST_REQUIRE_EQUAL( receipt.size(), 2u );
    BOOST_TEST( receipt[1] > 0u );
    check_billed( before, { token_account, game } );
-   BOOST_CHECK_EXCEPTION( transfer( alice, idle, amount, "" ), tx_cpu_usage_exceeded,
+   BOOST_CHECK_EXCEPTION( transfer( alice, idle, amount, spin_memo ), tx_cpu_usage_exceeded,
                           fc_exception_message_contains( idle_over_its_limit ) );
    produce_and_check_validator( { token_account, alice, game, idle } );
 } FC_LOG_AND_RETHROW()
