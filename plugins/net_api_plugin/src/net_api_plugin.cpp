@@ -7,12 +7,6 @@
 
 #include <chrono>
 
-namespace sysio { namespace detail {
-  struct net_api_plugin_empty {};
-}}
-
-FC_REFLECT(sysio::detail::net_api_plugin_empty, );
-
 namespace sysio {
 
 using namespace sysio;
@@ -36,16 +30,6 @@ using namespace sysio;
 #define INVOKE_R_V(api_handle, call_name) \
      body = parse_params<std::string, http_params_types::no_params>(body); \
      auto result = api_handle.call_name();
-
-#define INVOKE_V_R(api_handle, call_name, in_param) \
-     auto params = parse_params<in_param, http_params_types::params_required>(body);\
-     api_handle.call_name( std::move(params) ); \
-     sysio::detail::net_api_plugin_empty result;
-
-#define INVOKE_V_V(api_handle, call_name) \
-     body = parse_params<std::string, http_params_types::no_params>(body); \
-     api_handle.call_name(); \
-     sysio::detail::net_api_plugin_empty result;
 
 
 void net_api_plugin::plugin_startup() {
@@ -85,8 +69,6 @@ void net_api_plugin::plugin_initialize(const variables_map& options) {
 
 #undef INVOKE_R_R
 #undef INVOKE_R_V
-#undef INVOKE_V_R
-#undef INVOKE_V_V
-#undef CALL
+#undef CALL_WITH_400
 
 }

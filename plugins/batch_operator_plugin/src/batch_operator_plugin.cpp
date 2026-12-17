@@ -383,7 +383,6 @@ struct batch_operator_plugin::impl {
 
    // Plugin references
    chain_plugin*                     chain_plug = nullptr;
-   cron_plugin*                      cron_plug  = nullptr;
    outpost_ethereum_client_plugin*   eth_plug   = nullptr;
    outpost_solana_client_plugin*     sol_plug   = nullptr;
 
@@ -395,7 +394,6 @@ struct batch_operator_plugin::impl {
    /// discovered then. It runs the relay's epoch_tick, cranks and per-outpost jobs, which `refresh_relay` adds and
    /// removes as the relayed chain set changes, and the underwriter's poll. Stopped at plugin_shutdown.
    sysio::services::cron_service_ptr cron_svc;
-   std::vector<cron_service::job_id_t> cron_job_ids;
    /// Cron job IDs for a scheduled outpost relay job's four entries, and the chain's poll interval the outbound and
    /// backlog entries run at (the inbound entry runs at `OUTPOST_INBOUND_POLL`, the follow entry at
    /// `outpost_follow_poll`).
@@ -1464,12 +1462,6 @@ struct batch_operator_plugin::impl {
       }
    }
 
-   /// Forget a cron job ID after the job has been cancelled individually.
-   void forget_cron_job_id(cron_service::job_id_t id) {
-      cron_job_ids.erase(std::remove(cron_job_ids.begin(), cron_job_ids.end(), id),
-                         cron_job_ids.end());
-   }
-
    /// Cancel the outbound, inbound, backlog and follow cron entries for one outpost, if they exist.
    void cancel_scheduled_opp_job(uint64_t chain_code) {
       auto sched_it = scheduled_opp_jobs.find(chain_code);
@@ -1480,10 +1472,6 @@ struct batch_operator_plugin::impl {
          cron_svc->cancel(sched_it->second.backlog);
          cron_svc->cancel(sched_it->second.follow);
       }
-      forget_cron_job_id(sched_it->second.outbound);
-      forget_cron_job_id(sched_it->second.inbound);
-      forget_cron_job_id(sched_it->second.backlog);
-      forget_cron_job_id(sched_it->second.follow);
       scheduled_opp_jobs.erase(sched_it);
    }
 
@@ -1518,7 +1506,6 @@ struct batch_operator_plugin::impl {
                                  if (auto j = job_wp.lock()) ((*j).*runner)();
                               },
                               meta);
-      cron_job_ids.push_back(id);
       ilog("batch_operator_plugin: scheduled {} for {} (id={}, every {}ms)",
            meta.label, job->client().to_string(), id, whole_milliseconds(interval));
       return id;
@@ -2388,7 +2375,6 @@ struct batch_operator_plugin::impl {
          meta.label          = std::move(label);
          meta.one_at_a_time  = true;
          sysio::services::cron_service::job_id_t id = cron_svc->add(sched, std::move(poll), meta);
-         cron_job_ids.push_back(id);
          ilog("batch_operator_plugin: scheduled {} (id={}, every {}ms)", meta.label, id, interval_ms);
       };
 
@@ -2529,7 +2515,6 @@ void batch_operator_plugin::plugin_initialize(const variables_map& options) {
              whole_milliseconds(KICK_RETRY_CEILING), kick_interval_ms);
    _impl->kick_interval = fc::milliseconds(kick_interval_ms);
    _impl->chain_plug = &app().get_plugin<chain_plugin>();
-   _impl->cron_plug  = &app().get_plugin<cron_plugin>();
    _impl->eth_plug   = &app().get_plugin<outpost_ethereum_client_plugin>();
    _impl->sol_plug   = &app().get_plugin<outpost_solana_client_plugin>();
 
@@ -2623,7 +2608,6 @@ void batch_operator_plugin::plugin_shutdown() {
       _impl->cron_svc.reset();
    }
    _impl->scheduled_opp_jobs.clear();
-   _impl->cron_job_ids.clear();
    ilog("batch_operator_plugin: shutdown complete");
 }
 

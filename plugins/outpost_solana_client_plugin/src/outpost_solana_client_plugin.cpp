@@ -46,7 +46,7 @@ public:
    }
 
    // Called only from plugin_initialize -- sequential, main-thread -- so the IDL list needs no synchronization.
-   std::vector<file_idl_programs_t> load_idl_files(const std::vector<std::filesystem::path>& file_names) {
+   void load_idl_files(const std::vector<std::filesystem::path>& file_names) {
       for (auto& filename : file_names) {
          auto file_path = std::filesystem::absolute(filename);
          ilog("Loading IDL file: {}", file_path.string());
@@ -58,8 +58,6 @@ public:
          auto program = fc::network::solana::idl::parse_idl_file(file_path.string());
          _idl_files.emplace_back(file_path, std::vector<fc::network::solana::idl::program>{std::move(program)});
       }
-
-      return _idl_files;
    }
 
    std::vector<solana_client_entry_ptr> get_clients() {

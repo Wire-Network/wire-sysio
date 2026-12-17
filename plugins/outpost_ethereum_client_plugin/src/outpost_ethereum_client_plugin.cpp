@@ -499,8 +499,7 @@ public:
    /** Stage unresolved CLI connections alongside immutable pending entries. */
    void set_pending(std::vector<pending_client> pending) { _pending = std::move(pending); }
    /** Load and de-duplicate ABI files while preserving their parsed contract definitions. */
-   std::vector<file_abi_contracts_t>
-   load_abi_files(const std::vector<std::filesystem::path>& file_names) {
+   void load_abi_files(const std::vector<std::filesystem::path>& file_names) {
       for (const auto& filename : file_names) {
          FC_ASSERT_FMT(exists(filename), "File does not exist: {}", filename.string());
          auto file_path = std::filesystem::absolute(filename);
@@ -511,7 +510,6 @@ public:
          }
          _abi_files.emplace_back(file_path, fc::network::ethereum::abi::parse_contracts(file_path));
       }
-      return _abi_files;
    }
 
    /** Atomically replace the published client map after initialization succeeds. */
