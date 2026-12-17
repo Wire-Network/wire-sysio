@@ -47,12 +47,27 @@ namespace fc { namespace crypto { namespace r1 {
       };
     }
 
+    namespace {
+    /// @return whether `v` is in [1, n-1], n being `order`
+    bool in_scalar_range(const BIGNUM* v, const BIGNUM* order) {
+        return BN_cmp(v, BN_value_one()) >= 0 && BN_cmp(v, order) < 0;
+    }
+    }
+
     // Perform ECDSA key recovery (see SEC1 4.1.6) for curves over (mod p)-fields
     // recid selects which key is recovered
     // if check is non-zero, additional checks are performed
     int ECDSA_SIG_recover_key_GFp(EC_KEY *eckey, ECDSA_SIG *ecsig, const unsigned char *msg, int msglen, int recid, int check)
     {
         if (!eckey) FC_THROW_EXCEPTION( exception, "null key" );
+
+        const BIGNUM *r, *s;
+        ECDSA_SIG_get0(ecsig, &r, &s);
+
+        const EC_GROUP *group = EC_KEY_get0_group(eckey);
+        const BIGNUM *group_order = EC_GROUP_get0_order(group);
+        if (!in_scalar_range(r, group_order) || !in_scalar_range(s, group_order))
+            FC_THROW_EXCEPTION( exception, "signature r or s is outside [1, n-1]" );
 
         int ret = 0;
         BN_CTX *ctx = NULL;
@@ -71,10 +86,6 @@ namespace fc { namespace crypto { namespace r1 {
         int n = 0;
         int i = recid / 2;
 
-        const BIGNUM *r, *s;
-        ECDSA_SIG_get0(ecsig, &r, &s);
-
-        const EC_GROUP *group = EC_KEY_get0_group(eckey);
         if ((ctx = BN_CTX_new()) == NULL) { ret = -1; goto err; }
         BN_CTX_start(ctx);
         order = BN_CTX_get(ctx);
@@ -352,13 +363,6 @@ namespace fc { namespace crypto { namespace r1 {
         ECDSA_SIG_set0(sig, r, s);
 
         result.my->_key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
-
-        const EC_GROUP* group = EC_KEY_get0_group(result.my->_key);
-        ssl_bignum order, halforder;
-        EC_GROUP_get_order(group, order, nullptr);
-        BN_rshift1(halforder, order);
-        if(BN_cmp(s, halforder) > 0)
-           FC_THROW_EXCEPTION( exception, "invalid high s-value encountered in r1 signature" );
 
         if (nV >= 31)
         {

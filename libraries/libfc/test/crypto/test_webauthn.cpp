@@ -7,6 +7,10 @@
 #include <fc/crypto/base64.hpp>
 #include <fc/utility.hpp>
 
+#include <magic_enum/magic_enum.hpp>
+
+#include "ecdsa_forms.hpp"
+
 using namespace fc::crypto;
 using namespace fc;
 using namespace std::literals;
@@ -486,6 +490,56 @@ BOOST_AUTO_TEST_CASE(base64_wonky) try {
    BOOST_CHECK_EXCEPTION(make_webauthn_sig(priv, auth_data, json).recover(d), fc::exception, [](const fc::exception& e) {
       return e.to_detail_string().find("encountered non-base64 character") != std::string::npos;
    });
+} FC_LOG_AND_RETHROW();
+
+//The good signature, packed as an fc::crypto::signature
+static std::vector<char> packed_good_signature() {
+   const std::string json = "{\"origin\":\"https://fctesting.invalid\",\"type\":\"webauthn.get\",\"challenge\":\"" +
+                            fc::base64url_encode(d.data(), d.data_size()) + "\"}";
+
+   std::vector<uint8_t> auth_data(37);
+   memcpy(auth_data.data(), origin_hash.data(), sizeof(origin_hash));
+
+   return fc::raw::pack(signature(signature::storage_type(make_webauthn_sig(priv, auth_data, json))));
+}
+
+//s replaced by n - s, with the other recovery id, recovers the same key
+BOOST_AUTO_TEST_CASE(high_s) try {
+   const webauthn::public_key wa_pub(pub.serialize(), webauthn::public_key::user_presence_t::USER_PRESENCE_NONE,
+                                     "fctesting.invalid");
+   const std::vector<char> packed = packed_good_signature();
+   const std::vector<char> high_s = ecdsa_forms::high_s_form(packed, signature::sig_type::wa);
+
+   //signing writes the low s, so n - s is the high one
+   BOOST_TEST((ecdsa_forms::get(high_s, signature::sig_type::wa, ecdsa_forms::part::s) >
+               ecdsa_forms::get(packed, signature::sig_type::wa, ecdsa_forms::part::s)));
+   BOOST_CHECK_EQUAL(wa_pub, fc::raw::unpack<signature>(high_s).get<webauthn::signature>().recover(d));
+} FC_LOG_AND_RETHROW();
+
+//r and s have to be in [1, n-1]
+BOOST_AUTO_TEST_CASE(signature_scalar_range) try {
+   using ecdsa_forms::part;
+   using ecdsa_forms::scalar;
+   const std::vector<char> packed = packed_good_signature();
+   const scalar one = ecdsa_forms::small_scalar(1);
+
+   for (const part which : {part::r, part::s}) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(which)) {
+         for (const scalar& outside : {scalar{}, ecdsa_forms::secp256r1_order}) {
+            const std::string error =
+               ecdsa_forms::recovery_error(ecdsa_forms::with(packed, signature::sig_type::wa, which, outside), d);
+            BOOST_TEST(error.find(ecdsa_forms::range_error) != std::string::npos);
+         }
+         for (const scalar& inside : {one, ecdsa_forms::subtract(ecdsa_forms::secp256r1_order, one)}) {
+            const std::string error =
+               ecdsa_forms::recovery_error(ecdsa_forms::with(packed, signature::sig_type::wa, which, inside), d);
+            BOOST_TEST(error.find(ecdsa_forms::range_error) == std::string::npos);
+            //any s recovers some key; an r recovers one only when it is the x of a curve point
+            if (which == part::s)
+               BOOST_TEST(error.empty());
+         }
+      }
+   }
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(unknown_user_presence) try {
