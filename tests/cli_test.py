@@ -41,6 +41,16 @@ def clio_help_test(args):
     assert(b'Subcommands:' in help_text)
 
 
+def clio_zsh_completion_test():
+    """The generated zsh completion script parses; descriptions such as "Don't" carry quotes."""
+    script = subprocess.check_output(['./programs/clio/clio', '--no-auto-kiod', 'generate-completion', 'zsh'])
+    # A POSIX shell lexer rejects the same unbalanced single quotes zsh does; it runs where zsh is not installed.
+    shlex.split(script.decode(), comments=True)
+    zsh = shutil.which('zsh')
+    if zsh:
+        result = subprocess.run([zsh, '-fn'], input=script, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert result.returncode == 0, result.stderr.decode()
+
 def cli11_bugfix_test():
     """Test that subcommand names can be used as option arguments"""
     completed_process = subprocess.run(
@@ -712,6 +722,7 @@ clio_help_test(['--help'])
 clio_help_test(['system', '--help'])
 clio_help_test(['version', '--help'])
 clio_help_test(['wallet', '--help'])
+clio_zsh_completion_test()
 
 cli11_bugfix_test()
 
