@@ -30,13 +30,15 @@ If the same helper / check / calculation appears in two translation units, extra
 
 Example: `check_deadline` used to live verbatim in both `outpost_ethereum_client.cpp` and `outpost_solana_client.cpp`. It now lives as `outpost_client::throw_if_past_deadline` and uses the client's own `to_string()` for the error label — one place to change, and the concretes get a more specific diagnostic for free.
 
-### 2. No magic literals
+### 2. Named constants
 
-Every string or numeric value that isn't a trivial array index / loop bound lives behind a named `constexpr`:
+A string used in one place stays inline at that place: output text, log and error messages, labels, a field of an RPC response or config read once. Do not move it to a `constexpr` at the top of the file; that only sends the reader away from the code that uses it. Contract identifiers are the one exception (last bullet below).
 
-- **File-local:** `constexpr std::string_view` / `constexpr auto` in the anonymous namespace at the top of the `.cpp`.
-- **Shared:** `inline constexpr` in a header (`constexpr` variables are implicitly inline since C++17 — being explicit never hurts).
-- **Contract-related identifiers (account names, table names, action names, secondary-index names, field keys):** group by contract in a nested `namespace`, e.g.
+Name a value only when:
+
+- **It repeats** and the copies must change together. File-local: `constexpr` in the anonymous namespace of the `.cpp`. Shared: `inline constexpr` in a header.
+- **It is a number whose meaning the code does not show:** a limit, size, timeout or protocol value. `0`, `1`, indexes and loop bounds stay inline.
+- **It identifies a contract** (account, table, action, secondary-index or field name), even if used only once: group by contract in a nested `namespace`, e.g.
   ```cpp
   namespace msgch {
      constexpr auto account          = "sysio.msgch";

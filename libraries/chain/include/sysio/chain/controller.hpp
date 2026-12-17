@@ -40,40 +40,27 @@ namespace sysio::chain {
    struct root_processor;
    using root_processor_ptr = std::shared_ptr<root_processor>;
 
-   struct speculative_block_metrics {
-      account_name block_producer{};
-      uint32_t     block_num             = 0;
-      int64_t      block_total_time_us   = 0;
-      int64_t      block_idle_us         = 0;
-      std::size_t  num_success_trx       = 0;
-      int64_t      success_trx_time_us   = 0;
-      std::size_t  num_fail_trx          = 0;
-      int64_t      fail_trx_time_us      = 0;
-      std::size_t  num_transient_trx     = 0;
-      int64_t      transient_trx_time_us = 0;
-      int64_t      block_other_time_us   = 0;
-   };
-
-   struct produced_block_metrics : public speculative_block_metrics {
-      std::size_t unapplied_transactions_total       = 0;
-      std::size_t subjective_bill_account_size_total = 0;
-      std::size_t trxs_produced_total                = 0;
-      uint64_t    cpu_usage_us                       = 0;
-      int64_t     total_elapsed_time_us              = 0;
-      int64_t     total_time_us                      = 0;
-      uint64_t    net_usage_us                       = 0;
+   /// Contents of a block this node produced, reported when the block is committed.
+   struct produced_block_metrics {
+      std::size_t      subjective_bill_account_size_total = 0;
+      std::size_t      trxs_produced_total                = 0;
+      fc::microseconds cpu_usage{};          ///< billed cpu of the block's transactions
+      fc::microseconds total_elapsed_time{}; ///< elapsed time of the block's transactions
+      fc::microseconds total_time{};         ///< from block start to commit
+      uint64_t         net_usage_bytes = 0;
 
       uint32_t last_irreversible = 0;
       uint32_t head_block_num    = 0;
    };
 
+   /// Contents of a block received from another node, reported when the block is applied.
    struct incoming_block_metrics {
-      std::size_t trxs_incoming_total   = 0;
-      uint64_t    cpu_usage_us          = 0;
-      int64_t     total_elapsed_time_us = 0;
-      int64_t     total_time_us         = 0;
-      uint64_t    net_usage_us          = 0;
-      int64_t     block_latency_us      = 0;
+      std::size_t      trxs_incoming_total = 0;
+      fc::microseconds cpu_usage{};          ///< billed cpu of the block's transactions
+      fc::microseconds total_elapsed_time{}; ///< elapsed time of the block's transactions
+      fc::microseconds total_time{};         ///< from start of apply to commit
+      uint64_t         net_usage_bytes = 0;
+      fc::microseconds block_latency{};      ///< from block timestamp to commit
 
       uint32_t last_irreversible = 0;
       uint32_t head_block_num    = 0;
@@ -588,8 +575,9 @@ namespace sysio::chain {
       // is the bls key a registered finalizer key of this node, thread safe
       bool is_node_finalizer_key(const bls_public_key& key) const;
 
+      /// Registers the callback that receives the contents of each block this node produces.
       void register_update_produced_block_metrics(std::function<void(produced_block_metrics)>&&);
-      void register_update_speculative_block_metrics(std::function<void(speculative_block_metrics)>&&);
+      /// Registers the callback that receives the contents of each block applied from another node.
       void register_update_incoming_block_metrics(std::function<void(incoming_block_metrics)>&&);
 
       void initialize_root_extensions(contract_action_matches&& matches);

@@ -2,7 +2,6 @@
 
 #include <sysio/chain/application.hpp>
 #include <sysio/services/cron_service_manager.hpp>
-#include <sysio/utils/event_emitter.hpp>
 
 namespace sysio {
 
@@ -15,9 +14,6 @@ using opservices::cron_service;
 using opservices::cron_service_manager;
 using opservices::cron_service_manager_ptr;
 using opservices::cron_service_ptr;
-
-using utils::event_emitter;
-
 
 class cron_plugin : public appbase::plugin<cron_plugin> {
 public:

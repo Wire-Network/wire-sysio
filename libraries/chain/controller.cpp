@@ -813,7 +813,6 @@ struct controller_impl {
    vote_signal_t                             aggregated_vote; // emitted when a vote received from the network is aggregated
 
    std::function<void(produced_block_metrics)> _update_produced_block_metrics;
-   std::function<void(speculative_block_metrics)> _update_speculative_block_metrics;
    std::function<void(incoming_block_metrics)> _update_incoming_block_metrics;
 
    vote_processor_t vote_processor{[this](const vote_signal_params& p) {
@@ -2530,10 +2529,10 @@ struct controller_impl {
             produced_block_metrics metrics;
             metrics.subjective_bill_account_size_total = subjective_bill.get_account_cache_size();
             metrics.trxs_produced_total = new_b->transactions.size();
-            metrics.cpu_usage_us = br.total_cpu_usage_us;
-            metrics.total_elapsed_time_us = br.total_elapsed_time.count();
-            metrics.total_time_us = (now - br.start_time).count();
-            metrics.net_usage_us = br.total_net_usage;
+            metrics.cpu_usage = fc::microseconds(br.total_cpu_usage_us);
+            metrics.total_elapsed_time = br.total_elapsed_time;
+            metrics.total_time = now - br.start_time;
+            metrics.net_usage_bytes = br.total_net_usage;
             metrics.last_irreversible = chain_head.irreversible_blocknum();
             metrics.head_block_num = chain_head.block_num();
             _update_produced_block_metrics(metrics);
@@ -2554,14 +2553,14 @@ struct controller_impl {
            (now - chain_head.timestamp()).count() / 1000);
 
       if (_update_incoming_block_metrics) {
-         _update_incoming_block_metrics({.trxs_incoming_total   = chain_head.block()->transactions.size(),
-                                         .cpu_usage_us          = br.total_cpu_usage_us,
-                                         .total_elapsed_time_us = br.total_elapsed_time.count(),
-                                         .total_time_us         = (now - br.start_time).count(),
-                                         .net_usage_us          = br.total_net_usage,
-                                         .block_latency_us      = (now - chain_head.block()->timestamp).count(),
-                                         .last_irreversible     = chain_head.irreversible_blocknum(),
-                                         .head_block_num        = chain_head.block_num()});
+         _update_incoming_block_metrics({.trxs_incoming_total = chain_head.block()->transactions.size(),
+                                         .cpu_usage           = fc::microseconds(br.total_cpu_usage_us),
+                                         .total_elapsed_time  = br.total_elapsed_time,
+                                         .total_time          = now - br.start_time,
+                                         .net_usage_bytes     = br.total_net_usage,
+                                         .block_latency       = now - chain_head.block()->timestamp,
+                                         .last_irreversible   = chain_head.irreversible_blocknum(),
+                                         .head_block_num      = chain_head.block_num()});
       }
    }
 
@@ -5065,10 +5064,6 @@ const my_finalizers_t& controller::get_node_finalizers() const {
 
 void controller::register_update_produced_block_metrics(std::function<void(produced_block_metrics)>&& fun) {
    my->_update_produced_block_metrics = std::move(fun);
-}
-
-void controller::register_update_speculative_block_metrics(std::function<void(speculative_block_metrics)>&& fun) {
-   my->_update_speculative_block_metrics = std::move(fun);
 }
 
 void controller::register_update_incoming_block_metrics(std::function<void(incoming_block_metrics)>&& fun) {

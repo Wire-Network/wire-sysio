@@ -166,6 +166,8 @@ fee increase between quoting and execution.
    address. Then `desyndevm(holder, quantity, max_fee, expected_address)` requires the expected
    address to match and pins its proven public key in the accepted request. A secondary account
    sharing a funding wallet must set an explicit payout destination before withdrawing to Ethereum.
+   The system pays RAM for one payout row per holder and Ethereum outpost. Updating the payout
+   destination replaces that row.
 2. The pair must have a `syndconfig` row (`desyndication budget is not configured`). The quantity
    must meet `min_desyndicate` and the fee must leave a positive net. `max_fee`, the last argument,
    caps the fee in shadow base units: `desyndication fee exceeds max_fee` refuses before the bucket

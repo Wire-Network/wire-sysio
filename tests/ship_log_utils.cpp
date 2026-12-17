@@ -552,30 +552,83 @@ BOOST_AUTO_TEST_CASE(trim_end_and_front) { try {
    t.add_range(2, 60, 'A', 'A');
    t.close();
 
-   const uint64_t end_removed = log_utils::truncate_log(t.stem(), 50);
+   const uint64_t end_removed = log_utils::trim_log(t.stem(), std::nullopt, 50);
    BOOST_REQUIRE_GT(end_removed, 0u);
-   BOOST_REQUIRE_EQUAL(log_utils::truncate_log(t.stem(), 50), 0u); //no-op at the boundary
+   BOOST_REQUIRE_EQUAL(log_utils::trim_log(t.stem(), std::nullopt, 50), 0u); //no-op at the boundary
 
-   const uint64_t front_removed = log_utils::trim_front(t.stem(), 10);
+   const uint64_t front_removed = log_utils::trim_log(t.stem(), 10, std::nullopt);
    BOOST_REQUIRE_GT(front_removed, 0u);
-   BOOST_REQUIRE_EQUAL(log_utils::trim_front(t.stem(), 10), 0u);
+   BOOST_REQUIRE_EQUAL(log_utils::trim_log(t.stem(), 10, std::nullopt), 0u);
 
    BOOST_REQUIRE(log_utils::check_index(t.stem(), true) == log_utils::index_status::ok);
    t.check_serves(10, 50);
 
-   BOOST_REQUIRE_THROW(log_utils::truncate_log(t.stem(), 9), plugin_exception);  //outside range
-   BOOST_REQUIRE_THROW(log_utils::trim_front(t.stem(), 51), plugin_exception);
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), std::nullopt, 9), plugin_exception); //outside range
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), 51, std::nullopt), plugin_exception);
 } FC_LOG_AND_RETHROW() }
 
-BOOST_AUTO_TEST_CASE(trim_front_without_index) { try {
+BOOST_AUTO_TEST_CASE(trim_both_ends_in_one_call) { try {
+   utils_fixture t;
+   t.add_range(2, 60, 'A', 'A');
+   t.close();
+
+   const uint64_t old_size = std::filesystem::file_size(t.log_path());
+   const uint64_t removed  = log_utils::trim_log(t.stem(), 10, 50);
+   BOOST_REQUIRE_EQUAL(removed, old_size - std::filesystem::file_size(t.log_path()));
+   BOOST_REQUIRE(log_utils::check_index(t.stem(), true) == log_utils::index_status::ok);
+   t.check_serves(10, 50);
+
+   //endpoints equal to the log's own, given or left empty, change nothing
+   BOOST_REQUIRE_EQUAL(log_utils::trim_log(t.stem(), 10, 50), 0u);
+   BOOST_REQUIRE_EQUAL(log_utils::trim_log(t.stem(), std::nullopt, std::nullopt), 0u);
+
+   //down to a single block: first and last may be equal
+   BOOST_REQUIRE_GT(log_utils::trim_log(t.stem(), 30, 30), 0u);
+   BOOST_REQUIRE(log_utils::check_index(t.stem(), true) == log_utils::index_status::ok);
+   t.check_serves(30, 30);
+} FC_LOG_AND_RETHROW() }
+
+// Every endpoint is checked against the log before either file is touched, so a range with one valid and one
+// invalid endpoint leaves the bundle byte-for-byte unchanged.
+BOOST_AUTO_TEST_CASE(trim_invalid_range_changes_nothing) { try {
+   utils_fixture t;
+   t.add_range(2, 60, 'A', 'A');
+   t.close();
+   log_utils::trim_log(t.stem(), 10, 50); //a log that starts well above block 1
+
+   const std::vector<char> log_before   = utils_fixture::slurp(t.log_path());
+   const std::vector<char> index_before = utils_fixture::slurp(t.index_path());
+   const auto unchanged = [&] {
+      return utils_fixture::slurp(t.log_path()) == log_before && utils_fixture::slurp(t.index_path()) == index_before;
+   };
+
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), 5, 30), plugin_exception); //first below the log, last inside
+   BOOST_REQUIRE(unchanged());
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), 20, 55), plugin_exception); //first inside, last above the log
+   BOOST_REQUIRE(unchanged());
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), 5, std::nullopt), plugin_exception);
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), 51, std::nullopt), plugin_exception);
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), std::nullopt, 9), plugin_exception);
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), std::nullopt, 55), plugin_exception);
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), 30, 20), plugin_exception); //first after last
+   BOOST_REQUIRE(unchanged());
+   t.check_serves(10, 50);
+} FC_LOG_AND_RETHROW() }
+
+BOOST_AUTO_TEST_CASE(trim_without_index) { try {
    utils_fixture t;
    t.add_range(2, 30, 'A', 'A');
    t.close();
 
-   std::filesystem::remove(t.index_path()); //forces the in-memory forward-walk fallback
-   const uint64_t removed = log_utils::trim_front(t.stem(), 12);
-   BOOST_REQUIRE_GT(removed, 0u);
-   t.check_serves(12, 30);
+   //a missing index forces the in-memory forward-walk fallback on both the truncate and the copy paths
+   std::filesystem::remove(t.index_path());
+   BOOST_REQUIRE_GT(log_utils::trim_log(t.stem(), std::nullopt, 25), 0u);
+   BOOST_REQUIRE(log_utils::check_index(t.stem(), true) == log_utils::index_status::ok);
+   t.check_serves(2, 25);
+
+   std::filesystem::remove(t.index_path());
+   BOOST_REQUIRE_GT(log_utils::trim_log(t.stem(), 12, std::nullopt), 0u);
+   t.check_serves(12, 25);
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_CASE(extract_blocks_basic) { try {
@@ -709,8 +762,8 @@ BOOST_AUTO_TEST_CASE(pruned_log_scan_index_and_refusals) { try {
    }
 
    //mutating operations refuse pruned logs
-   BOOST_REQUIRE_THROW(log_utils::truncate_log(t.stem(), 19), plugin_exception);
-   BOOST_REQUIRE_THROW(log_utils::trim_front(t.stem(), 19), plugin_exception);
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), std::nullopt, 19), plugin_exception);
+   BOOST_REQUIRE_THROW(log_utils::trim_log(t.stem(), 19, std::nullopt), plugin_exception);
    BOOST_REQUIRE_THROW(log_utils::split_log(t.stem(), t.dir.path() / "split", 5), plugin_exception);
    fc::temp_directory out_dir;
    BOOST_REQUIRE_THROW(log_utils::extract_blocks(t.stem(), out_dir.path() / "x", 19, 20), plugin_exception);

@@ -28,3 +28,12 @@ act --verbose pull_request \
   -s GITHUB_TOKEN=$GITHUB_TOKEN
 ```
 Replace `<job_name>` with the name of the job you want to debug.
+
+## Linux PR checks
+
+An automatic [Linux build](../.github/workflows/linux_amd64_build.yaml) supersedes earlier automatic
+builds of the same PR. Check the current head for the full matrix and packaging result.
+Explicit reruns, manual dispatches and pushes (including release tags) run independently.
+A cancelled dependency suppresses the PR notification. Push, tag and manual runs
+still send notifications. Every required dependency must succeed for
+`All Required Tests Passed` to pass.

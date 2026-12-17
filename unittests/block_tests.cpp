@@ -536,7 +536,7 @@ BOOST_AUTO_TEST_CASE( failed_trx_excluded_from_block_report )
    BOOST_REQUIRE( captured );
    const auto baseline = *captured;
    BOOST_TEST( baseline.trxs_produced_total == 0u );
-   BOOST_TEST( baseline.net_usage_us == 0u ); // onblock is implicit; no wire bytes
+   BOOST_TEST( baseline.net_usage_bytes == 0u ); // onblock is implicit; no wire bytes
    captured.reset();
 
    // Action authorized by alice@active, but signed with sysio's key -- the
@@ -563,15 +563,60 @@ BOOST_AUTO_TEST_CASE( failed_trx_excluded_from_block_report )
 
    // Block content matches baseline: zero user trxs.
    BOOST_TEST( captured->trxs_produced_total == 0u );
-   // Net is the cleanest signal. onblock contributes zero, so any non-zero net_usage_us would mean the rejected
+   // Net is the cleanest signal. onblock contributes zero, so any non-zero net_usage_bytes would mean the rejected
    // trx leaked its net into the report. Pre-fix: == trace->net_usage (>0).
-   BOOST_TEST( captured->net_usage_us == 0u );
+   BOOST_TEST( captured->net_usage_bytes == 0u );
    // Cpu must match the onblock-only baseline. Pre-fix it would be baseline + trace->total_cpu_usage_us.
    // net/cpu/elapsed all aggregate at the same controller site under one condition, so they leak together or
-   // not at all. net + cpu are sufficient signal. A wall-clock assertion on total_elapsed_time_us would only
+   // not at all. net + cpu are sufficient signal. A wall-clock assertion on total_elapsed_time would only
    // add CI jitter noise without strengthening the test.
-   BOOST_TEST( captured->cpu_usage_us == baseline.cpu_usage_us );
+   BOOST_TEST( captured->cpu_usage.count() == baseline.cpu_usage.count() );
 }
+
+// The produced and incoming block reports carry the block's net usage in bytes, the net billed to its transaction, and
+// its cpu usage in microseconds, onblock's included.
+BOOST_AUTO_TEST_CASE( block_metrics_report_net_bytes ) try {
+   // log_applied reports only blocks within 5 minutes of wall-clock now, so start the chain at the current time.
+   fc::temp_directory producer_dir;
+   fc::temp_directory receiver_dir;
+   auto [producer_cfg, genesis] = base_tester::default_config( producer_dir );
+   genesis.initial_timestamp = fc::time_point::now() - fc::seconds(1);
+   savanna_tester producer( producer_cfg, genesis );
+   savanna_tester receiver( base_tester::default_config( receiver_dir ).first, genesis );
+   producer.execute_setup_policy( setup_policy::full );
+   for( uint32_t n = receiver.head().block_num() + 1; n <= producer.head().block_num(); ++n )
+      receiver.push_block( producer.control->fetch_block_by_number( n ) );
+
+   std::optional<produced_block_metrics> produced;
+   std::optional<incoming_block_metrics> incoming;
+   producer.control->register_update_produced_block_metrics( [&]( produced_block_metrics m ) { produced = m; } );
+   receiver.control->register_update_incoming_block_metrics( [&]( incoming_block_metrics m ) { incoming = m; } );
+
+   // a block of only onblock, whose cpu every block carries
+   receiver.push_block( producer.produce_block() );
+   BOOST_REQUIRE( produced );
+   BOOST_TEST( produced->net_usage_bytes == 0u );
+   const int64_t onblock_cpu_us = produced->cpu_usage.count();
+   produced.reset();
+   incoming.reset();
+
+   const transaction_trace_ptr trace = producer.create_account( "alice"_n );
+   BOOST_REQUIRE_GT( trace->net_usage, 0u );
+   const signed_block_ptr b = producer.produce_block();
+   receiver.push_block( b );
+
+   BOOST_REQUIRE( produced );
+   BOOST_TEST( produced->head_block_num == b->block_num() );
+   BOOST_TEST( produced->trxs_produced_total == 1u );
+   BOOST_TEST( produced->net_usage_bytes == trace->net_usage );
+   BOOST_TEST( produced->cpu_usage.count() == onblock_cpu_us + trace->total_cpu_usage_us.value );
+
+   BOOST_REQUIRE( incoming );
+   BOOST_TEST( incoming->head_block_num == b->block_num() );
+   BOOST_TEST( incoming->trxs_incoming_total == 1u );
+   BOOST_TEST( incoming->net_usage_bytes == trace->net_usage );
+   BOOST_TEST( incoming->cpu_usage.count() == produced->cpu_usage.count() );
+} FC_LOG_AND_RETHROW()
 
 // Regression test for the snapshot hardening invariant added in block_state(snapshot).
 // For any non-genesis block_state, core.latest_qc_claim() must equal header.qc_claim

@@ -102,7 +102,6 @@ class netUtil:
             'nodeop_trxs_incoming_total': 'Total Incoming Trxs:',
             'nodeop_blocks_produced_total': 'Blocks Produced:',
             'nodeop_trxs_produced_total': 'Trxs Produced:',
-            'nodeop_unapplied_transactions_total': 'Unapplied Trxs:',
             'nodeop_p2p_dropped_trxs_total': 'Dropped Trxs:',
             'nodeop_p2p_failed_connections_total': 'Failed P2P Connections:',
             'nodeop_http_requests_total': 'HTTP Requests:',
@@ -111,7 +110,7 @@ class netUtil:
             'nodeop_exposer_scrapes_total',
             'nodeop_exposer_transferred_bytes_total',
             'nodeop_subjective_bill_account_size_total',
-            'nodeop_net_usage_us_total',
+            'nodeop_net_usage_bytes_total',
             'nodeop_cpu_usage_us_total',
         ]
         self.leftFieldLabels = [
@@ -121,7 +120,6 @@ class netUtil:
             'Failed P2P Connections:',
             'Total Incoming Blocks:',
             'Blocks Produced:',
-            'Unapplied Trxs:',
             'HTTP Requests:',
         ]
         self.rightFieldLabels = [

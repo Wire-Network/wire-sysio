@@ -173,8 +173,9 @@ jobs:
           path: ${{ env.BUILD_DIR }}/Testing/Temporary/CTestCostData.txt
           key: ctest-cost-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # ccache writes objects atomically. Reuse completed work even when a later compilation fails.
       - name: Save ccache
-        if: ${{ always() && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/.ccache
