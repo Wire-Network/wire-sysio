@@ -303,19 +303,20 @@ struct block_time_tracker {
       last_time_point = now;
    }
 
-   void populate_speculative_block_metrics(uint32_t block_num, account_name producer, const fc::time_point& now,
-                                           speculative_block_metrics& metrics) {
-      metrics.block_producer        = producer;
-      metrics.block_num             = block_num;
-      metrics.block_total_time_us   = (now - clear_time_point).count();
-      metrics.block_idle_us         = block_idle_time.count();
-      metrics.num_success_trx       = trx_success_num;
-      metrics.success_trx_time_us   = trx_success_time.count();
-      metrics.num_fail_trx          = trx_fail_num;
-      metrics.fail_trx_time_us      = trx_fail_time.count();
-      metrics.num_transient_trx     = transient_trx_num;
-      metrics.transient_trx_time_us = transient_trx_time.count();
-      metrics.block_other_time_us   = other_time.count();
+   /// @return the time tracked for block @p block_num of @p producer up to @p now
+   producer_plugin::block_time_metrics to_block_time_metrics(uint32_t block_num, account_name producer,
+                                                             const fc::time_point& now) const {
+      return {.block_producer     = producer,
+              .block_num          = block_num,
+              .block_total_time   = now - clear_time_point,
+              .block_idle_time    = block_idle_time,
+              .num_success_trx    = trx_success_num,
+              .success_trx_time   = trx_success_time,
+              .num_fail_trx       = trx_fail_num,
+              .fail_trx_time      = trx_fail_time,
+              .num_transient_trx  = transient_trx_num,
+              .transient_trx_time = transient_trx_time,
+              .block_other_time   = other_time};
    }
 
    void report(uint32_t block_num, account_name producer, const fc::time_point& now) {
@@ -908,7 +909,8 @@ public:
    static constexpr auto _snapshot_provider_reused_request_log =
       "Snapshot provider mode: reusing persisted snapshot request {} (cadence {}, start {}, end {})";
 
-   std::function<void(speculative_block_metrics)> _update_speculative_block_metrics;
+   std::function<void(const producer_plugin::block_time_metrics&)> _update_produced_block_time_metrics;
+   std::function<void(const producer_plugin::block_time_metrics&)> _update_speculative_block_metrics;
 
    // ro for read-only
    struct ro_trx_t {
@@ -1060,11 +1062,8 @@ public:
       if (block_info) {
          auto[block_num, block_producer] = *block_info;
          fc::time_point now = fc::time_point::now();
-         if (_update_speculative_block_metrics) {
-            speculative_block_metrics metrics;
-            _time_tracker.populate_speculative_block_metrics(block_num, block_producer, now, metrics);
-            _update_speculative_block_metrics(metrics);
-         }
+         if (_update_speculative_block_metrics)
+            _update_speculative_block_metrics(_time_tracker.to_block_time_metrics(block_num, block_producer, now));
          _time_tracker.report(block_num, block_producer, now);
       }
       _time_tracker.clear();
@@ -3367,6 +3366,10 @@ void producer_plugin_impl::produce_block() {
       _producing_round->signed_blocks.push_back({chain.head().id(), new_b->previous});
    fc::time_point now = fc::time_point::now();
    _time_tracker.add_other_time(now);
+   if (_update_produced_block_time_metrics) {
+      _update_produced_block_time_metrics(
+         _time_tracker.to_block_time_metrics(new_b->block_num(), new_b->producer, now));
+   }
    _time_tracker.report(new_b->block_num(), new_b->producer, now);
    _time_tracker.clear();
 }
@@ -3652,7 +3655,12 @@ const std::set<account_name>& producer_plugin::producer_accounts() const {
    return my->_producers;
 }
 
-void producer_plugin::register_update_speculative_block_metrics(std::function<void(speculative_block_metrics)> && fun) {
+void producer_plugin::register_update_produced_block_time_metrics(
+   std::function<void(const block_time_metrics&)>&& fun) {
+   my->_update_produced_block_time_metrics = std::move(fun);
+}
+
+void producer_plugin::register_update_speculative_block_metrics(std::function<void(const block_time_metrics&)>&& fun) {
    my->_update_speculative_block_metrics = std::move(fun);
 }
 

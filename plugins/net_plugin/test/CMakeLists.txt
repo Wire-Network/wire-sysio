@@ -11,6 +11,7 @@ add_executable( test_net_plugin
         message_rate_limiter_unittest.cpp
         rate_limit_parse_unittest.cpp
         net_msg_wire_unittest.cpp
+        p2p_connection_counts_unittest.cpp
         peer_auth_unittest.cpp
         peer_scoring_unittest.cpp
         queued_buffer_unittest.cpp
