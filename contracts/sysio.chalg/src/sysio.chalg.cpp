@@ -46,10 +46,9 @@ constexpr const char* CHOSEN_CHECKSUM_NOT_A_CANDIDATE = "chosen checksum is not 
 constexpr const char* SLASHOP_REQUIRES_CHALG_OR_MSGCH = "slashop requires sysio.chalg or sysio.msgch authority";
 
 /// Snapshot the Tier-1 electorate: the Tier-1 rows of `sysio.roa::nodeowners` for `network_gen`,
-/// walked via the `bytier` index (bounded by the Tier-1 registration cap). Shared by
-/// `opendispute` and `openuwchal` so both case types freeze eligibility and quorum from the SAME
-/// list at open — later registrations or a generation rotation can never change an in-flight
-/// case's electorate.
+/// walked via the `bytier` index (bounded by the Tier-1 registration cap). `opendispute` freezes
+/// eligibility and quorum from this list at open — later registrations or a generation rotation can
+/// never change an in-flight dispute's electorate.
 std::vector<name> snapshot_t1_electorate(name roa_account, uint8_t network_gen) {
    roa::nodeowners_t nodeowners(roa_account, network_gen);
    auto by_tier = nodeowners.get_index<"bytier"_n>();
@@ -122,7 +121,7 @@ void chalg::opendispute(uint64_t chain_code,
    disputes_t disputes(get_self());
 
    // At most one dispute per (outpost, epoch). evalcons gates on this too, but enforce it here so
-   // the inline call is idempotent under re-fired deliveries.
+   // a re-fired delivery cannot open a second one: the duplicate open aborts.
    auto oe_idx = disputes.get_index<"byoutepoch"_n>();
    uint128_t composite = opp::outpost_epoch_key(chain_code, epoch_index);
    check(oe_idx.find(composite) == oe_idx.end(),
