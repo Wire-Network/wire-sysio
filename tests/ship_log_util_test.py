@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import filecmp
 import os
 import re
 import shutil
@@ -219,6 +220,31 @@ try:
                 "--first", trimFirst, "--last", trimLast)
     assert logRange(workDir, "chain_state_history") == (trimFirst, trimLast), "trim produced the wrong range"
     shipLogUtil("smoke-test", "--state-history-dir", workDir)
+
+    # -------- trim checks both endpoints before it changes either file
+    Print("trim invalid-range test")
+    savedStem = os.path.join(tmpDir, "trimmed_chain_state_history")
+    copyBundle(workStem, savedStem)
+
+    def assertWorkUnchanged(what):
+        assert filecmp.cmp(workStem + ".log", savedStem + ".log", shallow=False), f"{what} changed the log"
+        assert filecmp.cmp(workStem + ".index", savedStem + ".index", shallow=False), f"{what} changed the index"
+
+    # the work bundle now starts at trimFirst, well above block 1
+    for rangeArgs in (["--first", trimFirst - 1, "--last", trimLast - 1],  # first below the log, last inside
+                      ["--first", trimFirst + 1, "--last", trimLast + 1],  # first inside, last above the log
+                      ["--first", trimLast + 1],
+                      ["--last", trimFirst - 1],
+                      ["--first", trimFirst + 2, "--last", trimFirst + 1]):  # first after last
+        shipLogUtil("trim", "--state-history-dir", workDir, "--log", "chain_state_history", *rangeArgs,
+                    expectSuccess=False)
+        assertWorkUnchanged(f"trim {rangeArgs}")
+
+    # an endpoint equal to the log's own, --first 0 or --last 4294967295 keeps that end of the log
+    for first, last in ((trimFirst, trimLast), (0, trimLast), (trimFirst, 2**32 - 1)):
+        shipLogUtil("trim", "--state-history-dir", workDir, "--log", "chain_state_history",
+                    "--first", first, "--last", last)
+        assertWorkUnchanged(f"trim --first {first} --last {last}")
 
     # -------- extract a slice without touching the source
     Print("extract-blocks test")

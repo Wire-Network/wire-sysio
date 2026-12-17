@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <optional>
 
 using namespace sysio::chain;
 namespace log_utils = sysio::state_history::log_utils;
@@ -108,7 +109,8 @@ void shiplog_actions::setup(CLI::App& app) {
 
    // subcommand - trim
    auto* trim = sub->add_subcommand("trim", "Trim the log so it spans only blocks [first, last]. Requires --log and "
-                                            "at least one of --first/--last. Trimming the front rewrites the log and "
+                                            "at least one of --first/--last, each within the log's block range; "
+                                            "nothing is changed otherwise. Trimming the front rewrites the log and "
                                             "needs free disk space roughly equal to the kept portion.")
                    ->callback([err_guard]() { err_guard(&shiplog_actions::trim); });
    trim->add_option("--first,-f", opt->first_block, "The first block number to keep.");
@@ -294,21 +296,16 @@ int shiplog_actions::trim() {
    const std::filesystem::path stem = resolve_stem();
    //the option defaults double as "not supplied" sentinels: block 0 and UINT32_MAX are never valid
    // ship block numbers, so this can never be confused with a real --first/--last the user passed
-   const bool has_first             = opt->first_block != 0;
-   const bool has_last              = opt->last_block != std::numeric_limits<uint32_t>::max();
-   SYS_ASSERT(has_first || has_last, plugin_exception, "trim requires --first and/or --last");
-   SYS_ASSERT(opt->first_block <= opt->last_block, plugin_exception,
-              "--first {} must not be greater than --last {}", opt->first_block, opt->last_block);
+   std::optional<uint32_t> first;
+   std::optional<uint32_t> last;
+   if(opt->first_block != 0)
+      first = opt->first_block;
+   if(opt->last_block != std::numeric_limits<uint32_t>::max())
+      last = opt->last_block;
+   SYS_ASSERT(first || last, plugin_exception, "trim requires --first and/or --last");
 
-   //trim the end first: it is a cheap in-place truncation and shrinks the copy a front trim makes
-   if(has_last) {
-      const uint64_t removed = log_utils::truncate_log(stem, opt->last_block, report_progress);
-      std::cout << "trimmed " << removed << " bytes off the end of " << stem.string() << ".log\n";
-   }
-   if(has_first) {
-      const uint64_t removed = log_utils::trim_front(stem, opt->first_block, report_progress);
-      std::cout << "trimmed " << removed << " bytes off the front of " << stem.string() << ".log\n";
-   }
+   const uint64_t removed = log_utils::trim_log(stem, first, last, report_progress);
+   std::cout << "trimmed " << removed << " bytes from " << stem.string() << ".log\n";
 
    const log_utils::log_summary s = log_utils::summarize_log(stem);
    std::cout << stem.string() << ".log now spans blocks " << s.first_block << "-" << s.last_block << "\n";
