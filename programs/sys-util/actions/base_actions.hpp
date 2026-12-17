@@ -1,7 +1,15 @@
 #pragma once
 
 #include <CLI/CLI.hpp>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+
+/// Opens `path` for writing, throwing std::runtime_error naming it if it cannot be opened.
+std::ofstream open_output_file(const std::filesystem::path& path);
+
+/// Closes `out`, throwing std::runtime_error naming `path` if writing to, flushing or closing it failed.
+void close_output_file(std::ofstream& out, const std::filesystem::path& path);
 
 class sys_util_exception_handler {
 public:
