@@ -65,8 +65,8 @@ namespace fc { namespace crypto { namespace r1 {
         ECDSA_SIG_get0(ecsig, &r, &s);
 
         const EC_GROUP *group = EC_KEY_get0_group(eckey);
-        const BIGNUM *group_order = EC_GROUP_get0_order(group);
-        if (!in_scalar_range(r, group_order) || !in_scalar_range(s, group_order))
+        const BIGNUM *order = EC_GROUP_get0_order(group);
+        if (!in_scalar_range(r, order) || !in_scalar_range(s, order))
             FC_THROW_EXCEPTION( exception, "signature r or s is outside [1, n-1]" );
 
         int ret = 0;
@@ -74,7 +74,6 @@ namespace fc { namespace crypto { namespace r1 {
 
         BIGNUM *x = NULL;
         BIGNUM *e = NULL;
-        BIGNUM *order = NULL;
         BIGNUM *sor = NULL;
         BIGNUM *eor = NULL;
         BIGNUM *field = NULL;
@@ -88,8 +87,6 @@ namespace fc { namespace crypto { namespace r1 {
 
         if ((ctx = BN_CTX_new()) == NULL) { ret = -1; goto err; }
         BN_CTX_start(ctx);
-        order = BN_CTX_get(ctx);
-        if (!EC_GROUP_get_order(group, order, ctx)) { ret = -2; goto err; }
         x = BN_CTX_get(ctx);
         if (!BN_copy(x, order)) { ret=-1; goto err; }
         if (!BN_mul_word(x, i)) { ret=-1; goto err; }

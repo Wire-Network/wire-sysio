@@ -451,8 +451,9 @@ BOOST_AUTO_TEST_CASE(test_signature_scalar_range) try {
                   const std::string error =
                      ecdsa_forms::recovery_error(ecdsa_forms::with(packed, signature_type, which, inside), digest);
                   BOOST_TEST(error.find(ecdsa_forms::range_error) == std::string::npos);
-                  // any s recovers some key; an r recovers one only when it is the x of a curve point
-                  if (which == part::s)
+                  // any s recovers some key; an r recovers one only when it is the x of a curve point, as 1 is on
+                  // secp256k1 (K1, EM) but not on P-256 (R1)
+                  if (which == part::s || (inside == one && signature_type != signature::sig_type::r1))
                      BOOST_TEST(error.empty());
                }
             }
