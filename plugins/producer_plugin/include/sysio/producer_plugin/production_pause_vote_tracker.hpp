@@ -32,6 +32,12 @@ public:
       }
    }
 
+   /// Can be called concurrently with all member functions except set_vote_timeout.
+   /// @return the vote timeout duration
+   fc::microseconds get_vote_timeout() const {
+      return fc::microseconds(-negative_vote_timeout.count());
+   }
+
    // Can be called concurrently with all member functions except:
    //    + set_block_acceptance_tolerance
    //    + record_received_block
