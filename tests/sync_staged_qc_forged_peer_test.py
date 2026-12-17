@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import re
 import shutil
 import signal
 import struct
@@ -37,7 +38,7 @@ from TestHarness.TestHelper import AppArgs
 # and its connection removed, as soon as node 3 receives the forged block, which then waits staged, its QC unchecked or
 # its failure not yet acted on. Node 3 asks node 1 for the blocks after the staged ones, and node 1's first block has
 # the staged blocks checked and added: the forged QC fails with its sender gone, and node 3 must still start sync over
-# and finish it from node 1, which it does not reject.
+# and finish it from node 1, rejecting none of the history node 1 serves.
 ###############################################################################################################
 
 Print = Utils.Print
@@ -65,13 +66,13 @@ handoffPollSeconds = 0.1
 # --handoff: seconds between node 1's reconnect attempts (connection-cleanup-period), after node 3 restarts its sync
 handoffReconnectSeconds = 2
 # node 3's log lines for: a received sync block, a failed staged QC, staged blocks failing as another peer's block
-# arrives, a peer closed for a rejected block, and a block rejected
+# arrives, a peer closed for a rejected block, and a block rejected, with its number
 receivedBlockLog = "got block {}:"
 receivedAnyBlockLog = r"got block \d+:"
 forgedQcFailedLog = "QC of staged block {} .*failed its signature check"
 handoffFailedLog = "blocks staged from connection .* failed their QC check"
 peerClosedLog = "not accepted, closing connection"
-blockRejectedLog = r"rejected block \d+"
+blockRejectedLog = r"rejected block (\d+)"
 
 # Byte layout of the end of a packed signed_block whose QC has no pending-policy signature: the active policy's
 # aggregate signature (varint length 192, then 192 bytes), the absent pending_policy_sig (one zero byte) and the empty
@@ -225,8 +226,13 @@ try:
     if handoff:
         assert syncing.findInLog(handoffFailedLog) is not None, \
             "the forged QC did not fail as node 1's first block arrived"
-        # node 2's connection was gone before the forgery failed, and node 1 serves nothing node 3 should reject
-        assert syncing.findInLog(blockRejectedLog) is None, "node 3 rejected a block from node 1, the honest peer"
+        # node 2's connection was gone before the forgery failed, and node 1 serves no block of the history (up to
+        # relayLib) that node 3 should reject. A newer block node 1 relays as it catches up from node 0 can reach node 3
+        # before node 3 syncs from node 1; it does not link, and node 3 rejects it.
+        rejectedNums = {int(re.search(blockRejectedLog, line).group(1))
+                        for line in syncing.linesInLog(blockRejectedLog)}
+        rejectedHistory = sorted(num for num in rejectedNums if num <= relayLib)
+        assert not rejectedHistory, f"node 3 rejected blocks {rejectedHistory} from node 1, the honest peer"
         assert syncing.findInLog(peerClosedLog) is None, "node 3 closed a peer for a rejected block"
 
     syncedBlock = syncing.getBlock(forgedBlockNum, exitOnError=True)
