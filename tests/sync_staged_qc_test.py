@@ -21,8 +21,8 @@ from TestHarness import Cluster, TestHelper, Utils, WalletMgr
 #      active, so the history the late node syncs holds QCs under two policies and the QCs made while the change was
 #      pending.
 #   2. Start the late node and let it follow the head.
-#   3. Pause production. Once the late node reaches the producers' head, its state integrity hash must equal a
-#      producer's. On stop it must report staged QC checks that passed, and none that failed.
+#   3. Pause both producers at the same block. Once every node's head is that block, the late node's state integrity
+#      hash must equal a producer's. On stop it must report staged QC checks that passed, and none that failed.
 ###############################################################################################################
 
 Print = Utils.Print
@@ -40,6 +40,8 @@ totalNodes = 3
 historyBlocks = 180
 # blocks the late node follows the head for before production pauses
 followBlocks = 20
+# blocks past node0's head at which both producers pause
+pauseLead = 5
 syncTimeout = 180
 summaryPattern = re.compile(r"staged QC verification: (\d+) QCs passed, (\d+) failed")
 
@@ -81,17 +83,29 @@ try:
     followTo = node0.getHeadBlockNum() + followBlocks
     assert lateNode.waitForBlock(followTo, timeout=syncTimeout), "the late node did not catch up to the head"
 
-    Print("Pause production and compare states at the same head")
+    # both producers stop at pauseBlock, so no later block can reach the late node once the hashes are read
+    pauseBlock = node0.getHeadBlockNum() + pauseLead
+    Print(f"Pause production at block {pauseBlock} and compare states there")
     for producer in (node0, node1):
-        producer.processUrllibRequest("producer", "pause")
-    def lateNodeAtProducersHead():
-        return lateNode.getInfo()["head_block_id"] == node0.getInfo()["head_block_id"]
-    assert Utils.waitForBool(lateNodeAtProducersHead, timeout=30), "the late node did not reach the producers' head"
-    producerHash = node0.processUrllibRequest("producer", "get_integrity_hash")["payload"]
-    lateHash = lateNode.processUrllibRequest("producer", "get_integrity_hash")["payload"]
-    Print(f"Integrity hash at {producerHash['head_block_id']}: producer {producerHash['integrity_hash']}, "
+        producer.processUrllibRequest("producer", "pause_at_block", {"block_num": pauseBlock}, exitOnError=True)
+    for node in (node0, node1, lateNode):
+        assert node.waitForBlock(pauseBlock, timeout=30), \
+            f"node {node.nodeId} did not reach the pause block {pauseBlock}"
+
+    # a producer paused on a block it built does not switch to a competing block at that height, so compare with
+    # the producer whose head is the late node's
+    def hashesAtLateHead():
+        lateHash = lateNode.processUrllibRequest("producer", "get_integrity_hash")["payload"]
+        for producer in (node0, node1):
+            producerHash = producer.processUrllibRequest("producer", "get_integrity_hash")["payload"]
+            if producerHash["head_block_id"] == lateHash["head_block_id"]:
+                return producerHash, lateHash
+        return None
+    hashes = Utils.waitForObj(hashesAtLateHead, timeout=30)
+    assert hashes is not None, "no producer reached the late node's head"
+    producerHash, lateHash = hashes
+    Print(f"Integrity hash at {lateHash['head_block_id']}: producer {producerHash['integrity_hash']}, "
           f"late node {lateHash['integrity_hash']}")
-    assert lateHash["head_block_id"] == producerHash["head_block_id"], "the hashes are not of the same head"
     assert lateHash["integrity_hash"] == producerHash["integrity_hash"], "the late node's state differs from the producer's"
 
     Print("Stop the late node and check its staged QC checks")
