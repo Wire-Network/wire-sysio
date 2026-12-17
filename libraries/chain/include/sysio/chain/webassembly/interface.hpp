@@ -289,8 +289,10 @@ namespace webassembly {
           * @ingroup crypto
           * @param digest - digest of the message that was signed. Must be 32 bytes.
           * @param sig - signature. Trailing bytes abort, as does a variable-size component larger than
-          *    config::max_signature_variable_size (sig_variable_size_limit_exception).
-          * @param pub - public key. Trailing bytes abort.
+          *    config::max_signature_variable_size (sig_variable_size_limit_exception), or a signature larger than
+          *    any whose variable-size component is within it (sig_variable_size_limit_exception, before unpacking).
+          * @param pub - public key. Trailing bytes abort, as does a key larger than any that can equal a key
+          *    recovered from such a signature (sig_variable_size_limit_exception, before unpacking).
          */
          void assert_recover_key(span<const char> digest, span<const char> sig, span<const char> pub) const;
 
@@ -300,7 +302,8 @@ namespace webassembly {
           * @ingroup crypto
           * @param digest - digest of the message that was signed. Must be 32 bytes.
           * @param sig - signature. Trailing bytes are a malformed signature and return -1, as does a variable-size
-          *    component larger than config::max_signature_variable_size.
+          *    component larger than config::max_signature_variable_size, or a signature larger than any whose
+          *    variable-size component is within it, which is not unpacked.
           * @param[out] pub - output buffer for the packed public key. A short buffer receives the prefix.
           *
           * @return the full packed size of the public key, or -1 if no key could be recovered.

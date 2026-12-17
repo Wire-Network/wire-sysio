@@ -1151,6 +1151,24 @@ BOOST_AUTO_TEST_CASE(modexp_yield_exception_propagates) try {
    check_against_reference(base, exponent, modulus);
 } FC_LOG_AND_RETHROW();
 
+/// Leading zero bytes of the exponent are skipped in blocks with a yield after each, so a yield that reports an expired
+/// deadline stops a long run of them.
+BOOST_AUTO_TEST_CASE(modexp_yields_while_skipping_leading_zeros) try {
+   const bytes      base{2};
+   const bytes      modulus{5};
+   constexpr size_t zero_bytes = size_t{1} << 20;
+   const bytes      zeros(zero_bytes, 0);
+
+   const fc::yield_function_t expired_deadline = []() { throw stop_modexp{}; };
+   BOOST_CHECK_THROW(fc::modexp(base, zeros, modulus, expired_deadline), stop_modexp);
+
+   // The results are unchanged: 2^0, and 2^3 behind the zeros.
+   BOOST_CHECK_GT(check_against_reference(base, zeros, modulus), 0u);
+   bytes exponent = zeros;
+   exponent.push_back(3);
+   BOOST_CHECK_GT(check_against_reference(base, exponent, modulus), 0u);
+} FC_LOG_AND_RETHROW();
+
 BOOST_AUTO_TEST_CASE(modexp_benchmarking) try {
 
     std::mt19937 r(0x11223344);
