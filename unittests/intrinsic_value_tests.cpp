@@ -11,6 +11,8 @@
 
 #include "test_utils.hpp"
 
+#include <crypto/ecdsa_forms.hpp>
+
 #include <fc/io/raw.hpp>
 #include <fc/scoped_exit.hpp>
 #include <fmt/format.h>
@@ -115,6 +117,47 @@ constexpr int32_t recover_key_failure = -1;
 /// The WebAuthn key the signature size tests sign with.
 mock::webauthn_private_key webauthn_key() {
    return base_tester::get_private_key<mock::webauthn_private_key>(contract, "active");
+}
+
+/// An ECDSA signature over the zero digest at digest_offset, and the key that made it, both packed.
+struct ecdsa_signature {
+   fc::crypto::signature::sig_type type;
+   bytes                           signature;
+   bytes                           public_key;
+};
+
+/// A signature of each ECDSA type: K1, R1, WebAuthn and EM.
+std::vector<ecdsa_signature> ecdsa_signatures() {
+   const auto signed_by = [](const auto& key) {
+      const fc::crypto::signature sig = key.sign(digest_type{});
+      return ecdsa_signature{sig.type(), fc::raw::pack(sig), fc::raw::pack(key.get_public_key())};
+   };
+   return {signed_by(base_tester::get_private_key(contract, "active")),
+           signed_by(base_tester::get_private_key<fc::crypto::r1::private_key_shim>(contract, "active")),
+           signed_by(webauthn_key()),
+           signed_by(base_tester::get_private_key<fc::em::private_key_shim>(contract, "active"))};
+}
+
+/// A contract that aborts unless recover_key returns @p expected for @p sig.
+std::string recover_key_returning(const bytes& sig, int32_t expected) {
+   return wast_calling("recover_key", "(param i32 i32 i32 i32 i32 i32) (result i32)",
+                       fmt::format("(if (i32.ne (call $f (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) "
+                                   "(i32.const {}) (i32.const {})) (i32.const {})) (then (unreachable)))",
+                                   digest_offset, digest_size, data_offset, sig.size(), recovered_key_offset,
+                                   recovered_key_capacity, expected),
+                       sig);
+}
+
+/// A contract that calls assert_recover_key with @p sig and @p public_key.
+std::string assert_recover_key_with(const bytes& sig, const bytes& public_key) {
+   bytes data = sig;
+   data.insert(data.end(), public_key.begin(), public_key.end());
+   return wast_calling("assert_recover_key", "(param i32 i32 i32 i32 i32 i32)",
+                       fmt::format("(call $f (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) "
+                                   "(i32.const {}) (i32.const {}))",
+                                   digest_offset, digest_size, data_offset, sig.size(), data_offset + sig.size(),
+                                   public_key.size()),
+                       data);
 }
 
 struct value_tester : validating_tester {
@@ -710,6 +753,59 @@ BOOST_FIXTURE_TEST_CASE(recover_key_returns_failure_on_trailing_bytes, value_tes
    const auto key = get_private_key(contract, "active");
    run(recover(fc::raw::pack(key.sign(digest_type{})), recovered));
    run(recover(pack_with_junk(key.sign(digest_type{})), not_recovered));
+} FC_LOG_AND_RETHROW() }
+
+// recover_key and assert_recover_key take either s of an ECDSA signature: n - s with the other recovery id recovers the
+// same key.
+BOOST_FIXTURE_TEST_CASE(high_s_signatures_recover_the_signing_key, value_tester) { try {
+   for (const ecdsa_signature& signed_digest : ecdsa_signatures()) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(signed_digest.type)) {
+         const int32_t key_size = static_cast<int32_t>(signed_digest.public_key.size());
+         BOOST_REQUIRE_LE(key_size, recovered_key_capacity);
+
+         const bytes high_s = ecdsa_forms::high_s_form(signed_digest.signature, signed_digest.type);
+         BOOST_CHECK_NO_THROW(run(recover_key_returning(high_s, key_size)));
+         BOOST_CHECK_NO_THROW(run(assert_recover_key_with(high_s, signed_digest.public_key)));
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
+// recover_key and assert_recover_key take r and s in [1, n-1] only. libsecp256k1 checks K1 and EM signatures.
+BOOST_FIXTURE_TEST_CASE(signature_scalars_outside_the_group_order_recover_no_key, value_tester) { try {
+   using ecdsa_forms::part;
+   using ecdsa_forms::scalar;
+   using sig_type = fc::crypto::signature::sig_type;
+   const scalar one = ecdsa_forms::small_scalar(1);
+
+   for (const ecdsa_signature& signed_digest : ecdsa_signatures()) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(signed_digest.type)) {
+         const scalar& order = ecdsa_forms::order_of(signed_digest.type);
+         const bool on_secp256k1 = signed_digest.type == sig_type::k1 || signed_digest.type == sig_type::em;
+
+         for (const part which : {part::r, part::s}) {
+            for (const scalar& outside : {scalar{}, order}) {
+               BOOST_TEST_CONTEXT(magic_enum::enum_name(which) << (outside == order ? " = n" : " = 0")) {
+                  const bytes sig = ecdsa_forms::with(signed_digest.signature, signed_digest.type, which, outside);
+                  BOOST_CHECK_NO_THROW(run(recover_key_returning(sig, recover_key_failure)));
+                  if (on_secp256k1) {
+                     BOOST_CHECK_THROW(run(assert_recover_key_with(sig, signed_digest.public_key)),
+                                       fc::assert_exception);
+                  } else {
+                     BOOST_CHECK_EXCEPTION(run(assert_recover_key_with(sig, signed_digest.public_key)), fc::exception,
+                                           fc_exception_message_contains(std::string{ecdsa_forms::range_error}));
+                  }
+               }
+            }
+         }
+
+         // any s in [1, n-1] recovers some key
+         for (const scalar& inside : {one, ecdsa_forms::subtract(order, one)}) {
+            const bytes sig = ecdsa_forms::with(signed_digest.signature, signed_digest.type, part::s, inside);
+            const int32_t key_size = static_cast<int32_t>(signed_digest.public_key.size());
+            BOOST_CHECK_NO_THROW(run(recover_key_returning(sig, key_size)));
+         }
+      }
+   }
 } FC_LOG_AND_RETHROW() }
 
 // Correct WebAuthn signatures on both sides of config::max_signature_variable_size isolate the size rule. run()

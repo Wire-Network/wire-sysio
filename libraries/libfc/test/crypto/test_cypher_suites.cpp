@@ -12,7 +12,10 @@
 #include <fc/io/datastream.hpp>
 #include <fc/io/raw.hpp>
 
+#include <magic_enum/magic_enum.hpp>
 #include <secp256k1.h>
+
+#include "ecdsa_forms.hpp"
 
 #include <algorithm>
 #include <array>
@@ -395,6 +398,66 @@ BOOST_AUTO_TEST_CASE(test_k1_is_canonical) try {
          ecc::compact_signature overflow = sig;
          std::fill_n(overflow.begin() + offset, k1_scalar_size, 0xff);
          BOOST_TEST(!ecc::public_key::is_canonical(overflow));
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
+namespace {
+/// The key types whose signatures are ECDSA with a recovery id.
+constexpr std::array ecdsa_key_types{private_key::key_type::k1, private_key::key_type::r1, private_key::key_type::em};
+} // namespace
+
+// Recovery takes either s: n - s with the other recovery id recovers the same key.
+BOOST_AUTO_TEST_CASE(test_high_s_recovers_the_signing_key) try {
+   const sha256 digest = sha256::hash(std::string("high s"));
+   for (const private_key::key_type type : ecdsa_key_types) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(type)) {
+         const private_key key = private_key::generate(type);
+         const signature sig = key.sign(digest);
+         const std::vector<char> packed = fc::raw::pack(sig);
+         const std::vector<char> high_s = ecdsa_forms::high_s_form(packed, sig.type());
+
+         // signing writes the low s, so n - s is the high one
+         BOOST_TEST((ecdsa_forms::get(high_s, sig.type(), ecdsa_forms::part::s) >
+                     ecdsa_forms::get(packed, sig.type(), ecdsa_forms::part::s)));
+         BOOST_TEST((public_key::recover(fc::raw::unpack<signature>(high_s), digest) == key.get_public_key()));
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
+// Recovery takes r and s in [1, n-1] only. libsecp256k1 checks K1 and EM signatures.
+BOOST_AUTO_TEST_CASE(test_signature_scalar_range) try {
+   using ecdsa_forms::part;
+   using ecdsa_forms::scalar;
+   const sha256 digest = sha256::hash(std::string("scalar range"));
+   for (const private_key::key_type type : ecdsa_key_types) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(type)) {
+         const signature sig = private_key::generate(type).sign(digest);
+         const signature::sig_type signature_type = sig.type();
+         const std::vector<char> packed = fc::raw::pack(sig);
+         const scalar& order = ecdsa_forms::order_of(signature_type);
+         const scalar one = ecdsa_forms::small_scalar(1);
+
+         for (const part which : {part::r, part::s}) {
+            BOOST_TEST_CONTEXT(magic_enum::enum_name(which)) {
+               for (const scalar& outside : {scalar{}, order}) {
+                  const std::string error =
+                     ecdsa_forms::recovery_error(ecdsa_forms::with(packed, signature_type, which, outside), digest);
+                  BOOST_TEST(!error.empty());
+                  if (signature_type == signature::sig_type::r1)
+                     BOOST_TEST(error.find(ecdsa_forms::range_error) != std::string::npos);
+               }
+               for (const scalar& inside : {one, ecdsa_forms::subtract(order, one)}) {
+                  const std::string error =
+                     ecdsa_forms::recovery_error(ecdsa_forms::with(packed, signature_type, which, inside), digest);
+                  BOOST_TEST(error.find(ecdsa_forms::range_error) == std::string::npos);
+                  // any s recovers some key; an r recovers one only when it is the x of a curve point, as 1 is on
+                  // secp256k1 (K1, EM) but not on P-256 (R1)
+                  if (which == part::s || (inside == one && signature_type != signature::sig_type::r1))
+                     BOOST_TEST(error.empty());
+               }
+            }
+         }
       }
    }
 } FC_LOG_AND_RETHROW();
