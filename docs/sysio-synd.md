@@ -218,12 +218,15 @@ envelope for an epoch only after accepting the depot's, so the row is consumed o
 of its outpost, oldest first, before writing its own. Nothing else erases them: the rows left when
 desyndication to an outpost stops stay until the next one.
 
-**Repairing a release.** Paying and storing need nothing on the depot. A release the outpost dropped, or
-one an outpost never consumes, is repaired by governance (`sysio`):
+**Repairing a release.** Paying and storing need nothing on the depot. A release the outpost consumed and
+dropped is repaired by governance (`sysio`):
 
-- `refundreturn(request_id)`, while the row exists: restores the exact stored net amount to the original
-  holder and erases the row in the same action. The fee stays charged, a failed mint rolls back the
-  erase, and a repeat fails.
+- `refundreturn(request_id)`, while the row exists and once the outpost has consumed the envelope that
+  carried it: restores the exact stored net amount to the original holder and erases the row in the same
+  action. The fee stays charged, a failed mint rolls back the erase, and a repeat fails. It refuses a
+  return still queued (`sent_epoch` 0) or in an envelope the outpost has not accepted yet: until then the
+  release still ships and pays, so a refund would pay twice. A release whose envelope the outpost never
+  consumes stays in transit: `refundreturn` cannot reach it.
 - `sysio.liq::recredit(holder, quantity)`, once the row has expired: the holder and net amount come from
   the request's `desyndicate` trace and the outpost's drop event. It has no request-level deduplication,
   so never use it for a request that still has a row.
