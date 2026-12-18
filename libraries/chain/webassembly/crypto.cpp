@@ -14,7 +14,10 @@
 #include <openssl/blake2.h>
 
 #include <algorithm>
+#include <limits>
+#include <new>
 #include <span>
+#include <tuple>
 
 namespace {
    using sysio::chain::span;
@@ -67,6 +70,25 @@ namespace {
                  "{}: {} must be a nonzero multiple of {} bytes, got {}", intrinsic, what, element_size, list.size());
       return list.size() / element_size;
    }
+
+   /// Most bytes fc::raw reads for one unsigned_int: seven bits of the 32-bit value per byte.
+   constexpr size_t varint_bits_per_byte = 7;
+   constexpr size_t max_varint_size =
+      (std::numeric_limits<uint32_t>::digits + varint_bits_per_byte - 1) / varint_bits_per_byte;
+
+   /// Largest packed signature whose variable-size component is within config::max_signature_variable_size: a
+   /// WebAuthn signature, whose authenticator data and client data make up that component, each behind a length
+   /// prefix, after the variant index and the compact signature. Every other signature type is smaller.
+   constexpr size_t max_packed_signature_size = max_varint_size + sizeof(fc::crypto::r1::compact_signature) +
+                                               2 * max_varint_size +
+                                               sysio::chain::config::max_signature_variable_size;
+
+   /// Largest packed public key that can equal one recovered from such a signature: a WebAuthn key, whose relying
+   /// party ID is part of the client data, behind a length prefix. Every other key type is smaller.
+   constexpr size_t max_packed_public_key_size =
+      max_varint_size + std::tuple_size_v<fc::crypto::webauthn::public_key::public_key_data_type> +
+      sizeof(fc::crypto::webauthn::public_key::user_presence_t) + max_varint_size +
+      sysio::chain::config::max_signature_variable_size;
 }
 
 namespace sysio::chain::webassembly {
@@ -87,6 +109,11 @@ namespace sysio::chain::webassembly {
                                        span<const char> sig,
                                        span<const char> pub ) const {
       const auto digest = to_digest<fc::sha256>( digest_bytes, "assert_recover_key", "digest" );
+      SYS_ASSERT( sig.size() <= max_packed_signature_size, sig_variable_size_limit_exception,
+                  "packed signature size ({}) greater than maximum ({})", sig.size(), max_packed_signature_size );
+      SYS_ASSERT( pub.size() <= max_packed_public_key_size, sig_variable_size_limit_exception,
+                  "packed public key size ({}) greater than maximum ({})", pub.size(), max_packed_public_key_size );
+
       fc::crypto::signature s;
       fc::crypto::public_key p;
       fc::datastream<const char*> ds( sig.data(), sig.size() );
@@ -125,13 +152,18 @@ namespace sysio::chain::webassembly {
       // over config::max_signature_variable_size, recovery math) return -1, so callers can accept untrusted signatures
       // without aborting the transaction. Contracts that want an abort use assert_recover_key.
       const auto digest = to_digest<fc::sha256>( digest_bytes, "recover_key", "digest" );
+      if ( sig.size() > max_packed_signature_size )
+         return return_code::failure;  // larger than any signature within config::max_signature_variable_size
+
       fc::crypto::signature s;
       try {
          fc::datastream<const char*> ds( sig.data(), sig.size() );
          fc::raw::unpack( ds, s );
          if ( ds.remaining() != 0 )
             return return_code::failure;  // trailing bytes
-      } catch ( const fc::exception& ) {
+      } catch ( const std::bad_alloc& ) {
+         throw;
+      } catch ( const std::exception& ) {
          return return_code::failure;  // empty / truncated / bad-variant-tag sig
       }
 
@@ -148,8 +180,10 @@ namespace sysio::chain::webassembly {
       fc::crypto::public_key recovered;
       try {
          recovered = fc::crypto::public_key::recover( s, digest );
-      } catch ( const fc::exception& ) {
-         return return_code::failure;  // bad recovery byte / off-curve r,s / ed25519 verify failure
+      } catch ( const std::bad_alloc& ) {
+         throw;
+      } catch ( const std::exception& ) {
+         return return_code::failure;  // bad recovery byte / off-curve r,s / ed25519 verify failure / bad client data
       }
 
       return static_cast<int32_t>( copy_to_buffer( fc::raw::pack( recovered ), pub ) );

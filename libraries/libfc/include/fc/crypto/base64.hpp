@@ -299,6 +299,8 @@ inline RetString decode(const String& encoded_string, bool remove_linebreaks, bo
       // The last chunk produces at least one and up to three bytes.
       //
 
+      // One character holds six bits, less than a byte.
+      FC_ASSERT(pos + 1 < length_of_string, "encountered truncated base64 group");
       size_t pos_of_char_1 = pos_of_char(encoded_string.at(pos + 1), url);
 
       //

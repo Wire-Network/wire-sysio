@@ -22,6 +22,10 @@ constexpr uint64_t single_call_work_limit = uint64_t{1} << 16;
 constexpr unsigned window_bits = 4;
 static_assert(CHAR_BIT % window_bits == 0, "a window must not straddle two exponent bytes");
 
+/// Leading zero bytes of the exponent skipped between yields: the block size of the chain's deadline checks while
+/// hashing, sysio::chain::config::hashing_checktime_block_size.
+constexpr size_t zero_scan_block_size = 10 * 1024;
+
 constexpr unsigned windows_per_byte = CHAR_BIT / window_bits;
 constexpr unsigned window_mask      = (1u << window_bits) - 1;
 constexpr size_t   window_values    = size_t{1} << window_bits;
@@ -55,10 +59,18 @@ void import_big_endian(gmp_integer& out, std::span<const char> data) {
                  data.data());
 }
 
-/// The bytes of a big-endian integer from its first nonzero byte on.
-std::span<const char> without_leading_zeros(std::span<const char> value) {
-   const auto first = std::find_if(value.begin(), value.end(), [](char c) { return c != 0; });
-   return value.subspan(static_cast<size_t>(first - value.begin()));
+/// The bytes of a big-endian integer from its first nonzero byte on. `yield` runs after each all-zero block of at most
+/// `zero_scan_block_size` bytes.
+std::span<const char> without_leading_zeros(std::span<const char> value, const yield_function_t& yield) {
+   while (!value.empty()) {
+      const std::span<const char> block = value.first(std::min(value.size(), zero_scan_block_size));
+      const auto nonzero = std::find_if(block.begin(), block.end(), [](char c) { return c != 0; });
+      value = value.subspan(static_cast<size_t>(nonzero - block.begin()));
+      if (nonzero != block.end())
+         break;
+      yield();
+   }
+   return value;
 }
 
 /// Bit length of a big-endian integer that has no leading zero byte.
@@ -134,7 +146,7 @@ std::variant<modular_arithmetic_error, bytes> modexp(std::span<const char> base,
    if (mpz_sgn(mod.get()) == 0)
       return output;
 
-   const std::span<const char> significant_exponent = without_leading_zeros(exponent);
+   const std::span<const char> significant_exponent = without_leading_zeros(exponent, yield);
    gmp_integer                 result;
    if (fits_single_call(bit_length(significant_exponent), mpz_size(mod.get()))) {
       gmp_integer b;
