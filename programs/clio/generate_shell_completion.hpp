@@ -2,17 +2,30 @@
 
 #include <sstream>
 #include <string>
+#include <string_view>
 
 namespace detail {
 
-inline auto escape_single_quote = [](std::string s) {
+/// Replace every single quote in `s` with `replacement`.
+inline std::string replace_single_quotes(std::string s, std::string_view replacement) {
    size_t pos = 0;
-   while ((pos = s.find("'", pos)) != std::string::npos) {
-      s.replace(pos, 1, "\\'");
-      pos += 2;
+   while ((pos = s.find('\'', pos)) != std::string::npos) {
+      s.replace(pos, 1, replacement);
+      pos += replacement.size();
    }
    return s;
-};
+}
+
+/// Escape `s` for a single-quoted fish word, where `\'` is a literal quote.
+inline std::string escape_fish_single_quote(std::string s) {
+   return replace_single_quotes(std::move(s), "\\'");
+}
+
+/// Escape `s` for a single-quoted zsh word. zsh has no escape inside single quotes, so each quote closes the
+/// word, adds an escaped quote and reopens it.
+inline std::string escape_zsh_single_quote(std::string s) {
+   return replace_single_quotes(std::move(s), "'\\''");
+}
 
 } // namespace detail
 
@@ -141,7 +154,7 @@ inline void generate_zsh_completion(const CLI::App& app) {
    // Add top-level subcommands
    for (auto* sc : app.get_subcommands({})) {
       if (!sc->get_name().empty()) {
-         std::string desc = detail::escape_single_quote(sc->get_description());
+         std::string desc = detail::escape_zsh_single_quote(sc->get_description());
          std::cout << "        '" << sc->get_name() << ":" << desc << "'\n";
       }
    }
@@ -152,7 +165,7 @@ inline void generate_zsh_completion(const CLI::App& app) {
    // Add top-level options
    for (auto* opt : app.get_options({})) {
       if (opt->nonpositional()) {
-         std::string desc = detail::escape_single_quote(opt->get_description());
+         std::string desc = detail::escape_zsh_single_quote(opt->get_description());
          for (auto& l : opt->get_lnames()) {
             std::cout << "        '--" << l << "[" << desc << "]' \\\n";
          }
@@ -191,7 +204,7 @@ inline void generate_zsh_completion(const CLI::App& app) {
             << "                    subcommands=(\n";
          for (auto* ssc : sc->get_subcommands({})) {
             if (!ssc->get_name().empty()) {
-               std::string desc = detail::escape_single_quote(ssc->get_description());
+               std::string desc = detail::escape_zsh_single_quote(ssc->get_description());
                std::cout << "                        '" << ssc->get_name() << ":" << desc << "'\n";
             }
          }
@@ -260,7 +273,7 @@ inline void generate_fish_completion(const CLI::App& app) {
    // Root options
    for (auto* opt : app.get_options({})) {
       if (opt->nonpositional()) {
-         std::string desc = detail::escape_single_quote(opt->get_description());
+         std::string desc = detail::escape_fish_single_quote(opt->get_description());
          for (auto& l : opt->get_lnames()) {
             std::cout << "complete -c clio -f -l " << l;
             if (!desc.empty())
@@ -299,7 +312,7 @@ inline void generate_fish_completion(const CLI::App& app) {
 
       for (auto* opt : sc->get_options({})) {
          if (opt->nonpositional()) {
-            std::string desc = detail::escape_single_quote(opt->get_description());
+            std::string desc = detail::escape_fish_single_quote(opt->get_description());
             for (auto& l : opt->get_lnames()) {
                std::cout << "complete -c clio -n '__fish_seen_subcommand_from " << sc->get_name() << "'"
                   << " -f -l " << l;

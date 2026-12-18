@@ -4,6 +4,7 @@
 #include <sysio/chain/config.hpp>
 #include <sysio/chain/fork_database.hpp>
 #include <memory>
+#include <optional>
 
 #include <fc/bitutil.hpp>
 #include <fc/filesystem.hpp>
@@ -65,10 +66,10 @@ void blocklog_actions::setup(CLI::App& app) {
    sub->add_option("--blocks-dir", opt->blocks_dir, "The location of the blocks directory (absolute path or relative to the current directory).");
 
    // subcommand - print log
-   auto* print_log = sub->add_subcommand("print-log", "Print  blocks.log as JSON")->callback([err_guard]() { err_guard(&blocklog_actions::read_log); });
+   auto* print_log = sub->add_subcommand("print-log", "Print the blocks of blocks.log and the fork database as JSON")->callback([err_guard]() { err_guard(&blocklog_actions::read_log); });
    print_log->add_option("--output-file,-o", opt->output_file, "The file to write the output to (absolute or relative path).  If not specified then output is to stdout.");
-   print_log->add_option("--first,-f", opt->first_block, "The first block number to log or the first to keep if trim-blocklog.");
-   print_log->add_option("--last,-l", opt->last_block, "The last block number to log or the last to keep if trim-blocklog.");
+   print_log->add_option("--first,-f", opt->first_block, "The first block number to print.");
+   print_log->add_option("--last,-l", opt->last_block, "The last block number to print.");
    print_log->add_flag("--no-pretty-print", opt->no_pretty_print, "Do not pretty print the output.  Useful if piping to jq to improve performance.");
    print_log->add_flag("--as-json-array", opt->as_json_array, "Print out json blocks wrapped in json array (otherwise the output is free-standing json objects).");
 
@@ -85,18 +86,18 @@ void blocklog_actions::setup(CLI::App& app) {
       ->transform(CLI::CheckedTransformer(print_from_map, CLI::ignore_case));
 
    // subcommand - make index
-   auto* make_index = sub->add_subcommand("make-index", "Create blocks.index from blocks.log. Must give 'blocks-dir'. Give 'output-file' relative to current directory or absolute path (default is <blocks-dir>/blocks.index).")->callback([err_guard]() { err_guard(&blocklog_actions::make_index); });
-   make_index->add_option("--output-file,-o", opt->output_file, "The file to write the output to (absolute or relative path).  If not specified then output is to stdout.");
+   auto* make_index = sub->add_subcommand("make-index", "Create blocks.index from blocks.log in 'blocks-dir', writing it to <blocks-dir>/blocks.index unless 'output-file' is given.")->callback([err_guard]() { err_guard(&blocklog_actions::make_index); });
+   make_index->add_option("--output-file,-o", opt->output_file, "The file to write the index to (absolute or relative path).  If not specified then the index is written to <blocks-dir>/blocks.index.");
 
    // subcommand - trim blocklog
-   auto* trim_blocklog = sub->add_subcommand("trim-blocklog", "Trim blocks.log and blocks.index. Must give 'blocks-dir' and 'first' and/or 'last'.")->callback([err_guard]() { err_guard(&blocklog_actions::trim_blocklog); });
-   trim_blocklog->add_option("--first,-f", opt->first_block, "The first block number to keep.")->required();
-   trim_blocklog->add_option("--last,-l", opt->last_block, "The last block number to keep.")->required();
+   auto* trim_blocklog = sub->add_subcommand("trim-blocklog", "Trim blocks.log and blocks.index in 'blocks-dir' to blocks 'first' through 'last'. Must give both 'first' and 'last'.")->callback([err_guard]() { err_guard(&blocklog_actions::trim_blocklog); });
+   trim_blocklog->add_option("--first,-f", opt->first_block, "The first block number to keep, or 0 to keep the log's first block.")->required();
+   trim_blocklog->add_option("--last,-l", opt->last_block, "The last block number to keep, or 4294967295 to keep the log's last block.")->required();
 
    // subcommand - extract blocks
-   auto* extract_blocks = sub->add_subcommand("extract-blocks", "Extract range of blocks from blocks.log and write to output-dir.  Must give 'first' and/or 'last'.")->callback([err_guard]() { err_guard(&blocklog_actions::extract_blocks); });
-   extract_blocks->add_option("--first,-f", opt->first_block, "The first block number to keep.")->required();
-   extract_blocks->add_option("--last,-l", opt->last_block, "The last block number to keep.")->required();
+   auto* extract_blocks = sub->add_subcommand("extract-blocks", "Extract blocks 'first' through 'last' of blocks.log in 'blocks-dir' to a block log and index in 'output-dir'. Must give both 'first' and 'last'.")->callback([err_guard]() { err_guard(&blocklog_actions::extract_blocks); });
+   extract_blocks->add_option("--first,-f", opt->first_block, "The first block number to extract; it must be in the log.")->required();
+   extract_blocks->add_option("--last,-l", opt->last_block, "The last block number to extract; a block past the end of the log extracts through the log's last block.")->required();
    extract_blocks->add_option("--output-dir", opt->output_dir, "The output directory for the block log extracted from blocks-dir.")->required();
 
    // subcommand - split blocks
@@ -250,27 +251,53 @@ int blocklog_actions::do_vacuum() {
 }
 
 int blocklog_actions::read_log() {
-   initialize();
+   const bool print_log     = opt->print_from == print_from_t::both || opt->print_from == print_from_t::block_log;
+   const bool print_fork_db = opt->print_from == print_from_t::both || opt->print_from == print_from_t::fork_db;
+
+   report_time rt(print_log && print_fork_db ? "reading both block log and fork_db"
+                                             : (print_log ? "reading block log" : "reading fork_db"));
+
+   // open and check both sources before writing any output
+   std::optional<block_log> block_logger;
+   uint32_t                 log_head_num = 0;
+   if (print_log) {
+      block_logger.emplace(opt->blocks_dir, opt->blog_conf);
+      const signed_block_ptr head = block_logger->read_head();
+      SYS_ASSERT(head, block_log_exception, "No blocks found in block log");
+      log_head_num = head->block_num();
+      ilog("existing block log contains block num {} through block num {}", block_logger->first_block_num(),
+           log_head_num);
+   }
+
+   // newest block first
+   block_branch_t fork_db_branch;
+   const std::filesystem::path fork_db_dir =
+      std::filesystem::path(opt->blocks_dir) / config::reversible_blocks_dir_name;
+   if (print_fork_db && std::filesystem::exists(fork_db_dir / config::fork_db_filename)) {
+      ilog("opening fork_db");
+      fork_database_t fork_db(fork_db_dir);
+      fork_db.open([](block_timestamp_type timestamp, const flat_set<digest_type>& cur_features,
+                      const vector<digest_type>& new_features) {});
+      fork_db_branch = fork_db.fetch_branch_from_head();
+      if (fork_db_branch.empty()) {
+         elog("no blocks available in reversible block database: only block_log blocks are available");
+      } else {
+         const uint32_t fork_db_first_num = fork_db_branch.back()->block_num();
+         ilog("existing reversible fork_db block num {} through block num {} ", fork_db_first_num,
+              fork_db_branch.front()->block_num());
+         SYS_ASSERT(!print_log || log_head_num + 1 == fork_db_first_num, block_log_exception,
+                    "fork_db does not start at end of block log");
+      }
+   }
 
    std::ofstream output_blocks;
-   std::ostream* out;
-   if(!opt->output_file.empty()) {
-      output_blocks.open(opt->output_file.c_str());
-      if(output_blocks.fail()) {
-         std::ostringstream ss;
-         ss << "Unable to open file '" << opt->output_file << "'";
-         throw std::runtime_error(ss.str());
-      }
-      out = &output_blocks;
-   } else
-      out = &std::cout;
+   if (!opt->output_file.empty())
+      output_blocks = open_output_file(opt->output_file);
+   std::ostream& out = output_blocks.is_open() ? output_blocks : std::cout;
 
-   if(opt->as_json_array)
-      *out << "[";
-   uint32_t block_num = (opt->first_block < 1) ? 1 : opt->first_block;
-   signed_block_ptr next;
    fc::variant pretty_output;
-   auto print_block = [&](signed_block_ptr& next) {
+   bool contains_obj = false;
+   auto print_block = [&](const signed_block_ptr& next) {
       abi_serializer::to_variant(
             *next,
             pretty_output,
@@ -280,80 +307,41 @@ int blocklog_actions::read_log() {
       const uint32_t ref_block_prefix = block_id._hash[1];
       const auto enhanced_object = fc::mutable_variant_object("block_num", next->block_num())("id", block_id)("ref_block_prefix", ref_block_prefix)(pretty_output.get_object());
       fc::variant v(std::move(enhanced_object));
+      if (opt->as_json_array && contains_obj)
+         out << ",";
       if(opt->no_pretty_print)
-         *out << fc::json::to_string(v, fc::time_point::maximum());
+         out << fc::json::to_string(v, fc::time_point::maximum());
       else
-         *out << fc::json::to_pretty_string(v) << "\n";
+         out << fc::json::to_pretty_string(v) << "\n";
+      contains_obj = true;
    };
-   bool contains_obj = false;
 
-   bool print_log     = opt->print_from == print_from_t::both || opt->print_from == print_from_t::block_log;
-   bool print_fork_db = opt->print_from == print_from_t::both || opt->print_from == print_from_t::fork_db;
+   if(opt->as_json_array)
+      out << "[";
 
-   signed_block_ptr end;
-
-   report_time rt(print_log && print_fork_db ? "reading both block log and fork_db"
-                                             : (print_log ? "reading block log" : "reading fork_db"));
+   // stop at the first failed write; close_output_file, or main for stdout, reports it
    if (print_log) {
-      block_log   block_logger(opt->blocks_dir, opt->blog_conf);
-      end = block_logger.read_head();
-      SYS_ASSERT(end, block_log_exception, "No blocks found in block log");
-      SYS_ASSERT(end->block_num() > 1, block_log_exception, "Only one block found in block log");
-
-      ilog("existing block log contains block num {} through block num {}",
-           block_logger.first_block_num(), end->block_num());
-      
-      block_num = std::max(block_num, block_logger.first_block_num());
-
-      while ((block_num <= opt->last_block) && (next = block_logger.read_block_by_num(block_num))) {
-         if (opt->as_json_array && contains_obj)
-            *out << ",";
+      uint32_t block_num = std::max(opt->first_block, block_logger->first_block_num());
+      signed_block_ptr next;
+      while (out && block_num <= opt->last_block && (next = block_logger->read_block_by_num(block_num))) {
          print_block(next);
          ++block_num;
-         contains_obj = true;
       }
    }
 
-   if (print_fork_db) {
-      block_branch_t fork_db_branch;
-      if (std::filesystem::exists(std::filesystem::path(opt->blocks_dir) / config::reversible_blocks_dir_name /
-                                  config::fork_db_filename)) {
-         ilog("opening fork_db");
-         fork_database_t fork_db(std::filesystem::path(opt->blocks_dir) / config::reversible_blocks_dir_name);
-
-         fork_db.open([](block_timestamp_type timestamp, const flat_set<digest_type>& cur_features,
-                         const vector<digest_type>& new_features) {});
-
-         fork_db_branch = fork_db.fetch_branch_from_head();
-         if (fork_db_branch.empty()) {
-            elog("no blocks available in reversible block database: only block_log blocks are available");
-         } else {
-            auto first = fork_db_branch.rbegin();
-            auto last  = fork_db_branch.rend() - 1;
-            ilog("existing reversible fork_db block num {} through block num {} ",
-                 (*first)->block_num(), (*last)->block_num());
-            if (print_log) {
-               SYS_ASSERT(end->block_num() + 1 == (*first)->block_num(), block_log_exception,
-                          "fork_db does not start at end of block log");
-            } else {
-               block_num = (*first)->block_num();
-            }
-
-            for (auto bitr = fork_db_branch.rbegin(); bitr != fork_db_branch.rend() && block_num <= opt->last_block;
-                 ++bitr) {
-               if (opt->as_json_array && contains_obj)
-                  *out << ",";
-               auto& next = *bitr;
-               print_block(next);
-               ++block_num;
-               contains_obj = true;
-            }
-         }
-      }
+   for (auto bitr = fork_db_branch.rbegin(); out && bitr != fork_db_branch.rend(); ++bitr) {
+      const uint32_t block_num = (*bitr)->block_num();
+      if (block_num < opt->first_block)
+         continue;
+      if (block_num > opt->last_block)
+         break;
+      print_block(*bitr);
    }
 
    if(opt->as_json_array)
-      *out << "]\n";
+      out << "]\n";
+   if (output_blocks.is_open())
+      close_output_file(output_blocks, opt->output_file);
    rt.report();
 
    return 0;

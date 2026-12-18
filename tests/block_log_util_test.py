@@ -2,8 +2,10 @@
 
 import time
 import os
+import shutil
 import signal
 import subprocess
+import tempfile
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
 from TestHarness.testUtils import BlockLogAction
@@ -103,6 +105,44 @@ try:
     forkdb_head = fork_db_only[-1]["block_num"]
     assert forkdb_head >= headBlockNum and forkdb_head <= headBlockNum + 3, \
         f"last block number {forkdb_head} of fork_db_only is expected to be headBlockNum {headBlockNum}, or maybe a few after if head advanced after getInfo"
+
+    Print("print-log applies --first and --last to the block numbers of both sources")
+    logNums=[b["block_num"] for b in blockLog_only]
+    forkNums=[b["block_num"] for b in fork_db_only]
+    numsBySource={BlockLogAction.return_blocks: logNums + forkNums,
+                  BlockLogAction.return_blocks_only_log: logNums,
+                  BlockLogAction.return_blocks_only_fork_db: forkNums}
+    logLast, forkFirst, forkLast = logNums[-1], forkNums[0], forkNums[-1]
+    bounds=[(1, 1), (logLast, logLast), (forkFirst, forkFirst), (forkLast, forkLast),  # single heights
+            (logLast, forkFirst),                                                      # log/fork_db boundary
+            (forkLast, forkLast + 10), (forkLast + 1, None), (forkLast + 1, forkLast + 10)]  # past head
+    for first, last in bounds:
+        for blockLogAction, nums in numsBySource.items():
+            blocks=cluster.getBlockLog(0, blockLogAction=blockLogAction, first=first, last=last, exitOnError=True)
+            printed=[b["block_num"] for b in blocks]
+            expected=[n for n in nums if first <= n and (last is None or n <= last)]
+            assert printed == expected, \
+                f"{blockLogAction} --first {first} --last {last} printed {printed}, expected {expected}"
+
+    Print("print-log prints a block log that holds a single block")
+    with tempfile.TemporaryDirectory() as singleBlockParent:
+        for keep in [1, logLast // 2]:
+            singleBlockDir=os.path.join(singleBlockParent, str(keep))
+            os.mkdir(singleBlockDir)
+            for name in ["blocks.log", "blocks.index"]:
+                shutil.copyfile(os.path.join(Utils.getNodeDataDir(0, "blocks"), name),
+                                os.path.join(singleBlockDir, name))
+            Utils.getBlockLog(singleBlockDir, blockLogAction=BlockLogAction.trim, first=keep, last=keep,
+                              throwException=True)
+            output=Utils.getBlockLog(singleBlockDir, blockLogAction=BlockLogAction.smoke_test, exitOnError=True)
+            assert "no problems found" in output, f"smoke-test of the block {keep} log failed:\n{output}"
+            for blockLogAction in [BlockLogAction.return_blocks, BlockLogAction.return_blocks_only_log]:
+                for first, last, expected in [(None, None, [keep]), (keep, keep, [keep]), (keep + 1, None, [])]:
+                    blocks=Utils.getBlockLog(singleBlockDir, blockLogAction=blockLogAction, first=first, last=last,
+                                             exitOnError=True)
+                    printed=[b["block_num"] for b in blocks]
+                    assert printed == expected, \
+                        f"{blockLogAction} --first {first} --last {last} of block {keep}: {printed}, expected {expected}"
 
     output=cluster.getBlockLog(0, blockLogAction=BlockLogAction.smoke_test)
     expectedStr="no problems found"

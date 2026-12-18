@@ -159,9 +159,10 @@ BOOST_AUTO_TEST_CASE(produced_and_aborted_block_metrics) {
       return recorded.trxs_produced() == num_trxs && recorded.produced_reported();
    }));
 
-   // abort the pending block, recording its number; between blocks there is none to abort, so try again
+   // abort the pending block, recording its number; none is built while the producer waits for the production window
+   // of a round's first block, so poll until one is
    uint32_t aborted_num = 0;
-   for (size_t attempt = 0; attempt < 10 && aborted_num == 0; ++attempt) {
+   BOOST_REQUIRE(test::wait_until([&]() {
       std::shared_ptr<std::promise<uint32_t>> aborted_promise = std::make_shared<std::promise<uint32_t>>();
       std::future<uint32_t>                   aborted_fut     = aborted_promise->get_future();
       app->post(priority::high, [aborted_promise, prod_plug, chain_plug]() {
@@ -176,8 +177,8 @@ BOOST_AUTO_TEST_CASE(produced_and_aborted_block_metrics) {
       });
       BOOST_REQUIRE(aborted_fut.wait_for(30s) == std::future_status::ready);
       aborted_num = aborted_fut.get();
-   }
-   BOOST_REQUIRE_GT(aborted_num, 0u);
+      return aborted_num > 0;
+   }));
    BOOST_REQUIRE(test::wait_until([&]() { return recorded.aborted_block(aborted_num).has_value(); }));
 
    on_exit.cancel();

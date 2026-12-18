@@ -52,6 +52,10 @@ private:
 
 } // namespace test_control_apis
 
+/// Rename every action named `from` in `trx` to `to`; every other action keeps its name and position.
+/// @return whether any action was renamed
+bool rename_actions(chain::transaction& trx, chain::name from, chain::name to);
+
 
 class test_control_plugin : public plugin<test_control_plugin> {
 public:
