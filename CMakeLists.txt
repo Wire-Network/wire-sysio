@@ -60,6 +60,11 @@ add_p_test(NAME sysio_tester_boost_version_test
                    -DSYSIO_TESTER=${CMAKE_BINARY_DIR}/lib/cmake/sysio/SysioTester.cmake -DBOOST_VERSION=${BOOST_VERSION}
                    -DWORK_DIR=${CMAKE_BINARY_DIR}/cmake-test/sysio-tester-boost-version
                    -P ${CMAKE_SOURCE_DIR}/cmake/test/sysio-tester-boost-version-test.cmake)
+add_p_test(NAME sysio_tester_vcpkg_triplet_test
+           COMMAND ${CMAKE_COMMAND} -DGENERATOR=${CMAKE_GENERATOR} -DCXX=${CMAKE_CXX_COMPILER}
+                   -DTEMPLATE=${CMAKE_SOURCE_DIR}/cmake/SysioTester.cmake.in -DBOOST_VERSION=${BOOST_VERSION}
+                   -DWORK_DIR=${CMAKE_BINARY_DIR}/cmake-test/sysio-tester-vcpkg-triplet
+                   -P ${CMAKE_SOURCE_DIR}/cmake/test/sysio-tester-vcpkg-triplet-test.cmake)
 
 set(CLI_CLIENT_EXECUTABLE_NAME clio)
 set(NODE_EXECUTABLE_NAME nodeop)
