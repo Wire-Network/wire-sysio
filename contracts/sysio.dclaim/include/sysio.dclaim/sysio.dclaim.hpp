@@ -88,11 +88,11 @@ namespace sysio {
       };
 
       /// Bootstrap import, authorized by the contract itself: batched credit of
-      /// pre-launch holders. An EVM address linked to an existing WIRE account
-      /// is credited to that account's `pclaims` row; any other address to its
-      /// `unmapped` row. Same `native_address` across batches sums into the
-      /// existing row. Aborts once `cap_config::imported_complete` is true (set
-      /// by `importdone`).
+      /// pre-launch holders. If AuthX resolves an EVM address to an existing
+      /// WIRE funding account, credit that account's `pclaims` row. Otherwise,
+      /// credit the `unmapped` row for `(chain, native_address)`. Same
+      /// `native_address` across batches sums into the existing row. Aborts once
+      /// `cap_config::imported_complete` is true (set by `importdone`).
       [[sysio::action]]
       void importseed(opp::types::ChainKind chain, std::vector<import_credit> credits);
 
