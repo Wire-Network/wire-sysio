@@ -448,10 +448,9 @@ re-registering before your next round costs you nothing provided you still meet 
 requirements; if governance raised a collateral minimum while you were parked, top up first.
 
 Termination does not forfeit them either, but re-registering alone does not make you payable:
-termination credits your whole bond to your `claimremit` claim, and `regoperator` starts a new
-`UNKNOWN` registration with no bond. Cancel any withdrawal still queued from before termination with
-`cancelwtdw`: the queue is per account, so it would reserve part of the new bond and be paid out of
-it when it matures. Then post every required bond again, and call `regproducer`: termination reset
+termination credits your whole bond to your `claimremit` claim, queued withdrawals included, and
+drops those withdrawals; `regoperator` starts a new `UNKNOWN` registration with no bond. Post every
+required bond again, and call `regproducer`: termination reset
 your seniority and registration order, and you accrue seniority again only once you register again.
 If your producer row was parked, the call is also what makes you payable. The held blocks are paid
 at the first payout after that. Slashing is the exception: a slashed producer can never be payable

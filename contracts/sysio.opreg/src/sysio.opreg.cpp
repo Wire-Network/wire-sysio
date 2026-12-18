@@ -281,15 +281,20 @@ uint64_t peek_next_dellog_id() {
    return opreg::opcounters_t(opreg::OPREG_ACCOUNT).get_or_default(opreg::op_counters{}).next_dellog_id;
 }
 
+/// Erase every row of `Table` that belongs to `account`, through the table's `byaccount` index.
+template <typename Table>
+void erase_account_rows(name self, name account) {
+   Table rows(self);
+   auto  by_account = rows.template get_index<"byaccount"_n>();
+   for (auto it = by_account.lower_bound(account.value); it != by_account.end() && it->account == account;) {
+      it = by_account.erase(std::move(it));
+   }
+}
+
 /// Erase every chain membership of `account`: its operator row is being pruned or replaced by a new
 /// registration, which serves no chain until it joins one.
 void erase_memberships(name self, name account) {
-   opreg::servchains_t members(self);
-   auto                by_account = members.get_index<"byaccount"_n>();
-   for (auto it = by_account.lower_bound(account.value);
-        it != by_account.end() && it->account == account;) {
-      it = by_account.erase(std::move(it));
-   }
+   erase_account_rows<opreg::servchains_t>(self, account);
 }
 
 /// Send `sysio.system::forfeitduty(account, chain_code)` inline: the account's unsettled batch duty on the
@@ -700,6 +705,23 @@ bool meets_role_min(const opreg::operator_entry& op,
       if (avail < req.min_bond) return false;
    }
    return true;
+}
+
+/// An operator's eligibility against the live configuration: `was` is whether its stored status is ACTIVE,
+/// `is` whether its available collateral now meets its role's minimum.
+struct eligibility_transition {
+   bool was;
+   bool is;
+};
+
+/// Evaluate `op` against the live configuration. An absent config is evaluated too, not skipped:
+/// `meets_role_min` reads its empty requirement vectors as "no operator of this role can activate".
+eligibility_transition live_eligibility(name self, const opreg::operator_entry& op) {
+   opreg::opconfig_t cfg_tbl(self);
+   return {
+      .was = op.status == OperatorStatus::OPERATOR_STATUS_ACTIVE,
+      .is = meets_role_min(op, cfg_tbl.get_or_default(opreg::op_config{})),
+   };
 }
 
 } // anonymous namespace
@@ -1309,16 +1331,9 @@ void reevaluate_eligibility(opreg::operators_t& ops,
                             const opreg::operator_key& op_pk,
                             name self,
                             name account) {
-   // An absent config must not silently skip evaluation: `meets_role_min` already treats a default
-   // (empty) requirement vector as "no operator of this role can activate", and a bootstrapped
-   // operator bypasses it either way. Returning early here also suppressed the producer rescore
-   // notification on chains that had not yet installed opconfig.
-   opreg::opconfig_t cfg_tbl(self);
-   auto cfg = cfg_tbl.get_or_default(opreg::op_config{});
    auto refreshed = ops.get(op_pk);
    if (refreshed.has_terminal_status()) return;
-   bool was_eligible = (refreshed.status == OperatorStatus::OPERATOR_STATUS_ACTIVE);
-   bool is_eligible  = meets_role_min(refreshed, cfg);
+   const eligibility_transition eligibility = live_eligibility(self, refreshed);
 
    name handler;
    switch (refreshed.type) {
@@ -1333,13 +1348,13 @@ void reevaluate_eligibility(opreg::operators_t& ops,
    // ACTIVE must raise that score, and a partial withdraw must lower it. `processprod` is a no-op
    // on the status when was == is; its notification is the point. Batch operators and underwriters
    // have no such score, so they keep the transition-only dispatch.
-   if (was_eligible == is_eligible && refreshed.type != OperatorType::OPERATOR_TYPE_PRODUCER) {
+   if (eligibility.was == eligibility.is && refreshed.type != OperatorType::OPERATOR_TYPE_PRODUCER) {
       return;
    }
    action(
       permission_level{self, active_permission},
       self, handler,
-      std::make_tuple(account, was_eligible, is_eligible)
+      std::make_tuple(account, eligibility.was, eligibility.is)
    ).send();
 }
 
@@ -1481,13 +1496,6 @@ void opreg::flushwtdw(uint32_t economic_epoch) {
          continue;
       }
 
-      if (op.status == OperatorStatus::OPERATOR_STATUS_TERMINATED) {
-         append_action_log(ops, op_pk, remit_action, false,
-                           "operator terminated during withdraw-wait window");
-         queue.erase(wkey);
-         continue;
-      }
-
       // Re-validate the actual stored balance covers this withdraw before subtracting. The prior
       // guard `available_inline(...) + row.amount < row.amount` was dead code — available_inline
       // is unsigned so it reduces to `available_inline(...) < 0` and never fired. Compare the real
@@ -1541,32 +1549,32 @@ namespace {
 
 /// Common body for the three eligibility callbacks. Producers additionally
 /// notify SYSTEM_ACCOUNT so the system contract sees their availability flip.
-void process_eligibility_change(name self, name account,
-                                bool was_eligible, bool is_eligible,
-                                bool notify_system) {
+///
+/// The transition is decided from the operator's live row, not from the flags the callback was
+/// queued with: inline actions that run in between can move the collateral (a deposit's transfer
+/// notification can withdraw it), so those flags may be stale.
+void process_eligibility_change(name self, name account, bool notify_system) {
    opreg::operators_t ops(self);
    auto op_pk = opreg::operator_key{account.value};
    check(ops.contains(op_pk), operator_not_found_msg);
+   const opreg::operator_entry op = ops.get(op_pk);
 
-   // Eligibility callbacks are inline today, but the terminal-state invariant
-   // belongs at the transition sink as well as at each caller. A stale or
-   // newly introduced callback must never reactivate an operator after slash
-   // or termination merely because its collateral predicate says eligible.
-   // The notification below is NOT gated on it: a producer's terminal
-   // transition is exactly what sysio.system must hear about, and slash and
-   // termination dispatch through here (`notify_producer_standing`) to say so.
-   const bool terminal = ops.get(op_pk).has_terminal_status();
-
-   auto now = current_time_ms();
-   if (!terminal && !was_eligible && is_eligible) {
-      ops.modify(same_payer, op_pk, [&](auto& o) {
-         o.status       = OperatorStatus::OPERATOR_STATUS_ACTIVE;
-         o.available_at = now;
-      });
-   } else if (!terminal && was_eligible && !is_eligible) {
-      ops.modify(same_payer, op_pk, [&](auto& o) {
-         o.status = OperatorStatus::OPERATOR_STATUS_UNKNOWN;
-      });
+   // A callback never reactivates a slashed or terminated operator, even one whose collateral
+   // predicate says eligible (a bootstrapped operator's always does). The notification below is NOT
+   // gated on it: a producer's terminal transition is exactly what sysio.system must hear about, and
+   // slash and termination dispatch through here (`notify_producer_standing`) to say so.
+   if (!op.has_terminal_status()) {
+      const eligibility_transition eligibility = live_eligibility(self, op);
+      if (!eligibility.was && eligibility.is) {
+         ops.modify(same_payer, op_pk, [&](auto& o) {
+            o.status       = OperatorStatus::OPERATOR_STATUS_ACTIVE;
+            o.available_at = current_time_ms();
+         });
+      } else if (eligibility.was && !eligibility.is) {
+         ops.modify(same_payer, op_pk, [&](auto& o) {
+            o.status = OperatorStatus::OPERATOR_STATUS_UNKNOWN;
+         });
+      }
    }
 
    // Notify OUTSIDE the transition branches. sysio.system rescores the producer's rank from its
@@ -1581,19 +1589,19 @@ void process_eligibility_change(name self, name account,
 
 } // anonymous namespace
 
-void opreg::processprod(name account, bool was_eligible, bool is_eligible) {
+void opreg::processprod(name account, bool, bool) {
    require_auth(get_self());
-   process_eligibility_change(get_self(), account, was_eligible, is_eligible, /*notify_system*/ true);
+   process_eligibility_change(get_self(), account, /*notify_system*/ true);
 }
 
-void opreg::processbatch(name account, bool was_eligible, bool is_eligible) {
+void opreg::processbatch(name account, bool, bool) {
    require_auth(get_self());
-   process_eligibility_change(get_self(), account, was_eligible, is_eligible, /*notify_system*/ false);
+   process_eligibility_change(get_self(), account, /*notify_system*/ false);
 }
 
-void opreg::processuw(name account, bool was_eligible, bool is_eligible) {
+void opreg::processuw(name account, bool, bool) {
    require_auth(get_self());
-   process_eligibility_change(get_self(), account, was_eligible, is_eligible, /*notify_system*/ false);
+   process_eligibility_change(get_self(), account, /*notify_system*/ false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,6 +1685,10 @@ void terminate_inline(name self, name account, const std::string& reason) {
          to_remit.push_back({bal.chain_code, bal.token_code, amt});
       }
    }
+   // The remit covers the queued withdrawals too, so they are dropped: one left queued would mature
+   // against a later registration of the account and debit that registration's collateral. An operator
+   // queues at most `MAX_OUTSTANDING_WITHDRAWS_PER_COLLATERAL_BUCKET` per collateral bucket.
+   erase_account_rows<opreg::wtdwqueue_t>(self, account);
 
    // Settle earned shadow yield alongside principal, up to the yield pool balance.
    // Uncovered yield stays banked for claimyield indefinitely, including after operator removal.
