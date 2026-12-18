@@ -380,8 +380,10 @@ namespace sysio {
 
       /// Governance attests irreversible external rejection/cancellation: nothing was paid and no
       /// payable external obligation remains. Restore exactly the net burned amount to the original
-      /// holder, atomically erase the outstanding row, and reject a duplicate. Auth=sysio. No timeout
-      /// or mere queued/pending/duplicate-request observation is sufficient evidence for this action.
+      /// holder, atomically erase the outstanding row, and reject a duplicate. Auth=sysio. Refused until
+      /// the outpost has consumed the envelope that carried the return: before that the DESYNDICATE_LIQ
+      /// still ships or is still processed, so a refund would pay twice. No timeout or mere
+      /// pending/duplicate-request observation is sufficient evidence for this action.
       [[sysio::action]] void refundreturn(uint64_t request_id);
 
       /// Drop the envelope of outpost `chain_code`, token `token_code` and depot epoch `epoch_index`, OPEN or
@@ -479,8 +481,8 @@ namespace sysio {
 
       /// The outbound envelope of outpost `chain_code` built for depot epoch `epoch_index` carried the
       /// DESYNDICATE_LIQ attestations of `request_ids`. Each listed `returns` row of that outpost records
-      /// `epoch_index` as its `sent_epoch`, once: a row already stamped keeps its epoch. An id with no row (governance
-      /// has refunded it) or whose row belongs to another outpost is dropped with a diagnostic. Sent by
+      /// `epoch_index` as its `sent_epoch`, once: a row already stamped keeps its epoch. An id with no row, or whose
+      /// row belongs to another outpost, is dropped with a diagnostic. Sent by
       /// `sysio.msgch::buildenv` inside `sysio.epoch::advance`, only when the envelope carried a
       /// DESYNDICATE_LIQ; never throws. Auth=sysio.msgch.
       [[sysio::action]] void retsent(sysio::slug_name chain_code, uint32_t epoch_index,
@@ -706,8 +708,8 @@ namespace sysio {
          SYSLIB_SERIALIZE(return_key, (request_id))
       };
 
-      /// A burned return the outpost is not yet known to have consumed. Holds what `refundreturn` needs to
-      /// restore the original holder.
+      /// A burned return, kept until a later `desyndicate` finds its envelope consumed. Holds what
+      /// `refundreturn` needs to restore the original holder once the outpost has consumed it.
       struct [[sysio::table("returns")]] return_row {
          uint64_t request_id = 0; ///< DESYNDICATE_LIQ identity
          name holder; ///< original depot holder; later wallet linking cannot redirect a refund

@@ -356,19 +356,25 @@ std::optional<std::vector<char>> linked_pubkey(name account, ChainKind chain_kin
 /// The first epoch an outbound envelope is built for; `sent_epoch` 0 marks a return not yet sent.
 constexpr uint32_t first_sent_epoch = 1;
 
-/// Erase up to `synd::MAX_RETURNS_EXPIRED_PER_DESYNDICATE` of `chain_code`'s oldest `returns` rows whose
-/// envelope the outpost has consumed: rows sent at or before the last epoch `sysio.msgch` accepted from that
-/// outpost, which emits an epoch's envelope only after accepting the depot's. Never throws.
-void expire_consumed_returns(name self, sysio::slug_name chain_code) {
-   msgch::outpost_consensus_t consensus(synd::MSGCH_ACCOUNT);
+/// The last depot epoch whose envelope outpost `chain_code` has consumed: the last epoch `sysio.msgch` accepted
+/// from that outpost, which emits an epoch's envelope only after accepting the depot's. A return sent at or before
+/// it has been paid, stored or skipped by the outpost. 0 before the outpost's first acceptance. Never throws.
+uint32_t consumed_epoch(sysio::slug_name chain_code) {
    const std::optional<msgch::outpost_consensus_entry> accepted =
-      consensus.try_get(msgch::outpost_consensus_key{chain_code.value});
-   if (!accepted) return;
+      msgch::outpost_consensus_t(synd::MSGCH_ACCOUNT).try_get(msgch::outpost_consensus_key{chain_code.value});
+   return accepted ? accepted->epoch_index : 0;
+}
+
+/// Erase up to `synd::MAX_RETURNS_EXPIRED_PER_DESYNDICATE` of `chain_code`'s oldest `returns` rows whose
+/// envelope the outpost has consumed (`consumed_epoch`). Never throws.
+void expire_consumed_returns(name self, sysio::slug_name chain_code) {
+   const uint32_t consumed = consumed_epoch(chain_code);
+   if (consumed < first_sent_epoch) return;
    synd::returns_t pending(self);
    auto            by_sent = pending.get_index<"bysentepoch"_n>();
    auto            it      = by_sent.lower_bound(opp::outpost_epoch_key(chain_code.value, first_sent_epoch));
    for (uint32_t erased = 0; erased < synd::MAX_RETURNS_EXPIRED_PER_DESYNDICATE && it != by_sent.end() &&
-                             it->chain_code == chain_code && it->sent_epoch <= accepted->epoch_index;
+                             it->chain_code == chain_code && it->sent_epoch <= consumed;
         ++erased) {
       it = by_sent.erase(std::move(it));
    }
@@ -1424,6 +1430,12 @@ void synd::refundreturn(uint64_t request_id) {
    const return_key key{request_id};
    const auto row = pending.try_get(key);
    check(row.has_value(), outstanding_return_not_found_msg);
+   // Before the outpost consumes the envelope carrying the return, the depot cannot stop its payout: a queued
+   // DESYNDICATE_LIQ still ships, and a shipped one is paid or stored when the outpost processes it. A refund then
+   // would pay the holder twice.
+   check(row->sent_epoch >= first_sent_epoch, "return not yet sent to its outpost");
+   check(row->sent_epoch <= consumed_epoch(row->chain_code),
+         "outpost has not consumed the envelope carrying this return");
    // The erase and mint share one transaction: any mint failure restores the outstanding obligation.
    pending.erase(key);
    action(active_of(get_self()), LIQ_ACCOUNT, mint_action,

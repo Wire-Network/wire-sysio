@@ -479,7 +479,8 @@ submission alone does not prove cancellation: a queued or replayable payout may 
 - **Irreversibly rejected or cancelled:** only after proving nothing was paid and no payable external
   obligation remains, governance restores the net burned amount to the original holder. While the
   `returns` row exists, call `refundreturn(request_id)`: it restores exactly that amount and erases the
-  row atomically, and a duplicate refund fails. Once the row has expired, call
+  row atomically, and a duplicate refund fails. It refuses a return whose envelope the outpost has not
+  consumed yet (`sent_epoch` 0, or above the outpost's `outpcons` epoch). Once the row has expired, call
   `sysio.liq::recredit(holder, quantity)` with the holder and net amount from the request's
   `desyndicate` trace and the outpost's drop event. The fee stays collected. Governance can do either
   while the depot is frozen: restoring shadow mints into custody accounting without paying out
