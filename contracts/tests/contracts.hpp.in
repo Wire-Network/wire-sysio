@@ -57,6 +57,14 @@ struct contracts {
       static std::vector<uint8_t> reject_all_wasm() { return read_wasm("${CMAKE_SOURCE_DIR}/contracts/test_contracts/reject_all.wasm"); }
       static std::vector<uint8_t> reenter_deposit_wasm() { return read_wasm("${CMAKE_SOURCE_DIR}/contracts/test_contracts/reenter_deposit/reenter_deposit.wasm"); }
       static std::vector<char>    reenter_deposit_abi()  { return read_abi("${CMAKE_SOURCE_DIR}/contracts/test_contracts/reenter_deposit/reenter_deposit.abi"); }
+      /// Operator callback that withdraws a deposit from its own transfer notification.
+      static std::vector<uint8_t> reenter_withdraw_wasm() {
+         return read_wasm("${CMAKE_SOURCE_DIR}/contracts/test_contracts/reenter_withdraw/reenter_withdraw.wasm");
+      }
+      /// ABI paired with the committed reentrant withdrawal WASM.
+      static std::vector<char> reenter_withdraw_abi() {
+         return read_abi("${CMAKE_SOURCE_DIR}/contracts/test_contracts/reenter_withdraw/reenter_withdraw.abi");
+      }
       /// One-shot holder callback for the desyndication custody-total regression.
       static std::vector<uint8_t> reenter_desyndicate_wasm() {
          return read_wasm("${CMAKE_SOURCE_DIR}/contracts/test_contracts/reenter_desyndicate/reenter_desyndicate.wasm");

@@ -46,11 +46,11 @@ the collateral each has bonded, and the outpost chains each batch operator serve
 | `cancelwtdw` | the operator | Cancel a queued withdrawal |
 | `flushwtdw` | `sysio.epoch` | Release matured withdrawals into `remitclaims` (from `tickeconomy`): see below |
 | `available` | read-only | An operator's spendable balance for one (chain, token) |
-| `processprod`, `processbatch`, `processuw` | `sysio.opreg` | Eligibility transitions after a balance change |
+| `processprod`, `processbatch`, `processuw` | `sysio.opreg` | Eligibility transitions after a balance change, decided from the operator's live row |
 | `slash` | `sysio.chalg` | Seize the operator's collateral and mark it `SLASHED` |
 | `recorddel` | `sysio.epoch` | Record one member's delivery result for a duty epoch of one chain, at the advance after it |
 | `termcheck` | `sysio.epoch` | Evict a batch operator from one chain when its rolling log there breaches a rail: see below |
-| `terminate` | `sysio.opreg` | Terminate an operator globally: its collateral is credited to `remitclaims` |
+| `terminate` | `sysio.opreg` | Terminate an operator globally: its whole collateral, queued withdrawals included, is credited to `remitclaims` and its queued withdrawals are dropped |
 | `claimremit` | the operator | Pull one token's credited collateral or yield |
 | `sweepyield` | permissionless | Pull the shadow yield `sysio.liq` owes the registry into its yield pool |
 | `claimyield` | permissionless | Credit an operator's earned shadow yield to its WIRE claim |
