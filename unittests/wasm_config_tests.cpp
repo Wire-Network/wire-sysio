@@ -15,6 +15,7 @@
 #include <contracts.hpp>
 #include <test_contracts.hpp>
 
+#include <cstdint>
 #include <exception>
 
 #include <pthread.h>
@@ -73,7 +74,10 @@ public:
    low_stack_thread& operator=(const low_stack_thread&) = delete;
    ~low_stack_thread() { munmap(stack, stack_size); }
 
-   /// Runs `f` to completion on the thread and rethrows what it threw. `f` must not use Boost.Test assertions.
+   /// Runs `f` to completion on the thread and rethrows what it threw.
+   ///
+   /// Boost.Test has no lock and the tester `f` runs makes its own checks, so this thread makes no Boost.Test call
+   /// between starting the thread and joining it.
    template<typename F>
    void run(F&& f) {
       std::exception_ptr error;
@@ -93,8 +97,9 @@ public:
          return nullptr;
       }, &body);
       pthread_attr_destroy(&attr);
+      const int joined = created == 0 ? pthread_join(thread, nullptr) : 0;
       BOOST_REQUIRE_EQUAL(created, 0);
-      BOOST_REQUIRE_EQUAL(pthread_join(thread, nullptr), 0);
+      BOOST_REQUIRE_EQUAL(joined, 0);
       if(error)
          std::rethrow_exception(error);
    }
@@ -104,8 +109,9 @@ public:
       void* probe = mmap(nullptr, probe_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if(probe == MAP_FAILED)
          return false;
+      const auto probe_address = reinterpret_cast<std::uintptr_t>(probe);
       munmap(probe, probe_size);
-      return static_cast<char*>(probe) >= stack + stack_size;
+      return probe_address >= reinterpret_cast<std::uintptr_t>(stack + stack_size);
    }
 
 private:
@@ -579,7 +585,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( max_stack, T, wasm_config_testers ) {
 // off it. glibc's fortified longjmp refuses that jump when it goes down to another stack, which is the layout a
 // read-only thread can end up with.
 BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_testers ) {
-   enum class push_result { accepted, assert_failed, execution_error };
+   enum class push_result { accepted, assert_failed, execution_error, deadline_exceeded };
+   // Long enough for the transaction to start, far shorter than the spin it interrupts.
+   constexpr auto spin_deadline = fc::milliseconds(50);
 
    std::string code;
    {
@@ -593,11 +601,14 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("assert"_n) << "))"
          << "     (then (call $assert (i32.const 0) (i32.const 0))))"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("exit"_n) << "))"
-         << "     (then (call $exit (i32.const 0))))"
+         // Reached only if sysio_exit returns, which turns a clean exit into an execution error.
+         << "     (then (call $exit (i32.const 0)) (unreachable)))"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("trap"_n) << "))"
          << "     (then (unreachable)))"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("fault"_n) << "))"
-         << "     (then (drop (i32.load (i32.const -1))))))";
+         << "     (then (drop (i32.load (i32.const -1)))))"
+         << "   (if (i64.eq (get_local 2) (i64.const " << name_const("spin"_n) << "))"
+         << "     (then (loop (br 0)))))";
       // Never called. A frame this large is what moves sys-vm-jit off the caller's stack at this call depth.
       ss << " (func ";
       for(int i = 0; i < 1000; ++i)
@@ -612,6 +623,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
    push_result      exit_result   = push_result::assert_failed;
    push_result      trap_result   = push_result::accepted;
    push_result      fault_result  = push_result::accepted;
+   push_result      spin_result   = push_result::accepted;
    bool             mapped_above  = false;
    thread.run([&] {
       T chain;
@@ -626,17 +638,19 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       chain.set_wasm_params(params);
       chain.produce_block();
 
-      auto push = [&](name action) {
+      auto push = [&](name action, fc::time_point deadline = fc::time_point::maximum()) {
          signed_transaction trx;
          trx.actions.push_back({{{"exits"_n,config::active_name}}, "exits"_n, action, {}});
          chain.set_transaction_headers(trx);
          trx.sign(chain.get_private_key( "exits"_n, "active" ), chain.get_chain_id());
          try {
-            chain.push_transaction(trx);
+            chain.push_transaction(trx, deadline);
          } catch(const sysio_assert_message_exception&) {
             return push_result::assert_failed;
          } catch(const wasm_execution_error&) {
             return push_result::execution_error;
+         } catch(const deadline_exception&) {
+            return push_result::deadline_exceeded;
          }
          return push_result::accepted;
       };
@@ -644,6 +658,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       exit_result   = push("exit"_n);
       trap_result   = push("trap"_n);
       fault_result  = push("fault"_n);
+      // The contract has run several times by now, so the deadline lands while it executes rather than while it loads.
+      spin_result   = push("spin"_n, fc::time_point::now() + spin_deadline);
       mapped_above  = thread.maps_above_stack();
    });
 
@@ -654,6 +670,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
    BOOST_CHECK(exit_result == push_result::accepted);
    BOOST_CHECK(trap_result == push_result::execution_error);
    BOOST_CHECK(fault_result == push_result::execution_error);
+   BOOST_CHECK(spin_result == push_result::deadline_exceeded);
 }
 
 
