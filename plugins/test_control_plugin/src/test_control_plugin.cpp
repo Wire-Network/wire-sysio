@@ -100,6 +100,17 @@ void test_control_plugin_impl::reset_throw() {
    _throw_options = test_control_apis::read_write::throw_on_params{};
 }
 
+bool rename_actions(chain::transaction& trx, chain::name from, chain::name to) {
+   bool renamed = false;
+   for (chain::action& act : trx.actions) {
+      if (act.name == from) {
+         act.name = to;
+         renamed = true;
+      }
+   }
+   return renamed;
+}
+
 void test_control_plugin_impl::swap_action_in_block(const chain::signed_block_ptr& b) {
    if (b->transactions.empty())
       return;
@@ -118,21 +129,14 @@ void test_control_plugin_impl::swap_action_in_block(const chain::signed_block_pt
    copy_b->previous = b->calculate_id();
    copy_b->qc.reset(); // remove QC since header will claim same as previous block
    copy_b->timestamp = b->timestamp.next();
-   // swap out action
+   // swap out the matching actions, re-signing each transaction that has one
    for (auto& t : copy_b->transactions) {
-      for (auto& a : t.trx.get_transaction().actions) {
-         if (a.name == _swap_on_options.from) {
-            auto signed_tx = t.trx.get_signed_transaction();
-            auto& act = signed_tx.actions.back();
-            act.name = _swap_on_options.to;
-            // Re-sign the transaction
-            signed_tx.signatures.clear();
-            signed_tx.sign(_swap_on_options.trx_priv_key, _chain.get_chain_id());
-            // Replace the transaction
-            auto new_packed_tx = packed_transaction(signed_tx);
-            t.trx = std::move(new_packed_tx);
-         }
-      }
+      chain::signed_transaction signed_tx = t.trx.get_signed_transaction();
+      if (!rename_actions(signed_tx, _swap_on_options.from, _swap_on_options.to))
+         continue;
+      signed_tx.signatures.clear();
+      signed_tx.sign(_swap_on_options.trx_priv_key, _chain.get_chain_id());
+      t.trx = packed_transaction(std::move(signed_tx));
    }
    // Re-calculate the transaction merkle
    std::deque<chain::digest_type> trx_digests;
