@@ -991,6 +991,145 @@ void sysio_swap_tester::setup_pools() {
 
 BOOST_AUTO_TEST_SUITE(sysio_swap_tests)
 
+BOOST_FIXTURE_TEST_CASE( order_authority_and_cancellation, sysio_swap_tester ) try {
+    const auto holder = "alice"_n;
+    const auto keeper = "bob"_n;
+    const auto other = "carol"_n;
+    constexpr uint64_t deadline = 4'000'000'000;
+    const asset quantity = asset::from_string("2.0000 SHD");
+    const auto invoke = [&](name act, name signer, const variant_object& data) {
+        return push_swap_action(act, {{signer, config::active_name}}, data);
+    };
+    const auto propose = [&](name signer, uint64_t id, bool solana, const std::string& min_return = "0.500000000 LIQETH") {
+        return invoke("proposeord"_n, signer, mvo()
+            ("holder", holder)("keeper", signer)("id", id)
+            ("input", quantity)("min_return", min_return)("max_fee", uint64_t{1000})
+            ("destination", mvo()
+                ("linked_key", std::string(solana ? 64 : 66, 'a'))
+                ("token_account", std::string(solana ? 64 : 0, 'b'))
+                ("pool", std::string(solana ? 64 : 0, 'c'))
+                ("terms_id", std::string(64, '0'))
+                ("min_native", uint64_t{1})("deadline", deadline)));
+    };
+    const auto authorize = [&](uint64_t id, const std::string& min_return, uint64_t expires = 4'000'000'000) {
+        return invoke("authorder"_n, holder, mvo()
+            ("holder", holder)("id", id)
+            ("input", quantity)("min_return", min_return)("max_fee", uint64_t{1000})
+            ("destination", mvo()
+                ("linked_key", std::string(66, 'a'))
+                ("token_account", std::string{})("pool", std::string{})
+                ("terms_id", std::string(64, '0'))
+                ("min_native", uint64_t{1})("deadline", expires)));
+    };
+    const auto grant = mvo()("holder", holder)("keeper", keeper);
+    const auto ref = mvo()("holder", holder)("id", uint64_t{1});
+
+    BOOST_REQUIRE_EQUAL(success(), shadow_mint(holder, quantity));
+    BOOST_REQUIRE_EQUAL(error("missing authority of alice/active"), invoke("allowswap"_n, keeper, grant));
+    BOOST_REQUIRE_EQUAL(success(), invoke("allowswap"_n, holder, grant));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: keeper is not authorized"), propose(other, 1, false));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: id must be nonzero"), propose(keeper, 0, false));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: source and destination must be different families"),
+                        propose(keeper, 1, true));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: return token is not registered"),
+                        propose(keeper, 1, false));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: return token is not registered"),
+                        authorize(2, "0.500000000 LIQETH"));
+    using sysio::opp::types::ChainKind;
+    using sysio::opp::types::TokenKind;
+    using sysio_system::test_support::codename_mvo;
+    BOOST_REQUIRE_EQUAL(success(), push_registry_action("sysio.chains"_n, "regchain"_n, mvo()
+        ("kind", ChainKind::CHAIN_KIND_EVM)("code", codename_mvo("ETHEREUM"))
+        ("external_chain_id", uint32_t{1})("name", "Ethereum")("description", "")
+        ("outpost", sysio_system::test_support::no_outpost_mvo())));
+    const auto register_output = [&](std::string_view code, std::string_view chain, ChainKind kind) {
+        const auto output_symbol = symbol::from_string("9," + std::string(code));
+        const std::vector<char> address(kind == ChainKind::CHAIN_KIND_EVM ? 20 : 32, char(0x5b));
+        BOOST_REQUIRE_EQUAL(success(), push_registry_action("sysio.tokens"_n, "regtoken"_n, mvo()
+            ("kind", TokenKind::TOKEN_KIND_LIQ)("code", codename_mvo(code))("symbol_name", std::string(code))
+            ("description", "")("precision", output_symbol.decimals())
+            ("address", mvo()("kind", kind)("address", address))));
+        BOOST_REQUIRE_EQUAL(success(), push_registry_action("sysio.tokens"_n, "regctok"_n, mvo()
+            ("chain_code", codename_mvo(chain))("token_code", codename_mvo(code))
+            ("contract_addr", address)("is_native", false)));
+        BOOST_REQUIRE_EQUAL(success(), push_shadow_action("sysio.liq"_n, "create"_n, mvo()
+            ("sym", output_symbol)("chain_code", codename_mvo(chain))("token_code", codename_mvo(code))));
+    };
+    register_output("LIQSOL", ShadowChainCodename, ChainKind::CHAIN_KIND_SVM);
+    register_output("LIQETH", "ETHEREUM", ChainKind::CHAIN_KIND_EVM);
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: return token does not match the destination chain family"),
+                        propose(keeper, 1, false, "0.500000000 LIQSOL"));
+    abi_def chains_abi;
+    BOOST_REQUIRE(abi_serializer::to_abi(control->find_account_metadata("sysio.chains"_n)->abi, chains_abi));
+    abi_serializer chains_serializer(std::move(chains_abi), fixture_abi_yield_function());
+    sysio_system::test_support::initialize_depot_identity(*this, chains_serializer);
+    set_code("sysio.authex"_n, contracts::authex_wasm());
+    set_abi("sysio.authex"_n, contracts::authex_abi().data());
+    set_privileged("sysio.authex"_n);
+    create_account("sysio.dclaim"_n);
+    set_code("sysio.dclaim"_n, contracts::dclaim_wasm());
+    set_abi("sysio.dclaim"_n, contracts::dclaim_abi().data());
+    set_privileged("sysio.dclaim"_n);
+    const auto key = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::ed);
+    const auto nonce = control->head().block_time().time_since_epoch().count() / 1000;
+    abi_def link_abi;
+    BOOST_REQUIRE(abi_serializer::to_abi(control->find_account_metadata("sysio.authex"_n)->abi, link_abi));
+    abi_serializer link_serializer(std::move(link_abi), fixture_abi_yield_function());
+    const auto signature = sysio_system::test_support::sign_createlink(key, holder.to_string(),
+                                                                      ChainKind::CHAIN_KIND_SVM, nonce, get_chain_id());
+    BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::push_contract_action_and_produce_block(
+        *this, "sysio.authex"_n, link_serializer, holder, "createlink"_n,
+        mvo()("chain_kind", ChainKind::CHAIN_KIND_SVM)("account", holder.to_string())
+             ("sig", signature.to_string({}, true))("pub_key", key.get_public_key().to_string({}, true))
+             ("nonce", nonce)));
+    BOOST_REQUIRE_EQUAL(success(), propose(keeper, 1, false));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: order is not pending"), invoke("execorder"_n, keeper, ref));
+    const auto forged = mvo()("holder", holder)("id", uint64_t{1})("chain_code", uint64_t{0})
+        ("terms_id", std::string(64, 'a'))("credited", uint64_t{20'000})("token_code", uint64_t{0})
+        ("source_key", std::vector<char>(32, 'a'));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: invalid inline sender"),
+                        invoke("onsrcorder"_n, "sysio.msgch"_n, forged));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: invalid custodian"),
+                        push_shadow_action(keeper, "ordmove"_n, ref));
+    BOOST_REQUIRE_EQUAL(error("missing authority of alice/active"), invoke("cancelorder"_n, keeper, ref));
+    BOOST_REQUIRE_EQUAL(success(), invoke("cancelorder"_n, holder, ref));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: order is not pending"), invoke("execorder"_n, keeper, ref));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: id already used"), propose(keeper, 1, false));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: return token does not match the destination chain family"),
+                        authorize(2, "0.500000000 LIQSOL"));
+    BOOST_REQUIRE_EQUAL(success(), authorize(2, "0.500000000 LIQETH"));
+    BOOST_REQUIRE_EQUAL(success(), authorize(4, "0.500000000 LIQETH"));
+    abi_def swap_abi;
+    BOOST_REQUIRE(abi_serializer::to_abi(control->find_account_metadata("sysio.swap"_n)->abi, swap_abi));
+    abi_serializer swap_serializer(std::move(swap_abi), fixture_abi_yield_function());
+    const auto terms = [&](uint64_t id) {
+        const auto bytes = get_row_by_id("sysio.swap"_n, holder, "swaporders"_n, id);
+        BOOST_REQUIRE(!bytes.empty());
+        const auto row = swap_serializer.binary_to_variant("order_record", bytes, fixture_abi_yield_function());
+        return row["destination"]["terms_id"].as<std::vector<char>>();
+    };
+    BOOST_CHECK(terms(2) != std::vector<char>(32));
+    BOOST_CHECK(terms(2) != terms(4));
+    const auto holder_order = mvo()("holder", holder)("id", uint64_t{2});
+    BOOST_REQUIRE_EQUAL(error("missing authority of alice"),
+                        invoke("execorder"_n, keeper, holder_order));
+    BOOST_REQUIRE_EQUAL(error("missing authority of alice"),
+                        invoke("execorder"_n, other, holder_order));
+    BOOST_REQUIRE_EQUAL(success(), invoke("cancelorder"_n, holder, holder_order));
+    const uint64_t expiry = control->pending_block_time().time_since_epoch().count() / 1'000'000 + 10;
+    BOOST_REQUIRE_EQUAL(success(), authorize(3, "0.500000000 LIQETH", expiry));
+    const auto expiring_order = mvo()("holder", holder)("id", uint64_t{3});
+    BOOST_REQUIRE_EQUAL(error("missing authority of alice/active"),
+                        invoke("cancelorder"_n, other, expiring_order));
+    produce_block(fc::seconds(20));
+    BOOST_REQUIRE_EQUAL(success(), invoke("cancelorder"_n, other, expiring_order));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: order not found"),
+                        invoke("execorder"_n, holder, expiring_order));
+    BOOST_REQUIRE_EQUAL(success(), authorize(3, "0.500000000 LIQETH"));
+    BOOST_REQUIRE_EQUAL(quantity, shadow_account(holder, SHD).balance);
+} FC_LOG_AND_RETHROW()
+
+
 BOOST_FIXTURE_TEST_CASE( add_rem_liquidity, sysio_swap_tester ) try {
     const auto* accnt2 = control->find_account_metadata( "sysio.swap"_n );
     abi_def abi_evo;
@@ -3199,15 +3338,15 @@ BOOST_FIXTURE_TEST_CASE( price_accumulators_span_extreme_prices, sysio_swap_test
 } FC_LOG_AND_RETHROW()
 
 BOOST_FIXTURE_TEST_CASE( abi_surface_is_pinned, sysio_swap_tester ) try {
-    // The substitution is internal: the action set, the swap and fee
-    // signatures, the pair row, and the table set must not move.
+    // Pin the existing swap ABI and the order authorization surface.
     const abi_def abi = swap_abi_def();
 
     std::set<std::string> actions;
     for (const auto& a : abi.actions) actions.insert(a.name.to_string());
     const std::set<std::string> expected_actions{
-        "accrueyield", "addliquidity", "cancelyield", "changefee", "close", "closeext", "exchange", "fundyield",
-        "inittoken", "remliquidity", "setconfig", "setyield", "sync", "tickyield", "transfer",
+        "accrueyield", "addliquidity", "allowswap", "authorder", "cancelorder", "cancelyield", "changefee", "close",
+        "closeext", "doneorder", "emitconv", "exchange", "execorder", "finishorder", "fundyield", "inittoken",
+        "onsrcorder", "onsrcupdate", "proposeord", "remliquidity", "setconfig", "setyield", "sync", "tickyield", "transfer",
         "withdraw" };
     BOOST_REQUIRE( actions == expected_actions );
 
@@ -3251,6 +3390,28 @@ BOOST_FIXTURE_TEST_CASE( abi_surface_is_pinned, sysio_swap_tester ) try {
     const field_list account_fields{ {"balance", "asset"} };
     const field_list evodex_account_fields{ {"balance", "extended_asset"} };
     const field_list pair_index_fields{ {"evo_symbol", "symbol"} };
+    const field_list authorder_fields{
+        {"holder", "name"}, {"id", "uint64"}, {"input", "asset"}, {"min_return", "asset"},
+        {"max_fee", "uint64"}, {"destination", "order_settlement"} };
+    const field_list order_id_fields{ {"holder", "name"}, {"id", "uint64"} };
+    const field_list finishorder_fields{ {"holder", "name"}, {"id", "uint64"}, {"bridge", "extended_asset"} };
+    const field_list allowswap_fields{ {"holder", "name"}, {"keeper", "name"} };
+    auto proposeord_fields = authorder_fields;
+    proposeord_fields.insert(proposeord_fields.begin() + 1, {"keeper", "name"});
+    const field_list onsrcorder_fields{
+        {"holder", "name"}, {"id", "uint64"}, {"chain_code", "uint64"},
+        {"terms_id", "bytes"}, {"credited", "uint64"}, {"token_code", "uint64"}, {"source_key", "bytes"} };
+    BOOST_REQUIRE( fields("onsrcorder") == onsrcorder_fields );
+    BOOST_REQUIRE( fields("allowswap") == allowswap_fields );
+    BOOST_REQUIRE( fields("proposeord") == proposeord_fields );
+    BOOST_REQUIRE( fields("authorder") == authorder_fields );
+    BOOST_REQUIRE( fields("cancelorder") == order_id_fields );
+    BOOST_REQUIRE( fields("execorder") == order_id_fields );
+    BOOST_REQUIRE( fields("finishorder") == finishorder_fields );
+    auto doneorder_fields = order_id_fields;
+    doneorder_fields.emplace_back("amount", "int64");
+    BOOST_REQUIRE( fields("doneorder") == doneorder_fields );
+    BOOST_REQUIRE( fields("emitconv") == order_id_fields );
     BOOST_REQUIRE( fields("exchange") == exchange_fields );
     BOOST_REQUIRE( fields("changefee") == changefee_fields );
     BOOST_REQUIRE( fields("inittoken") == inittoken_fields );
@@ -3295,11 +3456,14 @@ BOOST_FIXTURE_TEST_CASE( abi_surface_is_pinned, sysio_swap_tester ) try {
     BOOST_REQUIRE( same( shape("yieldfunds"),  { "fund_receipt",      {"funder"},                                      {"name"} } ) );
     BOOST_REQUIRE( same( shape("reservoirs"),  { "reservoir",         {"symbol_code"},                                 {"uint64"} } ) );
 
+    BOOST_REQUIRE( same( shape("swapgrants"), { "keeper_grant",         {"holder"},                                      {"name"} } ) );
+    BOOST_REQUIRE( same( shape("swaporders"),   { "order_record",               {"scope", "id"},                                  {"name", "uint64"} } ) );
+
     // The shadow token's tables are read by this contract but are not its own.
     std::set<std::string> tables;
     for (const auto& t : abi.tables) tables.insert(t.name);
     const std::set<std::string> expected_tables{
-        "accounts", "evodexacnts", "evoindex", "priceaccum", "reservoirs", "stat", "swapconfig",
+        "accounts", "swapgrants", "evodexacnts", "evoindex", "priceaccum", "reservoirs", "stat", "swapconfig", "swaporders",
         "yieldfunds", "yieldpayouts" };
     BOOST_REQUIRE( tables == expected_tables );
 } FC_LOG_AND_RETHROW()

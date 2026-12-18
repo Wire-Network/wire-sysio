@@ -9,6 +9,7 @@
 #include <sysio/kv_global.hpp>
 #include <sysio.opp.common/amm_math.hpp>
 #include <sysio.opp.common/swap_state.hpp>
+#include <sysio.swap/swap_order.hpp>
 #include <sysio.opp.common/shadow_yield.hpp>
 #include <sysio.andon/sysio.andon.hpp>
 #include <algorithm>
@@ -49,6 +50,37 @@ namespace sysio {
          static constexpr name RAM_PAYER = "sysio"_n;
 
          using contract::contract;
+         using orders = opp::swap_order::orders;
+         using keeper_grants = opp::swap_order::keeper_grants;
+
+         /// Permit one dapp to declare orders for the holder. A zero keeper revokes the grant.
+         [[sysio::action]] void allowswap(name holder, name keeper);
+         /// The dapp declares the terms and pays RAM. The proposal cannot spend before OPP approval.
+         [[sysio::action]] void proposeord(name holder, name keeper, uint64_t id, asset input, asset min_return,
+                                          uint64_t max_fee, opp::swap_order::order_settlement destination);
+         /// Apply a finalized origin approval forwarded by the message channel.
+         [[sysio::action]] void onsrcorder(name holder, uint64_t id, uint64_t chain_code,
+                                          std::vector<char> terms_id, uint64_t credited, uint64_t token_code,
+                                          std::vector<char> source_key);
+         /// Apply a monotonic revision authenticated by the original source adapter.
+         [[sysio::action]] void onsrcupdate(name holder, uint64_t id, uint64_t chain_code,
+                                           std::vector<char> terms_id, std::vector<char> source_key,
+                                           uint64_t revision, uint64_t min_return, uint64_t min_native,
+                                           bool cancelled);
+         /// Queue the current conversion revision independently of the return.
+         [[sysio::action]] void emitconv(name holder, uint64_t id);
+
+         /// Approve immutable terms for a swap of the holder's available shadow LIQ.
+         [[sysio::action]] void authorder(name holder, uint64_t id, asset input, asset min_return,
+                                         uint64_t max_fee, opp::swap_order::order_settlement destination);
+         /// Cancel a pending order as its holder. Anyone can erase any expired order.
+         [[sysio::action]] void cancelorder(name holder, uint64_t id);
+         /// Execute an approved order with holder authority or, for an origin-approved order, keeper authority.
+         [[sysio::action]] void execorder(name holder, uint64_t id);
+         /// Finish the second AMM leg after the first leg's yield claim has run.
+         [[sysio::action]] void finishorder(name holder, uint64_t id, extended_asset bridge);
+         /// Record the net output of the authorized LIQ return.
+         [[sysio::action]] void doneorder(name holder, uint64_t id, int64_t amount);
          /// Deployment configuration, required before anything else works. The fee
          /// authority is the account whose signature `changefee` requires for every
          /// pair that did not name its own at creation; governance executes approved

@@ -774,6 +774,18 @@
                 {
                     "name": "ATTESTATION_TYPE_DESYNDICATE_LIQ",
                     "value": 60965
+                },
+                {
+                    "name": "ATTESTATION_TYPE_SWAP_ORDER_APPROVAL",
+                    "value": 61002
+                },
+                {
+                    "name": "ATTESTATION_TYPE_SWAP_ORDER_UPDATE",
+                    "value": 61003
+                },
+                {
+                    "name": "ATTESTATION_TYPE_AUTO_CONVERT_LIQ",
+                    "value": 61004
                 }
             ]
         },

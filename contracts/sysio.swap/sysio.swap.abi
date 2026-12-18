@@ -56,6 +56,64 @@
             ]
         },
         {
+            "name": "allowswap",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "keeper",
+                    "type": "name"
+                }
+            ]
+        },
+        {
+            "name": "authorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "input",
+                    "type": "asset"
+                },
+                {
+                    "name": "min_return",
+                    "type": "asset"
+                },
+                {
+                    "name": "max_fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "destination",
+                    "type": "order_settlement"
+                }
+            ]
+        },
+        {
+            "name": "cancelorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "cancelyield",
             "base": "",
             "fields": [
@@ -202,6 +260,38 @@
             ]
         },
         {
+            "name": "doneorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "amount",
+                    "type": "int64"
+                }
+            ]
+        },
+        {
+            "name": "emitconv",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "evodex_account",
             "base": "",
             "fields": [
@@ -234,6 +324,20 @@
             ]
         },
         {
+            "name": "execorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "extended_symbol",
             "base": "",
             "fields": [
@@ -258,6 +362,24 @@
                 {
                     "name": "symbol",
                     "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "finishorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "bridge",
+                    "type": "extended_asset"
                 }
             ]
         },
@@ -304,6 +426,16 @@
             ]
         },
         {
+            "name": "holder_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                }
+            ]
+        },
+        {
             "name": "inittoken",
             "base": "",
             "fields": [
@@ -338,6 +470,190 @@
                 {
                     "name": "yield_leg",
                     "type": "extended_symbol?"
+                }
+            ]
+        },
+        {
+            "name": "keeper_grant",
+            "base": "",
+            "fields": [
+                {
+                    "name": "keeper",
+                    "type": "name"
+                },
+                {
+                    "name": "version",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "onsrcorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "terms_id",
+                    "type": "bytes"
+                },
+                {
+                    "name": "credited",
+                    "type": "uint64"
+                },
+                {
+                    "name": "token_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "source_key",
+                    "type": "bytes"
+                }
+            ]
+        },
+        {
+            "name": "onsrcupdate",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "terms_id",
+                    "type": "bytes"
+                },
+                {
+                    "name": "source_key",
+                    "type": "bytes"
+                },
+                {
+                    "name": "revision",
+                    "type": "uint64"
+                },
+                {
+                    "name": "min_return",
+                    "type": "uint64"
+                },
+                {
+                    "name": "min_native",
+                    "type": "uint64"
+                },
+                {
+                    "name": "cancelled",
+                    "type": "bool"
+                }
+            ]
+        },
+        {
+            "name": "order_key",
+            "base": "",
+            "fields": [
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "order_record",
+            "base": "",
+            "fields": [
+                {
+                    "name": "input",
+                    "type": "asset"
+                },
+                {
+                    "name": "min_return",
+                    "type": "asset"
+                },
+                {
+                    "name": "max_fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "destination",
+                    "type": "order_settlement"
+                },
+                {
+                    "name": "status",
+                    "type": "state"
+                },
+                {
+                    "name": "output",
+                    "type": "asset"
+                },
+                {
+                    "name": "grant_version",
+                    "type": "uint64"
+                },
+                {
+                    "name": "revision",
+                    "type": "uint64"
+                },
+                {
+                    "name": "conversion_amount",
+                    "type": "int64"
+                },
+                {
+                    "name": "conversion_cancelled",
+                    "type": "bool"
+                },
+                {
+                    "name": "conversion_queued",
+                    "type": "bool"
+                },
+                {
+                    "name": "source_key",
+                    "type": "bytes"
+                }
+            ]
+        },
+        {
+            "name": "order_settlement",
+            "base": "",
+            "fields": [
+                {
+                    "name": "linked_key",
+                    "type": "bytes"
+                },
+                {
+                    "name": "token_account",
+                    "type": "bytes"
+                },
+                {
+                    "name": "pool",
+                    "type": "bytes"
+                },
+                {
+                    "name": "terms_id",
+                    "type": "bytes"
+                },
+                {
+                    "name": "min_native",
+                    "type": "uint64"
+                },
+                {
+                    "name": "deadline",
+                    "type": "uint64"
                 }
             ]
         },
@@ -412,6 +728,40 @@
                 {
                     "name": "last_update",
                     "type": "time_point"
+                }
+            ]
+        },
+        {
+            "name": "proposeord",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "keeper",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "input",
+                    "type": "asset"
+                },
+                {
+                    "name": "min_return",
+                    "type": "asset"
+                },
+                {
+                    "name": "max_fee",
+                    "type": "uint64"
+                },
+                {
+                    "name": "destination",
+                    "type": "order_settlement"
                 }
             ]
         },
@@ -574,6 +924,21 @@
             "ricardian_contract": ""
         },
         {
+            "name": "allowswap",
+            "type": "allowswap",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "authorder",
+            "type": "authorder",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "cancelorder",
+            "type": "cancelorder",
+            "ricardian_contract": ""
+        },
+        {
             "name": "cancelyield",
             "type": "cancelyield",
             "ricardian_contract": ""
@@ -594,8 +959,28 @@
             "ricardian_contract": ""
         },
         {
+            "name": "doneorder",
+            "type": "doneorder",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "emitconv",
+            "type": "emitconv",
+            "ricardian_contract": ""
+        },
+        {
             "name": "exchange",
             "type": "exchange",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "execorder",
+            "type": "execorder",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "finishorder",
+            "type": "finishorder",
             "ricardian_contract": ""
         },
         {
@@ -606,6 +991,21 @@
         {
             "name": "inittoken",
             "type": "inittoken",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "onsrcorder",
+            "type": "onsrcorder",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "onsrcupdate",
+            "type": "onsrcupdate",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "proposeord",
+            "type": "proposeord",
             "ricardian_contract": ""
         },
         {
@@ -702,6 +1102,22 @@
             "table_id": 40605
         },
         {
+            "name": "swapgrants",
+            "type": "keeper_grant",
+            "index_type": "i64",
+            "key_names": ["holder"],
+            "key_types": ["name"],
+            "table_id": 28524
+        },
+        {
+            "name": "swaporders",
+            "type": "order_record",
+            "index_type": "i64",
+            "key_names": ["scope","id"],
+            "key_types": ["name","uint64"],
+            "table_id": 14936
+        },
+        {
             "name": "yieldfunds",
             "type": "fund_receipt",
             "index_type": "i64",
@@ -720,5 +1136,37 @@
     ],
     "ricardian_clauses": [],
     "variants": [],
-    "action_results": []
+    "action_results": [],
+    "enums": [
+        {
+            "name": "state",
+            "type": "uint8",
+            "values": [
+                {
+                    "name": "pending",
+                    "value": 0
+                },
+                {
+                    "name": "exchanging",
+                    "value": 1
+                },
+                {
+                    "name": "returning",
+                    "value": 2
+                },
+                {
+                    "name": "cancelled",
+                    "value": 3
+                },
+                {
+                    "name": "executed",
+                    "value": 4
+                },
+                {
+                    "name": "proposed",
+                    "value": 5
+                }
+            ]
+        }
+    ]
 }

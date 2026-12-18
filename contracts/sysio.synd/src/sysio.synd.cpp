@@ -1,4 +1,5 @@
 #include <sysio.synd/sysio.synd.hpp>
+#include <sysio.swap/swap_order.hpp>
 #include <sysio.andon/sysio.andon.hpp>
 
 #include <limits>
@@ -1629,6 +1630,20 @@ void synd::desyndevm(name holder, asset quantity, uint64_t max_fee, std::vector<
 void synd::desyndicate_to(name holder, asset quantity, uint64_t max_fee,
                           const std::vector<char>* expected_address) {
    const permission_level holder_authority = opp::forwarded_authority(holder);
+   request_return(holder, quantity, max_fee, holder_authority, 0, nullptr, expected_address);
+}
+
+void synd::desyndorder(name holder, uint64_t id) {
+   using namespace opp::swap_order;
+   require_sender(swap_account);
+   const auto order = orders(swap_account, holder.value).get(order_key{id}, "swap order: order not found");
+   check(order.status == state::returning, "swap order: no output to return");
+   request_return(holder, order.output, order.max_fee, {}, id, &order);
+}
+
+void synd::request_return(name holder, asset quantity, uint64_t max_fee, permission_level holder_authority,
+                          uint64_t order_id, const opp::swap_order::order_record* order,
+                          const std::vector<char>* expected_address) {
    andon::check_clear(andon::ANDON_ACCOUNT);
    check(quantity.is_valid() && quantity.amount > 0, quantity_message.data());
    liq::stats                statstable(LIQ_ACCOUNT);
@@ -1643,6 +1658,9 @@ void synd::desyndicate_to(name holder, asset quantity, uint64_t max_fee,
       const auto payout = evm_payouts_t(get_self()).try_get(payout_key{st.chain_code, holder});
       if (expected_address) {
          check(payout && payout->address == *expected_address, "Ethereum payout destination changed or is unset");
+         pubkey = payout->pubkey;
+      } else if (order && payout) {
+         check(payout->pubkey == order->destination.linked_key, "Ethereum payout destination changed");
          pubkey = payout->pubkey;
       } else {
          check(!payout, "use desyndevm with the expected Ethereum payout address");
@@ -1660,6 +1678,19 @@ void synd::desyndicate_to(name holder, asset quantity, uint64_t max_fee,
    const auto config = assert_desynd_config(get_self(), st.chain_code, st.token_code, quantity_units);
    const auto quote = assert_desynd_fee(config, quantity_units);
    check(quote.fee <= max_fee, desynd_max_fee_message.data());
+   if (order) {
+      check((*kind == opp::types::CHAIN_KIND_SVM && order->destination.linked_key.size() == opp::swap_order::solana_key_size) ||
+            (*kind == opp::types::CHAIN_KIND_EVM && order->destination.linked_key.size() == opp::swap_order::ethereum_key_size),
+            "swap order: wrong destination chain family");
+      check(*pubkey == order->destination.linked_key, "swap order: linked wallet changed");
+      // An explicit Ethereum payout authorizes receipt, while conversion can
+      // spend the wallet's existing LIQ under its standing allowance.
+      if (*kind == ChainKind::CHAIN_KIND_EVM) {
+         check(funding_account(*kind, *pubkey) == holder,
+               "swap order: Ethereum spending wallet must fund the holder");
+      }
+      check(quote.net >= static_cast<uint64_t>(order->min_return.amount), "swap order: net return below minimum");
+   }
    bucket_row     bucket = tick_bucket(get_self(), st.chain_code, st.token_code, bucket_direction::DESYNDICATION,
                                        config.desynd_burst, config.desynd_refill, current_time_point());
    check(quantity_units <= bucket.level, desynd_budget_message.data());
@@ -1678,8 +1709,11 @@ void synd::desyndicate_to(name holder, asset quantity, uint64_t max_fee,
    // contract under `holder@active` and the net is burned out of this contract's row. sysio.liq
    // settles both rows first, so the holder keeps the yield it earned.
    add_to_feepot(get_self(), st.token_code, st.supply.symbol.code(), fee);
-   action(holder_authority, LIQ_ACCOUNT, transfer_action,
-          std::make_tuple(holder, get_self(), quantity, std::string{desyndicate_memo})).send();
+   if (order)
+      action(active_of(get_self()), LIQ_ACCOUNT, opp::swap_order::order_move_action, std::make_tuple(holder, order_id)).send();
+   else
+      action(holder_authority, LIQ_ACCOUNT, transfer_action,
+             std::make_tuple(holder, get_self(), quantity, std::string{desyndicate_memo})).send();
    action(active_of(get_self()), LIQ_ACCOUNT, burn_action, std::make_tuple(st.token_code, amount)).send();
 
    syndcounters_t counters(get_self());
@@ -1689,7 +1723,7 @@ void synd::desyndicate_to(name holder, asset quantity, uint64_t max_fee,
    counters.set(c, ram_payer);
 
    expire_consumed_returns(get_self(), st.chain_code);
-   returns_t(get_self()).set(ram_payer, return_key{request_id}, return_row{
+   const return_row row{
       .request_id = request_id,
       .holder = holder,
       .chain_code = st.chain_code,
@@ -1697,11 +1731,23 @@ void synd::desyndicate_to(name holder, asset quantity, uint64_t max_fee,
       .chain_kind = *kind,
       .pubkey = *pubkey,
       .amount = amount,
-   });
+   };
+   returns_t(get_self()).set(ram_payer, return_key{request_id}, row);
 
-   // send() queues children: the transfer may re-enter desyndicate before either burn has run.
-   // Read outstanding only in the final child, after this request's transfer and burn finish.
-   action(active_of(get_self()), get_self(), emitdesynd_action, std::make_tuple(request_id)).send();
+   if (order) {
+      // ordmove and burn do not notify other contracts. The requested burn
+      // is the only change to outstanding before the queued message runs.
+      // Queue beside those actions so an inline keeper fits the default depth.
+      const auto outstanding = liq::outstanding_of(LIQ_ACCOUNT, st);
+      check(outstanding >= amount, "swap order: burn exceeds outstanding LIQ");
+      queue_desyndication(row, outstanding - amount);
+      action(active_of(get_self()), opp::swap_order::swap_account, opp::swap_order::order_done_action,
+             std::make_tuple(holder, order_id, static_cast<int64_t>(amount))).send();
+   } else {
+      // The holder-authorized transfer can reenter through notifications.
+      // Read live outstanding after this return and any nested burns have run.
+      action(active_of(get_self()), get_self(), emitdesynd_action, std::make_tuple(request_id)).send();
+   }
 }
 
 void synd::emitdesynd(uint64_t request_id) {
@@ -1709,13 +1755,16 @@ void synd::emitdesynd(uint64_t request_id) {
    const auto row = returns_t(get_self()).get(return_key{request_id}, outstanding_return_not_found_msg);
    const auto st = liq::find_stat_by_token(LIQ_ACCOUNT, row.token_code);
    check(st.has_value(), no_shadow_reason.data());
+   queue_desyndication(row, liq::outstanding_of(LIQ_ACCOUNT, *st));
+}
 
+void synd::queue_desyndication(const return_row& row, uint64_t outstanding) {
    opp::attestations::DesyndicateLIQ msg;
    msg.chain_code = row.chain_code.value;
    msg.user       = opp::types::ChainAddress{row.chain_kind, row.pubkey};
    msg.amount     = opp::types::TokenAmount{row.token_code.value, static_cast<int64_t>(row.amount)};
-   msg.request_id = request_id;
-   msg.total_syndicated = liq::outstanding_of(LIQ_ACCOUNT, *st);
+   msg.request_id = row.request_id;
+   msg.total_syndicated = outstanding;
    // `no_size{}`: raw protobuf bytes, the form the outpost decodes the attestation `data` field as
    // (the same encoding sysio.opreg's emitters use).
    std::vector<char> encoded;

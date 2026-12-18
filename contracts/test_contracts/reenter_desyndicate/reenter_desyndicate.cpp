@@ -32,6 +32,12 @@ public:
       armed_t(get_self(), get_self().value).set(armed_request{quantity, max_fee}, get_self());
    }
 
+   [[sysio::action]] void execswap(uint64_t id) {
+      require_auth(get_self());
+      sysio::action(sysio::permission_level{get_self(), active_permission}, sysio::name{"sysio.swap"},
+                    sysio::name{"execorder"}, std::make_tuple(get_self(), id)).send();
+   }
+
    /// A genuine outgoing custody transfer triggers the self-authorized nested request exactly once.
    [[sysio::on_notify("sysio.liq::transfer")]]
    void on_transfer(sysio::name from, sysio::name to, sysio::asset quantity, std::string memo) {
