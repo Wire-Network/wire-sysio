@@ -6,10 +6,11 @@
 #include <limits>
 
 extern "C" {
-/// One signature, public key, and raw message; returns 0 on success, -1 on verification failure.
+/// One raw message, signature, and public key; returns 0 on success, -1 on verification failure. A wrong signature or
+/// key size, or a message over the limit, aborts.
 __attribute__((sysio_wasm_import))
-int32_t ed25519_verify(const char* sig, uint32_t sig_len, const char* pub, uint32_t pub_len,
-                       const char* msg, uint32_t msg_len);
+int32_t ed25519_verify(const char* msg, uint32_t msg_len, const char* sig, uint32_t sig_len,
+                       const char* pub, uint32_t pub_len);
 
 /// Store a marker before the operation that must abort the transaction.
 __attribute__((sysio_wasm_import)) int32_t kv_set(uint32_t table_id, uint64_t payer, const void* key, uint32_t key_size,
@@ -33,8 +34,8 @@ constexpr uint32_t public_key_size = 32;
 
 /// Forward separate buffers without changing the signed message.
 int32_t verify_one(const ed25519_input& entry) {
-   return ed25519_verify(entry.signature.data(), entry.signature.size(), entry.public_key.data(),
-                         entry.public_key.size(), entry.message.data(), entry.message.size());
+   return ed25519_verify(entry.message.data(), entry.message.size(), entry.signature.data(), entry.signature.size(),
+                         entry.public_key.data(), entry.public_key.size());
 }
 }
 
@@ -46,9 +47,9 @@ void ed25519_verify_test::verify(const ed25519_input& entry, int32_t expected, b
    std::array<bytes, buffer_count> storage{entry.signature, entry.public_key, entry.message};
    for (auto& buffer : storage)
       buffer.insert(buffer.begin(), 0);
-   sysio::check(ed25519_verify(storage[signature_buffer].data() + 1, entry.signature.size(),
-                               storage[key_buffer].data() + 1, entry.public_key.size(),
-                               storage[message_buffer].data() + 1, entry.message.size()) == expected,
+   sysio::check(ed25519_verify(storage[message_buffer].data() + 1, entry.message.size(),
+                               storage[signature_buffer].data() + 1, entry.signature.size(),
+                               storage[key_buffer].data() + 1, entry.public_key.size()) == expected,
                 "unexpected unaligned Ed25519 result");
 }
 
@@ -75,8 +76,9 @@ void ed25519_verify_test::boundary(const ed25519_input& entry, uint32_t buffer, 
       std::memcpy(target, data[buffer], sizes[buffer]);
    data[buffer] = target;
    sizes[buffer] += overrun ? 1 : 0;
-   sysio::check(ed25519_verify(data[signature_buffer], sizes[signature_buffer], data[key_buffer], sizes[key_buffer],
-                               data[message_buffer], sizes[message_buffer]) == success, "boundary input must verify");
+   sysio::check(ed25519_verify(data[message_buffer], sizes[message_buffer], data[signature_buffer],
+                               sizes[signature_buffer], data[key_buffer], sizes[key_buffer]) == success,
+                "boundary input must verify");
 }
 
 void ed25519_verify_test::badptr(uint32_t buffer) {
@@ -86,8 +88,8 @@ void ed25519_verify_test::badptr(uint32_t buffer) {
    sysio::check(buffer < buffer_count, "invalid buffer selector");
    data[buffer] = reinterpret_cast<const char*>(std::numeric_limits<uint32_t>::max());
    sizes[buffer] = std::numeric_limits<uint32_t>::max();
-   ed25519_verify(data[signature_buffer], sizes[signature_buffer], data[key_buffer], sizes[key_buffer],
-                  data[message_buffer], sizes[message_buffer]);
+   ed25519_verify(data[message_buffer], sizes[message_buffer], data[signature_buffer], sizes[signature_buffer],
+                  data[key_buffer], sizes[key_buffer]);
    sysio::check(false, "invalid pointer unexpectedly returned");
 }
 

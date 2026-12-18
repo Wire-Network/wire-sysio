@@ -741,48 +741,57 @@ BOOST_FIXTURE_TEST_CASE(idx_read_rules, kv_probe_tester) {
    BOOST_CHECK_NO_THROW(run_action("ixrdrules"_n));
 }
 
-// A size argument needs no alignment, but it must not be null: the read aborts rather than skipping the write.
+// A size argument needs no alignment, and address 0 is ordinary memory.
 BOOST_FIXTURE_TEST_CASE(size_arguments_need_no_alignment, kv_probe_tester) {
-   for (uint32_t addr : {1u, 2u, 3u, 4u}) {
+   for (uint32_t addr : {0u, 1u, 2u, 3u, 4u}) {
       BOOST_TEST_CONTEXT("addr " << addr) {
          BOOST_CHECK_NO_THROW(t.push_action(probe_account, "rdsizeptr"_n, probe_account,
                                             mutable_variant_object()("addr", addr)));
          t.produce_block();
       }
    }
-   BOOST_CHECK_EXCEPTION(t.push_action(probe_account, "rdsizeptr"_n, probe_account,
-                                       mutable_variant_object()("addr", 0)),
-                         wasm_execution_error,
-                         fc_exception_message_is("references cannot be created for null pointers"));
 }
 
-// Null aborts on each of the 16 size arguments. A short read or a missed write would each go unnoticed.
-BOOST_FIXTURE_TEST_CASE(no_size_argument_may_be_null, kv_probe_tester) {
+// Address 0 is accepted on each of the 16 size arguments.
+BOOST_FIXTURE_TEST_CASE(size_arguments_may_be_address_zero, kv_probe_tester) {
    static constexpr uint32_t calls_with_sizes = 8; // the cases of rdnullsz
    for (uint32_t call = 0; call < calls_with_sizes; ++call) {
       for (uint32_t which : {0u, 1u}) {
          BOOST_TEST_CONTEXT("call " << call << " size " << which) {
-            BOOST_CHECK_EXCEPTION(t.push_action(probe_account, "rdnullsz"_n, probe_account,
-                                                mutable_variant_object()("call", call)("which", which)),
-                                  wasm_execution_error,
-                                  fc_exception_message_is("references cannot be created for null pointers"));
+            BOOST_CHECK_NO_THROW(t.push_action(probe_account, "rdnullsz"_n, probe_account,
+                                               mutable_variant_object()("call", call)("which", which)));
+            t.produce_block();
          }
       }
    }
 }
 
-// A size over a value buffer, at a uint32_t boundary, where the host writes through the pointer in call order. Two sizes
-// over each other are refused, which read_rejects_overlapping_size_pointers pins.
-BOOST_FIXTURE_TEST_CASE(aligned_overlapping_read_outputs_copy_in_call_order, kv_probe_tester) {
-   BOOST_CHECK_NO_THROW(run_action("rdoverlap"_n));
+/// Pushes `action` with `which` set, and checks it aborts on the overlap rule: an output may not overlap another argument.
+static void check_overlap_aborts(kv_probe_tester& tester, name action, uint32_t cases) {
+   for (uint32_t which = 0; which < cases; ++which) {
+      BOOST_TEST_CONTEXT(action.to_string() << " case " << which) {
+         BOOST_CHECK_EXCEPTION(tester.t.push_action(probe_account, action, probe_account,
+                                                    mutable_variant_object()("which", which)),
+                               wasm_exception, [](const wasm_exception& e) {
+                                  return e.to_detail_string().find("pointers not allowed to alias") != std::string::npos;
+                               });
+      }
+   }
 }
 
-BOOST_FIXTURE_TEST_CASE(input_spans_may_overlap_output_buffers, kv_probe_tester) {
-   BOOST_CHECK_NO_THROW(run_action("rdinoverlap"_n));
+// A key and value output sharing a buffer, and sizes inside the value buffer.
+BOOST_FIXTURE_TEST_CASE(overlapping_read_outputs_abort, kv_probe_tester) {
+   check_overlap_aborts(*this, "rdoverlap"_n, 2);
 }
 
-BOOST_FIXTURE_TEST_CASE(moves_copy_the_second_field_over_the_first, kv_probe_tester) {
-   BOOST_CHECK_NO_THROW(run_action("rdoutoverlap"_n));
+// A key or seek inside the buffer the call fills.
+BOOST_FIXTURE_TEST_CASE(input_spans_may_not_overlap_output_buffers, kv_probe_tester) {
+   check_overlap_aborts(*this, "rdinoverlap"_n, 3);
+}
+
+// Two outputs sharing one buffer, on every call that fills two.
+BOOST_FIXTURE_TEST_CASE(outputs_may_not_share_a_buffer, kv_probe_tester) {
+   check_overlap_aborts(*this, "rdoutoverlap"_n, 7);
 }
 
 BOOST_FIXTURE_TEST_CASE(index_key_spans_may_overlap, kv_probe_tester) {

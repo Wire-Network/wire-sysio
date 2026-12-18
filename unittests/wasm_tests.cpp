@@ -564,24 +564,61 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( check_entry_behavior_2, T, validating_testers ) t
    BOOST_CHECK(!receipt.cpu_usage_us.empty());
 } FC_LOG_AND_RETHROW()
 
-BOOST_AUTO_TEST_CASE_TEMPLATE( entry_import, T, validating_testers ) try {
+// The intrinsics removed before launch can no longer be imported: setcode refuses the contract. Each import has the
+// signature the intrinsic had, so nothing but its absence refuses the module.
+BOOST_AUTO_TEST_CASE_TEMPLATE( removed_intrinsics_rejected, T, validating_testers ) try {
    T chain;
 
-   chain.create_accounts( {"enterimport"_n} );
+   chain.create_accounts( {"removed"_n} );
    chain.produce_block();
 
-   chain.set_code("enterimport"_n, entry_import_wast);
+   struct import_case {
+      std::string_view name;
+      std::string_view signature;
+   };
+   const auto import_only = [](const import_case& import) {
+      return fmt::format(R"=====(
+(module
+ (import "env" "{}" (func {}))
+ (func (export "apply") (param i64 i64 i64))
+)
+)=====", import.name, import.signature);
+   };
 
-   signed_transaction trx;
-   action act;
-   act.account = "enterimport"_n;
-   act.name = ""_n;
-   act.authorization = vector<permission_level>{{"enterimport"_n,config::active_name}};
-   trx.actions.push_back(act);
+   // The module itself is fine: with an intrinsic that exists, setcode accepts it.
+   chain.set_code("removed"_n, import_only({"action_data_size", "(result i32)"}).c_str());
 
-   chain.set_transaction_headers(trx);
-   trx.sign(chain.get_private_key( "enterimport"_n, "active" ), chain.get_chain_id());
-   BOOST_CHECK_THROW(chain.push_transaction(trx), abort_called);
+   constexpr import_case removed_intrinsics[] = {
+      {"publication_time",                 "(result i64)"},
+      {"transaction_size",                 "(result i32)"},
+      {"expiration",                       "(result i32)"},
+      {"tapos_block_num",                  "(result i32)"},
+      {"tapos_block_prefix",               "(result i32)"},
+      {"set_proposed_producers_ex",        "(param i64 i32 i32) (result i64)"},
+      {"get_blockchain_parameters_packed", "(param i32 i32) (result i32)"},
+      {"set_blockchain_parameters_packed", "(param i32 i32)"},
+      {"memcmp",                           "(param i32 i32 i32) (result i32)"},
+      {"sysio_assert",                     "(param i32 i32)"},
+      {"abort",                            ""},
+      {"prints",                           "(param i32)"},
+      {"prints_l",                         "(param i32 i32)"},
+      {"printi",                           "(param i64)"},
+      {"printui",                          "(param i64)"},
+      {"printi128",                        "(param i32)"},
+      {"printui128",                       "(param i32)"},
+      {"printsf",                          "(param f32)"},
+      {"printdf",                          "(param f64)"},
+      {"printqf",                          "(param i32)"},
+      {"printn",                           "(param i64)"},
+      {"printhex",                         "(param i32 i32)"},
+   };
+   for (const import_case& removed : removed_intrinsics) {
+      BOOST_TEST_CONTEXT(removed.name) {
+         BOOST_CHECK_EXCEPTION(chain.set_code("removed"_n, import_only(removed).c_str()), wasm_serialization_error,
+                               fc_exception_message_contains(
+                                  fmt::format("no mapping for imported function {}", removed.name)));
+      }
+   }
 } FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_CASE_TEMPLATE( entry_db, T, validating_testers ) try {
@@ -1203,7 +1240,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( check_table_maximum, T, validating_testers ) try 
 
    chain.produce_block();
 
-   //run a few tests with new, proper syntax, call_indirect
+   //run a few tests with new, proper syntax, call_indirect; it compiles to the same code, so clear that first
+   chain.set_code("tbl"_n, vector<uint8_t>{});
    chain.set_code("tbl"_n, table_checker_proper_syntax_wast);
    chain.produce_block();
 
@@ -1429,12 +1467,12 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( trigger_serialization_errors, T, validating_teste
    T chain;
 
    chain.produce_block();
-   const vector<uint8_t> proper_wasm = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x02, 0x60, 0x03, 0x7f, 0x7f, 0x7f,
-                                         0x00, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00, 0x02, 0x0e, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x73,
-                                         0x68, 0x61, 0x32, 0x35, 0x36, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x04, 0x04, 0x01, 0x70, 0x00,
-                                         0x00, 0x05, 0x03, 0x01, 0x00, 0x20, 0x07, 0x09, 0x01, 0x05, 0x61, 0x70, 0x70, 0x6c, 0x79, 0x00,
-                                         0x01, 0x0a, 0x0c, 0x01, 0x0a, 0x00, 0x41, 0x04, 0x41, 0x05, 0x41, 0x10, 0x10, 0x00, 0x0b, 0x0b,
-                                         0x0b, 0x01, 0x00, 0x41, 0x04, 0x0b, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f };
+   const vector<uint8_t> proper_wasm = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x02, 0x60, 0x04, 0x7f, 0x7f, 0x7f,
+                                         0x7f, 0x00, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00, 0x02, 0x0e, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06,
+                                         0x73, 0x68, 0x61, 0x32, 0x35, 0x36, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x04, 0x04, 0x01, 0x70,
+                                         0x00, 0x00, 0x05, 0x03, 0x01, 0x00, 0x20, 0x07, 0x09, 0x01, 0x05, 0x61, 0x70, 0x70, 0x6c, 0x79,
+                                         0x00, 0x01, 0x0a, 0x0e, 0x01, 0x0c, 0x00, 0x41, 0x04, 0x41, 0x05, 0x41, 0x10, 0x41, 0x20, 0x10,
+                                         0x00, 0x0b, 0x0b, 0x0b, 0x01, 0x00, 0x41, 0x04, 0x0b, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f };
 
    const vector<uint8_t> malformed_wasm = { 0x00, 0x61, 0x03, 0x0d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x02, 0x60, 0x03, 0x7f, 0x7f, 0x7f,
                                             0x00, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00, 0x02, 0x0e, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x73,
@@ -1799,8 +1837,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( fuzz, T, validating_testers ) try {
       BOOST_CHECK_THROW(chain.set_code("fuzzy"_n, wasm), wasm_serialization_error);
    }
    {
+      // Refused for its nesting, before its imports are resolved: it imports two names the host does not have.
       vector<uint8_t> wasm(gdeep_loops_ext_reportData, gdeep_loops_ext_reportData + gdeep_loops_ext_reportSize);
-      BOOST_CHECK_THROW(chain.set_code("fuzzy"_n, wasm), wasm_exception);
+      BOOST_CHECK_EXCEPTION(chain.set_code("fuzzy"_n, wasm), wasm_serialization_error,
+                            fc_exception_message_is("nested structures validation failure"));
    }
    {
       vector<uint8_t> wasm(g80k_deep_loop_with_retData, g80k_deep_loop_with_retData + g80k_deep_loop_with_retSize);
@@ -2594,7 +2634,14 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( net_usage_tests, T, validating_testers ) try {
       std::string code = R"=====(
    (module
    (import "env" "require_auth" (func $require_auth (param i64)))
-   (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+   (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+   (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+    (if (i32.eqz (get_local $cond)) (then
+     (block $done (loop $scan
+      (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+      (set_local $len (i32.add (get_local $len) (i32.const 1)))
+      (br $scan)))
+     (call $sysio_assert_message (get_local $msg) (get_local $len)))))
       (table 0 anyfunc)
       (memory $0 1)
       (export "apply" (func $apply))
@@ -2647,7 +2694,14 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( weighted_net_usage_tests, T, validating_testers )
       std::string code = R"=====(
    (module
    (import "env" "require_auth" (func $require_auth (param i64)))
-   (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+   (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+   (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+    (if (i32.eqz (get_local $cond)) (then
+     (block $done (loop $scan
+      (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+      (set_local $len (i32.add (get_local $len) (i32.const 1)))
+      (br $scan)))
+     (call $sysio_assert_message (get_local $msg) (get_local $len)))))
       (table 0 anyfunc)
       (memory $0 1)
       (export "apply" (func $apply))

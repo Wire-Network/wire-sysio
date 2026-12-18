@@ -26,15 +26,20 @@
 
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
    #include <sysio/chain/webassembly/native-module/native_context_stack.hpp>
-/// The native exports that take a flag, as a contract built as a shared library calls them.
+/// Native exports a contract built as a shared library calls: the asserts, the two that take a flag, and the ones the
+/// overlap test calls.
 extern "C" {
-void sysio_assert(uint32_t test, const char* msg);
-void sysio_assert_message(uint32_t test, const char* msg, uint32_t msg_len);
-void sysio_assert_code(uint32_t test, uint64_t code);
-int32_t blake2_f(uint32_t rounds, const char* state, uint32_t state_len, const char* msg, uint32_t msg_len,
-                 const char* t0_offset, uint32_t t0_len, const char* t1_offset, uint32_t t1_len, int32_t final,
-                 char* result, uint32_t result_len);
-void sha3(const char* data, uint32_t data_len, char* hash, uint32_t hash_len, int32_t keccak);
+void sha256(const char* data, uint32_t data_len, char* hash, uint32_t hash_len);
+void assert_sha256(const char* data, uint32_t data_len, const char* hash, uint32_t hash_len);
+void get_resource_limits(uint64_t account, int64_t* ram_bytes, int64_t* net_weight, int64_t* cpu_weight);
+int32_t kv_it_read(int32_t handle, uint32_t offset, char* key, uint32_t key_len, char* value, uint32_t value_len,
+                   uint32_t* key_size, uint32_t* value_size);
+void sysio_assert_message(const char* msg, uint32_t msg_len);
+void sysio_assert_code(uint64_t code);
+void blake2_f(uint32_t rounds, const char* state, uint32_t state_len, const char* msg, uint32_t msg_len,
+              const char* t0_offset, uint32_t t0_len, const char* t1_offset, uint32_t t1_len, bool final,
+              char* result, uint32_t result_len);
+void sha3(const char* data, uint32_t data_len, char* hash, uint32_t hash_len, bool keccak);
 }
 #endif
 
@@ -54,8 +59,11 @@ constexpr auto other_account = "target"_n;
 /// Where a test's packed argument sits in linear memory. Everything below it stays zero, which the calls use as buffers.
 constexpr uint32_t data_offset = 1024;
 
-/// A zero digest, in the zeroed memory below data_offset. Address 0 itself is refused as a null reference.
+/// A zero digest, in the zeroed memory below data_offset.
 constexpr uint32_t digest_offset = 64;
+
+/// The size of the digest a signature covers.
+constexpr uint32_t digest_size = 32;
 
 /// Flags take 0 or 1. These cover the next value up, a set high bit, and the patterns a narrowing conversion would miss.
 constexpr std::array<int32_t, 4> junk_flags{2, 256, 65536, -1};
@@ -112,7 +120,8 @@ mock::webauthn_private_key webauthn_key() {
 struct value_tester : validating_tester {
    value_tester() {
       create_accounts({contract, other_account});
-      const std::string placeholder = wast_calling("prints_l", "(param i32 i32)", "(call $f (i32.const 0) (i32.const 0))");
+      const std::string placeholder = wast_calling("print_fmt", "(param i32 i32 i32 i32)",
+                                                   "(call $f (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))");
       set_code(contract, placeholder.c_str());
       set_code(other_account, placeholder.c_str());
       set_privileged(contract);
@@ -152,18 +161,10 @@ struct value_case {
 constexpr value_case sha3_keccak{"sha3", "(param i32 i32 i32 i32 i32)",
                                  "(call $f (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 32) (i32.const {}))"};
 
-constexpr value_case blake2_f_final{"blake2_f", "(param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)",
-                                    R"((drop (call $f (i32.const 12) (i32.const 0) (i32.const 64) (i32.const 64)
+constexpr value_case blake2_f_final{"blake2_f", "(param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)",
+                                    R"((call $f (i32.const 12) (i32.const 0) (i32.const 64) (i32.const 64)
                                        (i32.const 128) (i32.const 192) (i32.const 8) (i32.const 200) (i32.const 8)
-                                       (i32.const {}) (i32.const 208) (i32.const 64))))"};
-
-constexpr value_case sysio_assert_condition{"sysio_assert", "(param i32 i32)", "(call $f (i32.const {}) (i32.const 0))"};
-
-constexpr value_case sysio_assert_message_condition{"sysio_assert_message", "(param i32 i32 i32)",
-                                                    "(call $f (i32.const {}) (i32.const 0) (i32.const 0))"};
-
-constexpr value_case sysio_assert_code_condition{"sysio_assert_code", "(param i32 i64)",
-                                                 "(call $f (i32.const {}) (i64.const 7))"};
+                                       (i32.const {}) (i32.const 208) (i32.const 64)))"};
 
 constexpr value_case sysio_exit_code{"sysio_exit", "(param i32)", "(call $f (i32.const {}))"};
 
@@ -172,12 +173,6 @@ constexpr value_case code_hash_version{"get_code_hash", "(param i64 i32 i32 i32)
 
 constexpr value_case wasm_parameters_version{"get_wasm_parameters_packed", "(param i32 i32 i32) (result i32)",
                                              "(drop (call $f (i32.const 0) (i32.const 0) (i32.const {})))"};
-
-constexpr value_case action_type{"get_action", "(param i32 i32 i32 i32) (result i32)",
-                                 "(drop (call $f (i32.const {}) (i32.const 0) (i32.const 0) (i32.const 0)))"};
-
-constexpr value_case producer_format{"set_proposed_producers_ex", "(param i64 i32 i32) (result i64)",
-                                     "(drop (call $f (i64.const {}) (i32.const 0) (i32.const 1)))"};
 
 constexpr value_case finalizer_format{"set_finalizers", "(param i64 i32 i32)",
                                       "(call $f (i64.const {}) (i32.const 0) (i32.const 1))"};
@@ -200,7 +195,8 @@ constexpr std::string_view one_span_call      = "(call $f (i32.const {}) (i32.co
 constexpr std::string_view trx_auth_signature = "(param i32 i32 i32 i32 i32 i32) (result i32)";
 
 /// The KV arguments with a closed range, on every call that takes one. One byte at address 8 serves as each key and
-/// value, the empty spans start there too, and the two size outputs sit at 64 and 68.
+/// stored value, the empty spans start there too, kv_get writes its value at 1000 (an output may not overlap another
+/// argument), and the two size outputs sit at 64 and 68.
 constexpr std::string_view kv_lookup_signature = "(param i32 i64 i32 i32 i32 i32) (result i32)";
 constexpr std::string_view kv_value_signature  = "(param i32 i64 i32 i32 i32 i32 i32) (result i32)";
 constexpr std::string_view kv_move_signature   = "(param i32 i32 i32 i32 i32 i32 i32) (result i32)";
@@ -213,7 +209,7 @@ constexpr std::array<value_case, 9> kv_table_id_calls{{
        (i32.const 0))))"},
    {"kv_erase", "(param i32 i32 i32) (result i32)", "(drop (call $f (i32.const {}) (i32.const 8) (i32.const 1)))"},
    {"kv_get", kv_value_signature,
-    R"((drop (call $f (i32.const {}) (get_local $0) (i32.const 8) (i32.const 1) (i32.const 0) (i32.const 8)
+    R"((drop (call $f (i32.const {}) (get_local $0) (i32.const 8) (i32.const 1) (i32.const 0) (i32.const 1000)
        (i32.const 1))))"},
    {"kv_idx_store", kv_lookup_signature,
     "(drop (call $f (i32.const {}) (get_local $0) (i32.const 8) (i32.const 1) (i32.const 8) (i32.const 1)))"},
@@ -339,70 +335,106 @@ BOOST_FIXTURE_TEST_CASE(set_privileged_takes_zero_or_one, value_tester) { try {
    }
 } FC_LOG_AND_RETHROW() }
 
-BOOST_FIXTURE_TEST_CASE(assert_conditions_take_zero_or_one, value_tester) { try {
-   for (const auto& condition : {sysio_assert_condition, sysio_assert_message_condition}) {
-      BOOST_TEST_CONTEXT(condition.intrinsic) {
-         run(condition.with(1));
-         BOOST_CHECK_THROW(run(condition.with(0)), sysio_assert_message_exception);
-         for (const int32_t junk : junk_flags) {
-            BOOST_CHECK_EXCEPTION(run(condition.with(junk)), wasm_execution_error,
-                                  fc_exception_message_contains(flag_error));
-         }
-      }
-   }
+// The asserts take no condition: the contract tests its own, and each call aborts.
+BOOST_FIXTURE_TEST_CASE(asserts_always_abort, value_tester) { try {
+   const std::string message = wast_calling("sysio_assert_message", "(param i32 i32)",
+                                            fmt::format("(call $f (i32.const {}) (i32.const 4))", data_offset),
+                                            bytes{'o', 'o', 'p', 's'});
+   BOOST_CHECK_EXCEPTION(run(message), sysio_assert_message_exception,
+                         fc_exception_message_is("assertion failure with message: oops"));
 
-   run(sysio_assert_code_condition.with(1));
-   BOOST_CHECK_THROW(run(sysio_assert_code_condition.with(0)), sysio_assert_code_exception);
-   for (const int32_t junk : junk_flags) {
-      BOOST_CHECK_EXCEPTION(run(sysio_assert_code_condition.with(junk)), wasm_execution_error,
-                            fc_exception_message_contains(flag_error));
-   }
+   constexpr uint64_t assert_code = 7;
+   const std::string code = wast_calling("sysio_assert_code", "(param i64)",
+                                         fmt::format("(call $f (i64.const {}))", assert_code));
+   BOOST_CHECK_EXCEPTION(run(code), sysio_assert_code_exception, [&](const sysio_assert_code_exception& e) {
+      return e.error_code == assert_code;
+   });
 } FC_LOG_AND_RETHROW() }
 
 #ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
-// A native contract's calls reach these exports without the wasm argument conversion, so each export checks its own
-// flag.
+// A native contract passes the two flags as bool, the CDT's type, so each takes 0 or 1 and selects a different result.
+// The asserts abort without a condition.
 BOOST_FIXTURE_TEST_CASE(native_exports_take_zero_or_one, value_tester) { try {
    constexpr uint32_t blake2_rounds   = 12;
    constexpr uint64_t assert_code     = 7;
    std::array<char, 64>  blake2_state{};
    std::array<char, 128> blake2_message{};
    std::array<char, 8>   blake2_offset{};
-   std::array<char, 64>  blake2_result{};
    std::array<char, 32>  digest{};
 
-   const auto call_blake2_f = [&](int32_t final) {
+   const auto call_blake2_f = [&](bool final) {
+      std::array<char, 64> result{};
       ::blake2_f(blake2_rounds, blake2_state.data(), blake2_state.size(), blake2_message.data(), blake2_message.size(),
                  blake2_offset.data(), blake2_offset.size(), blake2_offset.data(), blake2_offset.size(), final,
-                 blake2_result.data(), blake2_result.size());
+                 result.data(), result.size());
+      return result;
    };
-   const auto call_sha3 = [&](int32_t keccak) {
+   const auto call_sha3 = [&](bool keccak) {
       ::sha3(blake2_state.data(), blake2_state.size(), digest.data(), digest.size(), keccak);
-   };
-
-   // Every junk value aborts and 1 passes. 0 is checked below on the two calls where it is not a failed assert.
-   const auto check_flag = [](const auto& call) {
-      for (const int32_t junk : junk_flags) {
-         BOOST_TEST_CONTEXT("flag " << junk) {
-            BOOST_CHECK_EXCEPTION(call(junk), wasm_execution_error, fc_exception_message_contains(flag_error));
-         }
-      }
-      BOOST_CHECK_NO_THROW(call(1));
+      return digest;
    };
 
    test_utils::with_interface(*this, call_to_contract(), [&](webassembly::interface& host, transaction_context&) {
       webassembly::native_module::native_context_stack::guard guard(&host);
 
-      check_flag([](int32_t test) { ::sysio_assert(test, ""); });
-      check_flag([](int32_t test) { ::sysio_assert_message(test, "", 0); });
-      check_flag([&](int32_t test) { ::sysio_assert_code(test, assert_code); });
-      check_flag(call_blake2_f);
-      check_flag(call_sha3);
-      BOOST_CHECK_NO_THROW(call_blake2_f(0));
-      BOOST_CHECK_NO_THROW(call_sha3(0));
+      BOOST_CHECK_THROW(::sysio_assert_message("", 0), sysio_assert_message_exception);
+      BOOST_CHECK_THROW(::sysio_assert_code(assert_code), sysio_assert_code_exception);
+      BOOST_CHECK(call_blake2_f(false) != call_blake2_f(true));
+      BOOST_CHECK(call_sha3(false) != call_sha3(true));
    });
 } FC_LOG_AND_RETHROW() }
 #endif
+
+// An output over another argument aborts the same way whether the contract runs as WASM or natively. Outputs next to an
+// input pass, and so do inputs over each other: assert_sha256 then gets as far as comparing the hash.
+BOOST_FIXTURE_TEST_CASE(output_overlap_aborts_as_wasm_and_natively, value_tester) { try {
+   fc_exception_message_contains overlap("pointers not allowed to alias");
+   fc_exception_message_contains mismatch("hash mismatch");
+
+   // Each call leaves one address open: the hash, the second limit, and the key size.
+   constexpr value_case sha256_at{"sha256", "(param i32 i32 i32 i32)",
+                                  "(call $f (i32.const 64) (i32.const 64) (i32.const {}) (i32.const 32))"};
+   constexpr value_case assert_sha256_at{"assert_sha256", "(param i32 i32 i32 i32)",
+                                         "(call $f (i32.const 64) (i32.const 64) (i32.const {}) (i32.const 32))"};
+   constexpr value_case resource_limits_at{"get_resource_limits", "(param i64 i32 i32 i32)",
+                                           "(call $f (get_local $0) (i32.const 64) (i32.const {}) (i32.const 80))"};
+   constexpr value_case kv_size_at{"kv_it_read", "(param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)",
+                                   "(drop (call $f (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 8) "
+                                   "(i32.const 72) (i32.const 8) (i32.const {}) (i32.const 96)))"};
+   // The seek is an input: it may not lie over the key size, an output.
+   constexpr value_case kv_seek_at{"kv_it_lower_bound", "(param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)",
+                                   "(drop (call $f (i32.const 0) (i32.const {}) (i32.const 4) (i32.const 128) "
+                                   "(i32.const 8) (i32.const 136) (i32.const 8) (i32.const 96) (i32.const 100)))"};
+   BOOST_CHECK_EXCEPTION(run(kv_size_at.with(76)), wasm_exception, overlap);
+   BOOST_CHECK_EXCEPTION(run(kv_seek_at.with(94)), wasm_exception, overlap);
+   BOOST_CHECK_EXCEPTION(run(resource_limits_at.with(64)), wasm_exception, overlap);
+   run(resource_limits_at.with(72));
+   BOOST_CHECK_EXCEPTION(run(assert_sha256_at.with(96)), crypto_api_exception, mismatch);
+   BOOST_CHECK_EXCEPTION(run(sha256_at.with(96)), wasm_exception, overlap);
+   run(sha256_at.with(128));
+
+#ifdef SYSIO_NATIVE_MODULE_RUNTIME_ENABLED
+   test_utils::with_interface(*this, call_to_contract(), [&](webassembly::interface& host, transaction_context&) {
+      webassembly::native_module::native_context_stack::guard guard(&host);
+
+      std::array<char, 96> buffer{};
+      char* const          data = buffer.data();
+      BOOST_CHECK_EXCEPTION(::sha256(data, 64, data + 32, 32), wasm_exception, overlap);
+      BOOST_CHECK_NO_THROW(::sha256(data, 64, data + 64, 32));
+      BOOST_CHECK_EXCEPTION(::assert_sha256(data, 64, data + 32, 32), crypto_api_exception, mismatch);
+
+      std::array<int64_t, 3> limits{};
+      const uint64_t         account = contract.to_uint64_t();
+      BOOST_CHECK_EXCEPTION(::get_resource_limits(account, &limits[0], &limits[0], &limits[2]), wasm_exception, overlap);
+      BOOST_CHECK_NO_THROW(::get_resource_limits(account, &limits[0], &limits[1], &limits[2]));
+
+      std::array<uint32_t, 8> words{};
+      char* const             key   = reinterpret_cast<char*>(&words[0]);
+      char* const             value = reinterpret_cast<char*>(&words[2]);
+      BOOST_CHECK_EXCEPTION(::kv_it_read(0, 0, key, 8, value, 8, &words[3], &words[6]), wasm_exception, overlap);
+   });
+#endif
+} FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_CASE(checked_bool_accepts_only_zero_and_one) { try {
    BOOST_CHECK(!checked_bool(0));
@@ -413,15 +445,13 @@ BOOST_AUTO_TEST_CASE(checked_bool_accepts_only_zero_and_one) { try {
    }
 } FC_LOG_AND_RETHROW() }
 
-BOOST_FIXTURE_TEST_CASE(reserved_error_codes_abort_on_either_condition, value_tester) { try {
-   constexpr value_case passing_assert{"sysio_assert_code", "(param i32 i64)", "(call $f (i32.const 1) (i64.const {}))"};
-   constexpr value_case failing_assert{"sysio_assert_code", "(param i32 i64)", "(call $f (i32.const 0) (i64.const {}))"};
+BOOST_FIXTURE_TEST_CASE(reserved_error_codes_abort_as_restricted, value_tester) { try {
+   constexpr value_case assert_code{"sysio_assert_code", "(param i64)", "(call $f (i64.const {}))"};
    const auto first_reserved = static_cast<int64_t>(static_cast<uint64_t>(system_error_code::generic_system_error));
 
-   run(passing_assert.with(first_reserved - 1));
-   BOOST_CHECK_THROW(run(passing_assert.with(first_reserved)), restricted_error_code_exception);
-   BOOST_CHECK_THROW(run(failing_assert.with(first_reserved)), restricted_error_code_exception);
-   BOOST_CHECK_THROW(run(passing_assert.with(-1)), restricted_error_code_exception);
+   BOOST_CHECK_THROW(run(assert_code.with(first_reserved - 1)), sysio_assert_code_exception);
+   BOOST_CHECK_THROW(run(assert_code.with(first_reserved)), restricted_error_code_exception);
+   BOOST_CHECK_THROW(run(assert_code.with(-1)), restricted_error_code_exception);
 } FC_LOG_AND_RETHROW() }
 
 BOOST_FIXTURE_TEST_CASE(sha3_output_must_be_one_digest, value_tester) { try {
@@ -430,7 +460,7 @@ BOOST_FIXTURE_TEST_CASE(sha3_output_must_be_one_digest, value_tester) { try {
    run(sha3_output.with(32));
    for (const int32_t junk : {0, 16, 31, 33, 64}) {
       BOOST_CHECK_EXCEPTION(run(sha3_output.with(junk)), wasm_execution_error,
-                            fc_exception_message_contains("sha3 output must be 32 bytes"));
+                            fc_exception_message_contains("sha3: digest must be 32 bytes"));
    }
 } FC_LOG_AND_RETHROW() }
 
@@ -453,15 +483,7 @@ BOOST_FIXTURE_TEST_CASE(struct_versions_must_be_known, value_tester) { try {
 } FC_LOG_AND_RETHROW() }
 
 BOOST_FIXTURE_TEST_CASE(closed_sets_reject_the_next_value, value_tester) { try {
-   run(action_type.with(0));
-   run(action_type.with(1));
-   BOOST_CHECK_THROW(run(action_type.with(2)), action_not_found_exception);
-
    constexpr int64_t past_32_bits = int64_t{1} << 32;
-   for (const int64_t junk : {int64_t{2}, past_32_bits}) {
-      BOOST_CHECK_EXCEPTION(run(producer_format.with(junk)), wasm_execution_error,
-                            fc_exception_message_contains("unknown format"));
-   }
    for (const int64_t junk : {int64_t{1}, past_32_bits}) {
       BOOST_CHECK_EXCEPTION(run(finalizer_format.with(junk)), wasm_execution_error,
                             fc_exception_message_contains("unknown format"));
@@ -484,26 +506,19 @@ BOOST_FIXTURE_TEST_CASE(packed_arguments_reject_trailing_bytes, value_tester) { 
    BOOST_CHECK_THROW(run(set_wasm_parameters.with(versioned_wasm_parameters(1))), wasm_config_unknown_version);
 
    const packed_case send_inline{"send_inline", one_span_signature, one_span_call};
-   const packed_case set_blockchain_parameters{"set_blockchain_parameters_packed", one_span_signature, one_span_call};
    const packed_case set_parameters{"set_parameters_packed", one_span_signature, one_span_call};
 
    bytes wasm_parameters = versioned_wasm_parameters(0);
    wasm_parameters.push_back(junk_byte);
 
-   const chain_config_v0 blockchain_parameters = gpo.configuration;
-   constexpr std::string_view producers_ex_call = "(drop (call $f (i64.const 1) (i32.const {}) (i32.const {})))";
-   constexpr std::string_view producers_call    = "(drop (call $f (i32.const {}) (i32.const {})))";
    constexpr std::string_view finalizers_call   = "(call $f (i64.const 0) (i32.const {}) (i32.const {}))";
    constexpr std::string_view parameters_call =
       "(drop (call $f (i32.const {}) (i32.const {}) (i32.const 0) (i32.const 0)))";
 
    const packed_case get_parameters{"get_parameters_packed", "(param i32 i32 i32 i32) (result i32)", parameters_call};
-   const packed_case set_proposed_producers{"set_proposed_producers", "(param i32 i32) (result i64)", producers_call};
-   const packed_case set_proposed_producers_ex{"set_proposed_producers_ex", "(param i64 i32 i32) (result i64)",
-                                               producers_ex_call};
+   const packed_case set_proposed_producers{"set_proposed_producers", one_span_signature, one_span_call};
    const packed_case set_finalizers{"set_finalizers", "(param i64 i32 i32)", finalizers_call};
 
-   const std::vector<legacy::producer_key> no_producer_keys;
    const std::vector<producer_authority> no_producers;
    const std::vector<fc::unsigned_int> no_ids;
    // threshold, then an empty finalizer list
@@ -514,11 +529,9 @@ BOOST_FIXTURE_TEST_CASE(packed_arguments_reject_trailing_bytes, value_tester) { 
    const std::vector<std::pair<packed_case, bytes>> cases{
       {send_inline, pack_with_junk(self_action)},
       {set_wasm_parameters, wasm_parameters},
-      {set_blockchain_parameters, pack_with_junk(blockchain_parameters)},
       {set_parameters, pack_with_junk(no_ids)},
       {get_parameters, pack_with_junk(no_ids)},
-      {set_proposed_producers, pack_with_junk(no_producer_keys)},
-      {set_proposed_producers_ex, pack_with_junk(no_producers)},
+      {set_proposed_producers, pack_with_junk(no_producers)},
       {set_finalizers, finalizer_policy},
    };
 
@@ -535,7 +548,6 @@ BOOST_FIXTURE_TEST_CASE(packed_arguments_reject_trailing_bytes, value_tester) { 
    const std::vector<std::pair<packed_case, bytes>> exact_cases{
       {send_inline, fc::raw::pack(target_action)},
       {set_wasm_parameters, versioned_wasm_parameters(0)},
-      {set_blockchain_parameters, fc::raw::pack(blockchain_parameters)},
       {set_parameters, fc::raw::pack(no_ids)},
       {get_parameters, fc::raw::pack(no_ids)},
    };
@@ -546,9 +558,7 @@ BOOST_FIXTURE_TEST_CASE(packed_arguments_reject_trailing_bytes, value_tester) { 
    }
 
    // The empty lists read at their exact size too, and stop at the validation behind the trailing check.
-   BOOST_CHECK_EXCEPTION(run(set_proposed_producers.with(fc::raw::pack(no_producer_keys))), wasm_execution_error,
-                         fc_exception_message_contains("producer schedule must not be empty"));
-   BOOST_CHECK_EXCEPTION(run(set_proposed_producers_ex.with(fc::raw::pack(no_producers))), wasm_execution_error,
+   BOOST_CHECK_EXCEPTION(run(set_proposed_producers.with(fc::raw::pack(no_producers))), wasm_execution_error,
                          fc_exception_message_contains("producer schedule must not be empty"));
    BOOST_CHECK_EXCEPTION(run(set_finalizers.with(empty_finalizer_policy)), wasm_execution_error,
                          fc_exception_message_contains("finalizers must not be empty"));
@@ -593,6 +603,11 @@ BOOST_FIXTURE_TEST_CASE(authorization_arguments_reject_trailing_bytes, value_tes
    BOOST_CHECK_EXCEPTION(run(check_authorization(fc::raw::pack(with_context_free_action), empty_list, empty_list)),
                          transaction_exception, fc_exception_message_is("context-free actions are not supported"));
 
+   // sysio.msig checks its delayed proposals through this call, so a delay is accepted.
+   transaction delayed;
+   delayed.delay_sec = 1;
+   run(check_authorization(fc::raw::pack(delayed), empty_list, empty_list));
+
    const auto check_permission = [&](const bytes& keys, const bytes& permissions) {
       bytes data = keys;
       data.insert(data.end(), permissions.begin(), permissions.end());
@@ -626,9 +641,10 @@ BOOST_FIXTURE_TEST_CASE(webauthn_keys_reject_unknown_user_presence, value_tester
       data.push_back(static_cast<char>(presence));
       const bytes rpid = fc::raw::pack(std::string{"wire.network"});
       data.insert(data.end(), rpid.begin(), rpid.end());
-      return wast_calling("assert_recover_key", "(param i32 i32 i32 i32 i32)",
-                          fmt::format("(call $f (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}))",
-                                      digest_offset, data_offset, signature.size(), data_offset + signature.size(),
+      return wast_calling("assert_recover_key", "(param i32 i32 i32 i32 i32 i32)",
+                          fmt::format("(call $f (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) "
+                                      "(i32.const {}))",
+                                      digest_offset, digest_size, data_offset, signature.size(), data_offset + signature.size(),
                                       data.size() - signature.size()),
                           data);
    };
@@ -653,9 +669,10 @@ BOOST_FIXTURE_TEST_CASE(signature_arguments_reject_trailing_bytes, value_tester)
    const auto assert_recover = [&](const bytes& sig, const bytes& pub) {
       bytes data = sig;
       data.insert(data.end(), pub.begin(), pub.end());
-      return wast_calling("assert_recover_key", "(param i32 i32 i32 i32 i32)",
-                          fmt::format("(call $f (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}))",
-                                      digest_offset, data_offset, sig.size(), data_offset + sig.size(), pub.size()),
+      return wast_calling("assert_recover_key", "(param i32 i32 i32 i32 i32 i32)",
+                          fmt::format("(call $f (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) "
+                                      "(i32.const {}))",
+                                      digest_offset, digest_size, data_offset, sig.size(), data_offset + sig.size(), pub.size()),
                           data);
    };
 
@@ -670,12 +687,12 @@ BOOST_FIXTURE_TEST_CASE(signature_arguments_reject_trailing_bytes, value_tester)
 BOOST_FIXTURE_TEST_CASE(recover_key_returns_failure_on_trailing_bytes, value_tester) { try {
    const auto recover = [](const bytes& sig, std::string_view comparison) {
       const auto call = fmt::format(
-         "(if ({} (call $recover (i32.const {}) (i32.const {}) (i32.const {}) (i32.const 512) (i32.const 128)) "
-         "(i32.const -1)) (then (unreachable)))",
-         comparison, digest_offset, data_offset, sig.size());
+         "(if ({} (call $recover (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) (i32.const 512) "
+         "(i32.const 128)) (i32.const -1)) (then (unreachable)))",
+         comparison, digest_offset, digest_size, data_offset, sig.size());
       return fmt::format(R"=====(
 (module
- (import "env" "recover_key" (func $recover (param i32 i32 i32 i32 i32) (result i32)))
+ (import "env" "recover_key" (func $recover (param i32 i32 i32 i32 i32 i32) (result i32)))
  (memory $0 1)
  (data (i32.const {}) "{}")
  (export "apply" (func $apply))
@@ -704,10 +721,10 @@ BOOST_FIXTURE_TEST_CASE(recover_key_fails_past_signature_variable_size_limit, va
 
    const auto recover = [&](size_t variable_size, int32_t expected) {
       const bytes sig = fc::raw::pack(key.sign_with_variable_size(digest_type{}, variable_size));
-      return wast_calling("recover_key", "(param i32 i32 i32 i32 i32) (result i32)",
-                          fmt::format("(if (i32.ne (call $f (i32.const {}) (i32.const {}) (i32.const {}) "
+      return wast_calling("recover_key", "(param i32 i32 i32 i32 i32 i32) (result i32)",
+                          fmt::format("(if (i32.ne (call $f (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) "
                                       "(i32.const {}) (i32.const {})) (i32.const {})) (then (unreachable)))",
-                                      digest_offset, data_offset, sig.size(), recovered_key_offset,
+                                      digest_offset, digest_size, data_offset, sig.size(), recovered_key_offset,
                                       recovered_key_capacity, expected),
                           sig);
    };
@@ -727,10 +744,11 @@ BOOST_FIXTURE_TEST_CASE(assert_recover_key_aborts_past_signature_variable_size_l
       bytes data = fc::raw::pack(key.sign_with_variable_size(digest_type{}, variable_size));
       const size_t sig_size = data.size();
       data.insert(data.end(), public_key.begin(), public_key.end());
-      return wast_calling("assert_recover_key", "(param i32 i32 i32 i32 i32)",
+      return wast_calling("assert_recover_key", "(param i32 i32 i32 i32 i32 i32)",
                           fmt::format("(call $f (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) "
-                                      "(i32.const {}))",
-                                      digest_offset, data_offset, sig_size, data_offset + sig_size, public_key.size()),
+                                      "(i32.const {}) (i32.const {}))",
+                                      digest_offset, digest_size, data_offset, sig_size, data_offset + sig_size,
+                                      public_key.size()),
                           data);
    };
 
@@ -802,7 +820,7 @@ BOOST_FIXTURE_TEST_CASE(kv_handles_are_checked_on_every_call, value_tester) { tr
 BOOST_FIXTURE_TEST_CASE(kv_reads_take_any_code, value_tester) { try {
    constexpr value_case get_miss{
       "kv_get", kv_value_signature,
-      R"((if (i32.ne (call $f (i32.const 1) (i64.const {}) (i32.const 8) (i32.const 1) (i32.const 0) (i32.const 8)
+      R"((if (i32.ne (call $f (i32.const 1) (i64.const {}) (i32.const 8) (i32.const 1) (i32.const 0) (i32.const 1000)
          (i32.const 1)) (i32.const -1)) (then (unreachable))))"};
    constexpr value_case find_miss{
       "kv_idx_find", kv_lookup_signature,
@@ -828,7 +846,7 @@ BOOST_FIXTURE_TEST_CASE(kv_reads_take_any_code, value_tester) { try {
 BOOST_FIXTURE_TEST_CASE(kv_keys_must_not_be_empty, value_tester) { try {
    constexpr std::array<value_case, 7> empty_key_calls{{
       {"kv_get", kv_value_signature,
-       R"((drop (call $f (i32.const 1) (get_local $0) (i32.const 8) (i32.const {}) (i32.const 0) (i32.const 8)
+       R"((drop (call $f (i32.const 1) (get_local $0) (i32.const 8) (i32.const {}) (i32.const 0) (i32.const 1000)
           (i32.const 1))))"},
       {"kv_idx_update", "(param i32 i64 i32 i32 i32 i32 i32 i32) (result i32)",
        R"((drop (call $f (i32.const 1) (get_local $0) (i32.const 8) (i32.const {}) (i32.const 8) (i32.const 1)
@@ -897,7 +915,7 @@ BOOST_FIXTURE_TEST_CASE(kv_idx_find_key_must_start_with_the_prefix, value_tester
 BOOST_FIXTURE_TEST_CASE(kv_lookup_past_the_key_limit_is_a_miss, value_tester) { try {
    constexpr value_case get_long_key{
       "kv_get", kv_value_signature,
-      R"((if (i32.ne (call $f (i32.const 1) (get_local $0) (i32.const 8) (i32.const {}) (i32.const 0) (i32.const 8)
+      R"((if (i32.ne (call $f (i32.const 1) (get_local $0) (i32.const 8) (i32.const {}) (i32.const 0) (i32.const 1000)
          (i32.const 1)) (i32.const -1)) (then (unreachable))))"};
    run(get_long_key.with(int64_t{config::max_kv_key_size_limit} + 1));
 } FC_LOG_AND_RETHROW() }

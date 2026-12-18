@@ -27,22 +27,22 @@ namespace sysio {
                       char* result, uint32_t result_length);      
 
       __attribute__((sysio_wasm_import))
-      int32_t blake2_f( uint32_t rounds, 
-                        const char* state, uint32_t len_state,
-                        const char* message, uint32_t len_message, 
-                        const char* t0_offset, uint32_t len_t0_offset, 
-                        const char* t1_offset, uint32_t len_t1_offset, 
-                        int32_t final, 
-                        char* result, uint32_t len_result);
+      void blake2_f( uint32_t rounds,
+                     const char* state, uint32_t len_state,
+                     const char* message, uint32_t len_message,
+                     const char* t0_offset, uint32_t len_t0_offset,
+                     const char* t1_offset, uint32_t len_t1_offset,
+                     bool final,
+                     char* result, uint32_t len_result);
 
       __attribute__((sysio_wasm_import))
       void sha3( const char* input_data, uint32_t input_length,
                  char* output_data, uint32_t output_length, int32_t keccak);
 
       __attribute__((sysio_wasm_import))
-      int32_t k1_recover( const char* signature_data, uint32_t signature_length,
-                         const char* digest_data, uint32_t digest_length,
-                         char* output_data, uint32_t output_length);
+      int32_t k1_recover( const char* digest_data, uint32_t digest_length,
+                          const char* signature_data, uint32_t signature_length,
+                          char* output_data, uint32_t output_length);
       }
    }
 }
@@ -64,7 +64,7 @@ public:
    void testmodexp(const bytes& base, const bytes& exp, const bytes& modulo, int32_t expected_error, const bytes& expected_result);
          
    [[sysio::action]]
-   void testblake2f(uint32_t rounds, const bytes& state, const bytes& message, const bytes& t0, const bytes& t1, bool final, int32_t expected_error, const bytes& expected_result);
+   void testblake2f(uint32_t rounds, const bytes& state, const bytes& message, const bytes& t0, const bytes& t1, bool final, const bytes& expected_result);
    
    [[sysio::action]]
    void testsha3(const bytes& input, const bytes& expected_result);

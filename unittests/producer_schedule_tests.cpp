@@ -5,6 +5,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <variant>
 
@@ -226,8 +228,6 @@ BOOST_FIXTURE_TEST_CASE( duplicate_keys_test, validating_tester ) try {
 } FC_LOG_AND_RETHROW()
 
 // Empty producer schedule is rejected by proposer_policy::validate().
-// Note: the transaction_context::set_proposed_producers() early-return-on-empty is
-// behind this check so it never fires when the intrinsic is called via setprods.
 BOOST_AUTO_TEST_CASE(empty_producer_schedule_test) try {
    savanna_tester chain;
    chain.produce_block();
@@ -255,30 +255,34 @@ BOOST_AUTO_TEST_CASE(validate_accepts_well_formed_policy) try {
    BOOST_CHECK_NO_THROW(pol.validate());
 } FC_LOG_AND_RETHROW()
 
-// proposer_policy::validate() caps producer count at config::max_producers.
-// Tested directly against validate() rather than through set_producer_schedule
-// because creating > max_producers accounts in one test exhausts block CPU
-// budget. The intrinsic wiring is already exercised by the other tests in this
+// proposer_policy::validate() caps producer count at config::max_producers: exactly that many validate, one more does
+// not. Tested directly against validate() rather than through set_producer_schedule because creating > max_producers
+// accounts in one test exhausts block CPU budget. The intrinsic wiring is already exercised by the other tests in this
 // suite; this test verifies the specific branch in validate().
 BOOST_AUTO_TEST_CASE(validate_rejects_too_many_producers) try {
-   proposer_policy pol;
-   const size_t n = config::max_producers + 1;
-   pol.proposer_schedule.version = 1;
-   pol.proposer_schedule.producers.reserve(n);
-   // Build deterministic valid account names ("paa", "pab", ..., "pzz", ...).
-   for (size_t i = 0; i < n; ++i) {
-      std::string nm = "p";
-      for (size_t v = i; nm.size() < 12; ) {
-         nm.push_back(static_cast<char>('a' + (v % 26)));
-         v /= 26;
-         if (v == 0) break;
+   static_assert(config::max_producers == 125, "the producer limit this test pins");
+   const auto policy_of = [](size_t n) {
+      proposer_policy pol;
+      pol.proposer_schedule.version = 1;
+      pol.proposer_schedule.producers.reserve(n);
+      // Build deterministic valid account names ("pa", "pb", ..., "pab", ...).
+      for (size_t i = 0; i < n; ++i) {
+         std::string nm = "p";
+         for (size_t v = i; nm.size() < 12; ) {
+            nm.push_back(static_cast<char>('a' + (v % 26)));
+            v /= 26;
+            if (v == 0) break;
+         }
+         pol.proposer_schedule.producers.push_back(
+            producer_authority{ account_name{nm},
+                                block_signing_authority_v0{ 1, {{ get_public_key(account_name{nm}, "bs1"), 1 }} } });
       }
-      pol.proposer_schedule.producers.push_back(
-         producer_authority{ account_name{nm},
-                             block_signing_authority_v0{ 1, {{ get_public_key(account_name{nm}, "bs1"), 1 }} } });
-   }
-   BOOST_CHECK_EXCEPTION(pol.validate(), producer_schedule_exception,
-      fc_exception_message_contains("exceeds max"));
+      return pol;
+   };
+   BOOST_CHECK_NO_THROW(policy_of(config::max_producers).validate());
+   BOOST_CHECK_EXCEPTION(policy_of(config::max_producers + 1).validate(), producer_schedule_exception,
+      fc_exception_message_is(fmt::format("producer count ({}) exceeds max ({})", config::max_producers + 1,
+                                          config::max_producers)));
 } FC_LOG_AND_RETHROW()
 
 // One block may carry a signature for every key named by its producer authority. Bound that
@@ -448,9 +452,8 @@ BOOST_AUTO_TEST_CASE(legacy_format_admits_unsignable_keys) try {
    chain.create_accounts( {"alice"_n} );
    chain.produce_block();
 
-   // The legacy producer_key format is lenient on the same terms. Upstream kept a key check here
-   // only to avoid a consensus change on an already-live intrinsic; it never established that a
-   // key could sign, since a curve point whose private key nobody holds passes it just the same.
+   // setprodkeys takes one key per producer. The contract turns each into an authority of that key
+   // before it proposes the schedule, so the same rules apply.
    for( const auto& key : { zero_k1_key(), undecodable_r1_key(), webauthn_key() } ) {
       vector<legacy::producer_key> sched = {{ "alice"_n, key }};
       auto trace = chain.push_action( config::system_account_name, "setprodkeys"_n,
@@ -471,7 +474,7 @@ BOOST_AUTO_TEST_CASE(absent_bls_payload_is_rejected_on_both_formats) try {
    // A one-key authority slips past proposer_policy::validate untouched, because the first
    // insertion into the uniqueness set compares nothing. Deserialization has to reject it.
 
-   // Authority format, as set_proposed_producers_ex(1) unpacks it.
+   // A producer_authority, as set_proposed_producers unpacks it.
    vector<producer_authority> authority_schedule = {
       producer_authority{ "alice"_n, block_signing_authority_v0{ 1, {{ bls_key(), 1 }} } }
    };
@@ -484,7 +487,7 @@ BOOST_AUTO_TEST_CASE(absent_bls_payload_is_rejected_on_both_formats) try {
    vector<producer_authority> unpacked_authority;
    BOOST_CHECK_THROW( unpack_bytes( authority_bytes, unpacked_authority ), fc::exception );
 
-   // Legacy format, as set_proposed_producers unpacks it.
+   // A legacy producer_key, which holds the same key type.
    vector<legacy::producer_key> legacy_schedule = {{ "alice"_n, bls_key() }};
    auto legacy_bytes = strip_bls_payload( fc::raw::pack( legacy_schedule ) );
    vector<legacy::producer_key> unpacked_legacy;

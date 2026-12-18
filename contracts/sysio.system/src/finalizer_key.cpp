@@ -30,11 +30,10 @@ namespace sysiosystem {
       constexpr auto identity_key_error = "finalizer key must not be the identity point";
       constexpr auto invalid_key_error  = "finalizer key is not a valid G1 point";
 
-      // The all-zero G1 encoding is the point at infinity, and a proof of possession cannot screen
-      // it out: the pairing bls_pop_verify computes is satisfied by it for free. It must never
-      // become a finalizer key -- aggregating it into a quorum certificate is a no-op on the
-      // aggregate public key while its weight still counts toward the threshold, so its votes
-      // could be cast by anyone.
+      // The all-zero G1 encoding is the point at infinity. It must never become a finalizer key --
+      // aggregating it into a quorum certificate is a no-op on the aggregate public key while its
+      // weight still counts toward the threshold. bls_pop_verify refuses it too; this check names
+      // the reason.
       bool is_identity_g1( const sysio::bls_g1& key ) {
          return key == sysio::bls_g1{};
       }
@@ -61,8 +60,8 @@ namespace sysiosystem {
       //
       // Being on the curve is not enough. A small-order point such as affine (0, 2) -- on the
       // curve, canonical, and not the identity -- pairs to one against any G2 point, because its
-      // order is coprime to r. bls_pop_verify therefore accepts it with an identity proof, and it
-      // would carry finality weight that anyone could cast, exactly as the identity key would.
+      // order is coprime to r. bls_pop_verify refuses it too, as bls_pairing refuses a point outside
+      // the subgroup; this check names the reason.
       bool is_in_g1_subgroup( const sysio::bls_g1& key ) {
          const sysio::bls_g1     points[1]  = { key };
          const sysio::bls_scalar scalars[1] = { g1_subgroup_order };

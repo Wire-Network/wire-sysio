@@ -2446,7 +2446,8 @@ void batch_operator_plugin::set_program_options(options_description& cli,
    // more often than once a second; this option caps that interval (`batch_operator_detail::derive_cadence`).
    opts("batch-epoch-poll-ms", bpo::value<uint32_t>()->default_value(whole_milliseconds(EPOCH_POLL)),
         "Longest interval between the relay's polls of a chain, which it polls every 1/24 of the chain's epoch but "
-        "no more often than once a second, and the interval of the depot cranks and the underwriter's poll (ms)");
+        "no more often than once a second, and the interval of the depot cranks and the underwriter's poll (ms). "
+        "Must be at least 1");
    opts("batch-outpost-follow-ms", bpo::value<uint32_t>()->default_value(whole_milliseconds(OUTPOST_FOLLOW_POLL)),
         "How often each outpost relay follows what its outpost emits, elected or not (ms). Following reads from a "
         "block cursor, so this bounds only how stale the relay's view may be; no block is skipped at any spacing. "
@@ -2477,7 +2478,9 @@ void batch_operator_plugin::set_program_options(options_description& cli,
 void batch_operator_plugin::plugin_initialize(const variables_map& options) {
    if (options.count("batch-operator-account"))
       _impl->operator_account = chain::name(options["batch-operator-account"].as<std::string>());
-   _impl->epoch_poll          = fc::milliseconds(options["batch-epoch-poll-ms"].as<uint32_t>());
+   const uint32_t epoch_poll_ms = options["batch-epoch-poll-ms"].as<uint32_t>();
+   FC_ASSERT(epoch_poll_ms > 0, "batch-epoch-poll-ms must be at least 1, got {}", epoch_poll_ms);
+   _impl->epoch_poll          = fc::milliseconds(epoch_poll_ms);
    const auto outpost_follow_ms = options["batch-outpost-follow-ms"].as<uint32_t>();
    FC_ASSERT(outpost_follow_ms > 0, "batch-outpost-follow-ms must be at least 1, got {}", outpost_follow_ms);
    _impl->outpost_follow_poll = fc::milliseconds(outpost_follow_ms);

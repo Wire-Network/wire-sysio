@@ -1,5 +1,6 @@
 #include <fc/exception/exception.hpp>
 #include <fc/log/logger.hpp>
+#include <sysio/chain/exceptions.hpp>
 #include <sysio/cron_plugin.hpp>
 
 namespace sysio {
@@ -41,8 +42,9 @@ void cron_plugin::set_program_options(options_description& cli, options_descript
 }
 
 void cron_plugin::plugin_initialize(const variables_map& options) {
-   cron_service::options cron_service_opts{
-      .name = "cron_plugin", .num_threads = options.at(option_cron_threads).as<std::size_t>(), .autostart = false};
+   const std::size_t num_threads = options.at(option_cron_threads).as<std::size_t>();
+   SYS_ASSERT(num_threads > 0, chain::plugin_config_exception, "--{} must be greater than 0", option_cron_threads);
+   cron_service::options cron_service_opts{.name = "cron_plugin", .num_threads = num_threads, .autostart = false};
 
    my->initialize(cron_service_opts);
 }

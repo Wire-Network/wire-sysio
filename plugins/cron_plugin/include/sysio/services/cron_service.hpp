@@ -6,12 +6,15 @@
 #include <fc-lite/threadsafe_map.hpp>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <ranges>
 #include <boost/asio/thread_pool.hpp>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <variant>
+#include <vector>
 #include <algorithm>
 #include <concepts>
 
@@ -41,6 +44,8 @@ public:
     * `milliseconds` field matches only 0, the start of the minute, so a schedule
     * fires once per matching minute (like crontab's implicit second 0).  For
     * example, `minutes = {exact_value{30}}` alone fires once an hour, at hh:30:00.000.
+    * A non-empty field with no value in range matches nothing: `day_of_month = {exact_value{31}}` skips months
+    * shorter than 31 days, and `hours = {exact_value{24}}` never fires.
     *
     * Field ranges:
     *   milliseconds : 0..59999     (milliseconds within the minute)
@@ -81,8 +86,9 @@ public:
       // -----------------------------------------------------------------------
 
       /// Expand a set of schedule_values into the concrete uint64_t values they
-      /// represent within [min_val, max_val].  An empty input set means "wildcard"
-      /// and the caller should treat it as "match all".
+      /// represent within [min_val, max_val].  The result is empty both for an
+      /// empty (wildcard) input and for a field with no value in range; callers
+      /// tell them apart by the input.
       static std::set<std::uint64_t> expand_field(const std::set<schedule_value>& field,
                                                   std::uint64_t min_val,
                                                   std::uint64_t max_val);
@@ -110,9 +116,8 @@ public:
    };
 
    struct job_metadata_t {
-      // If true, each schedule runs at most one invocation at a time. If an
-      // invocation is still running when the next trigger occurs, that trigger
-      // is skipped.
+      // If true, at most one invocation of the job is queued or running at a
+      // time; a trigger that occurs while one is in flight is skipped.
       bool one_at_a_time{false};
       std::vector<std::string> tags{};
       std::string label{""};
@@ -127,7 +132,8 @@ public:
       const std::vector<std::string>& tags() const { return metadata.tags; };
       const std::string& label() const { return metadata.label; };
 
-      std::atomic_int running{0};
+      /// Invocations reserved at dispatch and not yet finished, whether queued or running.
+      std::atomic_int in_flight{0};
       std::atomic_bool cancelled{false};
 
       // Pre-computed upcoming trigger times (chronological order).
@@ -151,6 +157,7 @@ public:
     * @param fn job function to execute
     * @param metadata optional job metadata
     * @return job_id_t
+    * @throws fc::assert_exception if `sched` never fires
     */
    job_id_t add(const job_schedule& sched, job_fn_t fn,
                 const std::optional<job_metadata_t>& metadata = std::nullopt);
@@ -190,6 +197,7 @@ public:
 
    void cancel_all();
 
+   /// @throws fc::assert_exception if `options.num_threads` is 0
    explicit cron_service(const options& options);
 
    bool is_running() const;
@@ -198,10 +206,10 @@ public:
 
    void stop();
 
-   // Compute the next fire time strictly after `after`.
-   static time_point next_fire_time(const job_schedule& sched, time_point after);
+   /// The next fire time strictly after `after`, or std::nullopt if no time `time_point` can represent matches.
+   static std::optional<time_point> next_fire_time(const job_schedule& sched, time_point after);
 
-   // Compute the next `n` trigger times starting strictly after `from`.
+   /// The next `n` fire times strictly after `from`, fewer only where next_fire_time() runs out.
    static std::vector<time_point> compute_next_n_triggers(const job_schedule& sched,
                                                           time_point from, std::size_t n);
 
