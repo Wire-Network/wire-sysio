@@ -5,7 +5,9 @@
 #include <atomic>
 #include <boost/container/flat_set.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
+#include <fc/nullable.hpp>
 #include <fc/time.hpp>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,6 +21,7 @@
 #include <sysio/chain/block.hpp>
 #include <sysio/chain/config.hpp>
 #include <sysio/chain/controller.hpp>
+#include <sysio/chain/database_utils.hpp>
 #include <sysio/chain/fixed_bytes.hpp>
 #include <sysio/chain/kv_table_objects.hpp>
 #include <sysio/chain/plugin_interface.hpp>
@@ -29,6 +32,7 @@
 #include <sysio/chain_plugin/account_query_db.hpp>
 #include <sysio/chain_plugin/captured_abis.hpp>
 #include <sysio/chain_plugin/get_info_db.hpp>
+#include <sysio/chain_plugin/table_read.hpp>
 #include <sysio/chain_plugin/tracked_votes.hpp>
 #include <sysio/chain_plugin/trx_finality_status_processing.hpp>
 #include <sysio/chain_plugin/trx_retry_db.hpp>
@@ -236,6 +240,24 @@ namespace sysio {
 namespace chain_apis {
 struct empty{};
 
+/// Holds a transaction trace plus the ABIs of the accounts it names, copied (captured_abis::capture) when the trace was
+/// produced.  The trace's action data is not eagerly serialized to JSON or to a variant tree -- instead, when the result
+/// is emitted on the http thread pool, serializers for the copied ABIs are looked up (captured_abi_serializers) and the
+/// trace is emitted directly via `abi_serializer::to_json_stream<transaction_trace>`.  Compared to an `fc::variant
+/// processed` field this:
+///   - moves the serializer builds + JSON emission off the main / chain thread;
+///   - skips the intermediate variant tree allocation per response;
+///   - preserves "ABIs at apply time, not fire time" semantics for `trx_retry_db` (the copies are the apply-time
+///     snapshot).
+/// `max_serialization_time` bounds each action's decode and, from where emission starts, building serializers and
+/// decoding all the action data together; action data not decoded by then stays hex.  A trace that fails to decode for
+/// any other reason is emitted undecoded.
+struct streamed_processed_trace {
+   chain::transaction_trace_ptr trace;
+   captured_abis                abis;
+   fc::microseconds             max_serialization_time;
+};
+
 struct linked_action {
    name                account;
    std::optional<name> action;
@@ -298,7 +320,39 @@ class read_only : public api_base {
    bool  shorten_abi_errors = true;
    uint64_t max_return_bytes = default_max_return_bytes;
    const trx_finality_status_processing* trx_finality_status_proc;
+public:
+   /// Charges `bytes` against the transport's in-flight budget until the returned token is destroyed.
+   using queued_bytes_reserver = std::function<std::shared_ptr<void>(size_t bytes)>;
+private:
+   /// Charges a block get_block_stream_async holds on the read-only queue; empty charges nothing.
+   queued_bytes_reserver reserve_queued_bytes;
    friend class api_base;
+
+   /// Phase-1 result for `get_table_rows` / `get_table_rows_stream`: the raw KV rows
+   /// collected from chainbase plus the metadata Phase 2 needs to ABI-decode them.
+   /// Kept as a private impl detail; the public interface returns variant- or
+   /// stream-emitting closures built around this struct.
+   struct table_rows_phase1 {
+      chain::abi_def              abi;
+      std::string                 tbl_name;
+      /// Resolved BE-key decode plan (one shape per declared key field); unset when the
+      /// table's key type is unrepresentable, in which case Phase 2 emits hex keys.
+      std::optional<std::vector<chain::be_key_codec::key_shape>> key_shapes;
+      size_t                      scope_key_count   = 0;
+      /// Bytes of the requested scope's key prefix (0 when unscoped or no scope was given).
+      size_t                      scope_prefix_size = 0;
+      bool                        json              = true;
+      bool                        show_payer        = false;
+      bool                        more              = false;
+      std::string                 next_key;
+      std::vector<owned_table_row> rows;
+   };
+
+   /// Reservation-grade retained size of a Phase-1 collection held alive by a queued Phase-2
+   /// `chain::deferred_call`: the raw row bytes and the parsed abi_def dominate.  Named apart
+   /// from the `queued_payload_size` customization point on purpose -- a member of that name
+   /// would hide the free overloads from unqualified calls inside read_only, ADL included.
+   static size_t phase1_retained_size(const table_rows_phase1& hp);
 
 public:
    static const string KEYi64;
@@ -328,6 +382,9 @@ public:
    }
 
    void set_shorten_abi_errors( bool f ) { shorten_abi_errors = f; }
+
+   /// Charges the blocks get_block_stream_async holds on the read-only queue with `reserver`.
+   void set_queued_bytes_reserver( queued_bytes_reserver reserver ) { reserve_queued_bytes = std::move(reserver); }
 
    /// Bytes of rows one get_table_rows or get_table_by_scope page may copy, whatever the deadline. The page ends with
    /// `more` after the row that reaches it, so a page always holds at least one row. `all_rows` calls are exempt.
@@ -447,7 +504,7 @@ public:
       name                  account_name;
       std::optional<symbol> expected_core_symbol;
    };
-   using get_account_return_t = std::function<chain::t_or_exception<get_account_results>()>;
+   using get_account_return_t = chain::deferred_call<get_account_results>;
    get_account_return_t get_account( const get_account_params& params, const fc::time_point& deadline )const;
 
 
@@ -548,7 +605,36 @@ public:
    chain::signed_block_ptr get_raw_block(const get_raw_block_params& params, const fc::time_point& deadline) const;
 
    using get_block_params = get_raw_block_params;
-   std::function<chain::t_or_exception<fc::variant>()> get_block(const get_block_params& params, const fc::time_point& deadline) const;
+
+   using get_block_stream_emit_fn = std::function<void(fc::json_writer&)>;
+
+   /// Async streaming `/v1/chain/get_block` handler.  Runs `get_raw_block` on the http thread pool instead of the
+   /// read-only queue.  Threading sequence:
+   ///   - Phase 0 (http thread pool): registration uses `add_async_api_stream`, so the api method body runs on the
+   ///     http worker that handled the request.  Does only `get_raw_block`, which is thread-safe per controller.
+   ///   - Hop 1: the method posts onto `exec_queue::read_only` for the chainbase abi reads.  The block is charged
+   ///     with the queued_bytes_reserver from before it is posted; the charge moves into the Phase-2 deferred
+   ///     call, which bind_stream charges for the ABI copies only.
+   ///   - Phase 1 (read-only queue): `prepare_block_stream(block)` copies the ABIs of the accounts the block names,
+   ///     then fires the next callback with the Phase-2 deferred call.
+   ///   - Hop 2: bind_stream::async posts the deferred call back to the http thread pool.
+   ///   - Phase 2 (http thread pool): the deferred call constructs the emit_fn.
+   ///   - Phase 3 (http thread pool, asio-inlined): bind_stream wraps the emit_fn in a `to_json_stream(emit_fn, w)`
+   ///     adapter and hands it to `cb`; emit_fn looks up serializers for the copied ABIs and emits the block
+   ///     (convert_block_stream).
+   void get_block_stream_async(get_block_params params,
+                                chain::next_function<get_block_stream_emit_fn> next) const;
+
+   /**
+    * Phase 1 of get_block_stream_async, on a thread that may read chain state: copies the ABIs of the accounts `block`
+    * names and returns the call that, on any thread, makes the function emitting `block` as get_block returns it. The
+    * block decodes with the ABIs as they are now.
+    *
+    * `block_charge`, when set, already charges the block: it moves into the emitting function, and the call's retained
+    * size counts only the ABI copies.
+    */
+   chain::deferred_call<get_block_stream_emit_fn> prepare_block_stream(chain::signed_block_ptr block,
+                                                                       std::shared_ptr<void> block_charge = {}) const;
 
    /**
     * `block` as get_block returns it, its action data decoded with serializers for `abis`, taken by
@@ -556,6 +642,9 @@ public:
     * each action's decode and, from the call, building serializers and decoding all the action data together.
     */
    fc::variant convert_block( const chain::signed_block_ptr& block, const captured_abis& abis ) const;
+   /// Streaming counterpart of convert_block: emits the same JSON into `w`, under the same bounds.
+   void        convert_block_stream( const chain::signed_block_ptr& block, const captured_abis& abis,
+                                     fc::json_writer& w ) const;
 
    struct get_block_header_params {
       string block_num_or_id;
@@ -563,8 +652,8 @@ public:
    };
 
    struct get_block_header_result {
-      chain::block_id_type  id;
-      fc::variant           signed_block_header;
+      chain::block_id_type                  id;
+      chain::signed_block_header            signed_block_header;
       std::optional<chain::extensions_type> block_extensions;
    };
 
@@ -575,6 +664,25 @@ public:
       bool include_transactions = false; // add transaction_ids and action_count (reads the entire block off disk)
    };
 
+   /// Typed result for `/v1/chain/get_block_info`.  Field order matches the variant shape the endpoint returned, so the
+   /// streaming JSON output is byte-identical; `transaction_ids` and `action_count` are present only with
+   /// `include_transactions`.
+   struct get_block_info_results {
+      uint32_t                                         block_num            = 0;
+      uint16_t                                         ref_block_num        = 0;
+      chain::block_id_type                             id;
+      chain::block_timestamp_type                      timestamp;
+      chain::account_name                              producer;
+      chain::block_id_type                             previous;
+      chain::checksum256_type                          transaction_mroot;
+      chain::checksum256_type                          finality_mroot;
+      chain::qc_claim_t                                qc_claim;
+      std::vector<chain::signature_type>               producer_signatures;
+      uint32_t                                         ref_block_prefix     = 0;
+      std::optional<std::vector<transaction_id_type>>  transaction_ids;
+      std::optional<uint64_t>                          action_count;
+   };
+
    /**
     * Header summary of the block numbered `params.block_num`, read from the header alone. With
     * `params.include_transactions` it also carries what an explorer lists without the block body: `transaction_ids`,
@@ -582,9 +690,11 @@ public:
     * carry. Inline actions and notifications are not counted, and the implicit onblock transaction is not in the
     * block. That reads the whole block from the fork database or block log, and the response grows by one id per
     * transaction.
+    *
+    * Reads blocks, not chain state, so it may run on the http thread pool.
     * @throws unknown_block_exception when no block has that number
     */
-   fc::variant get_block_info(const get_block_info_params& params, const fc::time_point& deadline) const;
+   get_block_info_results get_block_info(const get_block_info_params& params, const fc::time_point& deadline) const;
 
    struct get_block_header_state_params {
       string block_num_or_id;
@@ -625,13 +735,22 @@ public:
       string               next_key;                  ///< pagination cursor -- feed to `lower_bound` forward, `upper_bound` in reverse. A scope-stripped key object, or a `0x` raw cursor (complete key) when the ABI cannot name the key
    };
 
-   using get_table_rows_return_t = std::function<chain::t_or_exception<get_table_rows_result>()>;
+   using get_table_rows_return_t = chain::deferred_call<get_table_rows_result>;
 
    /// Public table-rows query. Honors the per-caller scan bounds on `get_table_rows_params` (`limit`,
    /// `time_limit_ms`, `lower/upper_bound`, `find`, `index_name`, `reverse`) plus the C++-only behaviours
    /// `all_rows` (walk the entire scan, ignoring limit/deadline), `filter` (post-fetch predicate), and
    /// `values_only` (strip the `{key, value, payer?}` wrapper).
    get_table_rows_return_t get_table_rows( const get_table_rows_params& params, const fc::time_point& deadline )const;
+
+   /// Streaming counterpart to `get_table_rows`.  Phase 1 (main thread) runs the same row-collection
+   /// logic; Phase 2 (http thread pool) returns a closure that emits the response JSON directly into
+   /// an `fc::json_writer` via `abi_serializer::binary_to_json_stream`, eliminating per-row variant
+   /// allocations.  `filter` is intentionally not honored on this path since it is in-tree-only and
+   /// requires a `fc::variant` to evaluate; in-tree callers continue using `get_table_rows()`.
+   using get_table_rows_stream_emit_fn = std::function<void(fc::json_writer&)>;
+   using get_table_rows_stream_return_t = chain::deferred_call<get_table_rows_stream_emit_fn>;
+   get_table_rows_stream_return_t get_table_rows_stream( const get_table_rows_params& params, const fc::time_point& deadline )const;
 
    struct get_table_by_scope_params {
       name                 code; // mandatory
@@ -680,8 +799,13 @@ public:
    };
 
    struct get_finalizer_info_result {
-      fc::variant                            active_finalizer_policy;  // current active policy
-      fc::variant                            pending_finalizer_policy; // current pending policy. Empty if not existing
+      // fc::nullable (not std::optional) pins the endpoint schema: both keys are always
+      // present and serialize as an explicit JSON null when the policy does not exist,
+      // matching the shape the earlier fc::variant-typed fields emitted.  A reflected
+      // std::optional would omit the key entirely when disengaged, breaking clients that
+      // access the key before testing it for null.
+      fc::nullable<chain::finalizer_policy> active_finalizer_policy;  // current active policy. null if not existing
+      fc::nullable<chain::finalizer_policy> pending_finalizer_policy; // current pending policy. null if not existing
 
       // Last tracked vote information for each of the finalizers in
       // active_finalizer_policy and pending_finalizer_policy.
@@ -718,8 +842,8 @@ public:
    get_producer_schedule_result get_producer_schedule( const get_producer_schedule_params& params, const fc::time_point& deadline )const;
 
    struct compute_transaction_results {
-       chain::transaction_id_type  transaction_id;
-       fc::variant                 processed; // "processed" is expected JSON for trxs in clio
+       chain::transaction_id_type           transaction_id;
+       chain_apis::streamed_processed_trace processed; // "processed" is expected JSON for trxs in clio
     };
 
    struct compute_transaction_params {
@@ -729,8 +853,8 @@ public:
    void compute_transaction(compute_transaction_params params, chain::plugin_interface::next_function<compute_transaction_results> next );
 
    struct send_read_only_transaction_results {
-      chain::transaction_id_type  transaction_id;
-      fc::variant                 processed;
+      chain::transaction_id_type           transaction_id;
+      chain_apis::streamed_processed_trace processed;
    };
    struct send_read_only_transaction_params {
       fc::variant transaction;
@@ -783,6 +907,12 @@ public:
      std::optional<chain::wasm_config> wasm_config;
    };
    get_consensus_parameters_results get_consensus_parameters(const get_consensus_parameters_params&, const fc::time_point& deadline) const;
+
+private:
+   /// Phase 1 of `get_table_rows` / `get_table_rows_stream`: scans chainbase on the
+   /// main thread and returns the raw KV rows plus the ABI metadata Phase 2 needs.
+   /// Filter/post-pass options are applied by the caller's Phase 2 closure.
+   table_rows_phase1 collect_table_rows_phase1(const get_table_rows_params& params, const fc::time_point& deadline) const;
 };
 
 class read_write : public api_base {
@@ -819,7 +949,13 @@ public:
    void push_transactions(const push_transactions_params& params, chain::plugin_interface::next_function<push_transactions_results> next);
 
    using send_transaction_params = push_transaction_params;
-   using send_transaction_results = push_transaction_results;
+   /// Distinct from `push_transaction_results` -- send_transaction's `processed` is emitted via streaming directly
+   /// from the trace + captured ABIs.  push_transaction stays on `fc::variant` because it post-processes the variant
+   /// tree (inline_traces tree restructuring) before returning.
+   struct send_transaction_results {
+      chain::transaction_id_type           transaction_id;
+      chain_apis::streamed_processed_trace processed;
+   };
    void send_transaction(send_transaction_params params, chain::plugin_interface::next_function<send_transaction_results> next);
 
    struct send_transaction2_params {
@@ -861,6 +997,17 @@ private:
  constexpr const char ripemd160[] = "ripemd160";
  constexpr const char dec[]       = "dec";
  constexpr const char hex[]       = "hex";
+
+/// Queued-payload size (http_detail::source_size_estimate ADL customization point) for
+/// trace-bearing results: the generic reflected raw-pack cannot traverse
+/// streamed_processed_trace (it is emitted, never wire-packed), so report the dominant
+/// retained memory directly -- per-action payload bytes plus the captured ABI bytes.
+/// Keeps the results visible to --http-max-bytes-in-flight-mb while they sit captured in
+/// a queued stream_emitter.
+size_t queued_payload_size(const streamed_processed_trace& t);
+inline size_t queued_payload_size(const read_only::compute_transaction_results& r)        { return queued_payload_size(r.processed); }
+inline size_t queued_payload_size(const read_only::send_read_only_transaction_results& r) { return queued_payload_size(r.processed); }
+inline size_t queued_payload_size(const read_write::send_transaction_results& r)          { return queued_payload_size(r.processed); }
 
 } // namespace chain_apis
 
@@ -980,11 +1127,16 @@ FC_REFLECT(sysio::chain_apis::read_only::get_activated_protocol_features_params,
 FC_REFLECT(sysio::chain_apis::read_only::get_activated_protocol_features_results, (activated_protocol_features)(more) )
 FC_REFLECT(sysio::chain_apis::read_only::get_raw_block_params, (block_num_or_id))
 FC_REFLECT(sysio::chain_apis::read_only::get_block_info_params, (block_num)(include_transactions))
+FC_REFLECT(sysio::chain_apis::read_only::get_block_info_results,
+           (block_num)(ref_block_num)(id)(timestamp)(producer)(previous)
+           (transaction_mroot)(finality_mroot)(qc_claim)
+           (producer_signatures)(ref_block_prefix)(transaction_ids)(action_count))
 FC_REFLECT(sysio::chain_apis::read_only::get_block_header_state_params, (block_num_or_id))
 FC_REFLECT(sysio::chain_apis::read_only::get_block_header_params, (block_num_or_id)(include_extensions))
 FC_REFLECT(sysio::chain_apis::read_only::get_block_header_result, (id)(signed_block_header)(block_extensions))
 
 FC_REFLECT( sysio::chain_apis::read_write::push_transaction_results, (transaction_id)(processed) )
+FC_REFLECT( sysio::chain_apis::read_write::send_transaction_results, (transaction_id)(processed) )
 FC_REFLECT( sysio::chain_apis::read_write::send_transaction2_params, (return_failure_trace)(retry_trx)(retry_trx_num_blocks)(transaction) )
 
 // `all_rows` and `filter` deliberately excluded -- gated to in-process callers so HTTP cannot trigger a full-table walk
@@ -1035,3 +1187,10 @@ FC_REFLECT( sysio::chain_apis::read_only::compute_transaction_results, (transact
 FC_REFLECT( sysio::chain_apis::read_only::send_read_only_transaction_params, (transaction))
 FC_REFLECT( sysio::chain_apis::read_only::send_read_only_transaction_results, (transaction_id)(processed) )
 FC_REFLECT( sysio::chain_apis::read_only::get_consensus_parameters_results, (chain_config)(wasm_config))
+
+namespace fc {
+   /// JSON shape: emits the trace's reflected fields with action data decoded ABI-aware via the captured ABI bytes.
+   /// Builds a fresh `abi_resolver` from `t.raw_abis` and calls `abi_serializer::to_json_stream<transaction_trace>` --
+   /// matching the prior `abi_serializer::to_variant<transaction_trace>` output but skipping the variant tree.
+   void to_json_stream(const sysio::chain_apis::streamed_processed_trace& t, fc::json_writer& w);
+} // namespace fc

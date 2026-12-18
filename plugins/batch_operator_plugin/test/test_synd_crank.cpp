@@ -193,9 +193,10 @@ BOOST_AUTO_TEST_CASE(inline_progress_handles_nested_and_flat_trace_output) {
 /// Deferred results expose progress, and duplicate callbacks cannot replace the first result.
 BOOST_AUTO_TEST_CASE(deferred_and_duplicate_callbacks_preserve_progress) {
    detail::async_action_completion completion;
-   const push_result deferred{std::function<sysio::chain::t_or_exception<push_results>()>{[] {
+   constexpr size_t  no_retained_bytes = 0;
+   const push_result deferred{sysio::chain::deferred_call<push_results>{[] {
       return sysio::chain::t_or_exception<push_results>{trace_result(true)};
-   }}};
+   }, no_retained_bytes}};
    completion.complete_push_result(deferred, [] {}, [](const fc::exception_ptr&) {});
    BOOST_CHECK(completion.succeeded());
    BOOST_CHECK(completion.has_inline_actions());
