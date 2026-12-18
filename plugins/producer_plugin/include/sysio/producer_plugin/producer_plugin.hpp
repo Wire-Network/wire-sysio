@@ -95,6 +95,9 @@ public:
    void pause_at_block(const pause_at_block_params& params);
    void resume();
    bool paused() const;
+   /// Vote timeout that pauses production, set by production-pause-vote-timeout-ms. Empty when that pause is
+   /// disabled: the option is 0 or no producer is configured. Fixed after initialization.
+   std::optional<fc::microseconds> get_production_pause_vote_timeout() const;
    void update_runtime_options(const runtime_options& options);
    runtime_options get_runtime_options() const;
 
