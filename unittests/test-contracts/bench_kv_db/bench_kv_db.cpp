@@ -6,7 +6,7 @@
 static constexpr uint32_t bench_table_id = 42;
 
 // Hand-written KV intrinsic declarations matching host interface.hpp signatures.
-// aligned_span<T> maps to (ptr, size) pair in WASM ABI.
+// A span<T> maps to a (ptr, size) pair in the WASM ABI.
 extern "C" {
    __attribute__((sysio_wasm_import))
    int32_t kv_set(uint32_t table_id, uint64_t payer, const void* key, uint32_t key_size, const void* value, uint32_t value_size, uint32_t mode);

@@ -151,7 +151,6 @@ class apply_context {
    public:
 
 
-      int get_action( uint32_t type, uint32_t index, char* buffer, size_t buffer_size )const;
       vector<account_name> get_active_producers() const;
 
       uint64_t next_global_sequence();

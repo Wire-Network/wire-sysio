@@ -3,6 +3,21 @@
 #include <boost/exception_ptr.hpp>
 #include <fc/exception/exception.hpp>
 
+#include <stdexcept>
+
+std::ofstream open_output_file(const std::filesystem::path& path) {
+   std::ofstream out(path);
+   if (!out)
+      throw std::runtime_error("Unable to open '" + path.generic_string() + "' for writing");
+   return out;
+}
+
+void close_output_file(std::ofstream& out, const std::filesystem::path& path) {
+   out.close();
+   if (out.fail())
+      throw std::runtime_error("Unable to write '" + path.generic_string() + "'");
+}
+
 void sys_util_exception_handler::print_exception() noexcept {
    try {
       throw;

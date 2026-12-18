@@ -78,6 +78,7 @@ namespace sysio::resource_monitor {
       }
 
       bool is_threshold_exceeded() {
+         bool exceeded = false;
          // Go over each monitored file system
          for (auto& fs: filesystems) {
             std::error_code ec;
@@ -99,7 +100,10 @@ namespace sysio::resource_monitor {
                        fs.path_name.string(), threshold_desc(), to_gib(info.available),
                        to_gib(info.capacity), to_gib(fs.shutdown_available));
                }
-               return true;
+               // Shutdown acts on the first breach; warning-only mode still checks the remaining file systems.
+               if (shutdown_on_exceeded)
+                  return true;
+               exceeded = true;
             } else if ( info.available < fs.warning_available && output_threshold_warning ) {
                wlog("Space usage warning: {}'s file system approaching threshold. available: {} GiB, warning_available: {} GiB",
                     fs.path_name.string(), to_gib(info.available), to_gib(fs.warning_available));
@@ -109,7 +113,7 @@ namespace sysio::resource_monitor {
             }
          }
 
-         return false;
+         return exceeded;
       }
 
       void add_file_system(const std::filesystem::path& path_name) {

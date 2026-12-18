@@ -380,7 +380,6 @@ class cluster_generator:
                             'max_transaction_cpu_usage': 150000 if self.args.max_transaction_cpu_usage is None else self.args.max_transaction_cpu_usage,
                             'min_transaction_cpu_usage': 100,
                             'max_transaction_lifetime': 3600,
-                            'max_transaction_delay': 3888000,
                             'max_inline_action_size': 524287,
                             'max_inline_action_depth': 10,
                             'max_authority_depth': 10,

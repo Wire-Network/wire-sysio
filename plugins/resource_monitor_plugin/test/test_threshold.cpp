@@ -309,4 +309,46 @@ BOOST_AUTO_TEST_SUITE(threshold_tests)
       BOOST_TEST(expected_response == actual_response_5);
    }
 
+   // In warning-only mode a low file system does not end the check, so a later low one is reported too.
+   // With shutdown enabled the first breach ends it.
+   BOOST_FIXTURE_TEST_CASE(warning_only_checks_every_file_system, threshold_fixture)
+   {
+      const std::map<std::filesystem::path, uintmax_t> availables {{"/test0", 100000},
+                                                                   {"/test1", 100000},
+                                                                   {"/test2", 300000}};
+      const std::map<std::filesystem::path, int>       devs       {{"/test0", 0},
+                                                                   {"/test1", 1},
+                                                                   {"/test2", 2}};
+      std::vector<std::filesystem::path> queried;
+
+      mock_get_space = [&]( const std::filesystem::path& p, std::error_code& ec) -> std::filesystem::space_info {
+         ec = boost::system::errc::make_error_code(errc::success);
+         queried.push_back(p);
+
+         std::filesystem::space_info rc{};
+         rc.capacity  = 1000000;
+         rc.available = availables.at(p);
+         return rc;
+      };
+
+      mock_get_stat = [&]( const char *path, struct stat *buf ) -> int {
+         buf->st_dev = devs.at(path);
+         return 0;
+      };
+
+      set_threshold(80, 75);
+      for (const auto& [path, available] : availables)
+         add_file_system(path);
+
+      set_shutdown_on_exceeded(false);
+      queried.clear();
+      BOOST_TEST( is_threshold_exceeded() );
+      BOOST_TEST( queried.size() == availables.size() );
+
+      set_shutdown_on_exceeded(true);
+      queried.clear();
+      BOOST_TEST( is_threshold_exceeded() );
+      BOOST_TEST( queried.size() == 1u );
+   }
+
 BOOST_AUTO_TEST_SUITE_END()

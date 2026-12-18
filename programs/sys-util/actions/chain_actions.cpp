@@ -71,7 +71,10 @@ int chain_actions::run_subcommand_build_info() {
     if (p.is_relative()) {
       p = std::filesystem::current_path() / p;
     }
-    fc::json::save_to_file(chainbase::environment(), p, true);
+    if (!fc::json::save_to_file(chainbase::environment(), p, true)) {
+      std::cerr << "Error occurred while writing build info JSON to '" << p.generic_string() << "'" << std::endl;
+      return -1;
+    }
     std::cout << "Saved build info JSON to '" << p.generic_string() << "'" << std::endl;
   }
   if (opt->build_just_print) {

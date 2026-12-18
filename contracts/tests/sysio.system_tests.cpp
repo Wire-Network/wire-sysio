@@ -209,7 +209,7 @@ BOOST_FIXTURE_TEST_CASE( producer_wtmsig, sysio_system_tester ) try {
       {.key = get_public_key("alice1111111"_n, "many5"), .weight = 1});
    alice_producer_authority.authority = alice_signing_authority;
    BOOST_REQUIRE_EQUAL(
-      error("assertion failure with message: producer authority cannot contain more than 5 keys"),
+      error("assertion failure with message: invalid producer authority"),
       push_action( "alice1111111"_n, "regproducer2"_n, mvo()
                    ("producer",  "alice1111111")
                    ("producer_authority", alice_producer_authority.get_abi_variant()["authority"])
@@ -355,7 +355,6 @@ fc::mutable_variant_object config_to_variant( const sysio::chain::chain_config& 
       ( "max_transaction_cpu_usage", config.max_transaction_cpu_usage )
       ( "min_transaction_cpu_usage", config.min_transaction_cpu_usage )
       ( "max_transaction_lifetime", config.max_transaction_lifetime )
-      ( "max_transaction_delay", config.max_transaction_delay )
       ( "max_inline_action_size", config.max_inline_action_size )
       ( "max_inline_action_depth", config.max_inline_action_depth )
       ( "max_authority_depth", config.max_authority_depth )
