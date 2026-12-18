@@ -1858,6 +1858,7 @@ BOOST_AUTO_TEST_SUITE(slice_tests)
          block_trace_v0 slice_two_block = block_trace1;
          slice_two_block.number = 205;
          sp.append(block_trace1);   // slice 0
+         sp.append_lib(1);
          sp.append(slice_two_block); // slice 2; slice 1 is missing
       }
 
@@ -1868,6 +1869,7 @@ BOOST_AUTO_TEST_SUITE(slice_tests)
          block_trace_v0 later_block = block_trace1;
          later_block.number = 950;
          other.append(later_block);
+         other.append_lib(950);
       }
       const std::filesystem::path later_index = other_dir.path() / "trace_index_0000000900-0000001000.log";
       BOOST_REQUIRE(std::filesystem::exists(later_index));
@@ -1889,6 +1891,14 @@ BOOST_AUTO_TEST_SUITE(slice_tests)
       BOOST_CHECK_EQUAL(recorded->first, 1u);
       BOOST_CHECK_EQUAL(recorded->second, 205u);
       BOOST_CHECK_EQUAL(sp.last_recorded_block(), 205u);
+
+      // The LIB watermark is the store's own LIB 1, not the copies' LIB 950.
+      get_block_t b1 = sp.get_block(1);
+      BOOST_REQUIRE(b1);
+      BOOST_CHECK(std::get<1>(*b1));
+      get_block_t b205 = sp.get_block(205);
+      BOOST_REQUIRE(b205);
+      BOOST_CHECK(!std::get<1>(*b205));
    }
 
    // Build a single-transaction block trace whose only action is a recorded sysio::setabi - a
