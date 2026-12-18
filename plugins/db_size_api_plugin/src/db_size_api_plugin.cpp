@@ -47,6 +47,6 @@ db_size_stats db_size_api_plugin::get() {
 }
 
 #undef INVOKE_R_V
-#undef CALL
+#undef CALL_WITH_400
 
 }
