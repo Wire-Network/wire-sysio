@@ -98,6 +98,15 @@ constexpr uint32_t SUPPORTED_PAYLOAD_VERSION = 1;
 /// Admission failure distinct from protobuf decoding, header validation, and consensus failures.
 constexpr auto UNSUPPORTED_PAYLOAD_VERSION = "unsupported OPP MessagePayload version";
 
+/// Strict inbound routing and pinned-envelope recovery diagnostics.
+namespace inbound_dispatch {
+constexpr auto UNSUPPORTED = "unsupported depot inbound attestation reached dispatch";
+constexpr auto PIN_MISMATCH = "inbound dispatch must retry the pinned envelope";
+constexpr auto DELIVERY_MISMATCH = "delivery differs from pinned inbound envelope";
+constexpr auto EPOCH_MISMATCH = "pending inbound envelope epoch mismatch";
+constexpr auto STOPPED = "msgch: dispatch stopped chain={} epoch={} index={} decoded_type={}\n";
+} // namespace inbound_dispatch
+
 /// Message of the `check` `deliver` raises for a chain whose genesis advance has not run.
 constexpr std::string_view DELIVER_BEFORE_GENESIS =
    "deliver: the chain's epoch has not started; envelopes are accepted from its epoch 1";
@@ -786,15 +795,34 @@ void dispatch_swap_order(name self, const std::vector<char>& data, uint64_t chai
    }
 }
 
-/// Per-attestation dispatch entry. Called from the inbound extraction loop
-/// in `evalcons` after a consensus envelope has been unpacked. Dispatch is
-/// best-effort: unsupported attestations have no effect, and refused swap
-/// approvals are dropped without interrupting the envelope.
-///
-/// `epoch_index` and `envelope_digest` identify the accepted envelope the attestation came in; the
-/// syndication paths forward them to `sysio.synd`. Returns true iff the attestation was routed to
-/// `sysio.synd` as syndication value (`onsynd` or `onyield` sent), which obliges the caller to close
-/// the envelope there once its last attestation is dispatched.
+/// Whether this implementation has a depot inbound handler. Name every schema member so a
+/// schema addition requires a routing decision at compile time. Raw future values remain unsupported.
+#pragma clang diagnostic push
+#pragma clang diagnostic error "-Wswitch"
+bool supports_inbound_attestation(AttestationType type) {
+   switch (type) {
+      case AttestationType::ATTESTATION_TYPE_SYNDICATE_LIQ:
+      case AttestationType::ATTESTATION_TYPE_LIQ_YIELD:
+      case AttestationType::ATTESTATION_TYPE_NODE_OWNER_REG:
+      case AttestationType::ATTESTATION_TYPE_NODE_OWNER_REG_V2:
+      case AttestationType::ATTESTATION_TYPE_SWAP_ORDER_APPROVAL:
+      case AttestationType::ATTESTATION_TYPE_SWAP_ORDER_UPDATE:
+         return true;
+      case AttestationType::ATTESTATION_TYPE_UNSPECIFIED:
+      case AttestationType::ATTESTATION_TYPE_OPERATOR_ACTION:
+      case AttestationType::ATTESTATION_TYPE_DESYNDICATE_LIQ:
+      case AttestationType::ATTESTATION_TYPE_OPERATORS:
+      case AttestationType::ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS:
+      case AttestationType::ATTESTATION_TYPE_NODE_OWNER_RESULT:
+      case AttestationType::ATTESTATION_TYPE_AUTO_CONVERT_LIQ:
+         return false;
+   }
+   return false;
+}
+
+/// Dispatch one preflighted inbound attestation using its handler's payload-specific rules.
+/// Swap handlers bind the approver's key family to the proven source chain's registry kind.
+/// Returns true iff onsynd/onyield was sent, obliging the caller to close the syndication envelope.
 [[nodiscard]] bool dispatch_attestation(name self,
                                         AttestationType type,
                                         const std::vector<char>& data,
@@ -802,54 +830,36 @@ void dispatch_swap_order(name self, const std::vector<char>& data, uint64_t chai
                                         uint32_t epoch_index,
                                         const checksum256& envelope_digest,
                                         ChainKind source_kind) {
-   bool carried_syndication_value = false;
    switch (type) {
-      case AttestationType::ATTESTATION_TYPE_OPERATOR_ACTION:
-         // Inbound echoes of the native collateral audit are inert.
-         break;
-
       case AttestationType::ATTESTATION_TYPE_SYNDICATE_LIQ:
-         carried_syndication_value = dispatch_syndicate_liq(self, data, chain_code, epoch_index, envelope_digest);
-         break;
-
+         return dispatch_syndicate_liq(self, data, chain_code, epoch_index, envelope_digest);
       case AttestationType::ATTESTATION_TYPE_LIQ_YIELD:
-         carried_syndication_value = dispatch_liq_yield(self, data, chain_code, epoch_index, envelope_digest);
-         break;
-
-      case AttestationType::ATTESTATION_TYPE_DESYNDICATE_LIQ:
-         // Depot -> outpost outbound-only (sysio.synd queues holder and order returns). An
-         // outpost echoing one inbound is a benign no-op.
-         break;
-
-      // Outbound-only types (depot emits these, never receives them inbound) are dropped silently;
-      // an outpost relaying one back is a benign no-op.
-      case AttestationType::ATTESTATION_TYPE_OPERATORS:
-      case AttestationType::ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS:
-         break;
-
+         return dispatch_liq_yield(self, data, chain_code, epoch_index, envelope_digest);
       case AttestationType::ATTESTATION_TYPE_NODE_OWNER_REG:
-         // NFT node-owner claim: create the account + register + record the ETH link. Self-contained
-         // (decodes NodeOwnerRegistration, inline-sends sysio.roa); soft-drops a malformed envelope.
          dispatch_node_owner_reg(self, data, chain_code);
-         break;
-
+         return false;
       case AttestationType::ATTESTATION_TYPE_NODE_OWNER_REG_V2:
          dispatch_node_owner_reg(self, data, chain_code, true);
-         break;
-
+         return false;
       case AttestationType::ATTESTATION_TYPE_SWAP_ORDER_APPROVAL:
          dispatch_swap_order<opp::attestations::SwapOrderApproval>(self, data, chain_code, source_kind);
-         break;
-
+         return false;
       case AttestationType::ATTESTATION_TYPE_SWAP_ORDER_UPDATE:
          dispatch_swap_order<opp::attestations::SwapOrderUpdate>(self, data, chain_code, source_kind);
-         break;
-
-      default:
+         return false;
+      case AttestationType::ATTESTATION_TYPE_UNSPECIFIED:
+      case AttestationType::ATTESTATION_TYPE_OPERATOR_ACTION:
+      case AttestationType::ATTESTATION_TYPE_DESYNDICATE_LIQ:
+      case AttestationType::ATTESTATION_TYPE_OPERATORS:
+      case AttestationType::ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS:
+      case AttestationType::ATTESTATION_TYPE_NODE_OWNER_RESULT:
+      case AttestationType::ATTESTATION_TYPE_AUTO_CONVERT_LIQ:
          break;
    }
-   return carried_syndication_value;
+   check(false, inbound_dispatch::UNSUPPORTED);
+   return false;
 }
+#pragma clang diagnostic pop
 
 /// Validate an inbound envelope against the per-outpost chains for `chain_code` at `epoch_index`:
 /// the envelope-level chain (`previous_envelope_hash` continues `outpcons.envelope_digest`) and the
@@ -940,13 +950,11 @@ void slash_non_canonical_deliverers(name self, uint64_t chain_code, uint32_t epo
 /// Acceptance also records the envelope's canonical epoch digest on `outpcons.envelope_digest`,
 /// the inbound chain tip the next envelope from this outpost must continue from.
 ///
-/// Returns true iff the winner was ACCEPTED (`outpcons` written, or an idempotent re-fire of an
-/// already-recorded winner); false iff it was DROPPED (envelope-chain break or semantic-header
-/// failure). The two callers treat a drop differently and MUST NOT ignore the result:
-/// `evalcons` soft-drops (the epoch simply stays un-consensused until a valid delivery or a
-/// dispute — never throw on the deliver/evalcons path), whereas `resolvedisp` `check()`s it so a
-/// rejected dispute WINNER reverts the enclosing `chkdispute` crank, leaving the dispute
-/// OPEN/paused rather than stranding the epoch unpaused with no consensus row.
+/// Returns true after complete dispatch (or an idempotent re-fire of an accepted winner). Returns
+/// false on invalid envelope validation or an unsupported inbound type. Unsupported majority winners
+/// are pinned in `inpending` before returning, so chkcons retries the exact bytes after an upgrade.
+/// `resolvedisp` asserts the result: an unsupported dispute winner rolls resolution back, keeping
+/// the dispute OPEN/paused with its votes and deliveries available for another chkdispute.
 [[nodiscard]] bool apply_consensus(name self, uint64_t chain_code, uint32_t epoch_index,
                                    const std::vector<char>& raw,
                                    const checksum256& winning_checksum) {
@@ -992,6 +1000,32 @@ void slash_non_canonical_deliverers(name self, uint64_t chain_code, uint32_t epo
    if (!inbound_envelope_valid(self, envelope, chain_code, epoch_index, envelope_digest,
                                new_message_tip)) {
       return false;
+   }
+
+   // Preflight the entire envelope before recording PROCESSED rows or queueing any inline effect.
+   // A strict-majority winner must remain fixed even if its operators later lose eligibility.
+   // Dispute resolution uses the same preflight; its caller reverts a blocked resolution, retaining
+   // the open dispute, votes and original deliveries for a later chkdispute after an upgrade.
+   msgch::pending_inbound_t pending(self);
+   const auto pending_key = msgch::outpost_consensus_key{chain_code};
+   if (const auto pinned = pending.try_get(pending_key)) {
+      check(pinned->epoch_index == epoch_index && pinned->winning_checksum == winning_checksum,
+            inbound_dispatch::PIN_MISMATCH);
+   }
+   size_t attestation_index = 0;
+   for (const auto& message : envelope.messages) {
+      for (const auto& entry : message.payload.attestations) {
+         if (!supports_inbound_attestation(entry.type)) {
+            if (!pending.contains(pending_key)) {
+               pending.emplace(ram_payer, pending_key,
+                               msgch::pending_inbound_entry{chain_code, epoch_index, winning_checksum, raw});
+            }
+            sysio::print_fmt(inbound_dispatch::STOPPED,
+                             chain_code, epoch_index, attestation_index, magic_enum::enum_integer(entry.type));
+            return false;
+         }
+         ++attestation_index;
+      }
    }
 
    // The `messages` row is intentionally not written here. The raw envelope bytes have already served
@@ -1096,6 +1130,8 @@ void slash_non_canonical_deliverers(name self, uint64_t chain_code, uint32_t epo
          r.message_tip       = new_message_tip;
       });
    }
+
+   if (pending.contains(pending_key)) pending.erase(pending_key);
 
    slash_non_canonical_deliverers(self, chain_code, epoch_index, winning_checksum);
    return true;
@@ -1386,6 +1422,12 @@ void msgch::deliver(name batch_op_name, uint64_t chain_code, std::vector<char> d
    } else {
       check(!winner.has_value() || *winner == cs, DELIVERY_DIFFERS_FROM_ACCEPTED);
    }
+   if (!late_delivery) {
+      if (const auto pinned = pending_inbound_t(get_self()).try_get(outpost_consensus_key{chain_code})) {
+         check(pinned->epoch_index == epoch && pinned->winning_checksum == cs,
+               inbound_dispatch::DELIVERY_MISMATCH);
+      }
+   }
    const bool repeats_winner = winner.has_value();
    if (!repeats_winner) {
       checksum256 ingress_digest{};
@@ -1445,6 +1487,14 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
    // A decided epoch stays decided: `deliver` records a later delivery of the accepted bytes as delivered and
    // refuses a differing one.
    if (consensus_for_epoch(get_self(), chain_code, epoch_index)) return;
+
+   // A blocked strict-majority winner is immutable. Retry it before consulting the current
+   // eligibility set; an upgrade may now provide its missing handler.
+   if (const auto pinned = pending_inbound_t(get_self()).try_get(outpost_consensus_key{chain_code})) {
+      check(pinned->epoch_index == epoch_index, inbound_dispatch::EPOCH_MISMATCH);
+      (void)apply_consensus(get_self(), chain_code, epoch_index, pinned->raw_data, pinned->winning_checksum);
+      return;
+   }
 
    envelopes_t envs(get_self());
    auto oe_idx = envs.get_index<"byoutepoch"_n>();
@@ -1524,9 +1574,8 @@ void msgch::evalcons(uint64_t chain_code, uint32_t epoch_index) {
 
    // Consensus reached: store + dispatch the winning envelope, record the per-outpost winner and slash
    // every delivery that differs from it, all in this delivery's transaction; chkcons advances the chain.
-   // A rejected winner is a SOFT drop on this path: the result is intentionally discarded and the epoch stays
-   // undecided (no outpcons row) until a valid delivery arrives or the split opens a dispute. The
-   // delivering operator's transaction never reverts here.
+   // Unsupported types pin this winner without dispatching effects. chkcons retries that pin
+   // before a new eligibility tally; its delivering operator's transaction still commits.
    (void)apply_consensus(get_self(), chain_code, epoch_index,
                          checksum_data[consensus_group], seen_checksums[consensus_group]);
 }
@@ -1705,15 +1754,8 @@ void msgch::resolvedisp(uint64_t chain_code, uint32_t epoch_index, checksum256 w
 
    // Unlike the evalcons path, a rejected winner here MUST throw. `chkdispute` (chalg) marks the
    // dispute RESOLVED and then unpauses the epoch in the SAME transaction that inline-calls this
-   // action; if `apply_consensus` soft-dropped the voted winner (envelope-chain break or semantic-
-   // header failure), it would report success without writing `outpcons`, leaving the epoch
-   // unpaused with no consensus row -- `chkcons` waits forever for that row while `evalcons`
-   // no-ops on the lingering (now RESOLVED) dispute. Asserting rolls the whole `chkdispute` crank
-   // back, so the dispute stays OPEN/paused and recoverable -- the same safe-stall contract as the
-   // `check(found, ...)` above. In practice this cannot trigger: `deliver`'s ingress validation
-   // (`inbound_envelope_valid`) rejects a forged or chain-breaking envelope before it is ever
-   // recorded, so it can never become a dispute candidate or voted winner -- this guard is defense
-   // in depth for that invariant.
+   // action. A false result (invalid envelope or unsupported type) must roll that whole
+   // transaction back, preserving the open dispute, votes, pause and original bytes for retry.
    check(apply_consensus(get_self(), chain_code, epoch_index, raw, winning_checksum),
          "resolvedisp: winning envelope failed depot validation; dispute left OPEN");
 
