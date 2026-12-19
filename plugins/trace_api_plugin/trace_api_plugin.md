@@ -958,6 +958,11 @@ keep their old `<first>-<last>` naming; new slices written after the
 restart use the new stride.  Nothing is migrated - query paths read
 whatever sidecars exist for the slice covering a given block.
 
+Startup counts only index slices named for the configured stride: the
+recorded range, the index gap check and the LIB and last-recorded-block
+watermarks skip slices written at another stride, so a directory that
+holds only old-stride slices starts like an empty one.
+
 #### ABI log
 
 `abi_log.log` is an append-only file that persists the ABI published by
