@@ -578,4 +578,150 @@ BOOST_AUTO_TEST_CASE(locks_out_branch_of_lib_advanced_past_shared_ancestor) try 
 
 } FC_LOG_AND_RETHROW();
 
+
+// fetch_branch(pending LIB, b) answers from the pending LIB's branch, which the fork database keeps instead of walking
+// from the pending LIB (log_irreversible asks after each block applied). These check it against that walk, for every
+// block, as the pending LIB advances or moves to another branch, the root advances, and blocks are removed.
+
+namespace {
+   /// What fetch_branch(h, b) returned when it always walked: walking from `h` toward the root, `b` and every block
+   /// after it, if the walk reaches `b`; nothing otherwise.
+   std::vector<block_id_type> walked_branch(const fork_database_t& fork_db, const block_id_type& h,
+                                            const block_id_type& b) {
+      std::vector<block_id_type> result;
+      bool found = false;
+      for (block_state_ptr s = fork_db.get_block(h); s; s = fork_db.get_block(s->previous())) {
+         found = found || s->id() == b;
+         if (found)
+            result.push_back(s->id());
+      }
+      return result;
+   }
+
+   std::vector<block_id_type> ids_of(const fork_database_t::branch_t& branch) {
+      std::vector<block_id_type> ids;
+      for (const auto& bsp : branch)
+         ids.push_back(bsp->id());
+      return ids;
+   }
+
+   /// Checks fetch_branch(pending LIB, b) against the walk for each of `blocks`.
+   void check_branches_from_pending_lib(const fork_database_t& fork_db, const std::vector<block_state_ptr>& blocks) {
+      const block_id_type lib = fork_db.pending_savanna_lib().first;
+      for (const auto& b : blocks) {
+         BOOST_TEST_CONTEXT("pending lib #" << block_header::num_from_id(lib) << ", b #" << b->block_num()) {
+            BOOST_TEST((ids_of(fork_db.fetch_branch(lib, b->id())) == walked_branch(fork_db, lib, b->id())));
+         }
+      }
+   }
+
+   /// `count` blocks, each building on the one before, the first on `prev`, numbered on from the number in prev's id.
+   std::vector<block_state_ptr> make_chain(const block_state_ptr& prev, size_t count) {
+      std::vector<block_state_ptr> chain;
+      block_state_ptr last = prev;
+      for (size_t i = 0; i < count; ++i) {
+         // numbered from the id: the fixture root's block_num() is 1 though its id says 10
+         last = test_block_state_accessor::make_unique_block_state(block_header::num_from_id(last->id()) + 1, last);
+         last->set_valid(true); // so the root may advance to it
+         chain.push_back(last);
+      }
+      return chain;
+   }
+
+   void add_all(fork_database_t& fork_db, const std::vector<block_state_ptr>& blocks) {
+      for (const auto& bsp : blocks)
+         fork_db.add(bsp, ignore_duplicate_t::no);
+   }
+} // anonymous
+
+/// With the pending LIB at each block of the forked fixture in turn, fetch_branch(pending LIB, b) matches the walk for
+/// every block and the root: the blocks on the pending LIB's branch give their branch down to the root, the others,
+/// and the root, nothing.
+BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_matches_walk) try {
+   for (size_t i = 0; i < generate_fork_db_state{}.all.size(); ++i) {
+      generate_fork_db_state s;
+      const block_state_ptr& lib = s.all[i];
+      s.fork_db.set_pending_savanna_lib(lib->id(), lib->timestamp());
+      std::vector<block_state_ptr> blocks = s.all;
+      blocks.push_back(s.root);
+      check_branches_from_pending_lib(s.fork_db, blocks);
+      // the fixture root's id says block 10, though its block_num() (from an empty previous) is 1
+      BOOST_TEST(ids_of(s.fork_db.fetch_branch(lib->id(), lib->id())).size() ==
+                 lib->block_num() - block_header::num_from_id(s.root->id()));
+   }
+} FC_LOG_AND_RETHROW();
+
+/// fetch_branch(pending LIB, b) keeps matching the walk as the pending LIB advances along its branch, moves to another
+/// branch, the root advances, blocks on the pending LIB's branch are removed and added back, and the root is reset.
+BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_follows_changes) try {
+   nonce = 0;
+   fc::temp_directory tmpdir;
+   fork_database_t fork_db{tmpdir.path() / "fork_db"};
+   const block_state_ptr root = test_block_state_accessor::make_genesis_block_state(); // block 10
+   const std::vector<block_state_ptr> main_chain = make_chain(root, 40);                     // blocks 11 to 50
+   const std::vector<block_state_ptr> side = make_chain(main_chain[9], 35);                  // blocks 21 to 55, off 20
+   auto every_block = [&]() {
+      std::vector<block_state_ptr> blocks{root};
+      blocks.insert(blocks.end(), main_chain.begin(), main_chain.end());
+      blocks.insert(blocks.end(), side.begin(), side.end());
+      return blocks;
+   };
+   auto set_lib = [&](const block_state_ptr& lib) {
+      BOOST_REQUIRE(fork_db.set_pending_savanna_lib(lib->id(), lib->timestamp()));
+   };
+
+   fork_db.reset_root(root);
+   add_all(fork_db, main_chain);
+   add_all(fork_db, side);
+
+   set_lib(main_chain[19]); // block 30: kept from the root
+   check_branches_from_pending_lib(fork_db, every_block());
+   set_lib(main_chain[24]); // block 35: extends the kept branch
+   check_branches_from_pending_lib(fork_db, every_block());
+
+   fork_db.advance_root(main_chain[4]->id()); // block 15, on the pending LIB's branch
+   check_branches_from_pending_lib(fork_db, every_block());
+   BOOST_TEST((ids_of(fork_db.fetch_branch(main_chain[24]->id(), main_chain[5]->id())) ==
+               std::vector<block_id_type>{main_chain[5]->id()})); // block 16, right after the root
+
+   set_lib(side[19]); // block 40, on the side branch: does not extend the kept branch
+   check_branches_from_pending_lib(fork_db, every_block());
+   set_lib(side[24]); // block 45
+   check_branches_from_pending_lib(fork_db, every_block());
+
+   fork_db.remove(side[9]->id()); // block 30 of the side branch, below the pending LIB: removes it and the LIB
+   check_branches_from_pending_lib(fork_db, every_block());
+   add_all(fork_db, std::vector<block_state_ptr>(side.begin() + 9, side.end()));
+   check_branches_from_pending_lib(fork_db, every_block()); // the pending LIB is back: still answered by walking
+   set_lib(side[29]); // block 50: kept again
+   check_branches_from_pending_lib(fork_db, every_block());
+
+   fork_db.remove(block_num_type{48}); // removes blocks 48 and up, the pending LIB among them
+   check_branches_from_pending_lib(fork_db, every_block());
+
+   fork_db.reset_root(root);
+   add_all(fork_db, main_chain);
+   set_lib(main_chain[39]); // block 50
+   check_branches_from_pending_lib(fork_db, every_block());
+} FC_LOG_AND_RETHROW();
+
+/// A pending LIB set before its block is in the fork database, as on open, is answered by walking; once the pending
+/// LIB advances with its blocks in place, from the kept branch. Either way the answers match the walk.
+BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_set_before_its_block) try {
+   nonce = 0;
+   fc::temp_directory tmpdir;
+   fork_database_t fork_db{tmpdir.path() / "fork_db"};
+   const block_state_ptr root = test_block_state_accessor::make_genesis_block_state();
+   const std::vector<block_state_ptr> chain = make_chain(root, 20); // blocks 11 to 30
+   std::vector<block_state_ptr> blocks{root};
+   blocks.insert(blocks.end(), chain.begin(), chain.end());
+
+   fork_db.reset_root(root);
+   fork_db.set_pending_savanna_lib(chain[9]->id(), chain[9]->timestamp()); // block 20, not added yet
+   add_all(fork_db, chain);
+   check_branches_from_pending_lib(fork_db, blocks);
+   fork_db.set_pending_savanna_lib(chain[14]->id(), chain[14]->timestamp()); // block 25
+   check_branches_from_pending_lib(fork_db, blocks);
+} FC_LOG_AND_RETHROW();
+
 BOOST_AUTO_TEST_SUITE_END()
