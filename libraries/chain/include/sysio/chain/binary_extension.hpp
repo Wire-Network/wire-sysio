@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fc/io/datastream.hpp>
+#include <fc/io/json_stream.hpp>
 #include <fc/io/raw.hpp>
 #include <fc/variant.hpp>
 
@@ -60,6 +61,15 @@ void to_variant(const sysio::chain::binary_extension<T>& e, fc::variant& v) {
       to_variant(*e.value, v);
    else
       v = fc::variant();
+}
+
+/// Streaming counterpart of to_variant: an absent field emits null, a present one its value.
+template <typename T>
+void to_json_stream(const sysio::chain::binary_extension<T>& e, fc::json_writer& w) {
+   if (e.value)
+      to_json_stream(*e.value, w);
+   else
+      w.value_null();
 }
 
 /// Null converts to an absent field, anything else to a present one.

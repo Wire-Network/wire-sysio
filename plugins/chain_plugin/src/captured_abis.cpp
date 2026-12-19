@@ -86,6 +86,15 @@ const captured_abis::packed_abi_ptr& captured_abis::find(const chain::account_na
    return itr == _abis.end() ? none : itr->second;
 }
 
+size_t captured_abis::abi_bytes() const {
+   size_t bytes = 0;
+   for (const auto& [account, abi] : _abis) {
+      if (abi)
+         bytes += abi->size();
+   }
+   return bytes;
+}
+
 void captured_abis::add(const chain::controller& chain, const chain::account_name& account) {
    const auto [itr, inserted] = _abis.try_emplace(account);
    if (!inserted || !account.good())
