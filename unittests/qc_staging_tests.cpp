@@ -1,11 +1,11 @@
 /**
  * @file qc_staging_tests.cpp
  * @brief Tests of staged QC signature verification during sync (qc_batch_verifier and the controller staging blocks in
- *        accept_block).
+ *        accept_block), and of the producer signature checks staged blocks defer to their chunk.
  *
  * qc_batch_verifier_tests drive the verifier directly with QCs signed by generated finalizer keys: batching rules and
  * the first failing QC. qc_staging_tests sync a second tester from a producing tester's blocks, staging them, and check
- * the chunks, failures, finalizer policy changes, flushes and restart.
+ * the chunks, failures (forged QCs and forged producer signatures), finalizer policy changes, flushes and restart.
  */
 #include <sysio/chain/controller.hpp>
 #include <sysio/chain/fork_database.hpp>
@@ -296,6 +296,8 @@ constexpr uint32_t policy_change_blocks = 60;
 constexpr uint16_t sync_workers = 1;
 /// Batch size of the tests that fill small chunks.
 constexpr uint32_t small_batch = 4;
+/// Blocks produced after a producer schedule change: enough for it to become active and its producers to take turns.
+constexpr uint32_t rotation_blocks = 6 * config::producer_repetitions;
 
 /// A producing chain whose own finalizers vote, so its blocks carry QCs.
 struct producing_chain {
@@ -353,6 +355,32 @@ signed_block_ptr forge_qc(const signed_block_ptr& b, const signed_block_ptr& don
    signed_block_ptr forged = signed_block::create_signed_block(std::move(m));
    BOOST_REQUIRE(forged->calculate_id() == b->calculate_id());
    return forged;
+}
+
+/// `b` with its producer signatures replaced by `signatures`. The block id does not cover the producer signatures, so
+/// it stays valid.
+signed_block_ptr with_producer_signatures(const signed_block_ptr& b, std::vector<signature_type> signatures) {
+   auto m = b->clone();
+   m->producer_signatures = std::move(signatures);
+   signed_block_ptr resigned = signed_block::create_signed_block(std::move(m));
+   BOOST_REQUIRE(resigned->calculate_id() == b->calculate_id());
+   return resigned;
+}
+
+/// `b` with its producer signature replaced by one over its id from a new key, which no producer holds: a well-formed
+/// signature that recovers to the wrong key.
+signed_block_ptr forge_producer_signature(const signed_block_ptr& b) {
+   return with_producer_signatures(b, {private_key_type::generate().sign(b->calculate_id())});
+}
+
+/// Index in `blocks` of the first block carrying no QC at or after `from`.
+size_t first_without_qc(const std::vector<signed_block_ptr>& blocks, size_t from) {
+   for (size_t i = from; i < blocks.size(); ++i) {
+      if (!blocks[i]->qc)
+         return i;
+   }
+   BOOST_FAIL("every block carries a QC");
+   return blocks.size();
 }
 
 /// A node that syncs a producing chain from genesis. Every block the tests produce, dated from the tester genesis, is
@@ -550,6 +578,178 @@ BOOST_AUTO_TEST_CASE(forged_qc_fails_the_accept_that_adds_its_chunk) try {
    BOOST_CHECK(!node.in_fork_db(blocks[bad]));
    BOOST_CHECK(!node.in_fork_db(blocks[threw_at]));
    BOOST_CHECK(!node.control().commit_staged_blocks().block); // the rest were dropped
+} FC_LOG_AND_RETHROW()
+
+/// A staged block's producer signature is not checked as the block is staged but with its chunk, on the thread pool.
+/// A forged one: the block stages, then the commit adds the blocks before it, drops it and the rest, and throws
+/// wrong_signing_key. It never enters the fork database, and its honest copy, with the same id, syncs after.
+BOOST_AUTO_TEST_CASE(forged_producer_signature_drops_its_block_and_the_rest) try {
+   producing_chain source;
+   const std::vector<signed_block_ptr> blocks = source.blocks();
+   const size_t bad = first_with_qc(blocks, blocks.size() / 2);
+   constexpr size_t after = 3;
+   BOOST_REQUIRE_LT(bad + after, blocks.size());
+
+   syncing_node node(batch_of(qc_batch_config::max_batch_size_limit)); // one chunk holds them all
+   node.stage(blocks, 0, bad);
+   BOOST_REQUIRE(node.stage(forge_producer_signature(blocks[bad])) == fork_db_add_t::staged); // not checked yet
+   node.stage(blocks, bad + 1, bad + 1 + after);
+   BOOST_CHECK_THROW(node.control().commit_staged_blocks(), wrong_signing_key);
+   BOOST_CHECK(node.in_fork_db(blocks[bad - 1]));
+   BOOST_CHECK(!node.in_fork_db(blocks[bad]));
+   BOOST_CHECK(!node.in_fork_db(blocks[bad + after]));
+   BOOST_CHECK(!node.control().commit_staged_blocks().block); // the rest were dropped
+   BOOST_CHECK_EQUAL(node.control().qc_batch_metrics().qcs_failed, 0u); // its QC is sound
+
+   node.chain->apply_blocks();
+   BOOST_CHECK_EQUAL(node.control().head().id(), blocks[bad]->previous);
+   node.push(blocks, bad, blocks.size());
+   BOOST_CHECK_EQUAL(node.control().head().id(), blocks.back()->calculate_id());
+   BOOST_CHECK_GT(node.lib(), blocks[bad]->block_num());
+   const signed_block_ptr logged = node.control().fetch_block_by_number(blocks[bad]->block_num());
+   BOOST_REQUIRE(logged);
+   BOOST_CHECK(logged->producer_signatures == blocks[bad]->producer_signatures);
+} FC_LOG_AND_RETHROW()
+
+/// The producer signatures of every staged block are checked, not only of the blocks carrying a QC.
+BOOST_AUTO_TEST_CASE(forged_producer_signature_of_a_block_without_qc) try {
+   producing_chain source;
+   const std::vector<signed_block_ptr> blocks = source.blocks();
+   const size_t bad = first_without_qc(blocks, 1);
+   BOOST_REQUIRE_LT(bad + 1, blocks.size());
+
+   syncing_node node(batch_of(qc_batch_config::max_batch_size_limit));
+   node.stage(blocks, 0, bad);
+   BOOST_REQUIRE(node.stage(forge_producer_signature(blocks[bad])) == fork_db_add_t::staged);
+   node.stage(blocks[bad + 1]);
+   BOOST_CHECK_THROW(node.control().commit_staged_blocks(), wrong_signing_key);
+   BOOST_CHECK(node.in_fork_db(blocks[bad - 1]));
+   BOOST_CHECK(!node.in_fork_db(blocks[bad]));
+   BOOST_CHECK(!node.in_fork_db(blocks[bad + 1]));
+} FC_LOG_AND_RETHROW()
+
+/// With a forged producer signature and a forged QC in one chunk, the earlier block decides what is thrown and where
+/// adding stops; a block with both forged is laid to its signature.
+BOOST_AUTO_TEST_CASE(earliest_failed_check_decides) try {
+   producing_chain source;
+   const std::vector<signed_block_ptr> blocks = source.blocks();
+   const size_t first  = first_with_qc(blocks, blocks.size() / 2);
+   const size_t second = first_with_qc(blocks, first + 1);
+   const signed_block_ptr& donor = blocks[first_with_qc(blocks, second + 1)];
+
+   // stages blocks[0, second] in one chunk, `at_first` and `at_second` in place of blocks[first] and blocks[second],
+   // and commits them: blocks[first - 1] must be added and blocks[first] not
+   auto commit_with = [&](const signed_block_ptr& at_first, const signed_block_ptr& at_second, auto expect_throw) {
+      syncing_node node(batch_of(qc_batch_config::max_batch_size_limit));
+      node.stage(blocks, 0, first);
+      node.stage(at_first);
+      node.stage(blocks, first + 1, second);
+      node.stage(at_second);
+      expect_throw(node.control());
+      BOOST_CHECK(node.in_fork_db(blocks[first - 1]));
+      BOOST_CHECK(!node.in_fork_db(blocks[first]));
+      BOOST_CHECK(!node.in_fork_db(blocks[second]));
+      BOOST_CHECK(!node.control().commit_staged_blocks().block); // the rest were dropped
+   };
+   commit_with(forge_producer_signature(blocks[first]), forge_qc(blocks[second], donor),
+               [](controller& c) { BOOST_CHECK_THROW(c.commit_staged_blocks(), wrong_signing_key); });
+   commit_with(forge_qc(blocks[first], donor), forge_producer_signature(blocks[second]),
+               [](controller& c) { BOOST_CHECK_THROW(c.commit_staged_blocks(), invalid_qc_signature); });
+   commit_with(forge_producer_signature(forge_qc(blocks[first], donor)), blocks[second],
+               [](controller& c) { BOOST_CHECK_THROW(c.commit_staged_blocks(), wrong_signing_key); });
+} FC_LOG_AND_RETHROW()
+
+/// A forged producer signature fails the accept that adds its chunk, as a forged QC does: once its chunk's checks
+/// finish or, at the latest, when the chunks after it fill the queue.
+BOOST_AUTO_TEST_CASE(forged_producer_signature_fails_the_accept_that_adds_its_chunk) try {
+   producing_chain source;
+   const std::vector<signed_block_ptr> blocks = source.blocks();
+   const size_t bad = blocks.size() / 2;
+   const signed_block_ptr forged = forge_producer_signature(blocks[bad]);
+   const size_t chunk = small_batch;
+   auto block_at = [&](size_t i) { return i == bad ? forged : blocks[i]; };
+
+   syncing_node node(batch_of(small_batch));
+   const size_t last = bad - bad % chunk + (qc_batch_config::chunks_checking_per_worker * sync_workers + 1) * chunk;
+   BOOST_REQUIRE_LT(last, blocks.size());
+   size_t threw_at = blocks.size();
+   for (size_t i = 0; i < last && threw_at == blocks.size(); ++i) {
+      try {
+         node.stage(block_at(i));
+      } catch (const wrong_signing_key&) {
+         threw_at = i;
+      }
+   }
+   BOOST_REQUIRE_LT(threw_at, last);
+   BOOST_CHECK_GE(threw_at, bad - bad % chunk + chunk - 1); // not before the forged block's chunk was full
+   BOOST_CHECK(node.in_fork_db(blocks[bad - 1]));
+   BOOST_CHECK(!node.in_fork_db(blocks[bad]));
+   BOOST_CHECK(!node.in_fork_db(blocks[threw_at]));
+   BOOST_CHECK(!node.control().commit_staged_blocks().block); // the rest were dropped
+} FC_LOG_AND_RETHROW()
+
+/// With producers taking turns in the synced range, each staged block's signatures are checked against the producer
+/// scheduled for it: the sync ends where the source did, and a block of one producer signed instead by another active
+/// producer, which a check against the wrong producer's authority would accept, fails with wrong_signing_key.
+BOOST_AUTO_TEST_CASE(staged_producer_signatures_across_producer_rotation) try {
+   producing_chain source;
+   const std::vector<account_name> producers{"proda"_n, "prodb"_n, "prodc"_n};
+   source.producer.create_accounts(producers);
+   source.producer.set_producers(producers);
+   source.produce_voted_blocks(rotation_blocks);
+   const std::vector<signed_block_ptr> blocks = source.blocks();
+
+   // the first block of the second of the new producers to produce; the first one re-signs it
+   size_t bad = blocks.size();
+   std::optional<account_name> first_new;
+   for (size_t i = 0; i < blocks.size() && bad == blocks.size(); ++i) {
+      if (std::ranges::find(producers, blocks[i]->producer) == producers.end())
+         continue;
+      if (!first_new)
+         first_new = blocks[i]->producer;
+      else if (blocks[i]->producer != *first_new)
+         bad = i;
+   }
+   BOOST_REQUIRE_LT(bad, blocks.size()); // two of the new producers took turns
+
+   syncing_node node;
+   node.stage(blocks, 0, blocks.size());
+   node.control().commit_staged_blocks();
+   node.chain->apply_blocks();
+   BOOST_CHECK_EQUAL(node.control().head().id(), blocks.back()->calculate_id());
+
+   const signed_block_ptr resigned = with_producer_signatures(
+      blocks[bad], {source.producer.get_private_key(*first_new, "active").sign(blocks[bad]->calculate_id())});
+   syncing_node forged_node(batch_of(qc_batch_config::max_batch_size_limit));
+   forged_node.stage(blocks, 0, bad);
+   BOOST_REQUIRE(forged_node.stage(resigned) == fork_db_add_t::staged);
+   BOOST_CHECK_THROW(forged_node.control().commit_staged_blocks(), wrong_signing_key);
+   BOOST_CHECK(forged_node.in_fork_db(blocks[bad - 1]));
+   BOOST_CHECK(!forged_node.in_fork_db(blocks[bad]));
+} FC_LOG_AND_RETHROW()
+
+/// A deferred producer signature check fails with what the check threw: wrong_signing_key for more signatures than the
+/// producer has keys, unactivated_key_type for a key of a type blocks may not be signed with.
+BOOST_AUTO_TEST_CASE(deferred_producer_signature_failures_keep_their_type) try {
+   producing_chain source;
+   const std::vector<signed_block_ptr> blocks = source.blocks();
+   const size_t bad = blocks.size() / 2;
+   const block_id_type id = blocks[bad]->calculate_id();
+   const signature_type honest = blocks[bad]->producer_signatures.at(0);
+
+   auto commit_with = [&](const signed_block_ptr& forged, auto expect_throw) {
+      syncing_node node(batch_of(qc_batch_config::max_batch_size_limit));
+      node.stage(blocks, 0, bad);
+      BOOST_REQUIRE(node.stage(forged) == fork_db_add_t::staged);
+      expect_throw(node.control());
+      BOOST_CHECK(node.in_fork_db(blocks[bad - 1]));
+      BOOST_CHECK(!node.in_fork_db(blocks[bad]));
+   };
+   commit_with(with_producer_signatures(blocks[bad], {honest, honest}),
+               [](controller& c) { BOOST_CHECK_THROW(c.commit_staged_blocks(), wrong_signing_key); });
+   const private_key_type em_key = private_key_type::generate(private_key_type::key_type::em);
+   commit_with(with_producer_signatures(blocks[bad], {em_key.sign(id)}),
+               [](controller& c) { BOOST_CHECK_THROW(c.commit_staged_blocks(), unactivated_key_type); });
 } FC_LOG_AND_RETHROW()
 
 /// Across a finalizer policy change each QC is checked under its own block's policies: QCs carrying votes on a

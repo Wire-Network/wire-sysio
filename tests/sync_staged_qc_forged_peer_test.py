@@ -70,7 +70,7 @@ handoffReconnectSeconds = 2
 receivedBlockLog = "got block {}:"
 receivedAnyBlockLog = r"got block \d+:"
 forgedQcFailedLog = "QC of staged block {} .*failed its signature check"
-handoffFailedLog = "blocks staged from connection .* failed their QC check"
+handoffFailedLog = "blocks staged from connection .* failed their checks"
 peerClosedLog = "not accepted, closing connection"
 blockRejectedLog = r"rejected block (\d+)"
 

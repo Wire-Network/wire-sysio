@@ -171,6 +171,16 @@ public:
    void verify_qc_basic(const qc_t& qc) const;      // do basic checks on provided qc, excluding signature verification
    void verify_qc(const qc_t& qc) const;            // full qc verification incl. signatures
 
+   /**
+    * Checks the block's producer signatures as the constructor does unless told to skip them: each must recover to a
+    * distinct K1 or R1 key, and together the keys must satisfy the signing authority of the producer `prev` schedules
+    * for this block, with none left over. Thread safe.
+    * @param prev the state of the block before this one, which this block state was built on
+    * @throw wrong_signing_key if the keys do not satisfy that authority exactly, unactivated_key_type for another key
+    *        type, or what key recovery throws for a malformed signature
+    */
+   void verify_signee(const block_header_state& prev) const;
+
    using bhs_t  = block_header_state;
    using bhsp_t = block_header_state_ptr;
 
