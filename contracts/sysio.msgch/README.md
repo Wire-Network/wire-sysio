@@ -85,7 +85,11 @@ Inbound (outpost → depot):
 - `NODE_OWNER_REG` → `sysio.roa::nodeownreg` for untracked Ethereum claims.
 - `NODE_OWNER_REG_V2` → `sysio.roa::regnodev2` for tracked Ethereum claims. Malformed tracked claims
   with a usable commitment ID go to `sysio.roa::rejectnode`.
-- Every other type is dropped. Every refusal is a logged drop, never an abort.
+- `SWAP_ORDER_APPROVAL` and `SWAP_ORDER_UPDATE` go to `sysio.swap`. The message
+  channel resolves the linked source and the proposed terms before forwarding.
+  The swap contract drops invalid, expired and replayed revisions without
+  aborting the envelope.
+- Unknown and out-of-scope types have no effect and never abort the envelope.
 
 Outbound (depot → outpost):
 
@@ -93,8 +97,10 @@ Outbound (depot → outpost):
   They form the schedule lane, which ships first and which the queue cap never refuses.
 - `NODE_OWNER_RESULT` from `sysio.roa::noderesults`. `buildenv` reads the Ethereum reply lane
   directly, advances its cursor only for results shipped, and records traffic when more are pending.
-- `DESYNDICATE_LIQ` queued by `sysio.synd::desyndicate`. A full queue refuses it, and the whole
-  `desyndicate` reverts.
+- `DESYNDICATE_LIQ` carries holder and order-authorized returns. If the queue
+  is full when a return is requested, the producer transaction reverts.
+- `AUTO_CONVERT_LIQ` carries a standalone conversion snapshot from `sysio.swap`.
+  It uses an ordinary general-lane slot and can ship in any envelope.
 
 ## Dependencies
 

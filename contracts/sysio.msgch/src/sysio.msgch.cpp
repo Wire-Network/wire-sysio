@@ -1,5 +1,8 @@
+#include <sysio.swap/swap_order.hpp>
+#include <sysio.authex/sysio.authex.hpp>
 #include <sysio.msgch/sysio.msgch.hpp>
 #include <sysio.epoch/sysio.epoch.hpp>
+#include <sysio/privileged.hpp>
 #include <sysio/crypto.hpp>                 // public_key / ecc_public_key for node-owner key validation
 #include <sysio.chains/sysio.chains.hpp>
 #include <sysio.tokens/sysio.tokens.hpp>   // active-liq-token gate on the SYNDICATE_LIQ / LIQ_YIELD paths
@@ -20,6 +23,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <type_traits>
 
 namespace sysio {
 
@@ -40,6 +44,7 @@ constexpr auto     OPREG_ACCOUNT   = "sysio.opreg"_n;
 
 constexpr auto     CHALG_ACCOUNT   = "sysio.chalg"_n;
 constexpr auto     CHAINS_ACCOUNT  = "sysio.chains"_n;
+constexpr auto     AUTHEX_ACCOUNT = "sysio.authex"_n;
 constexpr auto     TOKENS_ACCOUNT  = "sysio.tokens"_n;
 
 constexpr auto     ROA_ACCOUNT     = "sysio.roa"_n;
@@ -746,10 +751,45 @@ void dispatch_node_owner_reg(name self, const std::vector<char>& data, uint64_t 
    }
 }
 
+/// Only deliver a well-formed, consensus-accepted source message to an existing order.
+template <typename Message>
+void dispatch_swap_order(name self, const std::vector<char>& data, uint64_t chain_code, ChainKind source_kind) {
+   using namespace opp::swap_order;
+   const auto drop = [](std::string_view reason) {
+      print("msgch::dispatch_swap_order: DROP attestation -- ", reason, "\n");
+   };
+   Message message;
+   auto in = zpp::bits::in{std::span{data.data(), data.size()}, zpp::bits::no_size{}};
+   if (in(message) != zpp::bits::errc{} || message.order_id == 0 || message.terms_id.size() != 32)
+      return drop("invalid swap payload");
+   if (message.approver.kind != source_kind) return drop("wrong source key family");
+
+   const auto holder = authex::funding_account_by_key(AUTHEX_ACCOUNT, source_kind, message.approver.address);
+   if (holder == name{}) return drop("unlinked source key");
+   const uint64_t id = message.order_id;
+   const auto order = orders(swap_account, holder.value).try_get(order_key{id});
+   if (!order || order->destination.terms_id != message.terms_id)
+      return drop("no matching order");
+
+   const permission_level authority{self, "active"_n};
+   if constexpr (std::is_same_v<Message, opp::attestations::SwapOrderApproval>) {
+      const auto amount = opp::safe::to_depot_amount(static_cast<int64_t>(message.credit.amount));
+      if (!amount) return drop("invalid source credit");
+      action(authority, swap_account, source_approval_action,
+             std::make_tuple(holder, id, chain_code, message.terms_id, *amount,
+                uint64_t{message.credit.token_code}, message.approver.address)).send();
+   } else {
+      action(authority, swap_account, source_update_action,
+             std::make_tuple(holder, id, chain_code, message.terms_id, message.approver.address,
+                uint64_t{message.revision}, uint64_t{message.min_return},
+                uint64_t{message.min_native}, message.cancelled)).send();
+   }
+}
+
 /// Per-attestation dispatch entry. Called from the inbound extraction loop
 /// in `evalcons` after a consensus envelope has been unpacked. Dispatch is
-/// best-effort — silently no-ops on unknown / out-of-scope types so the
-/// inbound stream keeps flowing past a value this depot does not handle.
+/// best-effort: unsupported attestations have no effect, and refused swap
+/// approvals are dropped without interrupting the envelope.
 ///
 /// `epoch_index` and `envelope_digest` identify the accepted envelope the attestation came in; the
 /// syndication paths forward them to `sysio.synd`. Returns true iff the attestation was routed to
@@ -760,7 +800,8 @@ void dispatch_node_owner_reg(name self, const std::vector<char>& data, uint64_t 
                                         const std::vector<char>& data,
                                         uint64_t chain_code,
                                         uint32_t epoch_index,
-                                        const checksum256& envelope_digest) {
+                                        const checksum256& envelope_digest,
+                                        ChainKind source_kind) {
    bool carried_syndication_value = false;
    switch (type) {
       case AttestationType::ATTESTATION_TYPE_OPERATOR_ACTION:
@@ -776,7 +817,7 @@ void dispatch_node_owner_reg(name self, const std::vector<char>& data, uint64_t 
          break;
 
       case AttestationType::ATTESTATION_TYPE_DESYNDICATE_LIQ:
-         // Depot -> outpost outbound-only (sysio.synd::desyndicate queues it). An
+         // Depot -> outpost outbound-only (sysio.synd queues holder and order returns). An
          // outpost echoing one inbound is a benign no-op.
          break;
 
@@ -796,7 +837,14 @@ void dispatch_node_owner_reg(name self, const std::vector<char>& data, uint64_t 
          dispatch_node_owner_reg(self, data, chain_code, true);
          break;
 
-      case AttestationType::ATTESTATION_TYPE_UNSPECIFIED:
+      case AttestationType::ATTESTATION_TYPE_SWAP_ORDER_APPROVAL:
+         dispatch_swap_order<opp::attestations::SwapOrderApproval>(self, data, chain_code, source_kind);
+         break;
+
+      case AttestationType::ATTESTATION_TYPE_SWAP_ORDER_UPDATE:
+         dispatch_swap_order<opp::attestations::SwapOrderUpdate>(self, data, chain_code, source_kind);
+         break;
+
       default:
          break;
    }
@@ -980,7 +1028,7 @@ void slash_non_canonical_deliverers(name self, uint64_t chain_code, uint32_t epo
             .processed_timestamp = now_sec,
          });
          if (dispatch_attestation(self, entry.type, entry.data, chain_code, epoch_index,
-                                  envelope_digest)) {
+                                  envelope_digest, op_row.kind)) {
             carried_syndication_value = true;
          }
       }
@@ -1685,9 +1733,13 @@ void msgch::queueout(uint64_t chain_code,
    // the outpost authenticates by the group signature and executes. The authorized callers
    // (sysio.epoch / .opreg / .synd) each send under their own {self, active}
    // authority; get_self() permits msgch's own inline use and governance.
-   check(has_auth(EPOCH_ACCOUNT) || has_auth(OPREG_ACCOUNT) ||
-         has_auth(synd::account) || has_auth(get_self()),
-         "queueout: caller not authorized to queue outbound attestations");
+   if (attest_type == AttestationType::ATTESTATION_TYPE_AUTO_CONVERT_LIQ) {
+      opp::swap_order::require_sender(opp::swap_order::swap_account);
+   } else {
+      check(has_auth(EPOCH_ACCOUNT) || has_auth(OPREG_ACCOUNT) ||
+            has_auth(synd::account) || has_auth(get_self()),
+            "queueout: caller not authorized to queue outbound attestations");
+   }
 
    // A row no envelope can carry would abort every later `buildenv`, and with it `sysio.epoch::advance`.
    // Rejecting it here reverts only the producer's transaction, including the state change it queued
@@ -1815,8 +1867,7 @@ void msgch::buildenv(uint64_t chain_code) {
 
    auto ready = by_queue.lower_bound(
       queue_key(chain_code, AttestationStatus::ATTESTATION_STATUS_READY, queue_lane::schedule));
-   const bool any_ready = in_ready_queue(ready);
-
+   bool encountered_shippable_row = false;
    std::vector<opp::AttestationEntry> entries;
    std::vector<std::optional<uint64_t>> included_ids;
    size_t estimated_bytes = ENVELOPE_BASELINE_BYTES;
@@ -1859,13 +1910,15 @@ void msgch::buildenv(uint64_t chain_code) {
          if (!append(AttestationType::ATTESTATION_TYPE_NODE_OWNER_RESULT, data, std::nullopt)) break;
       }
    }
-   for (; in_ready_queue(ready); ++ready) {
+   while (in_ready_queue(ready)) {
+      encountered_shippable_row = true;
       if (!append(ready->type, ready->data, ready->id)) break;
+      ++ready;
    }
 
    // Invariant, not a reachable failure: `queueout` caps every row at MAX_ATTESTATION_DATA_BYTES, which
    // is what the estimate leaves an otherwise empty envelope, so the first row always fits.
-   check(!any_ready || !entries.empty(),
+   check(!encountered_shippable_row || !entries.empty(),
          "sysio.msgch::buildenv: a single READY attestation exceeds the outbound envelope");
 
    const auto op_row = [&]() {

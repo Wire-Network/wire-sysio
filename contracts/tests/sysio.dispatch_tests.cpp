@@ -949,6 +949,122 @@ public:
 
 BOOST_AUTO_TEST_SUITE(sysio_dispatch_tests)
 
+BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio_dispatch_tester) try {
+   constexpr auto swap = "sysio.swap"_n;
+   constexpr auto holder = "orders.alice"_n;
+   constexpr auto keeper = "orders.keep"_n;
+   constexpr auto secondary = "orders.alt"_n;
+   const auto sol = symbol::from_string("9,LIQSOL");
+   bootstrap_for_dispatch();
+   setup_liq_for_dispatch();
+   create_accounts({swap, holder, keeper, secondary});
+   produce_blocks();
+   abi_serializer swap_abi;
+   deploy(swap, contracts::swap_wasm(), contracts::swap_abi(), swap_abi);
+   BOOST_REQUIRE_EQUAL(success(), push(CHAINS_ACCOUNT, chains_abi, CHAINS_ACCOUNT, "regchain"_n,
+      mvo()("kind", ChainKind::CHAIN_KIND_SVM)("code", "SOLANA")("external_chain_id", 1)
+           ("name", "Solana")("description", std::string{})
+           ("outpost", sysio_system::test_support::no_outpost_mvo())));
+   BOOST_REQUIRE_EQUAL(success(), regtoken(TokenKind::TOKEN_KIND_LIQ, "LIQSOL", "SOLANA", ChainKind::CHAIN_KIND_SVM));
+   BOOST_REQUIRE_EQUAL(success(), push(LIQ_ACCOUNT, liq_abi, LIQ_ACCOUNT, "create"_n,
+      mvo()("sym", sol)("chain_code", codename_mvo("SOLANA"))("token_code", codename_mvo("LIQSOL"))));
+
+   const auto private_key = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   const auto origin_key = create_eth_authex_link(holder, private_key);
+   const auto public_key = private_key.get_public_key();
+   const auto address = fc::crypto::ethereum::address_to_bytes(public_key);
+   BOOST_REQUIRE_EQUAL(success(), push(AUTHEX_ACCOUNT, authex_abi, AUTHEX_ACCOUNT, "recordlink"_n,
+      mvo()("account", secondary)("chain_kind", ChainKind::CHAIN_KIND_EVM)
+           ("pub_key", public_key)("native_address", std::vector<char>(address.begin(), address.end()))));
+   BOOST_REQUIRE_EQUAL(success(), push(swap, swap_abi, secondary, "allowswap"_n,
+      mvo()("holder", secondary)("keeper", keeper)));
+   const auto grant = [&] {
+      return push(swap, swap_abi, holder, "allowswap"_n, mvo()("holder", holder)("keeper", keeper));
+   };
+   BOOST_REQUIRE_EQUAL(success(), grant());
+   const auto propose = [&](uint64_t id, uint64_t deadline, name proposing_holder = "orders.alice"_n) {
+      return push(swap, swap_abi, keeper, "proposeord"_n,
+         mvo()("holder", proposing_holder)("keeper", keeper)("id", id)("input", asset(LIQ_UNIT, LIQETH_SYM))
+              ("min_return", asset(LIQ_UNIT, sol))("max_fee", LIQ_UNIT)
+              ("destination", mvo()("linked_key", std::vector<char>(32, 'a'))
+                 ("token_account", std::vector<char>(32, 'b'))("pool", std::vector<char>(32, 'c'))
+                 ("terms_id", std::vector<char>(32))("min_native", 1)("deadline", deadline)));
+   };
+   const auto order = [&](uint64_t id) {
+      const auto bytes = get_row_by_id(swap, holder, "swaporders"_n, id);
+      BOOST_REQUIRE(!bytes.empty());
+      return swap_abi.binary_to_variant("order_record", bytes, fixture_abi_yield_function());
+   };
+   const auto terms = [&](uint64_t id) { return order(id)["destination"]["terms_id"].as<std::vector<char>>(); };
+   const auto deadline = control->pending_block_time().sec_since_epoch() + 20;
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: holder is not the source wallet funding account"),
+                       propose(1, deadline + 600, secondary));
+   BOOST_REQUIRE_EQUAL(success(), propose(1, deadline + 600));
+   produce_block();
+   BOOST_REQUIRE_EQUAL(success(), grant());
+   BOOST_REQUIRE_EQUAL(success(), propose(2, deadline));
+   BOOST_REQUIRE_EQUAL(success(), propose(3, deadline + 600));
+   produce_blocks(50);
+   start_dispatch_chain();
+
+   const auto token_code = fc::slug_name{"LIQETH"}.value;
+   using namespace sysio::opp::attestations;
+   using sysio::opp::types::ATTESTATION_TYPE_SWAP_ORDER_APPROVAL;
+   using sysio::opp::types::ATTESTATION_TYPE_SWAP_ORDER_UPDATE;
+   const auto approval = [](uint64_t id, const std::vector<char>& hash, const std::vector<char>& key,
+                            int64_t credit, uint64_t token) {
+      SwapOrderApproval message;
+      message.set_order_id(id);
+      message.set_terms_id(hash.data(), hash.size());
+      message.mutable_approver()->set_kind(ChainKind::CHAIN_KIND_EVM);
+      message.mutable_approver()->set_address(key.data(), key.size());
+      message.mutable_credit()->set_amount(credit);
+      message.mutable_credit()->set_token_code(token);
+      return typed_attestation{ATTESTATION_TYPE_SWAP_ORDER_APPROVAL, message.SerializeAsString()};
+   };
+   const auto update = [&](uint64_t revision, uint64_t floor) {
+      SwapOrderUpdate message;
+      message.set_order_id(3);
+      const auto hash = terms(3);
+      message.set_terms_id(hash.data(), hash.size());
+      message.mutable_approver()->set_kind(ChainKind::CHAIN_KIND_EVM);
+      message.mutable_approver()->set_address(origin_key.data(), origin_key.size());
+      message.set_revision(revision);
+      message.set_min_return(floor);
+      message.set_min_native(1);
+      return typed_attestation{ATTESTATION_TYPE_SWAP_ORDER_UPDATE, message.SerializeAsString()};
+   };
+   const auto exact = approval(3, terms(3), origin_key, LIQ_UNIT, token_code);
+   const auto unlinked_key = em_pubkey_bytes(fc::crypto::private_key::generate(
+      fc::crypto::private_key::key_type::em).get_public_key());
+   const auto trace = deliver_trace(dispatch_chain, encode_envelope_with_mixed_attestations(current_epoch(), {
+      approval(1, terms(1), origin_key, LIQ_UNIT, token_code),
+      approval(2, terms(2), origin_key, LIQ_UNIT, token_code),
+      approval(3, terms(3), origin_key, LIQ_UNIT - 1, token_code),
+      approval(3, terms(3), origin_key, LIQ_UNIT, fc::slug_name{"LIQTWO"}.value),
+      approval(3, terms(3), unlinked_key, LIQ_UNIT, token_code),
+      approval(3, terms(2), origin_key, LIQ_UNIT, token_code),
+      update(2, LIQ_UNIT / 2),
+      exact,
+      update(1, LIQ_UNIT / 3),
+      exact,
+   }));
+   BOOST_REQUIRE(trace && !trace->except);
+   std::string console;
+   for (const auto& at : trace->action_traces) console += at.console;
+   for (const auto reason : {"keeper grant revoked", "order expired", "credit below order input",
+                              "wrong source chain or token", "unlinked source key", "no matching order",
+                              "stale revision", "no matching proposed order"}) {
+      BOOST_CHECK_MESSAGE(console.find(reason) != std::string::npos, reason << " missing from " << console);
+   }
+   BOOST_CHECK_EQUAL(order(1)["status"].as_string(), "proposed");
+   BOOST_CHECK_EQUAL(order(2)["status"].as_string(), "proposed");
+   BOOST_CHECK_EQUAL(order(3)["status"].as_string(), "pending");
+   BOOST_CHECK_EQUAL(order(3)["revision"].as_uint64(), 2u);
+   BOOST_CHECK_EQUAL(order(3)["min_return"].as<asset>().get_amount(), LIQ_UNIT / 2);
+   BOOST_CHECK_EQUAL(liq_balance(holder), 0); // Approval authorizes the order and never mints.
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE(dispatch_silently_drops_out_of_scope_types, sysio_dispatch_tester) { try {
    bootstrap_for_dispatch();
 

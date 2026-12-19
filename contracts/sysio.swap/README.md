@@ -74,3 +74,29 @@ slippage and the exchange will only be practical for tiny amounts.
 A list of Cleos commands to interact with this contract can be found at [Commands.md](Commands.md)
 
 **References:** Articles from [Bancor](https://about.bancor.network/protocol/), [Uniswap](https://uniswap.org), and [Eos Argentina](https://steemit.com/eosio/@yuhjtman/why-bancor-like-exchanges-are-expected-to-have-fees) (2018).
+
+
+## Cross-chain swap orders
+
+A keeper proposes immutable terms for a holder who granted it permission. The holder
+must be the origin wallet's funding account, so the incoming approval can find the
+proposal. An origin approval activates the matching proposal. The holder or authorized keeper can execute
+it before the deadline with the required balances, minimum return and fee limit. Direct
+WIRE orders require `holder@active` to authorize. Execution accepts any holder
+permission authorized for `execorder`, so the holder can link a dedicated execution
+permission. WIRE derives the
+terms ID from the order identity and immutable terms for both entry paths. The swap
+executes and schedules the ordinary destination return atomically.
+
+Before expiry, the holder can use `cancelorder` to cancel an unexecuted order. After
+expiry, any caller can use that action to release the row's RAM. An origin approval
+binds its original deadline in the terms hash, so it cannot activate a later proposal
+that reuses the order ID.
+
+A source wallet can authorize a newer floor or cancel by emitting
+`SWAP_ORDER_UPDATE`. The depot applies new revisions monotonically. The
+keeper separately calls `emitconv` for the latest executed order revision.
+The resulting `AUTO_CONVERT_LIQ` authorizes an outpost sale from the holder's
+balance. The ordinary `DESYNDICATE_LIQ` return is independent. For Solana, the
+outpost chooses the ordinary payout from the linked wallet's preferences and checks
+that the conversion source is a token account derived from and owned by that wallet.

@@ -1,4 +1,5 @@
 #pragma once
+
 /**
  * @file sysio.synd.hpp
  * @brief sysio.synd: the depot's syndication contract. It owns every rule between an outpost's
@@ -144,6 +145,10 @@
 #include <cstdint>
 #include <string_view>
 #include <vector>
+
+namespace sysio::opp::swap_order {
+   struct order_record;
+}
 
 namespace sysio {
 
@@ -452,6 +457,8 @@ namespace sysio {
       /// the `sysio.andon` cord is pulled. Auth=`holder@active`.
       /// `max_fee` caps the fee in shadow base units before any bucket tick or movement.
       [[sysio::action]] void desyndicate(name holder, asset quantity, uint64_t max_fee);
+      /// Return the actual output of an executing order from the same linked holder.
+      [[sysio::action]] void desyndorder(name holder, uint64_t id);
 
       /// Install or replace a holder's destination on one Ethereum outpost.
       [[sysio::action]] void setevmpayout(name holder, sysio::slug_name chain_code, std::vector<char> address,
@@ -844,6 +851,12 @@ namespace sysio {
    private:
       void desyndicate_to(name holder, asset quantity, uint64_t max_fee,
                           const std::vector<char>* expected_address);
+
+      /// Shared return accounting, with a scoped debit only when an executing order supplies the terms.
+      void request_return(name holder, asset quantity, uint64_t max_fee, permission_level holder_authority,
+                          uint64_t order_id, const opp::swap_order::order_record* order,
+                          const std::vector<char>* expected_address = nullptr);
+      void queue_desyndication(const return_row& row, uint64_t outstanding);
 
       /// Admit `sequence` for outpost `chain_code` and advance its cursor, recording `outpost_epoch`
       /// when it is not zero; false, and nothing written, on a replay. Never throws.
