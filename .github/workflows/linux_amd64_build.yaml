@@ -114,7 +114,7 @@ jobs:
       packages: write
       contents: read
     with:
-      runs-on: '{"group": "core-repo-group"}'
+      runs-on: '["self-hosted", "core-repo"]'
       platform-files: |
         .cicd/platforms
 
@@ -140,8 +140,7 @@ jobs:
         # ubuntu26 runs only on master pushes and manual dispatches.
         exclude:
           - platform: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/master' && 'ubuntu26' || '' }}
-    runs-on:
-      group: core-repo-group
+    runs-on: [self-hosted, core-repo]
     # Full-job ceiling for build, package, parallel tests, and sharded NP/LR tests whose per-test timeout is 45 minutes.
     timeout-minutes: 360
     container:
@@ -411,8 +410,15 @@ jobs:
           restore-keys: |
             ctest-cost-${{ matrix.platform }}-
 
+      # Branch pushes (master, release/*) build, package, and save caches only: the PR
+      # that produced them already ran the full test gate. ubuntu26 still tests on
+      # master as the post-merge canary (it is excluded from PRs). Tag builds keep
+      # the full test run as the release gate.
       - name: Run Parallel Tests
-        if: ${{ steps.build.outcome == 'success' && !cancelled() }}
+        if: >-
+          ${{ steps.build.outcome == 'success' && !cancelled() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') }}
         env:
           DOCKER_HOST: ${{ env.DOCKER_HOST }}
           DOCKER_CONTEXT: ${{ env.DOCKER_CONTEXT }}
@@ -424,7 +430,10 @@ jobs:
             tee "$RUNNER_TEMP/parallel.log" || exit "${PIPESTATUS[0]}"
 
       - name: Run Sharded NP/LR Tests
-        if: ${{ steps.build.outcome == 'success' && matrix.run_sharded_np_lr && !cancelled() }}
+        if: >-
+          ${{ steps.build.outcome == 'success' && matrix.run_sharded_np_lr && !cancelled() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') }}
         run: |
           cd build
           # Run against all CPUs available to the CI container. These NP/LR tests are
