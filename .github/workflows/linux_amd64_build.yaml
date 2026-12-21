@@ -114,7 +114,10 @@ jobs:
       packages: write
       contents: read
     with:
-      runs-on: '["self-hosted", "core-repo"]'
+      # Tag (release) builds stay on the GitHub-hosted group: hosted VMs are ephemeral,
+      # so release artifacts never build on a persistent runner that PR code has run on.
+      runs-on: >-
+        ${{ startsWith(github.ref, 'refs/tags/v') && '{"group": "core-repo-group"}' || '["self-hosted", "core-repo"]' }}
       platform-files: |
         .cicd/platforms
 
@@ -140,7 +143,9 @@ jobs:
         # ubuntu26 runs only on master pushes and manual dispatches.
         exclude:
           - platform: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/master' && 'ubuntu26' || '' }}
-    runs-on: [self-hosted, core-repo]
+    # Same hosted-group routing for tag builds as platform-cache above.
+    runs-on: >-
+      ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '{"group": "core-repo-group"}' || '["self-hosted", "core-repo"]') }}
     # Full-job ceiling for build, package, parallel tests, and sharded NP/LR tests whose per-test timeout is 45 minutes.
     timeout-minutes: 360
     container:
