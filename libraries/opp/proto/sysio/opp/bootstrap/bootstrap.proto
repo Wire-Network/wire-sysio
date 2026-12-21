@@ -7,13 +7,14 @@ import "sysio/opp/types/types.proto";
 option cc_enable_arenas = true;
 
 // ---------------------------------------------------------------------------
-//  Platform bootstrap configuration — launch-day input shape.
+//  Platform bootstrap configuration — launch-day pools and positions.
 //
-//  Human-authored JSON instances of `BootstrapPlatformConfig` drive the launch
-//  bootstrap tool, replacing the hard-coded chain / token dataset in the
-//  cluster tooling. The tool replays the config onto the chain inside the
-//  bootstrap window (before the network genesis, sysio.epoch `netgenesis`):
-//  every registration is priv-gated and lands ACTIVE inline.
+//  The production bootstrap (wire-tools-ts) writes the pools and syndicated
+//  positions it derives from each outpost's frozen pre-launch export as a
+//  `BootstrapPlatformConfig` record, then replays them onto the chain inside
+//  the bootstrap window (before the network genesis, sysio.epoch
+//  `netgenesis`): every registration is priv-gated and lands ACTIVE inline.
+//  The etc/config/dex test fixtures use the same shape.
 //
 //  Authoring conventions — these differ DELIBERATELY from the registry rows
 //  of sysio.chains and sysio.tokens, which hold packed-uint64 codes, raw
@@ -34,10 +35,9 @@ option cc_enable_arenas = true;
 //    * enums appear by full value name in JSON ("TOKEN_KIND_ERC20").
 //    * field names are snake_case, exactly as declared here.
 //
-//  The bootstrap tool is the authority on cross-field invariants (declared
-//  references, exactly-one-native-per-chain, the WIRE earmark sum, etc.); a
-//  companion validator enforces the same set so a malformed config fails
-//  before any irreversible action is pushed.
+//  test_bootstrap_platform_config.cpp checks the cross-field invariants
+//  (declared references, exactly-one-native-per-chain, the WIRE earmark sum,
+//  etc.) on the etc/config/dex fixtures.
 // ---------------------------------------------------------------------------
 
 // A chain to register via `sysio.chains::regchain(kind, code,
