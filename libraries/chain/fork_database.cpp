@@ -82,9 +82,9 @@ namespace sysio::chain {
       /// pending LIB and the root. log_irreversible asks after each block applied, and during sync the pending LIB
       /// runs far ahead of the applied head, so the walk made catching up quadratic in the blocks awaiting apply.
       /// A block's ancestors never change, so the ids stay true while their blocks are in the index: the branch is
-      /// extended as the pending LIB advances, trimmed as the root advances, and cleared when the root is reset or a
-      /// block on it is removed. Empty when unknown, e.g. while the pending LIB is not in the index; fetch_branch then
-      /// walks as before.
+      /// extended as the pending LIB advances, built when the pending LIB's block is added after it was set (as on
+      /// open), trimmed as the root advances, and cleared when the root is reset or a block on it is removed. Empty
+      /// when unknown, e.g. while the pending LIB is not in the index; fetch_branch then walks as before.
       std::deque<block_id_type> pending_lib_branch;
       block_num_type            pending_lib_branch_first_num = 0;
 
@@ -314,6 +314,9 @@ namespace sysio::chain {
 
       if (!inserted.second)
          return fork_db_add_t::duplicate;
+      // A pending LIB set before its block was added, as on open, gets its branch once the block is in.
+      if (pending_lib_branch.empty() && n->id() == pending_savanna_lib_id)
+         extend_pending_lib_branch_impl();
       const bool new_head = n == head_impl(include_root_t::no);
       if (new_head && n->previous() == prev_head->id())
          return fork_db_add_t::appended_to_head;
@@ -448,12 +451,12 @@ namespace sysio::chain {
    }
 
    /// Room for a branch from `h` down to the root: a block for each block number above the root, at most every block
-   /// in the index.
+   /// in the index, and one more for the old root, which log_irreversible appends when it advances the root.
    template<class BSP>
    size_t fork_database_impl<BSP>::branch_capacity_impl( const block_id_type& h ) const {
       const block_num_type h_num    = block_header::num_from_id(h);
       const block_num_type root_num = root ? root->block_num() : 0;
-      return std::min<size_t>(index.size(), h_num > root_num ? h_num - root_num : 0);
+      return std::min<size_t>(index.size(), h_num > root_num ? h_num - root_num : 0) + 1;
    }
 
    template<class BSP>

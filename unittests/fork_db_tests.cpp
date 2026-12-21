@@ -705,8 +705,8 @@ BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_follows_changes) try {
    check_branches_from_pending_lib(fork_db, every_block());
 } FC_LOG_AND_RETHROW();
 
-/// A pending LIB set before its block is in the fork database, as on open, is answered by walking; once the pending
-/// LIB advances with its blocks in place, from the kept branch. Either way the answers match the walk.
+/// A pending LIB set before its block is in the fork database, as on open, gets its branch kept once its block is
+/// added, and keeps it as the pending LIB advances. The answers match the walk throughout.
 BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_set_before_its_block) try {
    nonce = 0;
    fc::temp_directory tmpdir;
@@ -722,6 +722,29 @@ BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_set_before_its_block) try {
    check_branches_from_pending_lib(fork_db, blocks);
    fork_db.set_pending_savanna_lib(chain[14]->id(), chain[14]->timestamp()); // block 25
    check_branches_from_pending_lib(fork_db, blocks);
+} FC_LOG_AND_RETHROW();
+
+/// A fetched branch has room for one more block, the old root log_irreversible appends when it advances the root:
+/// from the pending LIB, which answers from the kept branch, and from a head past it, which walks.
+BOOST_AUTO_TEST_CASE(fetched_branch_has_room_for_the_root) try {
+   nonce = 0;
+   fc::temp_directory tmpdir;
+   fork_database_t fork_db{tmpdir.path() / "fork_db"};
+   const block_state_ptr root = test_block_state_accessor::make_genesis_block_state();
+   const std::vector<block_state_ptr> chain = make_chain(root, 20); // blocks 11 to 30
+
+   fork_db.reset_root(root);
+   add_all(fork_db, chain);
+   // a root whose block_num() matches its id, unlike the fixture root, so the room reserved is exact
+   fork_db.advance_root(chain[4]->id()); // block 15
+   BOOST_REQUIRE(fork_db.set_pending_savanna_lib(chain[14]->id(), chain[14]->timestamp())); // block 25
+   for (const auto& [h, b] : {std::pair{chain[14], chain[9]}, std::pair{chain[19], chain[14]}}) {
+      BOOST_TEST_CONTEXT("h #" << h->block_num() << ", b #" << b->block_num()) {
+         const fork_database_t::branch_t branch = fork_db.fetch_branch(h->id(), b->id());
+         BOOST_REQUIRE(!branch.empty());
+         BOOST_TEST(branch.capacity() > branch.size());
+      }
+   }
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_SUITE_END()
