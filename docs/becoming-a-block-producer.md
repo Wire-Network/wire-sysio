@@ -34,6 +34,9 @@ sysio.authex::createlink(chain_kind, account, sig, pub_key, nonce)
 Sign this once per active outpost chain, with your Ethereum and Solana keys respectively.
 `regoperator` refuses an account that lacks a link for any active outpost chain.
 
+A link covers a chain kind, not one chain: the account's EVM key serves every EVM outpost, and its
+SVM key every SVM outpost.
+
 The `nonce` is a millisecond timestamp and is rejected if it is more than ten minutes old, so
 generate it at signing time.
 

@@ -24,8 +24,9 @@
 
 namespace sysio {
 
-  /// Pack `(account, chain)` into the uint128 key used by the
-  /// `links.bynamechain` secondary index. The chain identifier is
+  /// Pack `(account, chain kind)` into the uint128 key used by the
+  /// `links.bynamechain` secondary index, so an account holds one link per
+  /// chain kind, shared by every chain of that kind. The kind is
   /// the proto-canonical `opp::types::ChainKind` (legacy host-side
   /// `fc::crypto::chain_kind_t` carries identical numeric values and
   /// is intentionally NOT used here — contract code stays on the
@@ -258,7 +259,7 @@ namespace sysio {
      * private key (an all-zero or other small-order ED key, or EM bytes off the curve) fails proof
      * verification and is never inserted. Duplicate-key detection uses the verified recovered key.
      *
-     * @param chain_kind The chain identifier from `opp::types::ChainKind`
+     * @param chain_kind The chain kind from `opp::types::ChainKind`
      *                   (CHAIN_KIND_EVM / CHAIN_KIND_SVM).
      *                   Wire-side legacy `fc::crypto::chain_kind_t` is host-only.
      *                   TODO @jglanz: SUI variant removed in the data-model refactor; revisit when
@@ -293,10 +294,10 @@ namespace sysio {
      *
      * Unlike createlink, this does NOT enforce a unique `pub_key`: one external wallet may hold
      * several WireNodes NFTs and back several Wire accounts, so one ETH key -> many accounts is
-     * permitted here. Idempotency is per (account, chain) via the `bynamechain` index.
+     * permitted here. Idempotency is per (account, chain kind) via the `bynamechain` index.
      *
      * @param account    The WIRE account to link.
-     * @param chain_kind The external chain identifier (opp::types::ChainKind).
+     * @param chain_kind The external chain kind (opp::types::ChainKind).
      * @param pub_key        The external chain's public key, Wire format.
      * @param native_address Raw external-chain address used to find unmapped DClaim rewards.
      */
@@ -316,6 +317,9 @@ namespace sysio {
     /**
      * @brief The links table stores the mapping between the WIRE account name and their external chain identity. SCOPE: Default
      *
+     * One row per (account, chain kind): every EVM chain shares the account's one EVM key, and every
+     * SVM chain its one SVM key.
+     *
      * `sysio.epoch::advance` copies an operator's rows verbatim into the OPERATORS roster each outpost
      * seats signers from, so every stored key must be one that can sign: an SVM row exists only
      * after createlink verified an ed25519 signature by its key, and an EVM row holds either the key
@@ -325,7 +329,7 @@ namespace sysio {
     struct [[sysio::table("links")]] links_s {
       uint64_t key;
       name username;                          // Wire account name of the user
-      opp::types::ChainKind chain_kind;       // The external chain identifier (proto-canonical)
+      opp::types::ChainKind chain_kind;       // The external chain kind (proto-canonical)
       public_key pub_key;                     // External chain's Public key in PUB_XX_ format.
 
       uint128_t by_namechain() const { return to_namechain_key(username, chain_kind); }
