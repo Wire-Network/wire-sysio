@@ -307,7 +307,10 @@ namespace sysio {
 
       /// Type-specific eligibility transitions. Called inline from the
       /// deposit / withdraw / slash / terminate paths when an operator's
-      /// available balance crosses the role minimum.
+      /// available balance crosses the role minimum. The flags record the
+      /// transition the caller saw and are not consulted: the callback decides
+      /// from the operator's live row, since its collateral can move before the
+      /// callback runs.
       [[sysio::action]]
       void processprod(name account, bool was_eligible, bool is_eligible);
 
