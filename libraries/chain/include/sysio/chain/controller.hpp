@@ -250,22 +250,26 @@ namespace sysio::chain {
          /**
           * @param stage whether blocks building on this one are due right after it, during sync. A block at least
           *        qc_batch_config::min_block_age old is then staged: checked and built as on accept but for its QC
-          *        signature, and kept out of the fork database (fork_db_add_t::staged). Each chunk of staged blocks,
-          *        qc_batch_config's batch size, has its QCs checked together on the chain thread pool while later
-          *        chunks are staged; the chunks whose checks have finished are added in order, waiting for the oldest
-          *        when qc_batch_config::chunks_checking_per_worker per QC worker are checked. An accept without
-          *        `stage`, or commit_staged_blocks(), adds every staged block first. The result is this block's: a
-          *        staged block, or one staged already, is fork_db_add_t::staged, though staged blocks before it may
-          *        have been added. If a QC fails, the blocks before its block are added, its block and every block
-          *        staged after it are dropped, and invalid_qc_signature is thrown.
+          *        signature and its producer signatures, and kept out of the fork database (fork_db_add_t::staged).
+          *        Each chunk of staged blocks, qc_batch_config's batch size, has its QCs checked together and its
+          *        producer signatures checked on the chain thread pool while later chunks are staged; the chunks whose
+          *        checks have finished are added in order, waiting for the oldest when
+          *        qc_batch_config::chunks_checking_per_worker per QC worker are checked. An accept without `stage`, or
+          *        commit_staged_blocks(), adds every staged block first. The result is this block's: a staged block,
+          *        or one staged already, is fork_db_add_t::staged, though staged blocks before it may have been added.
+          *        If a block's producer signatures or QC fail, the blocks before it are added, it and every block
+          *        staged after it are dropped, and what the signature check threw (wrong_signing_key, ...) or
+          *        invalid_qc_signature is thrown; a block failing both is laid to its signatures.
           */
          accepted_block_result accept_block( const block_id_type& id, const signed_block_ptr& b,
                                              fc::time_point received_time = fc::time_point(),
                                              bool stage = false ) const;
 
-         /// Checks the QCs of the blocks staged by accept_block and adds them, as accept_block does once a chunk is
-         /// staged. @return the result of the blocks added; fork_db_add_t::duplicate with no block if none was staged.
-         /// @throw invalid_qc_signature if a QC fails, after adding the blocks before its block. thread-safe
+         /// Checks the QCs and producer signatures of the blocks staged by accept_block and adds them, as accept_block
+         /// does once a chunk is staged. @return the result of the blocks added; fork_db_add_t::duplicate with no
+         /// block if none was staged. @throw what the signature check threw (wrong_signing_key, ...) if a block's
+         /// producer signatures fail, or invalid_qc_signature if its QC fails, after adding the blocks before it.
+         /// thread-safe
          accepted_block_result commit_staged_blocks();
 
          /// Counters of the staged QC checks. thread-safe

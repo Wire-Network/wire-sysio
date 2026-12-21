@@ -10,9 +10,9 @@ namespace sysio {
 
 /**
  * Peers whose blocks already on their way build on blocks dropped when blocks staged from another peer failed their QC
- * check (a failed handoff): the peer whose block had the staged blocks checked, and the sync source closed then, if
- * any. Until one of a peer's blocks links again, a block of its that does not link is dropped without penalty rather
- * than rejected.
+ * or producer signature checks (a failed handoff): the peer whose block had the staged blocks checked, and the sync
+ * source closed then, if any. Until one of a peer's blocks links again, a block of its that does not link is dropped
+ * without penalty rather than rejected.
  *
  * The peers come from the failed handoff itself, not from the sync manager's request state: a peer whose range ended
  * just before the handoff is no longer the sync source, yet its blocks are still queued.
