@@ -90,14 +90,14 @@ The CLI options select where the node comes up from:
   the loaded block id and root hash are checked on each finalized block against the tuple the finalizing
   `votesnaphash` returned, taken from the blocks this node executes once that block is irreversible and an
   irreversible QC claim reaches it (see [snapshot attestation](../../docs/snapshot-attestation.md), section 4).
-  A tuple that does not match the loaded snapshot stops the node immediately, with no grace, while one that has
-  not arrived yet keeps verification pending. Verification only concludes once the node has
-  caught up to the live tip: until then every finalized block simply retries, with no limit. Past that point a
-  missing tuple is tolerated for `floor(min(block_spacing, 25000) / 2)` finalized blocks beyond the snapshot height,
-  using the post-replay startup spacing rather than the pre-replay classification value `S`,
-  before the node is stopped. The option requires an empty database and no retained reversible blocks; use
-  `--delete-all-blocks` to clear existing data. Until verification succeeds the state directory holds
-  `snapshot-attestation-pending.json`, and a restart on that state is refused with guidance to delete it.
+  A match completes verification, even if the node is still catching up. A mismatch stops the node.
+  An irreversible vote awaiting QC coverage stays pending. If no irreversible tuple has arrived, the node
+  stops only once it has caught up to the live tip and reached `floor(min(block_spacing, 25000) / 2)`
+  finalized blocks past the snapshot height, using the post-replay startup spacing.
+  The option requires an empty database and no retained reversible blocks. Until verification succeeds,
+  `snapshot-attestation-pending.json` marks the chain state as unverified. A restart on that state is
+  refused. To bootstrap again, clear the chain state and blocks with `--delete-all-blocks --snapshot-endpoint URL`,
+  or with `--delete-all-blocks` and a trusted `--snapshot`.
 
 Cadence is read once after startup replay directly from the two-uint32 `snapconfig` KV row, with a 25,000-block
 fallback if no row exists. Restart nodes after governance changes the interval; small values are for testing,
