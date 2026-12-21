@@ -25,8 +25,8 @@ struct proposer_policy {
    /// Maximum signing keys carried by one producer authority in a block policy.
    static constexpr size_t max_authority_keys = 5;
 
-   // Useful for light clients, not necessary for nodeos
-   block_timestamp_type        proposal_time; // block when schedule was proposed
+   /// Timestamp of the block that proposed this policy; promotion to active compares it with the last final block.
+   block_timestamp_type        proposal_time;
    producer_authority_schedule proposer_schedule;
 
    proposer_policy_diff create_diff(const proposer_policy& target) const {
