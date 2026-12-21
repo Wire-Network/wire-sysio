@@ -114,10 +114,8 @@ jobs:
       packages: write
       contents: read
     with:
-      # Tag (release) builds stay on the GitHub-hosted group: hosted VMs are ephemeral,
-      # so release artifacts never build on a persistent runner that PR code has run on.
-      runs-on: >-
-        ${{ startsWith(github.ref, 'refs/tags/v') && '{"group": "core-repo-group"}' || '["self-hosted", "core-repo"]' }}
+      # Always hosted: the builder images it publishes feed release builds.
+      runs-on: '{"group": "core-repo-group"}'
       platform-files: |
         .cicd/platforms
 
@@ -143,7 +141,7 @@ jobs:
         # ubuntu26 runs only on master pushes and manual dispatches.
         exclude:
           - platform: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/master' && 'ubuntu26' || '' }}
-    # Same hosted-group routing for tag builds as platform-cache above.
+    # Tag (release) builds run on the ephemeral hosted group; everything else on the office fleet.
     runs-on: >-
       ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '{"group": "core-repo-group"}' || '["self-hosted", "core-repo"]') }}
     # Full-job ceiling for build, package, parallel tests, and sharded NP/LR tests whose per-test timeout is 45 minutes.
@@ -171,6 +169,13 @@ jobs:
       - name: Allow safe directories
         run: git config --global --add safe.directory '*'
 
+      # Persistent runners keep cores from earlier jobs; only this run's cores may be uploaded.
+      - name: Clear stale core dumps
+        if: >-
+          ${{ github.event_name != 'pull_request' ||
+              github.event.pull_request.head.repo.full_name == github.repository }}
+        run: rm -rf /cores/* || true
+
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # actions/checkout@v5
         with:
           # The VM uses the root vcpkg; its nested standalone checkout is not needed.
@@ -192,6 +197,8 @@ jobs:
       # script, and only when the restore missed the exact key (caches are immutable).
       - name: Restore vcpkg binary cache
         id: restore-vcpkg
+        # Tag builds compile cold: these caches are written by office runners.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
@@ -201,6 +208,7 @@ jobs:
 
       - name: Restore ccache
         id: restore-ccache
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}/.ccache
@@ -334,7 +342,7 @@ jobs:
       # only on an exact-key miss -- GitHub Actions caches are immutable, so saving
       # onto an existing key is a wasted upload that logs a warning.
       - name: Save vcpkg binary cache
-        if: ${{ success() && steps.restore-vcpkg.outputs.cache-hit != 'true' }}
+        if: ${{ success() && !startsWith(github.ref, 'refs/tags/v') && steps.restore-vcpkg.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
@@ -407,6 +415,10 @@ jobs:
 
       - name: Restore CTest cost data
         id: restore-ctest
+        # Only when tests will run, so master's cost data is not re-saved unchanged.
+        if: >-
+          ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+              matrix.platform == 'ubuntu26' }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           # CTest uses this file to schedule higher-cost tests first when running with -j.
@@ -415,10 +427,8 @@ jobs:
           restore-keys: |
             ctest-cost-${{ matrix.platform }}-
 
-      # Branch pushes (master, release/*) build, package, and save caches only: the PR
-      # that produced them already ran the full test gate. ubuntu26 still tests on
-      # master as the post-merge canary (it is excluded from PRs). Tag builds keep
-      # the full test run as the release gate.
+      # Branch pushes skip tests: the PR gate already ran them. ubuntu26 stays as the
+      # master canary; tag builds keep full tests.
       - name: Run Parallel Tests
         if: >-
           ${{ steps.build.outcome == 'success' && !cancelled() &&
@@ -453,7 +463,11 @@ jobs:
             tee "$RUNNER_TEMP/sharded.log" || exit "${PIPESTATUS[0]}"
 
       - name: Save CTest cost data
-        if: ${{ always() && hashFiles('build/Testing/Temporary/CTestCostData.txt') != '' }}
+        if: >-
+          ${{ always() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') &&
+              hashFiles('build/Testing/Temporary/CTestCostData.txt') != '' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           # Caches are immutable, so save each run under a unique key and restore by platform prefix.
@@ -462,7 +476,7 @@ jobs:
 
       # ccache writes objects atomically. Reuse completed work even when a later compilation fails.
       - name: Save ccache
-        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v') && steps.restore-ccache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/.ccache
