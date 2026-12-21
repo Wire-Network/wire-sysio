@@ -31,8 +31,9 @@ eligibility needs every one of them met. Posting extra of one token buys you not
 sysio.authex::createlink(chain_kind, account, sig, pub_key, nonce)
 ```
 
-Sign this once per active outpost chain, with your Ethereum and Solana keys respectively.
-`regoperator` refuses an account that lacks a link for any active outpost chain.
+`regoperator` requires one link for each chain kind used by active outposts. Call `createlink`
+once for each kind your account is missing. For example, if Ethereum, Base and Solana are
+active, one EVM link covers Ethereum and Base, and one SVM link covers Solana.
 
 The `nonce` is a millisecond timestamp and is rejected if it is more than ten minutes old, so
 generate it at signing time.
@@ -173,7 +174,7 @@ your bond multiplies your score.
 
 | # | Action | Data |
 |---|---|---|
-| 1 | `sysio.authex::createlink` | once per active outpost the account is not linked to yet (see below) |
+| 1 | `sysio.authex::createlink` | once per chain kind of the active outposts the account is not linked to yet (see below) |
 | 2 | `sysio.opreg::regoperator` | `{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}` |
 | 3 | `sysio.opreg::deposit` | one per required token: `{"account":"myproducer1","token_code":"LIQETH","amount":"200000000"}` |
 | 4 | `sysio::regproducer` | `{"producer":"myproducer1","producer_key":"PUB_K1_...","url":"","location":0}` |
@@ -249,7 +250,7 @@ clio push transaction register.json
 
 **Or one action per transaction.** The same actions can be sent one at a time. Each needs the one
 before it to be in a block; waiting for it to become irreversible is the safest choice. Start with
-one `clio system createlink`, without `-s -d`, for each outpost the account is not linked to yet:
+one `clio system createlink`, without `-s -d`, for each chain kind the account is not linked to yet:
 `regoperator` refuses an account that lacks a link, with `missing authex link for outpost chain`.
 The permission keys are public keys, set in shell variables first: the provider node's snapshot key
 and the monitor's key.
