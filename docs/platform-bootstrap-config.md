@@ -1,14 +1,15 @@
 # Platform bootstrap configuration
 
-Launch-day shadow-liq yield pools and pre-launch syndicated positions take the
-shape of `BootstrapPlatformConfig`, a protobuf schema. The production bootstrap
-in wire-tools-ts (`docs/production-bootstrap.md`) builds them from each
-outpost's frozen pre-launch export, replays them onto the chain inside the
-bootstrap window (before the network genesis: no `sysio.epoch` `netgenesis`
-row), where every registration is privilege-gated and lands active inline, and
-writes them out as a `BootstrapPlatformConfig` record
-(`lco-import-bootstrap-platform-config.json`). Chains and tokens come from the
-bootstrap's own registry steps.
+The production bootstrap in wire-tools-ts (`docs/production-bootstrap.md`)
+derives launch-day shadow-liq yield pools and syndicated positions from each
+outpost's frozen pre-launch export. Separate registry steps register chains
+and tokens before the import. These privileged registrations take effect
+immediately during the bootstrap window.
+
+The importer writes the planned pools and positions to
+`lco-import-bootstrap-platform-config.json` as a `BootstrapPlatformConfig`
+record. It then replays the plan on-chain before network genesis, while
+`sysio.epoch` has no `netgenesis` row.
 
 | Need | Artifact |
 |---|---|
@@ -24,9 +25,9 @@ canonical protobuf-JSON encoding of `BootstrapPlatformConfig`.
 ## Files
 
 - `libraries/opp/proto/sysio/opp/bootstrap/bootstrap.proto` — the schema.
-- `etc/config/dex/dex-config.launch.example.json` — a launch-shaped sample
-  with placeholder economics; mainnet token addresses marked
-  VERIFY-BEFORE-LAUNCH.
+- `etc/config/dex/dex-config.launch.example.json` — a registry example with
+  three chains and five tokens. The USDC and USDT addresses are marked for
+  verification before launch.
 - `etc/config/dex/dex-config.dev.json` — the dev-cluster dataset (3 chains,
   9 tokens, 2 liq pools, 3 syndications).
 - `libraries/opp/test/test_bootstrap_platform_config.cpp` — strict-parse +
@@ -172,8 +173,10 @@ bootstrap client must create/deploy/configure the kicker in its LIQ flow.
 
 ## Validation
 
-Parsing is **strict**: unknown / misspelled keys are rejected, not dropped.
-The validator in `test_bootstrap_platform_config.cpp` enforces:
+For the `dex-config.*.json` test fixtures, `test_bootstrap_platform_config.cpp`
+rejects unknown keys during parsing and checks the invariants below. The
+production import record omits `chains` and `tokens`, so the checks that
+require registry entries cannot be applied to that file alone.
 
 | # | Invariant |
 |---|---|
