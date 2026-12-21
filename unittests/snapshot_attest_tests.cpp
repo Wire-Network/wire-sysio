@@ -73,6 +73,42 @@ BOOST_FIXTURE_TEST_CASE(snapshot_hash_matches_attestation, snapshot_attest_fixtu
 } FC_LOG_AND_RETHROW() }
 
 // ---------------------------------------------------------------------------
+// Test: the vote that attests a snapshot returns its tuple, as stored on-chain;
+// a vote on the attested tuple returns no value
+// ---------------------------------------------------------------------------
+BOOST_FIXTURE_TEST_CASE(attesting_vote_returns_snapshot_tuple, snapshot_attest_fixture) { try {
+   set_snap_config(single_provider_minimum);
+
+   control->abort_block();
+   const auto block_num = control->head().block_num();
+   const auto block_id = control->head().id();
+
+   fc::temp_directory tempdir;
+   auto writer = std::make_shared<threaded_snapshot_writer>(tempdir.path() / "snap.bin");
+   control->write_snapshot(writer);
+   writer->finalize();
+   const auto contract_hash = to_contract_snapshot_hash(writer->get_root_hash());
+
+   produce_block();
+   const auto returned = vote_snapshot_return_value(producer_account, block_id, contract_hash);
+   produce_block();
+   BOOST_REQUIRE(!returned.is_null());
+   BOOST_CHECK_EQUAL(returned[snapshot_attest_test_support::snapshot_attestation::field::block_num].as_uint64(),
+                     block_num);
+   BOOST_CHECK_EQUAL(returned[snapshot_attest_test_support::snapshot_attestation::field::block_id]
+                        .as<block_id_type>(), block_id);
+   BOOST_CHECK_EQUAL(returned[snapshot_attest_test_support::snapshot_attestation::field::snapshot_hash]
+                        .as<fc::sha256>(), contract_hash);
+
+   fc::sha256 on_chain_hash;
+   BOOST_REQUIRE(read_snap_record(*this, block_num, on_chain_hash));
+   BOOST_CHECK_EQUAL(on_chain_hash, contract_hash);
+
+   BOOST_CHECK(vote_snapshot_return_value(producer_account, block_id, contract_hash).is_null());
+   produce_block();
+} FC_LOG_AND_RETHROW() }
+
+// ---------------------------------------------------------------------------
 // Test: snapshot loaded from file has the same root hash
 // ---------------------------------------------------------------------------
 BOOST_FIXTURE_TEST_CASE(snapshot_roundtrip_preserves_hash, snapshot_attest_fixture) { try {

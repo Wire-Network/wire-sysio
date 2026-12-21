@@ -92,6 +92,21 @@ public:
       BOOST_REQUIRE_EQUAL(success(), result);
    }
 
+   /** Submit one producer's snapshot-hash vote and return its return value, decoded with the system ABI. */
+   fc::variant vote_snapshot_return_value(const account_name& producer, const block_id_type& block_id,
+                                          const fc::sha256& snapshot_hash) {
+      const action_name vote_action{snapshot_attestation::action_votesnaphash};
+      const auto trace = base_tester::push_action(
+         config::system_account_name, vote_action, producer,
+         mvo()(snapshot_attestation::field::producer, producer)
+            (snapshot_attestation::field::block_id, block_id)
+            (snapshot_attestation::field::snapshot_hash, snapshot_hash));
+      BOOST_REQUIRE(trace && !trace->except && !trace->action_traces.empty());
+      return abi_ser.binary_to_variant(abi_ser.get_action_result_type(vote_action),
+                                       trace->action_traces.front().return_value,
+                                       abi_serializer::create_yield_function(abi_serializer_max_time));
+   }
+
    /** Configure quorum and cadence, using the small test cadence by default. */
    void set_snap_config(uint32_t min_providers, uint32_t block_spacing = test_block_spacing) {
       const auto result = push_action(

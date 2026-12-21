@@ -64,48 +64,9 @@ namespace sysio {
 
    enum class throw_on_yield { no, yes };
 
-   /** Outcome of the safety-sensitive snaprecords table scan itself. */
-   enum class snapshot_attestation_table_read_status {
-      /// The scan succeeded; its rows can be inspected, including an empty result.
-      success,
-      /// The scan threw, timed out, shut down, or returned an embedded exception.
-      failure,
-   };
-
-   /** Verification action selected for one snaprecords table-read outcome. */
-   enum class snapshot_attestation_table_read_action {
-      /// Inspect the successful result and apply record/absence policy.
-      inspect_result,
-      /// Retry the failed scan on a later irreversible block.
-      retry,
-      /// Grace expired at the live tip, so apply the normal missing-record trust policy.
-      apply_missing_record_policy,
-   };
-
-   /** Classify a snaprecords scan without making one transient live-tip failure terminal. */
-   constexpr snapshot_attestation_table_read_action classify_snapshot_attestation_table_read(
-      snapshot_attestation_table_read_status status,
-      bool caught_up,
-      bool within_grace) {
-      if (status == snapshot_attestation_table_read_status::success) {
-         return snapshot_attestation_table_read_action::inspect_result;
-      }
-      return caught_up && !within_grace
-                ? snapshot_attestation_table_read_action::apply_missing_record_policy
-                : snapshot_attestation_table_read_action::retry;
-   }
-
    /// Minimum decoder budget for safety-critical snapshot-attestation table reads.
    inline constexpr fc::microseconds snapshot_attestation_minimum_table_read_timeout{
       chain::config::default_abi_serializer_max_time_us};
-
-   /** Keep internal attestation decoding independent from a smaller operator-facing ABI timeout. */
-   constexpr fc::microseconds snapshot_attestation_table_read_timeout(
-      fc::microseconds configured_timeout) {
-      return configured_timeout < snapshot_attestation_minimum_table_read_timeout
-                ? snapshot_attestation_minimum_table_read_timeout
-                : configured_timeout;
-   }
 
    /// Maximum number of bounded attestation-table reads before the caller fails closed.
    inline constexpr uint32_t snapshot_attestation_table_read_attempts = 3;
@@ -144,7 +105,7 @@ namespace sysio {
                            block_spacing);
    }
 
-   /** Return whether an ABI declares the tables consumed during auto-fetched snapshot bootstrap. */
+   /** Return whether an ABI declares the attestation tables, record and vote result an auto-fetched snapshot needs. */
    bool has_required_snapshot_attestation_schema(const abi_def& abi);
 
    /** Read the fixed two-uint32 snapconfig KV row directly; absence yields production defaults.

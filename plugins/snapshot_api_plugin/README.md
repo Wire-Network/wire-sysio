@@ -183,13 +183,15 @@ clio push action sysio votesnaphash \
 The `votesnaphash` action accumulates producer identities in the `snapvotes` table. Every tuple uses the current fixed K;
 the number of ranked producers does not change it. Configuration changes apply to pending heights, and neither key
 rotation nor a producer leaving the top 30 retracts accepted votes. Once K is met, the system contract moves the entry to `snaprecords` and purges pending
-votes through that height.
+votes through that height. That finalizing vote returns the `snap_record` it writes; every other vote returns no value.
 
-Auto-fetching nodes require compatible table schemas, nonzero K and an eligible height in the loaded
+Auto-fetching nodes require compatible table schemas and vote result type, nonzero K and an eligible height in the loaded
 snapshot's own configuration before replay. After replay, the resulting configuration is cached for the
 running node. Configuration or cadence rejection tells the operator to delete the loaded chain state before
-restarting without `--snapshot-endpoint`. After syncing, nodes verify the `snaprecords` row and shut down if the
-snapshot is missing or disagrees. Manual `--snapshot` remains an operator-trusted path without attestation verification.
+restarting without `--snapshot-endpoint`. After syncing, nodes verify the snapshot against the tuple the finalizing
+`votesnaphash` returned, taken from irreversible blocks, never against rows of the loaded state; they shut down if the
+snapshot is unattested or disagrees. Manual `--snapshot` remains an operator-trusted path without attestation
+verification.
 
 The manual `create_snapshot` and `schedule_snapshot` APIs remain available through `producer_api_plugin`, but they are
 not part of the provider attestation workflow. When a snapshot finalizes (becomes irreversible), it is automatically
@@ -297,9 +299,10 @@ The bootstrap process:
 2. Downloads the snapshot binary and verifies its advertised root hash
 3. Loads the snapshot and rejects a head outside its own KV cadence before replay; afterward, caches the resulting startup configuration
 4. Begins syncing from the loaded snapshot
-5. After syncing, verifies the snapshot's on-chain attestation record
+5. After syncing, verifies the snapshot against the tuple its finalizing attestation vote returned
 
-`--delete-all-blocks` is required when existing chain data is present. The `--snapshot-endpoint` option is incompatible with `--snapshot` (local file).
+`--delete-all-blocks` is required when existing state or retained reversible blocks are present; a retained block log
+is replayed. The `--snapshot-endpoint` option is incompatible with `--snapshot` (local file).
 Manual/on-demand snapshots remain available through the explicit-block serving APIs. Base-URL discovery ignores their
 unscheduled heights. An explicit-block bootstrap can download one, but rejects it before startup completes if the height
 is outside the snapshot's own pre-replay cadence and therefore cannot receive a matching attestation.

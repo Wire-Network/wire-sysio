@@ -2727,6 +2727,10 @@
             "result_type": "node_claim_result"
         },
         {
+            "name": "votesnaphash",
+            "result_type": "snap_record?"
+        },
+        {
             "name": "getpeerkeys",
             "result_type": "getpeerkeys_res_t"
         }
