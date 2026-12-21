@@ -99,3 +99,8 @@ the outpost's handler and wedges the epoch.
 authority, credit existing LIQ to a beneficiary without sender or recipient notifications. Both yield
 positions settle before balances change; supply is unchanged. Self-settlement checks the balance and
 settles yield once. Andon must be clear in all cases. Ordinary `transfer` keeps its notification behavior.
+
+
+`ordmove` moves the exact input and output of an executing swap order. It checks the
+order and inline system-contract sender for each movement. The three movements are
+internal ledger actions. Indexers can follow the `ordmove` traces or read token balances.
