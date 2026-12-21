@@ -1316,6 +1316,9 @@ void msgch::deliver(name batch_op_name, uint64_t chain_code, std::vector<char> d
                UNSUPPORTED_PAYLOAD_VERSION);
       }
    }
+   // Every outpost emits an empty `envelope_hash`. The epoch digest blanks the field, so a populated one would give
+   // the same envelope a second raw checksum and split the consensus tally.
+   check(env_check.envelope_hash.empty(), "deliver: inbound envelope_hash must be empty");
    const uint32_t epoch = static_cast<uint32_t>(env_check.epoch_index);
    // A late delivery is for the chain's previous epoch; any older epoch is refused.
    const bool late_delivery = current_epoch > 1 && epoch == current_epoch - 1;
@@ -1867,7 +1870,8 @@ void msgch::buildenv(uint64_t chain_code) {
 
    auto ready = by_queue.lower_bound(
       queue_key(chain_code, AttestationStatus::ATTESTATION_STATUS_READY, queue_lane::schedule));
-   bool encountered_shippable_row = false;
+   const bool any_ready = in_ready_queue(ready);
+
    std::vector<opp::AttestationEntry> entries;
    std::vector<std::optional<uint64_t>> included_ids;
    size_t estimated_bytes = ENVELOPE_BASELINE_BYTES;
@@ -1910,15 +1914,13 @@ void msgch::buildenv(uint64_t chain_code) {
          if (!append(AttestationType::ATTESTATION_TYPE_NODE_OWNER_RESULT, data, std::nullopt)) break;
       }
    }
-   while (in_ready_queue(ready)) {
-      encountered_shippable_row = true;
+   for (; in_ready_queue(ready); ++ready) {
       if (!append(ready->type, ready->data, ready->id)) break;
-      ++ready;
    }
 
    // Invariant, not a reachable failure: `queueout` caps every row at MAX_ATTESTATION_DATA_BYTES, which
    // is what the estimate leaves an otherwise empty envelope, so the first row always fits.
-   check(!encountered_shippable_row || !entries.empty(),
+   check(!any_ready || !entries.empty(),
          "sysio.msgch::buildenv: a single READY attestation exceeds the outbound envelope");
 
    const auto op_row = [&]() {

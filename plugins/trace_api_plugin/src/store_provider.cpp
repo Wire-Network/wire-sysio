@@ -407,6 +407,26 @@ namespace sysio::trace_api {
          return paths;
       }
 
+      /// The slice number of `path` when its name is exactly the one `make_filename` gives that slice; nullopt for
+      /// any other name, such as an operator's backup copy or a misaligned range.
+      std::optional<uint32_t> canonical_slice_number(const std::filesystem::path& path, const char* prefix,
+                                                     uint32_t width) {
+         const std::optional<uint32_t> slice = parse_slice_number(path, prefix, width);
+         if (slice && path.filename() == make_filename(prefix, _trace_ext, *slice, width))
+            return slice;
+         return std::nullopt;
+      }
+
+      /// Collect the index slices in `slice_dir`, skipping files that only share the index prefix.
+      std::vector<std::filesystem::path> collect_index_slice_paths(const std::filesystem::path& slice_dir,
+                                                                  uint32_t width, bool ascending) {
+         std::vector<std::filesystem::path> paths = collect_slice_paths(slice_dir, _trace_index_prefix, ascending);
+         std::erase_if(paths, [width](const std::filesystem::path& path) {
+            return !canonical_slice_number(path, _trace_index_prefix, width);
+         });
+         return paths;
+      }
+
       // Everything a full read of one index slice can tell us.  Fields stay disengaged when the slice
       // holds no entry of that kind (e.g. a freshly rolled slice with blocks but no lib entry yet).
       struct index_slice_scan_result {
@@ -457,7 +477,7 @@ namespace sysio::trace_api {
       // see a consistent view -- either both values are present or neither is.
       std::optional<std::pair<uint32_t,uint32_t>> result;
 
-      const auto paths = collect_slice_paths(_slice_dir, _trace_index_prefix, /*ascending=*/true);
+      const auto paths = collect_index_slice_paths(_slice_dir, _width, /*ascending=*/true);
       std::optional<uint32_t> first_block;
       for (const auto& path : paths) {
          if (const auto r = scan_index_slice(path, _current_version); r && r->lo_block) {
@@ -495,7 +515,7 @@ namespace sysio::trace_api {
       // before the maintenance thread or any signal handler exists, so unsynchronized writes are safe.
       std::optional<uint32_t> max_block;
       std::optional<uint32_t> max_lib;
-      for (const auto& path : collect_slice_paths(_slice_dir, _trace_index_prefix, /*ascending=*/false)) {
+      for (const auto& path : collect_index_slice_paths(_slice_dir, _width, /*ascending=*/false)) {
          if (max_block && max_lib)
             break;
          if (const auto r = scan_index_slice(path, _current_version)) {
@@ -524,15 +544,15 @@ namespace sysio::trace_api {
    }
 
    std::optional<std::pair<uint32_t,uint32_t>> slice_directory::find_index_slice_gap() const {
-      // Filename-only contiguity check: collect_index_paths returns zero-padded names whose
-      // lexicographic order equals numeric order, so the parsed slice numbers arrive ascending.
+      // Filename-only contiguity check: canonical slice names are zero-padded, so their
+      // lexicographic order equals numeric order and the parsed slice numbers arrive ascending.
       // A present-but-unreadable slice is the continuity scan's concern, not this one's - this
       // catches the "operator deleted or partially copied middle slices" hole that the
       // first/last range check cannot see.
       std::optional<std::pair<uint32_t,uint32_t>> result;
       std::vector<uint32_t> slice_numbers;
       for (const auto& path : collect_slice_paths(_slice_dir, _trace_index_prefix, /*ascending=*/true)) {
-         if (const auto n = parse_slice_number(path, _trace_index_prefix, _width))
+         if (const auto n = canonical_slice_number(path, _trace_index_prefix, _width))
             slice_numbers.push_back(*n);
       }
       for (size_t i = 1; i < slice_numbers.size(); ++i) {
@@ -590,8 +610,7 @@ namespace sysio::trace_api {
          ? last_irreversible_slice(_best_known_lib, *_minimum_irreversible_history_blocks)
          : std::nullopt;
       for (const auto& path : collect_slice_paths(_slice_dir, _trace_trx_id_prefix, true)) {
-         const auto slice = parse_slice_number(path, _trace_trx_id_prefix, _width);
-         if (slice && path.filename() == make_filename(_trace_trx_id_prefix, _trace_ext, *slice, _width)) {
+         if (const std::optional<uint32_t> slice = canonical_slice_number(path, _trace_trx_id_prefix, _width)) {
             if (prune_through && *slice <= *prune_through)
                continue;
             try {

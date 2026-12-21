@@ -88,15 +88,18 @@ permission. WIRE derives the
 terms ID from the order identity and immutable terms for both entry paths. The swap
 executes and schedules the ordinary destination return atomically.
 
-Before expiry, the holder can use `cancelorder` to cancel an unexecuted order. After
-expiry, any caller can use that action to release the row's RAM. An origin approval
+Before expiry, `holder@active` can use `cancelorder` to cancel an unexecuted
+order or the conversion of an executed direct WIRE order. After expiry, any
+caller can use that action to release the row's RAM. An origin approval
 binds its original deadline in the terms hash, so it cannot activate a later proposal
 that reuses the order ID.
 
-A source wallet can authorize a newer floor or cancel by emitting
-`SWAP_ORDER_UPDATE`. The depot applies new revisions monotonically. The
-keeper separately calls `emitconv` for the latest executed order revision.
-The resulting `AUTO_CONVERT_LIQ` authorizes an outpost sale from the holder's
-balance. The ordinary `DESYNDICATE_LIQ` return is independent. For Solana, the
+A source wallet can lower a floor or cancel by emitting `SWAP_ORDER_UPDATE`.
+The depot accepts a newer revision that cancels or lowers a floor that still
+applies. Once the depot trade executes, only the native payout floor can
+change. Anyone can call `emitconv` to queue the latest conversion revision
+once. The resulting `AUTO_CONVERT_LIQ` carries the stored terms or cancellation.
+A cancellation takes effect when the destination applies it. An earlier
+revision may settle before then. The ordinary `DESYNDICATE_LIQ` return is independent. For Solana, the
 outpost chooses the ordinary payout from the linked wallet's preferences and checks
 that the conversion source is a token account derived from and owned by that wallet.

@@ -49,13 +49,6 @@ using namespace sysio;
      } \
      auto result = api_handle.call_name(params.at(0).as<in_param0>(), params.at(1).as<in_param1>(), params.at(2).as<in_param2>());
 
-#define INVOKE_R_R_R_R_R(api_handle, call_name, in_param0, in_param1, in_param2, in_param3) \
-     const auto& params = parse_params<fc::variants, http_params_types::params_required>(body);\
-     if (params.size() != 4) { \
-        SYS_THROW(chain::invalid_http_request, "Missing valid input from POST body"); \
-     } \
-     auto result = api_handle.call_name(params.at(0).as<in_param0>(), params.at(1).as<in_param1>(), params.at(2).as<in_param2>(), params.at(3).as<in_param3>());
-
 #define INVOKE_V_R_R_R_R(api_handle, call_name, in_param0, in_param1, in_param2, in_param3) \
      const auto& params = parse_params<fc::variants, http_params_types::params_required>(body);\
      if (params.size() != 4) { \
@@ -162,11 +155,14 @@ void wallet_api_plugin::plugin_initialize(const variables_map& options) {
 
 
 #undef INVOKE_R_R
+#undef INVOKE_R_R_R
 #undef INVOKE_R_R_R_R
+#undef INVOKE_V_R_R_R_R
 #undef INVOKE_R_V
 #undef INVOKE_V_R
 #undef INVOKE_V_R_R
+#undef INVOKE_V_R_R_R
 #undef INVOKE_V_V
-#undef CALL
+#undef CALL_WITH_400
 
 }

@@ -1928,19 +1928,49 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
             ("data", std::vector<char>{})));
    }
    BOOST_CHECK(attestation_row(2).is_null());
-   BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, holder, "emitconv"_n,
-                                       mvo()("holder", holder)("id", 2)));
-   const auto conversion = attestation_row(2);
-   BOOST_REQUIRE(!conversion.is_null());
-   BOOST_CHECK_EQUAL(conversion["type"].as_string(), "ATTESTATION_TYPE_AUTO_CONVERT_LIQ");
-   const auto conversion_bytes = conversion["data"].as<std::vector<char>>();
-   sysio::opp::attestations::AutoConvertLIQ request;
-   BOOST_REQUIRE(request.ParseFromArray(conversion_bytes.data(), static_cast<int>(conversion_bytes.size())));
+   const auto call_order = [&](name caller, name action) {
+      return push(SWAP_ACCOUNT, swap_abi_ser, caller, action, mvo()("holder", holder)("id", 2));
+   };
+   const auto read_conversion = [&](uint64_t id) {
+      const auto conversion = attestation_row(id);
+      BOOST_REQUIRE(!conversion.is_null());
+      BOOST_CHECK_EQUAL(conversion["type"].as_string(), "ATTESTATION_TYPE_AUTO_CONVERT_LIQ");
+      const auto bytes = conversion["data"].as<std::vector<char>>();
+      sysio::opp::attestations::AutoConvertLIQ request;
+      BOOST_REQUIRE(request.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+      return request;
+   };
+   BOOST_REQUIRE_EQUAL(success(), call_order("bob"_n, "emitconv"_n));
+   const auto request = read_conversion(2);
+   const auto terms = settled["destination"]["terms_id"].as<std::vector<char>>();
+   BOOST_CHECK_EQUAL(request.terms_id(), std::string(terms.begin(), terms.end()));
+   BOOST_CHECK_EQUAL(request.revision(), 0u);
+   BOOST_CHECK_EQUAL(request.chain_code(), slug_value(SOLANA));
+   BOOST_CHECK_EQUAL(request.input().token_code(), slug_value(LIQSOL));
    BOOST_CHECK_EQUAL(request.input().amount(), net);
    BOOST_CHECK_EQUAL(request.user().address(), message.user().address());
+   BOOST_CHECK_EQUAL(request.token_account(), std::string(32, '\xbb'));
+   BOOST_CHECK_EQUAL(request.pool(), std::string(32, '\xcc'));
+   BOOST_CHECK_EQUAL(request.min_native(), 1u);
+   BOOST_CHECK_EQUAL(request.deadline(), 4'000'000'000u);
+   BOOST_CHECK(!request.cancelled());
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
+
+   BOOST_CHECK(mentions(call_order("bob"_n, "cancelorder"_n), "missing authority of alice"));
+   BOOST_REQUIRE_EQUAL(success(), call_order(holder, "cancelorder"_n));
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: conversion already cancelled"), call_order(holder, "cancelorder"_n));
+   BOOST_REQUIRE_EQUAL(success(), call_order("bob"_n, "emitconv"_n));
+   BOOST_CHECK(!read_conversion(2).cancelled());
+   const auto cancellation = read_conversion(3);
+   BOOST_CHECK_EQUAL(cancellation.terms_id(), request.terms_id());
+   BOOST_CHECK_EQUAL(cancellation.revision(), 1u);
+   BOOST_CHECK(cancellation.cancelled());
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
+
    BOOST_REQUIRE_EQUAL(success(), set_epoch(5));
    BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
    BOOST_CHECK(attestation_row(2).is_null());
+   BOOST_CHECK(attestation_row(3).is_null());
    BOOST_CHECK_EQUAL(sent_epoch(1), 4u);
 } FC_LOG_AND_RETHROW()
 

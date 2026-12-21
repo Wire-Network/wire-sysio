@@ -332,6 +332,9 @@ void swap::onsrcupdate(name holder, uint64_t id, uint64_t chain_code, std::vecto
         min_return > static_cast<uint64_t>(order->min_return.amount) ||
         min_native > order->destination.min_native))
         return drop("threshold revision may only lower a minimum");
+    if (!cancelled && min_native == order->destination.min_native &&
+        (executed || min_return == static_cast<uint64_t>(order->min_return.amount)))
+        return drop("revision does not lower an applicable minimum");
 
     // Updating depot state must not depend on outbound queue capacity. The keeper emits
     // the latest snapshot in a separate action once it sees the accepted revision.
@@ -393,6 +396,15 @@ void swap::cancelorder(name holder, uint64_t id) {
         return;
     }
     require_auth(permission_level{holder, "active"_n});
+    if (order.status == state::executed && order.grant_version == 0) {
+        check(!order.conversion_cancelled, "swap order: conversion already cancelled");
+        book.modify(name{}, order_key{id}, [](auto& row) {
+            ++row.revision;
+            row.conversion_cancelled = true;
+            row.conversion_queued = false;
+        });
+        return;
+    }
     check(order.status == state::pending || order.status == state::proposed,
           "swap order: order is not pending");
     book.modify(name{}, order_key{id}, [](auto& row) { row.status = state::cancelled; });

@@ -73,7 +73,8 @@ namespace sysio {
          /// Approve immutable terms for a swap of the holder's available shadow LIQ.
          [[sysio::action]] void authorder(name holder, uint64_t id, asset input, asset min_return,
                                          uint64_t max_fee, opp::swap_order::order_settlement destination);
-         /// Cancel a pending order as its holder. Anyone can erase any expired order.
+         /// Cancel a pending order or the conversion of an executed direct order as its holder.
+         /// Anyone can erase an expired order.
          [[sysio::action]] void cancelorder(name holder, uint64_t id);
          /// Execute an approved order with holder authority or, for an origin-approved order, keeper authority.
          [[sysio::action]] void execorder(name holder, uint64_t id);

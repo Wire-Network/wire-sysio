@@ -120,7 +120,8 @@ namespace sysio {
       /// The envelope must be for the chain's current epoch, from a member of
       /// the chain's active group. Refused until the chain's genesis advance has
       /// opened its epoch 1, and, once the epoch has reached consensus, unless it
-      /// is byte-identical to the accepted envelope.
+      /// is byte-identical to the accepted envelope. An envelope with a non-empty
+      /// `envelope_hash` is refused.
       ///
       /// A late delivery, for the chain's previous epoch, is admitted only from a
       /// member of the group that served it (`sysio.epoch` `previous_group`),
