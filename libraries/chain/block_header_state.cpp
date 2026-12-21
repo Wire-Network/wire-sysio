@@ -390,15 +390,15 @@ void finish_next(const block_header_state& prev,
    finalizer_policy new_finalizer_policy;
 
    if (hdr.new_finalizer_policy_diff) {
-      new_finalizer_policy = prev.get_last_proposed_finalizer_policy().apply_diff(*hdr.new_finalizer_policy_diff);
+      const finalizer_policy_diff& diff = *hdr.new_finalizer_policy_diff;
+      SYS_ASSERT(diff.generation == prev.finalizer_policy_generation + 1, invalid_block_header_extension,
+                 "new finalizer policy generation {} is not the next generation after {}",
+                 diff.generation, prev.finalizer_policy_generation);
+      new_finalizer_policy = prev.get_last_proposed_finalizer_policy().apply_diff(diff);
 
       // a new `finalizer_policy` was proposed in this block, and is present in the header for this new block.
       // Add this new proposal to the `proposed_finalizer_policies` which tracks the in-flight proposals.
       // ------------------------------------------------------------------------------------------------
-      SYS_ASSERT(new_finalizer_policy.generation == prev.finalizer_policy_generation + 1,
-                 invalid_block_header_extension,
-                 "new finalizer policy generation {} is not the next generation after {}",
-                 new_finalizer_policy.generation, prev.finalizer_policy_generation);
       next_header_state.finalizer_policy_generation = new_finalizer_policy.generation;
       next_header_state.proposed_finalizer_policies.emplace_back(
          std::make_pair(next_header_state.block_num(), std::make_shared<finalizer_policy>(new_finalizer_policy)));
