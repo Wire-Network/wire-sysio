@@ -45,6 +45,8 @@
 #include <fc/thread_utils.hpp>
 #include <fc/variant_object.hpp>
 
+#include <fmt/format.h>
+
 #include <deque>
 #include <exception>
 #include <future>
@@ -3244,9 +3246,12 @@ struct controller_impl {
             try {
                std::rethrow_exception(failed_signee->error);
             } catch (fc::exception& e) { // anything else propagates as thrown
-               FC_RETHROW_EXCEPTION( e, warn,
-                                     "producer signatures of staged block {} {} failed their check; dropped it and "
-                                     "the {} blocks staged after it", bad->block_num(), bad->id(), dropped );
+               const std::string failure = fmt::format(
+                  "producer signatures of staged block {} {} failed their check; dropped it and the {} blocks staged "
+                  "after it", bad->block_num(), bad->id(), dropped);
+               // to_string() of what is thrown shows only the check's own message, which names no block
+               wlog("{}: {}", failure, e.to_string());
+               FC_RETHROW_EXCEPTION( e, warn, "{}", failure );
             }
          }
          SYS_THROW( invalid_qc_signature,

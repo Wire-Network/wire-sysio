@@ -13,6 +13,9 @@
 #include <sysio/testing/tester.hpp>
 
 #include <fc/thread_utils.hpp>
+#include <fc-test/log_capture.hpp>
+
+#include <fmt/format.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -20,6 +23,7 @@
 #include <atomic>
 #include <list>
 #include <optional>
+#include <string>
 #include <vector>
 
 using namespace sysio::chain;
@@ -594,7 +598,14 @@ BOOST_AUTO_TEST_CASE(forged_producer_signature_drops_its_block_and_the_rest) try
    node.stage(blocks, 0, bad);
    BOOST_REQUIRE(node.stage(forge_producer_signature(blocks[bad])) == fork_db_add_t::staged); // not checked yet
    node.stage(blocks, bad + 1, bad + 1 + after);
-   BOOST_CHECK_THROW(node.control().commit_staged_blocks(), wrong_signing_key);
+   {
+      // what is thrown shows only the check's message, so the failed block is named in the log
+      fc::test::log_capture logs;
+      BOOST_CHECK_THROW(node.control().commit_staged_blocks(), wrong_signing_key);
+      const std::string named = fmt::format("producer signatures of staged block {} {} failed their check",
+                                            blocks[bad]->block_num(), blocks[bad]->calculate_id());
+      BOOST_CHECK_MESSAGE(logs.text().find(named) != std::string::npos, logs.text());
+   }
    BOOST_CHECK(node.in_fork_db(blocks[bad - 1]));
    BOOST_CHECK(!node.in_fork_db(blocks[bad]));
    BOOST_CHECK(!node.in_fork_db(blocks[bad + after]));
