@@ -101,6 +101,16 @@ constexpr auto snapshot_attestation_config_unset_reason =
 /// Startup diagnostics for the fixed binary snapconfig representation.
 constexpr auto snapshot_attestation_config_size_error = "snapconfig must contain two uint32 values";
 constexpr auto snapshot_attestation_config_spacing_error = "snapconfig block_spacing must be greater than 0";
+/// Startup diagnostic for existing state whose auto-fetched snapshot was never verified.
+constexpr auto snapshot_attestation_pending_state_message =
+   "The chain state in '{}' was loaded from an auto-fetched snapshot whose attestation was not verified. "
+   "Delete chain state before restarting: rerun with --delete-all-blocks --snapshot-endpoint URL, or "
+   "start from a trusted --snapshot";
+
+/// Startup diagnostic when the pending-attestation marker cannot be written.
+constexpr auto snapshot_attestation_pending_write_message =
+   "Unable to write the pending snapshot attestation marker {}";
+
 /// Startup must not expose a snapshot already rejected by replayed irreversible state.
 constexpr auto snapshot_attestation_startup_verification_error =
    "Auto-fetched snapshot attestation verification failed during startup";
@@ -544,6 +554,8 @@ public:
    bool                       snapshot_auto_fetched = false;
    /// Attested tuple for an auto-fetched snapshot, taken from applied blocks while verification is pending.
    std::optional<snapshot_attestation_tracker> snapshot_attestation_trace;
+   /// Marker written beside the state an auto-fetched snapshot loaded, removed once its attestation verifies.
+   std::filesystem::path      snapshot_attestation_pending_path;
 
    // --native-contract mappings: account -> path to .so
    std::vector<std::pair<chain::name, std::filesystem::path>> native_contracts;
@@ -594,6 +606,8 @@ public:
    bool verify_snapshot_attestation(const signed_block_ptr& lib_block);
    /// End verification of the loaded snapshot, whatever its outcome.
    void finish_snapshot_attestation();
+   /// Remove the pending-attestation marker after the loaded snapshot verifies.
+   void clear_snapshot_attestation_pending() const;
    /// Download and hash-check a bounded snapshot from a remote provider, leaving snapshot_path
    /// pointing at the downloaded file for the normal snapshot-load path to consume.
    void fetch_snapshot_from_endpoint(
@@ -1268,6 +1282,8 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
                     plugin_config_exception,
                     "Snapshot can only be used to initialize an empty database, remove directory: {}",
                     chain_config->state_dir.generic_string());
+         // A marker left without the state it described is stale; an auto-fetch writes its own once loaded.
+         std::filesystem::remove(chain_config->state_dir / snapshot_attestation_pending_filename);
 
          auto block_log_chain_id = block_log::extract_chain_id(blocks_dir, retained_dir);
 
@@ -1281,6 +1297,13 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
          }
 
       } else {
+         const std::filesystem::path pending_path = chain_config->state_dir / snapshot_attestation_pending_filename;
+         if (std::filesystem::is_regular_file(chain_config->state_dir / "shared_memory.bin")) {
+            SYS_ASSERT(!std::filesystem::exists(pending_path), plugin_config_exception,
+                       snapshot_attestation_pending_state_message, chain_config->state_dir.generic_string());
+         } else {
+            std::filesystem::remove(pending_path);
+         }
 
          chain_id = controller::extract_chain_id_from_db( chain_config->state_dir );
 
@@ -1728,6 +1751,14 @@ void chain_plugin_impl::plugin_startup()
                snapshot_loaded_root_hash = snapshot_reader->get_root_hash();
                // Replay of retained blocks follows, so tracking starts before any block past the snapshot applies.
                snapshot_attestation_trace.emplace(loaded_block_num);
+               snapshot_attestation_pending_path = chain_config->state_dir / snapshot_attestation_pending_filename;
+               SYS_ASSERT(fc::json::save_to_file(
+                             fc::mutable_variant_object()(snapshot_attest::field::block_num, loaded_block_num)
+                                (snapshot_attest::field::block_id, snapshot_loaded_block_id)
+                                (snapshot_attest::field::snapshot_hash, snapshot_loaded_root_hash.str()),
+                             snapshot_attestation_pending_path),
+                          plugin_config_exception, snapshot_attestation_pending_write_message,
+                          snapshot_attestation_pending_path.generic_string());
                ilog(snapshot_auto_fetched_loaded_log, loaded_block_num, snapshot_loaded_root_hash.str(),
                     attestation_config.block_spacing);
             } else {
@@ -2129,6 +2160,15 @@ void chain_plugin_impl::finish_snapshot_attestation() {
    snapshot_attestation_trace.reset();
 }
 
+void chain_plugin_impl::clear_snapshot_attestation_pending() const {
+   std::error_code error;
+   std::filesystem::remove(snapshot_attestation_pending_path, error);
+   if (error) {
+      elog("Unable to remove {}: {}; remove it before restarting",
+           snapshot_attestation_pending_path.generic_string(), error.message());
+   }
+}
+
 bool chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_block) {
    if (!snapshot_loaded_block_num || !snapshot_attestation_startup_config || !snapshot_attestation_trace) return true;
 
@@ -2151,6 +2191,7 @@ bool chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_
             return false;
          }
 
+         clear_snapshot_attestation_pending();
          ilog(snapshot_attestation_verified_log,
               snap_block_num, snapshot_loaded_block_id, snapshot_loaded_root_hash.str(), attested->attested_at_block);
          return true;

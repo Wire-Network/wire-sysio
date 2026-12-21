@@ -94,6 +94,10 @@ namespace sysio {
       constexpr bool enabled() const noexcept { return min_providers > 0; }
    };
 
+   /// File in the state directory that marks state loaded from an auto-fetched snapshot whose attestation is not yet
+   /// verified. Startup refuses existing state that carries it.
+   inline constexpr std::string_view snapshot_attestation_pending_filename = "snapshot-attestation-pending.json";
+
    /** Return whether a finalized height is inside the capped post-snapshot verification grace. */
    constexpr bool snapshot_attestation_within_grace(uint32_t snapshot_height,
                                                      uint32_t current_height,

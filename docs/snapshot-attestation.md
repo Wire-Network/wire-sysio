@@ -353,6 +353,8 @@ Two implementation details worth knowing as an operator:
 - The node loads the snapshot optimistically and verifies from the blocks it executes as it catches up.
   A retained block log is replayed; retained reversible blocks (`reversible/fork_db.dat`) are refused
   at startup, as this node would not execute them again.
+- Until verification succeeds, the state directory holds `snapshot-attestation-pending.json`. A restart
+  on that state, including after a rejection, is refused with guidance to delete chain state.
 
 The HTTP bootstrap path (`plugins/snapshot_api_plugin/README.md`) is strict because an auto-fetched
 snapshot comes from an untrusted peer and must be backed by an attested tuple. A mismatch or an

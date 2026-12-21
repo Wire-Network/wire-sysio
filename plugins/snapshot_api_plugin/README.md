@@ -299,7 +299,8 @@ The bootstrap process:
 2. Downloads the snapshot binary and verifies its advertised root hash
 3. Loads the snapshot and rejects a head outside its own KV cadence before replay; afterward, caches the resulting startup configuration
 4. Begins syncing from the loaded snapshot
-5. After syncing, verifies the snapshot against the tuple its finalizing attestation vote returned
+5. After syncing, verifies the snapshot against the tuple its finalizing attestation vote returned; until then a
+   restart on the loaded state is refused
 
 `--delete-all-blocks` is required when existing state or retained reversible blocks are present; a retained block log
 is replayed. The `--snapshot-endpoint` option is incompatible with `--snapshot` (local file).
