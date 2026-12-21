@@ -2381,6 +2381,33 @@ BOOST_FIXTURE_TEST_CASE(inbound_payload_versions_rejected_atomically, sysio_msgc
    }
 } FC_LOG_AND_RETHROW() }
 
+/// WNS-103: `deliver` refuses an envelope with a populated `envelope_hash` and records nothing. Its twin
+/// with an empty hash has the same epoch digest but different bytes, and is accepted.
+BOOST_FIXTURE_TEST_CASE(deliver_refuses_a_populated_envelope_hash, sysio_msgch_chain_tester) { try {
+   bootstrap();
+   const uint32_t epoch = current_epoch();
+   for (const auto chain_code : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
+      const auto hashed = encode_delivery(epoch, "hash-check", {}, {}, /*env_hash=*/std::string(32, '\x22'));
+      const auto blank  = encode_delivery(epoch, "hash-check");
+      BOOST_REQUIRE(hashed != blank);
+      const auto digest = oracle::epoch_digest(decode_envelope(blank));
+      BOOST_REQUIRE_EQUAL(oracle::epoch_digest(decode_envelope(hashed)).str(), digest.str());
+
+      BOOST_REQUIRE_EQUAL(error("assertion failure with message: deliver: inbound envelope_hash must be empty"),
+                          deliver(chain_code, hashed));
+      BOOST_REQUIRE(find_inbound_delivery(chain_code, epoch, BATCHOP).is_null());
+      BOOST_REQUIRE(get_outpcons(chain_code).is_null());
+      BOOST_REQUIRE_EQUAL(attestation_count(chain_code, epoch), 0u);
+
+      BOOST_REQUIRE_EQUAL(success(), deliver(chain_code, blank));
+      BOOST_REQUIRE(!find_inbound_delivery(chain_code, epoch, BATCHOP).is_null());
+      const auto opc = get_outpcons(chain_code);
+      BOOST_REQUIRE_EQUAL(opc[msgch_fields::EPOCH_INDEX].as<uint32_t>(), epoch);
+      BOOST_REQUIRE_EQUAL(opc["envelope_digest"].as_string(), digest.str());
+      BOOST_REQUIRE_EQUAL(attestation_count(chain_code, epoch), 1u);
+   }
+} FC_LOG_AND_RETHROW() }
+
 /// The encoding hex and keccak256 digests below pin the canonical encoding of these exact
 /// logical envelopes for cross-language agreement: the identical values are pinned in the
 /// wire-solana and wire-ethereum vector suites, where the Rust and Solidity implementations
@@ -2780,21 +2807,16 @@ BOOST_FIXTURE_TEST_CASE(inbound_chain_tip_recorded_and_verified, sysio_msgch_cha
    BOOST_REQUIRE_EQUAL(opc["envelope_digest"].as_string(), n2_digest.str()); // tip unchanged
    BOOST_REQUIRE_EQUAL(attestation_count(ETH_OUTPOST_ID, empty_epoch), 0u);  // nothing dispatched
 
-   // Epoch E+4: a populated envelope_hash field is blanked out of the digest: the envelope is
-   // byte-different but canonicalises to the same digest as its blank-hash twin, and a correctly
-   // chained prev (from the still-current tip n2, since the empty E+3 delivery was dropped) keeps
-   // the chain moving.
-   const uint32_t blank_epoch = advance_one_epoch();
-   auto n5 = encode_delivery(blank_epoch, "echo", oracle::digest_bytes(n2_digest), n2_msg_id,
-                             /*env_hash=*/std::string(32, '\x22'));
-   auto n5_env = decode_envelope(n5);
-   BOOST_REQUIRE_EQUAL(n5_env.envelope_hash().size(), 32u);
-   const auto n5_digest = oracle::epoch_digest(n5_env);
+   // Epoch E+4: a correctly chained prev (from the still-current tip n2, since the E+2 and E+3
+   // deliveries were rejected) keeps the chain moving.
+   const uint32_t resume_epoch = advance_one_epoch();
+   auto n5 = encode_delivery(resume_epoch, "echo", oracle::digest_bytes(n2_digest), n2_msg_id);
+   const auto n5_digest = oracle::epoch_digest(decode_envelope(n5));
    BOOST_REQUIRE_EQUAL(success(), deliver(ETH_OUTPOST_ID, n5));
    produce_blocks();
 
    opc = get_outpcons(ETH_OUTPOST_ID);
-   BOOST_REQUIRE_EQUAL(opc["epoch_index"].as<uint32_t>(), blank_epoch);
+   BOOST_REQUIRE_EQUAL(opc["epoch_index"].as<uint32_t>(), resume_epoch);
    BOOST_REQUIRE_EQUAL(opc["envelope_digest"].as_string(), n5_digest.str());
 } FC_LOG_AND_RETHROW() }
 

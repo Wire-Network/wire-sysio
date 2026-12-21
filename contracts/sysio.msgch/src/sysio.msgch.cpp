@@ -1268,6 +1268,9 @@ void msgch::deliver(name batch_op_name, uint64_t chain_code, std::vector<char> d
                UNSUPPORTED_PAYLOAD_VERSION);
       }
    }
+   // Every outpost emits an empty `envelope_hash`. The epoch digest blanks the field, so a populated one would give
+   // the same envelope a second raw checksum and split the consensus tally.
+   check(env_check.envelope_hash.empty(), "deliver: inbound envelope_hash must be empty");
    const uint32_t epoch = static_cast<uint32_t>(env_check.epoch_index);
    // A late delivery is for the chain's previous epoch; any older epoch is refused.
    const bool late_delivery = current_epoch > 1 && epoch == current_epoch - 1;
