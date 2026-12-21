@@ -317,14 +317,15 @@ namespace sysio {
     /**
      * @brief The links table stores the mapping between the WIRE account name and their external chain identity. SCOPE: Default
      *
-     * One row per (account, chain kind): every EVM chain shares the account's one EVM key, and every
-     * SVM chain its one SVM key.
+     * An account has at most one AuthX link per chain kind, and all outposts of that kind share the
+     * linked identity. EVM batch rosters use the signer reserved for each outpost, which can differ
+     * from the linked key.
      *
-     * `sysio.epoch::advance` copies an operator's rows verbatim into the OPERATORS roster each outpost
-     * seats signers from, so every stored key must be one that can sign: an SVM row exists only
-     * after createlink verified an ed25519 signature by its key, and an EVM row holds either the key
-     * createlink recovered from a signature or, through recordlink, a validated secp256k1 point from
-     * a node-owner deposit.
+     * `sysio.epoch::advance` copies an operator's rows into the OPERATORS roster each outpost seats
+     * signers from, except the EVM row on an EVM outpost, which takes that reserved signer instead. So
+     * every stored key must be one that can sign: an SVM row exists only after createlink verified an
+     * ed25519 signature by its key, and an EVM row holds either the key createlink recovered from a
+     * signature or, through recordlink, a validated secp256k1 point from a node-owner deposit.
      */
     struct [[sysio::table("links")]] links_s {
       uint64_t key;
