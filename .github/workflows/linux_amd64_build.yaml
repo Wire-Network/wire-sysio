@@ -580,7 +580,6 @@ jobs:
           # on tag builds (upload-artifact skips a missing entry when others match).
           path: |
             build/wire-sysio_*.deb
-            build/wire-sysio-dev_*.deb
             build/wire-sysio-*.rpm
             build/wire-sysio-*-x86_64.tar.gz
             build/wire-sysio-system-contracts-*.tar.gz

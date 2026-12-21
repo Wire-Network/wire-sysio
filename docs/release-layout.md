@@ -5,11 +5,11 @@ one build tree (see `BUILD.md` → Packaging). Version shown as `<v>` (e.g.
 `1.0.0-dev`; dpkg/rpm metadata uses the tilde form `1.0.0~dev` so pre-release
 suffixes sort before the final release).
 
-| Artifact         | Name                                                                | Install prefix             |
-| ---------------- | ------------------------------------------------------------------- | -------------------------- |
-| Portable tarball | `wire-sysio-<v>-<arch>.tar.gz`                                      | none — self-contained tree |
-| Debian/Ubuntu    | `wire-sysio_<v>_<debarch>.deb` + `wire-sysio-dev_<v>_<debarch>.deb` | `/usr`                     |
-| RHEL/Fedora      | `wire-sysio-<v>-<arch>.rpm` + `wire-sysio-dev-<v>-<arch>.rpm`       | `/usr`                     |
+| Artifact         | Name                           | Install prefix             |
+| ---------------- | ------------------------------ | -------------------------- |
+| Portable tarball | `wire-sysio-<v>-<arch>.tar.gz` | none — self-contained tree |
+| Debian/Ubuntu    | `wire-sysio_<v>_<debarch>.deb` | `/usr`                     |
+| RHEL/Fedora      | `wire-sysio-<v>-<arch>.rpm`    | `/usr`                     |
 
 ## Portable tarball (`.tar.gz`)
 
@@ -71,27 +71,8 @@ matching the unit's command line — nodeop's internal defaults are unchanged):
 | Data (`--data-dir`)     | `/var/lib/wire/sysio/data`                           |
 | Logs (unit `append:`)   | `/var/log/wire/sysio` (rotated 5 x 1G, copytruncate) |
 
-### `wire-sysio-dev` (headers/libraries/testing; depends on exact base version)
-
-```
-/usr/include/{appbase,chainbase,fc,fc-lite,wasm-jit}/...
-/usr/include/sysio/{chain,testing,...}/...   # incl. generated OPP *.pb.h
-/usr/include/sysio.version.hpp
-/usr/lib/{libfc.a,libfc-lite*.a,libappbase.a,libchainbase.a,
-          libsysio_chain.a,libsysio_testing.a,
-          libWASM.a,libWAST.a,libLogging.a,libIR.a}
-/usr/lib/cmake/sysio/{sysio-config.cmake,SysioTester.cmake,SysioCheckVersion.cmake}
-/usr/lib/python3/dist-packages/TestHarness -> ../../../share/sysio_testing/tests/TestHarness
-/usr/share/sysio_testing/
-├── bin/                                # test-runner copies of the binaries
-├── libraries/testing/contracts/        # testing contract artifacts
-├── tests/TestHarness/                  # python integration-test framework
-└── unittests/system-test-contracts/
-```
-
-Not shipped in either package: plugin static libraries (internal, linked
-whole-archive into nodeop) and the legacy `spring_testing` maintainer scripts
-(superseded by payload-shipped symlinks/copies).
+No `-dev` package is published. Native contract tests and wire-cdt build
+against a wire-sysio build tree through `sysio_DIR`.
 
 ## Verification
 
