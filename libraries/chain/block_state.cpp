@@ -42,12 +42,18 @@ namespace detail {
                  fc::json::to_log_string(keys), fc::json::to_log_string(valid_block_signing_authority));
    }
 
+   /// Checks the producer signatures of `block`, whose id is `block_id`, against the signing authority of the producer
+   /// that `prev`, the state of the block before it, schedules for its timestamp. The one place that picks the
+   /// authority, for the check as a block state is built and for the check deferred to block_state::verify_signee.
+   inline void verify_scheduled_signee(const block_header_state& prev, const signed_block& block,
+                                       const block_id_type& block_id) {
+      verify_signee(block.producer_signatures, block_id, prev.get_producer_for_block_at(block.timestamp).authority);
+   }
+
    // SYS_ASSERTs if signature does not validate
    inline bool verify_block_sig(const block_header_state& prev, const signed_block_ptr& block, bool skip_validate_signee) {
-      if (!skip_validate_signee) {
-         const auto& valid_block_signing_authority = prev.get_producer_for_block_at(block->timestamp).authority;
-         verify_signee(block->producer_signatures, block->calculate_id(), valid_block_signing_authority);
-      }
+      if (!skip_validate_signee)
+         verify_scheduled_signee(prev, *block, block->calculate_id());
       return true;
    };
 
@@ -65,7 +71,9 @@ namespace detail {
 
 using namespace sysio::chain::detail;
 
-// ASSUMPTION FROM controller_impl::apply_block = all untrusted blocks will have their signatures pre-validated here
+// ASSUMPTION FROM controller_impl::apply_block = all untrusted blocks will have their signatures pre-validated here,
+// or, for a block staged during sync (controller::accept_block), by verify_signee in its chunk's checks before it
+// enters the fork database
 block_state::block_state(const block_header_state& prev, signed_block_ptr b, const protocol_feature_set& pfs,
                          const validator_t& validator, bool skip_validate_signee, const block_ref& parent_block_ref)
    : block_header_state((verify_block_sig(prev, b, skip_validate_signee), prev.next(*b, validator, parent_block_ref)))
@@ -356,6 +364,10 @@ void block_state::verify_qc(const qc_t& qc) const {
    finalizer_policies_t policies = get_finalizer_policies(qc.block_num); // get policies active at claimed block number
    qc.verify_basic(policies);
    qc.verify_signatures(policies);
+}
+
+void block_state::verify_signee(const block_header_state& prev) const {
+   detail::verify_scheduled_signee(prev, *block, id());
 }
 
 qc_claim_t block_state::extract_qc_claim() const {

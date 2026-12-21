@@ -685,9 +685,13 @@ BOOST_AUTO_TEST_CASE(dispatch_attestations_full_manifest_fits_packet_limit) try 
    const auto fee_payer = measurement_pubkey(1);
    auto accounts = production_static_accounts(*dispatch, fee_payer);
 
+   // A preferred payout can need both the default ATA and the preferred
+   // account and record. It is dispatched alone if it exceeds the batch budget.
+   constexpr size_t preferred_payout_manifest_size = 18;
+   constexpr auto extras = std::max(sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS, preferred_payout_manifest_size);
    // A full extras manifest: distinct writable accounts, the worst case for
    // packet size since each costs a fresh 32-byte key in the message.
-   for (size_t i = 0; i < sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS; ++i) {
+   for (size_t i = 0; i < extras; ++i) {
       accounts.push_back(
          account_meta::writable(measurement_pubkey(static_cast<uint32_t>(900 + i)), false));
    }
@@ -695,7 +699,7 @@ BOOST_AUTO_TEST_CASE(dispatch_attestations_full_manifest_fits_packet_limit) try 
    std::vector<uint8_t> data;
    data.insert(data.end(), dispatch->discriminator.begin(), dispatch->discriminator.end());
    write_u32_le(data, 1);                                                    // epoch_index
-   write_u32_le(data, static_cast<uint32_t>(sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS)); // dispatch_limit
+   write_u32_le(data, static_cast<uint32_t>(extras)); // dispatch_limit
 
    auto instructions = sysio::outpost_solana_client_detail::relay_compute_budget_pre_instructions();
    check_compute_budget_preamble(instructions, sysio::SOLANA_RELAY_HEAP_FRAME_BYTES,
@@ -704,7 +708,7 @@ BOOST_AUTO_TEST_CASE(dispatch_attestations_full_manifest_fits_packet_limit) try 
 
    const auto packet = build_measured_legacy_transaction(instructions, fee_payer).serialize();
    BOOST_TEST_MESSAGE("dispatch_attestations tx with "
-                      << sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS
+                      << extras
                       << " extras serialises to " << packet.size() << " bytes");
    BOOST_CHECK_LE(packet.size(), limits::PACKET_DATA_SIZE);
 } FC_LOG_AND_RETHROW();
@@ -1234,7 +1238,7 @@ BOOST_AUTO_TEST_CASE(build_manifests_desyndicate_liq_derives_the_pool_accounts) 
       const auto  user_ata = system::get_associated_token_address(user, liqsol_mint, token_2022);
       const auto  pending  = manifest_detail::derive_pending_desyndication_pda(program_id, request_ids[i]);
       BOOST_TEST_CONTEXT("attestation " << i) {
-         BOOST_REQUIRE_EQUAL(m.size(), 15u);
+         BOOST_REQUIRE_EQUAL(m.size(), 16u);
          BOOST_CHECK(manifest_writes(m, global_state));
          BOOST_CHECK(manifest_writes(m, distribution));
          // The pending-payout PDA follows the two singletons, writable: the
@@ -1300,7 +1304,7 @@ BOOST_AUTO_TEST_CASE(build_manifests_desyndicate_liq_omits_the_pending_pda_for_r
    BOOST_REQUIRE_EQUAL(manifests.size(), 2u);
    for (size_t i = 0; i < manifests.size(); ++i) {
       BOOST_TEST_CONTEXT("attestation " << i) {
-         BOOST_CHECK_EQUAL(manifests[i].size(), 14u);
+         BOOST_CHECK_EQUAL(manifests[i].size(), 15u);
          BOOST_CHECK(!manifest_has(manifests[i],
                                    manifest_detail::derive_pending_desyndication_pda(harness.program_id, 0)));
       }
@@ -1556,10 +1560,33 @@ BOOST_AUTO_TEST_CASE(desyndicate_liq_manifest_under_the_real_hook_fits_the_dispa
    const auto manifests = harness.build({desyndicate_liq_effect(0, measurement_pubkey(112), 9)}, 1);
    BOOST_REQUIRE_EQUAL(manifests.size(), 1u);
    BOOST_CHECK_LE(manifests[0].size(), sysio::MAX_TERMINAL_DYNAMIC_ACCOUNTS);
-   BOOST_CHECK_EQUAL(manifests[0].size(), 15u);
+   BOOST_CHECK_EQUAL(manifests[0].size(), 16u);
    BOOST_CHECK(manifest_has(manifests[0],
                             manifest_detail::derive_pending_desyndication_pda(harness.program_id, 9)));
 } FC_LOG_AND_RETHROW();
+BOOST_AUTO_TEST_CASE(desyndication_manifest_batches_distinct_recipient_preferences) try {
+   manifest_build_harness harness;
+   harness.put_liq_pool(measurement_pubkey(110));
+   const auto preferred = measurement_pubkey(111);
+   std::vector<manifest_detail::inbound_effect> effects;
+   for (size_t i = 0; i < 64; ++i) {
+      effects.push_back(desyndicate_liq_effect(i, measurement_pubkey(1 + i % 63), i + 1));
+   }
+
+   size_t reads = 0;
+   const auto manifests = manifest_detail::build_dispatch_manifests(
+      harness.program_id, effects, effects.size(), [] {}, harness.hook_reader(), harness.liq_pool_reader(), "test",
+      [&](const std::vector<solana_public_key>& keys) {
+         ++reads;
+         BOOST_CHECK_EQUAL(keys.size(), 63u);
+         return std::vector<std::optional<solana_public_key>>(keys.size(), preferred);
+      });
+   BOOST_CHECK_EQUAL(reads, 1u);
+   BOOST_CHECK_EQUAL(harness.liq_pool_reads, 1u);
+   BOOST_REQUIRE_EQUAL(manifests.size(), 64u);
+   for (const auto& manifest : manifests) BOOST_CHECK(manifest_has(manifest, preferred));
+} FC_LOG_AND_RETHROW();
+
 /// A `ExtraAccountMeta` may legally demand a signature. The dispatch
 /// transaction is signed by the batch operator alone, so the resolver cannot
 /// satisfy one -- and dropping the flag silently (keeping only key+writable)

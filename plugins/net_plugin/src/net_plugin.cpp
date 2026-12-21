@@ -220,11 +220,11 @@ namespace sysio {
       void sync_wait(const connection_ptr& c);
       void sync_reassign_fetch( const connection_ptr& c );
       void rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode );
-      /// Called on the dispatcher strand when blocks staged from `sender` were dropped because a QC among them failed
-      /// its check. Restarts lib catchup from the fork database root, whether or not `sender` is still connected and
-      /// wherever the dropped blocks lie, since they may be on a branch below the fork database head; and closes the
-      /// sync source, unless it is `sender`, to reconnect without penalty, since its blocks after the dropped ones
-      /// cannot link.
+      /// Called on the dispatcher strand when blocks staged from `sender` were dropped because a QC or the producer
+      /// signatures of a block among them failed their check. Restarts lib catchup from the fork database root,
+      /// whether or not `sender` is still connected and wherever the dropped blocks lie, since they may be on a branch
+      /// below the fork database head; and closes the sync source, unless it is `sender`, to reconnect without
+      /// penalty, since its blocks after the dropped ones cannot link.
       /// @return the sync source closed, if any
       connection_ptr staged_blocks_dropped( connection_id_t sender );
       void sync_recv_block( const connection_ptr& c, const block_id_type& blk_id, uint32_t blk_num,
@@ -2655,7 +2655,7 @@ namespace sysio {
       }
       if( source ) {
          // closing the sync source requests the next range, from the fork database root, of another peer
-         peer_ilog( p2p_blk_log, source, "blocks staged from connection {} failed their QC check; closing to "
+         peer_ilog( p2p_blk_log, source, "blocks staged from connection {} failed their checks; closing to "
                                          "reconnect and sync again from block {}",
                     sender, my_impl->get_fork_db_root_num() + 1 );
          source->close( true );
@@ -4619,11 +4619,11 @@ namespace sysio {
          }
          return true;
       } catch( const fc::exception& ex ) {
-         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their QC check: {}", sender, ex.to_string() );
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their checks: {}", sender, ex.to_string() );
       } catch( const std::exception& ex ) {
-         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their QC check: {}", sender, ex.what() );
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their checks: {}", sender, ex.what() );
       } catch( ... ) {
-         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their QC check: unknown exception", sender );
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their checks: unknown exception", sender );
       }
       producer_plug->process_blocks(); // the blocks before the failed one were added
       // sync starts over whether or not the sender is still connected; the lookup only rejects it

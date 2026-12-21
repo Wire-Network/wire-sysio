@@ -198,6 +198,20 @@
             ]
         },
         {
+            "name": "desyndorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "dropenv",
             "base": "",
             "fields": [
@@ -1355,6 +1369,11 @@
         {
             "name": "desyndicate",
             "type": "desyndicate",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "desyndorder",
+            "type": "desyndorder",
             "ricardian_contract": ""
         },
         {

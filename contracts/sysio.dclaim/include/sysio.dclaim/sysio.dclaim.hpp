@@ -23,11 +23,11 @@ namespace sysio {
     * External staking rewards no longer create credits or draw from T5.
     *
     * Ledgers:
-    * - `pending_claims` — per-Wire-account WIRE owed. `claim` drains a row via
+    * - `pclaims` — per-Wire-account WIRE owed. `claim` drains a row via
     *   inline transfer.
-    * - `unmapped_tokens` — per-(chain, native_pubkey) WIRE owed for stakers /
+    * - `unmapped` — per-(chain, native_pubkey) WIRE owed for stakers /
     *   purchasers without a Wire account yet. Completing AuthX linking
-    *   inline-calls `linkswept`, which moves the credit into `pending_claims`.
+    *   inline-calls `linkswept`, which moves the credit into `pclaims`.
     *
     * Credited and imported balances never expire, including balances waiting
     * for AuthX linking. They remain owed until claimed; there is no expiry
@@ -58,13 +58,13 @@ namespace sysio {
       [[sysio::action]]
       void setconfig();
 
-      /// User-callable: drain the caller's `pending_claims` row via an inline
+      /// User-callable: drain the caller's `pclaims` row via an inline
       /// transfer of WIRE from `sysio.dclaim` to `wire_account`. Erases the row.
       /// Reverts if no row exists or the balance is zero.
       [[sysio::action]]
       void claim(name wire_account);
 
-      /// Internal: sweep an `unmapped_tokens` entry into `pending_claims` when
+      /// Internal: sweep an `unmapped` entry into `pclaims` when
       /// the staker / purchaser completes AuthX linking. Called inline by
       /// `sysio.authex` after a successful link. The parked balance joins the
       /// account's pending balance regardless of age. No-op if nothing matches.
@@ -87,9 +87,11 @@ namespace sysio {
          SYSLIB_SERIALIZE(import_credit, (native_address)(wire_atomic))
       };
 
-      /// Bootstrap import: privileged, batched insert/update of
-      /// `unmapped_tokens` rows for pre-launch holders. Same `native_address`
-      /// across batches sums into the existing row. Aborts once
+      /// Bootstrap import, authorized by the contract itself: batched credit of
+      /// pre-launch holders. If AuthX resolves an EVM address to an existing
+      /// WIRE funding account, credit that account's `pclaims` row. Otherwise,
+      /// credit the `unmapped` row for `(chain, native_address)`. Same
+      /// `native_address` across batches sums into the existing row. Aborts once
       /// `cap_config::imported_complete` is true (set by `importdone`).
       [[sysio::action]]
       void importseed(opp::types::ChainKind chain, std::vector<import_credit> credits);

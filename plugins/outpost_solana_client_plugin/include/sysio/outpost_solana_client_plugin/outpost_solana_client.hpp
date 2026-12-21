@@ -772,6 +772,11 @@ struct liq_pool_info {
 /// log-and-skips -- while a present but unreadable account throws so the relay
 /// never submits a manifest that is guaranteed to abort.
 using liq_pool_reader = std::function<std::optional<liq_pool_info>()>;
+/// Returns destinations in key order, including an empty entry for each absent preference.
+using payout_destination_reader = std::function<
+   std::vector<std::optional<fc::network::solana::solana_public_key>>(
+      const std::vector<fc::network::solana::solana_public_key>&)>;
+
 
 /// `GlobalState` -- the liqSOL outpost singleton the yield-report crank gates on.
 namespace global_state {
@@ -1173,6 +1178,7 @@ enum class effect_shape {
    /// transfer hook's accounts (the bucket authority, the mint's extra-metas PDA,
    /// the hook program, liqsol-core itself) out of `remaining_accounts`.
    desyndicate_liq,
+   auto_convert_liq,
 };
 
 /// One inbound attestation's effect-account requirement, keyed by its FLAT
@@ -1194,6 +1200,8 @@ struct inbound_effect {
    /// keys the `PendingPayout` PDA the handler stores the payout at when it
    /// cannot pay inline (`derive_pending_desyndication_pda`).
    std::optional<uint64_t>                               desyndication_request_id;
+   /// Initial terms commitment used as the AutoConversionOrder PDA seed.
+   std::optional<std::string> conversion_terms_id;
 };
 
 /// Walk `envelope_bytes` ONCE and return every attestation that needs effect
@@ -1238,7 +1246,8 @@ std::vector<std::vector<fc::network::solana::account_meta>> build_dispatch_manif
    const std::function<void()>&                  throw_if_past_deadline,
    const transfer_hook_reader&                   read_transfer_hook,
    const liq_pool_reader&                        read_liq_pool,
-   const std::string&                            log_label);
+   const std::string&                            log_label,
+   const payout_destination_reader&              read_payout_destinations = {});
 
 } // namespace outpost_solana_client_detail
 
