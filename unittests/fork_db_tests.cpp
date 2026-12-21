@@ -692,8 +692,8 @@ BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_follows_changes) try {
    fork_db.remove(side[9]->id()); // block 30 of the side branch, below the pending LIB: removes it and the LIB
    check_branches_from_pending_lib(fork_db, every_block());
    add_all(fork_db, std::vector<block_state_ptr>(side.begin() + 9, side.end()));
-   check_branches_from_pending_lib(fork_db, every_block()); // the pending LIB is back: still answered by walking
-   set_lib(side[29]); // block 50: kept again
+   check_branches_from_pending_lib(fork_db, every_block()); // the pending LIB is back: its branch is kept again
+   set_lib(side[29]); // block 50: extends the kept branch
    check_branches_from_pending_lib(fork_db, every_block());
 
    fork_db.remove(block_num_type{48}); // removes blocks 48 and up, the pending LIB among them
@@ -721,6 +721,34 @@ BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_set_before_its_block) try {
    add_all(fork_db, chain);
    check_branches_from_pending_lib(fork_db, blocks);
    fork_db.set_pending_savanna_lib(chain[14]->id(), chain[14]->timestamp()); // block 25
+   check_branches_from_pending_lib(fork_db, blocks);
+} FC_LOG_AND_RETHROW();
+
+/// A pending LIB saved with the fork database gets its branch kept again when the fork database is reopened, and keeps
+/// it as the pending LIB advances. The answers match the walk throughout.
+BOOST_AUTO_TEST_CASE(fetch_branch_from_pending_lib_after_reopen) try {
+   nonce = 0;
+   fc::temp_directory tmpdir;
+   const std::filesystem::path dir = tmpdir.path() / "fork_db";
+   std::filesystem::create_directories(dir); // close() writes into it but does not create it
+   const block_state_ptr root = test_block_state_accessor::make_genesis_block_state();
+   const std::vector<block_state_ptr> chain = make_chain(root, 20); // blocks 11 to 30
+   std::vector<block_state_ptr> blocks{root};
+   blocks.insert(blocks.end(), chain.begin(), chain.end());
+   {
+      fork_database_t fork_db{dir};
+      fork_db.reset_root(root);
+      add_all(fork_db, chain);
+      BOOST_REQUIRE(fork_db.set_pending_savanna_lib(chain[9]->id(), chain[9]->timestamp())); // block 20
+   } // saved as it is destroyed
+
+   fork_database_t fork_db{dir};
+   validator_t validator = [](block_timestamp_type, const flat_set<digest_type>&, const vector<digest_type>&) {};
+   fork_db.open(validator);
+   BOOST_REQUIRE_EQUAL(fork_db.size(), chain.size());
+   BOOST_REQUIRE(fork_db.pending_savanna_lib().first == chain[9]->id());
+   check_branches_from_pending_lib(fork_db, blocks);
+   BOOST_REQUIRE(fork_db.set_pending_savanna_lib(chain[14]->id(), chain[14]->timestamp())); // block 25
    check_branches_from_pending_lib(fork_db, blocks);
 } FC_LOG_AND_RETHROW();
 
