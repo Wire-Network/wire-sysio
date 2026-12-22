@@ -407,7 +407,9 @@ namespace sysio {
                             std::weak_ptr<connection> from_connection,
                             timer_type which);
 
-      void add(connection_ptr c);
+      /// Add c, unless it is outbound and the table already holds a connection to its peer address.
+      /// @return false when c was not added
+      bool add(connection_ptr c);
       /// Validate and retain an operator-supplied peer, then attempt to connect. Unparseable endpoints are
       /// rejected without being retained, so addresses the node refuses do not accumulate in the supplied-peer
       /// set that later reconnect and inbound-acceptance scans iterate.
@@ -5312,11 +5314,14 @@ namespace sysio {
       }
    }
 
-   void connections_manager::add( connection_ptr c ) {
+   bool connections_manager::add( connection_ptr c ) {
       std::lock_guard g( connections_mtx );
+      if( !c->incoming() && find_connection_i( c->peer_address() ) )
+         return false;
       connections.insert( connection_detail{
          .host = c->incoming() ? std::nullopt : std::optional<std::string>{c->peer_address()},
          .c = std::move(c)} );
+      return true;
    }
 
    // called by API
@@ -5348,7 +5353,10 @@ namespace sysio {
       }
 
       connection_ptr c = std::make_shared<connection>( peer_address, listen_address );
-      add(c); // before the dial, which completes only for a connection in the table
+      // before the dial, which completes only for a connection in the table
+      if (!add(c)) {
+         return "already connected"; // added by another thread since the check above
+      }
       if (c->resolve_and_connect()) {
          fc_dlog( p2p_conn_log, "Adding connection to {}", peer_address);
          return "added connection";
@@ -5539,7 +5547,6 @@ namespace sysio {
             index.erase(c);
          }
       };
-      auto max_time = fc::time_point::now().safe_add(max_cleanup_time);
       std::vector<connection_ptr> reconnecting, removing;
       auto from = from_connection.lock();
       std::unique_lock g( connections_mtx );
@@ -5550,6 +5557,8 @@ namespace sysio {
       // Computed under the same hold of connections_mtx that prunes: a list computed before it could
       // name a producer scheduled, and dialed, since.
       const auto bp_addresses_to_drop = my_impl->gossip_bp_addresses_to_drop();
+      // from here, so that each pass gets to its first connection however long the list took
+      auto max_time = fc::time_point::now().safe_add(max_cleanup_time);
       auto& index = connections.get<by_connection>();
       auto it = (from ? index.find(from) : index.begin());
       if (it == index.end()) it = index.begin();
