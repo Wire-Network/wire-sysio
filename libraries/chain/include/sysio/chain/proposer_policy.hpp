@@ -11,8 +11,8 @@ namespace sysio::chain {
 
 using producer_auth_differ = fc::ordered_diff<producer_authority, uint16_t>;
 // Verify producer_auth_differ::size_type can represent all index values in the
-// diff between two policies that could each hold up to max_proposers entries.
-static_assert(std::numeric_limits<producer_auth_differ::size_type>::max() >= config::max_proposers - 1);
+// diff between two policies that could each hold up to max_producers entries.
+static_assert(std::numeric_limits<producer_auth_differ::size_type>::max() >= config::max_producers - 1);
 using producer_auth_diff_t = producer_auth_differ::diff_result;
 
 struct proposer_policy_diff {
@@ -25,8 +25,8 @@ struct proposer_policy {
    /// Maximum signing keys carried by one producer authority in a block policy.
    static constexpr size_t max_authority_keys = 5;
 
-   // Useful for light clients, not necessary for nodeos
-   block_timestamp_type        proposal_time; // block when schedule was proposed
+   /// Timestamp of the block that proposed this policy; promotion to active compares it with the last final block.
+   block_timestamp_type        proposal_time;
    producer_authority_schedule proposer_schedule;
 
    proposer_policy_diff create_diff(const proposer_policy& target) const {

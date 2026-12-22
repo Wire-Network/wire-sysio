@@ -1,4 +1,5 @@
 #pragma once
+
 /**
  * @file sysio.synd.hpp
  * @brief sysio.synd: the depot's syndication contract. It owns every rule between an outpost's
@@ -27,7 +28,8 @@
  *      reports use mintyield. INVALID burns from the snapshotted settlement, which does not run while
  *      frozen. Empty item sets become DONE.
  *   3. Underwriting advances from each pair's `underwriting_epoch`, past fully bonded or ruled requests,
- *      and issues its oldest WAITING envelope. Shared bond validation protects non-throwing intake;
+ *      and issues its oldest WAITING envelope, unless an INVALID envelope of the pair is not settled yet
+ *      (`ledger.unsettled_invalid`). Shared bond validation protects non-throwing intake;
  *      requestkeep retains outcomes until acknowledged. A queued syncenv records the real assigned ID.
  * Each of phases 2 and 3 has its own `limit` work budget and `4 * limit` examination cap, with separate
  * pair cursors. Outcome consumption therefore does not require a large release budget or a polling
@@ -143,6 +145,10 @@
 #include <cstdint>
 #include <string_view>
 #include <vector>
+
+namespace sysio::opp::swap_order {
+   struct order_record;
+}
 
 namespace sysio {
 
@@ -314,7 +320,8 @@ namespace sysio {
 
       /// Close the envelope of outpost `chain_code` for depot epoch `epoch_index` with canonical digest
       /// `digest`: every OPEN envelope row of that outpost and epoch, one per token, becomes WAITING,
-      /// then one step of the queue runs within CLOSEENV_QUEUE_LIMIT. Sent by `sysio.msgch` after the
+      /// then one step of the queue runs within CLOSEENV_QUEUE_LIMIT. That step leaves an INVALID envelope's
+      /// `sysio.bond::claim`, which would nest past the inline depth limit, to `crank`. Sent by `sysio.msgch` after the
       /// envelope's last message, only when the envelope carried a syndication or yield report; with no
       /// row it writes nothing. Never throws. Auth=sysio.msgch.
       [[sysio::action]] void closeenv(sysio::slug_name chain_code, uint32_t epoch_index, checksum256 digest);
@@ -450,6 +457,16 @@ namespace sysio {
       /// the `sysio.andon` cord is pulled. Auth=`holder@active`.
       /// `max_fee` caps the fee in shadow base units before any bucket tick or movement.
       [[sysio::action]] void desyndicate(name holder, asset quantity, uint64_t max_fee);
+      /// Return the actual output of an executing order from the same linked holder.
+      [[sysio::action]] void desyndorder(name holder, uint64_t id);
+
+      /// Install or replace a holder's destination on one Ethereum outpost.
+      [[sysio::action]] void setevmpayout(name holder, sysio::slug_name chain_code, std::vector<char> address,
+                                         const signature& proof, uint64_t nonce);
+
+      /// Return LIQ only if the configured destination still matches the signed address.
+      [[sysio::action]] void desyndevm(name holder, asset quantity, uint64_t max_fee,
+                                      std::vector<char> expected_address);
 
       /// Self-inline continuation after the recorded return's transfer and burn. Reads live outstanding
       /// shadow and queues its attestation without an intervening callback. Direct calls are refused.
@@ -594,7 +611,10 @@ namespace sysio {
          uint32_t         queue_epoch      = 0;
          uint32_t         underwriting_epoch = 0; ///< oldest envelope still gating issuance, independent of release
          uint64_t retained_from_epoch = 0; ///< epochs below this floor were compacted and cannot reopen
-         SYSLIB_SERIALIZE(ledger_row, (chain_code)(token_code)(queue_epoch)(underwriting_epoch)(retained_from_epoch))
+         /// INVALID envelopes whose settlement has not finished: the pair issues no request while any is.
+         uint32_t unsettled_invalid = 0;
+         SYSLIB_SERIALIZE(ledger_row, (chain_code)(token_code)(queue_epoch)(underwriting_epoch)(retained_from_epoch)
+                          (unsettled_invalid))
       };
 
       /// Ledger rows by outpost and token.
@@ -668,6 +688,24 @@ namespace sysio {
 
       /// Parked rows by token, chain family and pubkey.
       using parkeds_t = kv::table<"parked"_n, parked_key, parked_row>;
+
+      struct payout_key {
+         sysio::slug_name chain_code;
+         name holder;
+         SYSLIB_SERIALIZE(payout_key, (chain_code)(holder))
+      };
+
+      /// The proven payout destination and latest proof nonce for a holder on an Ethereum outpost.
+      struct [[sysio::table("evmpayouts")]] evm_payout {
+         sysio::slug_name chain_code;
+         name holder;
+         std::vector<char> address;
+         std::vector<char> pubkey;
+         uint64_t nonce;
+         SYSLIB_SERIALIZE(evm_payout, (chain_code)(holder)(address)(pubkey)(nonce))
+      };
+
+      using evm_payouts_t = kv::table<"evmpayouts"_n, payout_key, evm_payout>;
 
       /// Stable identity of an outstanding external return. IDs are never reused.
       struct return_key {
@@ -811,6 +849,15 @@ namespace sysio {
       using mismatches_t = kv::table<"mismatch"_n, mismatch_key, mismatch_row>;
 
    private:
+      void desyndicate_to(name holder, asset quantity, uint64_t max_fee,
+                          const std::vector<char>* expected_address);
+
+      /// Shared return accounting, with a scoped debit only when an executing order supplies the terms.
+      void request_return(name holder, asset quantity, uint64_t max_fee, permission_level holder_authority,
+                          uint64_t order_id, const opp::swap_order::order_record* order,
+                          const std::vector<char>* expected_address = nullptr);
+      void queue_desyndication(const return_row& row, uint64_t outstanding);
+
       /// Admit `sequence` for outpost `chain_code` and advance its cursor, recording `outpost_epoch`
       /// when it is not zero; false, and nothing written, on a replay. Never throws.
       bool admit_sequence(sysio::slug_name chain_code, uint64_t sequence, uint64_t outpost_epoch);

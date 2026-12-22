@@ -35,16 +35,15 @@ void crypto_primitives_test::testmodexp(const bytes& base, const bytes& exp, con
 }
 
 [[sysio::action]]
-void crypto_primitives_test::testblake2f( uint32_t rounds, const bytes& state, const bytes& message, const bytes& t0, const bytes& t1, bool final, int32_t expected_error, const bytes& expected_result) {
+void crypto_primitives_test::testblake2f( uint32_t rounds, const bytes& state, const bytes& message, const bytes& t0, const bytes& t1, bool final, const bytes& expected_result) {
    bytes ret(64);
-   int32_t errorCode = sysio::internal_use_do_not_use::blake2_f( rounds,
+   sysio::internal_use_do_not_use::blake2_f( rounds,
                                              state.data(), state.size(),
                                              message.data(), message.size(),
                                              t0.data(), t0.size(),
                                              t1.data(), t1.size(),
                                              final,
-                                             (char*)ret.data(), 64);
-   check( errorCode == expected_error, "Error does not match");
+                                             (char*)ret.data(), ret.size());
    check( ret == expected_result, "Result does not match");
 }
 
@@ -65,7 +64,7 @@ void crypto_primitives_test::testkeccak(const bytes& input, const bytes& expecte
 [[sysio::action]]
 void crypto_primitives_test::testecrec(const bytes& signature, const bytes& digest, int32_t expected_error, const bytes& expected_result) {
    bytes ret(65);
-   int32_t errorCode = sysio::internal_use_do_not_use::k1_recover(signature.data(), signature.size(), digest.data(), digest.size(), (char*)ret.data(), ret.size());
+   int32_t errorCode = sysio::internal_use_do_not_use::k1_recover(digest.data(), digest.size(), signature.data(), signature.size(), (char*)ret.data(), ret.size());
    check( errorCode == expected_error, "Error does not match");
    check( ret == expected_result, "Result does not match");
 }

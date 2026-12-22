@@ -14,7 +14,8 @@ http_plugin      --register_update_metrics------------> |
 net_plugin       --register_update_p2p_connection_metrics->|
                  --register_increment_failed_p2p_connections->|   prometheus
                  --register_increment_dropped_trxs-------->|   strand   ---> prometheus::Registry
-producer_plugin  --register_update_speculative_block_metrics->|  (1 thread, "prom" pool)
+producer_plugin  --register_update_produced_block_time_metrics->|  (1 thread, "prom" pool)
+                 --register_update_speculative_block_metrics->|
 controller       --register_update_produced_block_metrics-->|
                  --register_update_incoming_block_metrics-->|
 
@@ -122,16 +123,17 @@ A Prometheus scraper's plain `GET` works: `http_plugin` dispatches on the URL pa
 | `nodeop_outbound_http_failures_total` | Counter | `category` | Shared outbound HTTP transport failures, one series per fixed `fc::http::failure_kind` |
 | `nodeop_p2p_failed_connections` | Counter | -- | Total number of failed outgoing p2p connections |
 | `nodeop_p2p_dropped_trxs_total` | Counter | -- | Total number of transactions dropped by `net_plugin` |
-| `nodeop_p2p_peers` / `nodeop_p2p_clients` | Gauge | -- | Current connected outgoing peers / incoming clients |
+| `nodeop_p2p_peers` / `nodeop_p2p_clients` | Gauge | -- | Current connected outgoing peers / incoming clients, block producers included |
+| `nodeop_p2p_bp_peers` | Gauge | -- | Current connected block producer peers, either direction, whose producer is configured or validated by gossip |
 | `nodeop_p2p_port`, `nodeop_p2p_connection_number`, `nodeop_p2p_accepting_blocks`, `nodeop_p2p_last_received_block`, `nodeop_p2p_first_available_block`, `nodeop_p2p_last_available_block`, `nodeop_p2p_unique_first_block_count`, `nodeop_p2p_latency`, `nodeop_p2p_bytes_received`, `nodeop_p2p_last_bytes_received`, `nodeop_p2p_bytes_sent`, `nodeop_p2p_last_bytes_sent`, `nodeop_p2p_block_sync_bytes_received`, `nodeop_p2p_block_sync_bytes_sent`, `nodeop_p2p_block_sync_throttling`, `nodeop_p2p_connection_start_time`, `nodeop_p2p_peer_score` | Gauge | `remote_ip`, `connection_id` | One series per live p2p connection; removed when the connection leaves the snapshot |
-| `nodeop_cpu_usage_us_total` / `nodeop_net_usage_us_total` | Counter | `block_type` (`produced`, `incoming`) | Total cpu / net usage in microseconds for blocks |
+| `nodeop_cpu_usage_us_total` | Counter | `block_type` (`produced`, `incoming`) | Total cpu usage in microseconds for blocks |
+| `nodeop_net_usage_bytes_total` | Counter | `block_type` (`produced`, `incoming`) | Total net usage in bytes for blocks |
 | `nodeop_last_irreversible` / `nodeop_head_block_num` | Gauge | -- | Last irreversible block number / head block number |
 | `nodeop_block_num` | Gauge | -- | Current block number |
 | `nodeop_blocks_produced` | Counter | -- | Number of blocks produced |
 | `nodeop_blocks_speculative_num` | Counter | -- | Number of speculative blocks created |
 | `nodeop_blocks_incoming` | Counter | -- | Number of incoming blocks |
 | `nodeop_trxs_produced_total` / `nodeop_trxs_incoming_total` | Counter | -- | Transactions produced / incoming |
-| `nodeop_unapplied_transactions_total` | Counter | -- | Unapplied transactions from produced blocks |
 | `nodeop_subjective_bill_account_size_total` | Counter | -- | Subjective bill account size from produced blocks |
 | `nodeop_produced_elapsed_us_total` / `nodeop_produced_us_total` | Counter | -- | Total produced-block elapsed time / total time |
 | `nodeop_incoming_elapsed_us_total` / `nodeop_incoming_us_total` | Counter | -- | Total incoming-block elapsed time / total time |
@@ -141,8 +143,8 @@ A Prometheus scraper's plain `GET` works: `http_plugin` dispatches on the URL pa
 | `exposer_scrapes_total` | Counter | -- | Total number of prometheus scrape requests received |
 | `exposer_transferred_bytes_total` | Counter | -- | Total number of bytes for responses to prometheus scrape requests |
 
-Speculative-block metrics are also updated from produced blocks, so the `_speculative_block` families include
-blocks this node produced.
+Each block this node builds counts once: in the `_produced_block` families when it is produced, or in the
+`_speculative_block` families when it is aborted.
 
 ## Diagnostics
 
@@ -168,17 +170,19 @@ ninja -C build/debug test_prometheus_plugin
 ```
 
 The `prometheus_p2p_metrics` suite drives `catalog_type` directly with synthetic `net_plugin` snapshots and
-pins down three properties: per-connection series are keyed by the locally observed `{remote_ip,
+pins down four properties: per-connection series are keyed by the locally observed `{remote_ip,
 connection_id}` and never by peer-supplied handshake values, series for connections that leave the snapshot are
-removed, and the outbound-HTTP failure family has fixed label cardinality.
+removed, the peer and client counts are exported, and the outbound-HTTP failure family has fixed label
+cardinality. The `prometheus_block_metrics` suite feeds produced, aborted and incoming block metrics and checks
+that each updates only its own series, with net usage in bytes.
 
 ## Related plugins
 
 - [`http_plugin`](../http_plugin) -- serves the endpoint, owns the `prometheus` category binding and its
   startup check, and feeds `nodeop_http_requests_total`.
 - [`net_plugin`](../net_plugin) -- source of every `nodeop_p2p_*` series.
-- [`producer_plugin`](../producer_plugin) -- source of the speculative-block metrics.
-- [`chain_plugin`](../chain_plugin) -- its controller is the source of the produced- and incoming-block metrics
+- [`producer_plugin`](../producer_plugin) -- source of the per-block time metrics of produced and aborted blocks.
+- [`chain_plugin`](../chain_plugin) -- its controller is the source of the produced- and incoming-block contents
   and of the chain id in the `nodeop` info series.
 - [`http_client_plugin`](../http_client_plugin) -- registers the outbound transport options whose traffic the
   `nodeop_outbound_http_*` counters measure.

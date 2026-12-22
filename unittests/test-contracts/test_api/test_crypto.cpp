@@ -181,7 +181,8 @@ extern "C" {
    }
 
    __attribute__((sysio_wasm_import))
-   int recover_key( const capi_checksum256* digest, const char* sig, size_t siglen, char* pub, size_t publen );
+   int32_t recover_key( const char* digest, uint32_t digest_len, const char* sig, uint32_t siglen,
+                        char* pub, uint32_t publen );
 }
 
 struct sig_hash_key_header {
@@ -258,7 +259,8 @@ void test_crypto::test_recover_key_partial() {
    auto recover_size = std::max<uint32_t>(sh->pk_len / 2, 33);
    char recovered[recover_size];
    // testing capi recover_key. There is no equivalent C++ recover_key function for this test.
-   auto result = ::recover_key( &sh->hash, sh->sig_base(), sh->sig_len, recovered, recover_size );
+   auto result = ::recover_key( reinterpret_cast<const char*>(&sh->hash), sizeof(sh->hash), sh->sig_base(), sh->sig_len,
+                                recovered, recover_size );
    sysio_assert(result == sh->pk_len, "recoverable key is not as long as provided key");
    for ( uint32_t i=0; i < recover_size; i++ )
       if ( recovered[i] != sh->pk_base()[i] )

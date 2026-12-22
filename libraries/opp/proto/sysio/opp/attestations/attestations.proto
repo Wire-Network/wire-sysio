@@ -67,6 +67,25 @@ message NodeOwnerRegistration {
   // and `key` is the raw key bytes (no variant-index prefix). The depot builds the on-chain
   // sysio::public_key from (key_type, key).
   sysio.opp.types.WireKey      wire_pub_key   = 9;
+  bytes                        commit_id      = 10; // 32-byte BAR commitment ID; required for V2
+}
+
+enum NodeOwnerRejectReason {
+  NODE_OWNER_REJECT_REASON_NONE                 = 0; // Registration accepted.
+  NODE_OWNER_REJECT_REASON_NAME_INVALID         = 1; // Claimed name fails the tier's naming rules.
+  NODE_OWNER_REJECT_REASON_OWNER_NOT_ACCOUNT    = 2; // The owner account was not found (unused).
+  NODE_OWNER_REJECT_REASON_ACCOUNT_KEY_MISMATCH = 3; // The account authority did not match the wallet key (unused).
+  NODE_OWNER_REJECT_REASON_DUPLICATE            = 4; // The account is already registered as a node owner.
+  NODE_OWNER_REJECT_REASON_LINK_KEY_MISMATCH    = 5; // A trusted AuthEx link for the chosen name uses another key.
+  NODE_OWNER_REJECT_REASON_TIER_CAP_REACHED     = 6; // The tier has no registration slots left.
+  NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS       = 7; // The chosen WIRE account already exists.
+  NODE_OWNER_REJECT_REASON_INVALID_COMMIT       = 9; // A tracked commitment carries an invalid registration payload.
+}
+
+message NodeOwnerResult {
+  bytes                 commit_id = 1;
+  bool                  accepted  = 2;
+  NodeOwnerRejectReason reason    = 3;
 }
 
 // ---------------------------------------------------------------------------
@@ -221,4 +240,43 @@ message DesyndicateLIQ {
   // liqpending, in base units of `amount`. The outpost checks its custody
   // after this payout is at least this total.
   uint64                       total_syndicated = 5;
+}
+
+// Origin adapter -> depot. The adapter authenticates the depositor and
+// measures the amount syndicated in the same transaction.
+message SwapOrderApproval {
+  uint64                       order_id = 1;
+  bytes                        terms_id = 2;
+  sysio.opp.types.ChainAddress approver = 3;
+  sysio.opp.types.TokenAmount   credit   = 4;
+}
+
+// Origin adapter -> depot. Full replacement of the mutable thresholds.
+// Revisions increase for one original commitment and cannot reopen a
+// cancelled order. Amounts use nine-decimal depot units.
+message SwapOrderUpdate {
+  uint64                       order_id    = 1;
+  bytes                        terms_id    = 2;
+  sysio.opp.types.ChainAddress approver    = 3;
+  uint64                       revision    = 4;
+  uint64                       min_return  = 5;
+  uint64                       min_native  = 6;
+  bool                         cancelled   = 7;
+}
+
+// Depot -> destination. Authorizes conversion of the holder's own LIQ.
+// Each snapshot is independently deliverable and identifies its order by
+// the initial commitment. It does not create a payout or a custody claim.
+// min_native uses nine-decimal depot units (lamports on Solana).
+message AutoConvertLIQ {
+  bytes                        terms_id      = 1;
+  uint64                       revision      = 2;
+  uint64                       chain_code    = 3;
+  sysio.opp.types.ChainAddress user          = 4;
+  sysio.opp.types.TokenAmount   input         = 5;
+  bytes                        token_account = 6; // SVM token account; absent on EVM.
+  bytes                        pool          = 7; // SVM execution pool; absent on EVM.
+  uint64                       min_native    = 8;
+  uint64                       deadline      = 9;
+  bool                         cancelled     = 10;
 }

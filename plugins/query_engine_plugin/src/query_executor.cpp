@@ -306,25 +306,28 @@ query_result evaluate(const typed_plan& plan, captured_input input, query_budget
          projected.group_ordinal = ordinal++;
          output.push_back(std::move(projected));
       }
-      std::sort(output.begin(), output.end(), [&](const auto& left, const auto& right) {
-         budget.check();
-         for (const auto& order : plan.ast.order_by) {
-            const auto& a = left.cells[order.slot];
-            const auto& b = right.cells[order.slot];
-            if (a.null != b.null)
-               return !a.null; // NULL is last in both directions.
-            if (a.null)
-               continue;
-            const auto comparison = compare_values(a, b);
-            if (comparison)
-               return order.descending ? comparison > 0 : comparison < 0;
-         }
-         if (plan.aggregate)
-            return left.group_ordinal < right.group_ordinal;
-         if (left.owner != right.owner)
-            return left.owner < right.owner;
-         return compare_keys(left.primary_key, right.primary_key) < 0;
-      });
+      // Groups are projected in ordinal order, so without ORDER BY they are already sorted.
+      if (!plan.aggregate || !plan.ast.order_by.empty()) {
+         std::sort(output.begin(), output.end(), [&](const auto& left, const auto& right) {
+            budget.check();
+            for (const auto& order : plan.ast.order_by) {
+               const auto& a = left.cells[order.slot];
+               const auto& b = right.cells[order.slot];
+               if (a.null != b.null)
+                  return !a.null; // NULL is last in both directions.
+               if (a.null)
+                  continue;
+               const auto comparison = compare_values(a, b);
+               if (comparison)
+                  return order.descending ? comparison > 0 : comparison < 0;
+            }
+            if (plan.aggregate)
+               return left.group_ordinal < right.group_ordinal;
+            if (left.owner != right.owner)
+               return left.owner < right.owner;
+            return compare_keys(left.primary_key, right.primary_key) < 0;
+         });
+      }
       const uint64_t total = output.size();
       const auto offset = std::min<uint64_t>(total, budget.options.offset);
       const auto window_limit = combined_limit(plan.ast.limit, budget.options.limit);

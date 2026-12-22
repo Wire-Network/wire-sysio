@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
       keep_per_prefix:
-        description: "Non-PR ccache entries to keep per platform prefix"
+        description: "Non-PR entries per platform, including the latest master build if present"
         type: number
         default: 2
   schedule:
@@ -55,19 +55,28 @@ jobs:
           caches_json="$(mktemp)"
           delete_list="$(mktemp)"
 
-          # Collect ccache entries across all refs. PR-scoped entries are deleted first because
-          # PR jobs restore shared caches but no longer save new ccache blobs.
+          # Finish the full inventory before selecting anything for deletion.
           gh api --paginate "/repos/${GH_REPO}/actions/caches?per_page=100" \
-            --jq '.actions_caches[] | select(.key | startswith("ccache-"))' > "$caches_json"
+            --jq '.actions_caches[]' > "$caches_json"
+
+          # Observe PR dependency reuse without exposing keys or changing vcpkg/CTest retention.
+          jq -s -r '
+            def mib: ((map(.size_in_bytes) | add // 0) / 1048576 | floor);
+            def timestamp: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+            def later_access: try ((.last_accessed_at | timestamp) - (.created_at | timestamp) > 60) catch null;
+            map(select(.ref == "refs/heads/master" and (.key | startswith("ccache-")))) as $master
+            | map(select((.ref | startswith("refs/pull/")) and (.key | startswith("vcpkg-binaries-")))) as $pr
+            | ($pr | map(later_access)) as $access
+            | "### Actions cache inventory before cleanup",
+              "| Scope | Entries | MiB |", "| --- | ---: | ---: |",
+              "| Repository | \(length) | \(mib) |",
+              "| Master compiler caches | \($master | length) | \($master | mib) |",
+              "| PR vcpkg | \($pr | length) | \($pr | mib) |", "",
+              "PR vcpkg accessed after 60s · \($access | map(select(. == true)) | length) observed, \($access | map(select(. == null)) | length) unknown"
+          ' "$caches_json" >> "$GITHUB_STEP_SUMMARY" || echo "::warning::Cache inventory unavailable"
 
           jq -s -r --argjson keep "$KEEP_PER_PREFIX" '
-            def prefix:
-              .key | sub("-[0-9a-f]{7,40}$"; "");
-
-            def candidate:
-              . + {prefix: prefix};
-
-            [.[] | candidate] as $all
+            map(select(.key | startswith("ccache-"))) as $all
             | (
                 $all[]
                 | select(.ref | startswith("refs/pull/"))
@@ -76,12 +85,13 @@ jobs:
               (
                 $all
                 | map(select((.ref | startswith("refs/pull/")) | not))
-                | sort_by(.prefix)
-                | group_by(.prefix)[]
-                | sort_by(.last_accessed_at // .created_at)
+                | group_by(.key | sub("-[0-9a-f]{7,40}$"; ""))[]
+                # PRs can restore master caches. Reserve one slot before ranking by recency.
+                | (map(select(.ref == "refs/heads/master")) | max_by(.created_at, .id) | .id) as $master
+                | sort_by(.id == $master, (.last_accessed_at // .created_at), .id)
                 | reverse
                 | .[$keep:][]
-                | . + {reason: "older than keep_per_prefix"}
+                | . + {reason: "outside keep_per_prefix"}
               )
             | [.id, .key, .ref, .reason, (.size_in_bytes | tostring)]
             | @tsv
@@ -92,7 +102,7 @@ jobs:
             exit 0
           fi
 
-          total_bytes="$(awk -F '\t' '{sum += $5} END {print sum + 0}' "$delete_list")"
+          total_bytes="$(awk -F '\t' '{sum += $5} END {printf "%.0f\n", sum}' "$delete_list")"
           total_mib="$((total_bytes / 1024 / 1024))"
           echo "Eligible ccache entries:"
           awk -F '\t' '{printf "- %s (%s, %s, %d MiB) [%s]\n", $2, $3, $4, $5 / 1024 / 1024, $1}' "$delete_list"

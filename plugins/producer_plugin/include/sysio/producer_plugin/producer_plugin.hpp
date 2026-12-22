@@ -51,6 +51,21 @@ public:
       bool exclude_unactivatable = false;
    };
 
+   /// Where the time went while this node built one block, reported when the block is produced or aborted.
+   struct block_time_metrics {
+      account_name     block_producer;
+      uint32_t         block_num = 0;
+      fc::microseconds block_total_time{};    ///< from block start to produce or abort
+      fc::microseconds block_idle_time{};     ///< waiting for work
+      std::size_t      num_success_trx = 0;   ///< transactions that executed, transient ones excluded
+      fc::microseconds success_trx_time{};
+      std::size_t      num_fail_trx = 0;      ///< transactions that failed, transient ones excluded
+      fc::microseconds fail_trx_time{};
+      std::size_t      num_transient_trx = 0; ///< read-only and dry-run transactions, whatever their result
+      fc::microseconds transient_trx_time{};
+      fc::microseconds block_other_time{};    ///< everything else
+   };
+
    template<typename T>
    using next_function = sysio::chain::next_function<T>;
 
@@ -80,6 +95,9 @@ public:
    void pause_at_block(const pause_at_block_params& params);
    void resume();
    bool paused() const;
+   /// Vote timeout that pauses production, set by production-pause-vote-timeout-ms. Empty when that pause is
+   /// disabled: the option is 0 or no producer is configured. Fixed after initialization.
+   std::optional<fc::microseconds> get_production_pause_vote_timeout() const;
    void update_runtime_options(const runtime_options& options);
    runtime_options get_runtime_options() const;
 
@@ -175,7 +193,10 @@ public:
 
    static void set_test_mode(bool m) { test_mode_ = m; }
 
-   void register_update_speculative_block_metrics(std::function<void(chain::speculative_block_metrics)>&&);
+   /// Registers the callback that receives, on the main thread, the time metrics of each block this node produces.
+   void register_update_produced_block_time_metrics(std::function<void(const block_time_metrics&)>&&);
+   /// Registers the callback that receives, on the main thread, the time metrics of each block this node aborts.
+   void register_update_speculative_block_metrics(std::function<void(const block_time_metrics&)>&&);
 
    inline static bool test_mode_{false}; // to be moved into appbase (application_base)
 

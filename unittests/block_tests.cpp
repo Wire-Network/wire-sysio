@@ -426,6 +426,125 @@ BOOST_FIXTURE_TEST_CASE( no_block_extensions_allowed_test, validating_tester ) {
                            });
 }
 
+namespace {
+
+/// A copy of `b` changed by `tamper` and re-signed by its producer.
+template <typename Tamper>
+signed_block_ptr resigned_copy(const signed_block_ptr& b, Tamper&& tamper) {
+   mutable_block_ptr copy_b = b->clone();
+   std::forward<Tamper>(tamper)(*copy_b);
+   const private_key_type key = base_tester::get_private_key(copy_b->producer, "active");
+   copy_b->producer_signatures = {key.sign(copy_b->calculate_id())};
+   return signed_block::create_signed_block(std::move(copy_b));
+}
+
+} // anonymous namespace
+
+// Header validation accepts a proposer policy diff only with its own block's timestamp and the version after that of
+// the last proposed schedule, whether that schedule is active, proposed or pending. The block as produced is accepted,
+// and its schedule becomes active on the validating node.
+BOOST_FIXTURE_TEST_CASE( proposer_policy_diff_header_validation_test, validating_tester ) try {
+   create_accounts( {"alice"_n, "bob"_n, "carol"_n} );
+   produce_block();
+
+   const auto head_state = [&]() -> block_state_ptr { return block_handle_accessor::get_bsp(head()); };
+
+   // Proposes `producers` in a block that is not pushed to the validating node, checks that header validation rejects
+   // the block re-signed with its diff version one lower or one higher, then pushes the block as produced.
+   const auto propose_and_check_version = [&](const std::vector<account_name>& producers) -> signed_block_ptr {
+      set_producers(producers);
+      const signed_block_ptr blk = produce_block_no_validation();
+      BOOST_TEST_REQUIRE( !!blk->new_proposer_policy_diff );
+      const uint32_t version = blk->new_proposer_policy_diff->version;
+      for (const uint32_t bad_version : {version - 1, version + 1}) {
+         BOOST_TEST_CONTEXT("version " << bad_version) {
+            const signed_block_ptr bad = resigned_copy(blk, [&](signed_block& sb) {
+               sb.new_proposer_policy_diff->version = bad_version;
+            });
+            BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad),
+                                   invalid_block_header_extension,
+                                   fc_exception_message_starts_with("new proposer policy version") );
+         }
+      }
+      validate_push_block(blk);
+      BOOST_TEST( validating_node->head().id() == blk->calculate_id() );
+      return blk;
+   };
+
+   // No schedule in flight: the version follows the active one.
+   const uint32_t active_version = control->active_producers().version;
+   const signed_block_ptr b = propose_and_check_version({"alice"_n});
+   const proposer_policy_diff& diff = *b->new_proposer_policy_diff;
+   BOOST_TEST( diff.version == active_version + 1 );
+   BOOST_TEST( diff.proposal_time == b->timestamp );
+   for (const uint32_t slot : {b->timestamp.slot - 1, b->timestamp.slot + 1}) {
+      BOOST_TEST_CONTEXT("proposal_time slot " << slot) {
+         const signed_block_ptr bad = resigned_copy(b, [&](signed_block& sb) {
+            sb.new_proposer_policy_diff->proposal_time = block_timestamp_type{slot};
+         });
+         BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad), invalid_block_header_extension,
+                                fc_exception_message_starts_with("new proposer policy proposal_time") );
+      }
+   }
+
+   // A schedule proposed in one round is active no later than the start of the round after next.
+   for (uint32_t i = 0; i < 3 * config::producer_repetitions; ++i) {
+      if (validating_node->active_producers().version == diff.version)
+         break;
+      produce_block();
+   }
+   BOOST_TEST( validating_node->active_producers().version == diff.version );
+   BOOST_TEST_REQUIRE( validating_node->active_producers().producers.size() == 1u );
+   BOOST_TEST( validating_node->active_producers().producers.front().producer_name == "alice"_n );
+   BOOST_TEST( head().producer() == "alice"_n );
+
+   // A schedule already proposed: the version follows the proposed one, not the active one.
+   set_producers( {"bob"_n} );
+   BOOST_TEST_REQUIRE( !!produce_block()->new_proposer_policy_diff );
+   BOOST_TEST_REQUIRE( !!head_state()->latest_proposed_proposer_policy );
+   const uint32_t proposed_version = head_state()->latest_proposed_proposer_policy->proposer_schedule.version;
+   BOOST_TEST( proposed_version == diff.version + 1 );
+   BOOST_TEST( propose_and_check_version({"alice"_n, "bob"_n})->new_proposer_policy_diff->version ==
+               proposed_version + 1 );
+
+   // Only a pending schedule: the version follows the pending one, not the active one.
+   for (uint32_t i = 0; i < 2 * config::producer_repetitions; ++i) {
+      if (head_state()->latest_pending_proposer_policy && !head_state()->latest_proposed_proposer_policy)
+         break;
+      produce_block();
+   }
+   BOOST_TEST_REQUIRE( !!head_state()->latest_pending_proposer_policy );
+   BOOST_TEST_REQUIRE( !head_state()->latest_proposed_proposer_policy );
+   const uint32_t pending_version = head_state()->latest_pending_proposer_policy->proposer_schedule.version;
+   BOOST_TEST( pending_version > validating_node->active_producers().version );
+   BOOST_TEST( propose_and_check_version({"carol"_n})->new_proposer_policy_diff->version == pending_version + 1 );
+} FC_LOG_AND_RETHROW()
+
+// Header validation accepts a finalizer policy diff only with the generation that follows its parent's.
+BOOST_FIXTURE_TEST_CASE( finalizer_policy_diff_generation_header_validation_test, validating_tester ) try {
+   create_accounts( {"alice"_n, "bob"_n} );
+   produce_block();
+
+   set_finalizers( {"alice"_n, "bob"_n} );
+   const signed_block_ptr b = produce_block_no_validation();
+   BOOST_TEST_REQUIRE( !!b->new_finalizer_policy_diff );
+   const uint32_t generation = b->new_finalizer_policy_diff->generation;
+
+   for (const uint32_t bad_generation : {generation - 1, generation + 1}) {
+      BOOST_TEST_CONTEXT("generation " << bad_generation) {
+         const signed_block_ptr bad = resigned_copy(b, [&](signed_block& sb) {
+            sb.new_finalizer_policy_diff->generation = bad_generation;
+         });
+         BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad), invalid_block_header_extension,
+                                fc_exception_message_starts_with("new finalizer policy generation") );
+      }
+   }
+
+   validate_push_block(b);
+   BOOST_TEST( validating_node->head().id() == b->calculate_id() );
+   produce_block();
+} FC_LOG_AND_RETHROW()
+
 BOOST_AUTO_TEST_CASE( transaction_receipt_digest_format_test )
 {
    // Golden-value test locking in the transaction_receipt digest format:
@@ -536,7 +655,7 @@ BOOST_AUTO_TEST_CASE( failed_trx_excluded_from_block_report )
    BOOST_REQUIRE( captured );
    const auto baseline = *captured;
    BOOST_TEST( baseline.trxs_produced_total == 0u );
-   BOOST_TEST( baseline.net_usage_us == 0u ); // onblock is implicit; no wire bytes
+   BOOST_TEST( baseline.net_usage_bytes == 0u ); // onblock is implicit; no wire bytes
    captured.reset();
 
    // Action authorized by alice@active, but signed with sysio's key -- the
@@ -563,15 +682,60 @@ BOOST_AUTO_TEST_CASE( failed_trx_excluded_from_block_report )
 
    // Block content matches baseline: zero user trxs.
    BOOST_TEST( captured->trxs_produced_total == 0u );
-   // Net is the cleanest signal. onblock contributes zero, so any non-zero net_usage_us would mean the rejected
+   // Net is the cleanest signal. onblock contributes zero, so any non-zero net_usage_bytes would mean the rejected
    // trx leaked its net into the report. Pre-fix: == trace->net_usage (>0).
-   BOOST_TEST( captured->net_usage_us == 0u );
+   BOOST_TEST( captured->net_usage_bytes == 0u );
    // Cpu must match the onblock-only baseline. Pre-fix it would be baseline + trace->total_cpu_usage_us.
    // net/cpu/elapsed all aggregate at the same controller site under one condition, so they leak together or
-   // not at all. net + cpu are sufficient signal. A wall-clock assertion on total_elapsed_time_us would only
+   // not at all. net + cpu are sufficient signal. A wall-clock assertion on total_elapsed_time would only
    // add CI jitter noise without strengthening the test.
-   BOOST_TEST( captured->cpu_usage_us == baseline.cpu_usage_us );
+   BOOST_TEST( captured->cpu_usage.count() == baseline.cpu_usage.count() );
 }
+
+// The produced and incoming block reports carry the block's net usage in bytes, the net billed to its transaction, and
+// its cpu usage in microseconds, onblock's included.
+BOOST_AUTO_TEST_CASE( block_metrics_report_net_bytes ) try {
+   // log_applied reports only blocks within 5 minutes of wall-clock now, so start the chain at the current time.
+   fc::temp_directory producer_dir;
+   fc::temp_directory receiver_dir;
+   auto [producer_cfg, genesis] = base_tester::default_config( producer_dir );
+   genesis.initial_timestamp = fc::time_point::now() - fc::seconds(1);
+   savanna_tester producer( producer_cfg, genesis );
+   savanna_tester receiver( base_tester::default_config( receiver_dir ).first, genesis );
+   producer.execute_setup_policy( setup_policy::full );
+   for( uint32_t n = receiver.head().block_num() + 1; n <= producer.head().block_num(); ++n )
+      receiver.push_block( producer.control->fetch_block_by_number( n ) );
+
+   std::optional<produced_block_metrics> produced;
+   std::optional<incoming_block_metrics> incoming;
+   producer.control->register_update_produced_block_metrics( [&]( produced_block_metrics m ) { produced = m; } );
+   receiver.control->register_update_incoming_block_metrics( [&]( incoming_block_metrics m ) { incoming = m; } );
+
+   // a block of only onblock, whose cpu every block carries
+   receiver.push_block( producer.produce_block() );
+   BOOST_REQUIRE( produced );
+   BOOST_TEST( produced->net_usage_bytes == 0u );
+   const int64_t onblock_cpu_us = produced->cpu_usage.count();
+   produced.reset();
+   incoming.reset();
+
+   const transaction_trace_ptr trace = producer.create_account( "alice"_n );
+   BOOST_REQUIRE_GT( trace->net_usage, 0u );
+   const signed_block_ptr b = producer.produce_block();
+   receiver.push_block( b );
+
+   BOOST_REQUIRE( produced );
+   BOOST_TEST( produced->head_block_num == b->block_num() );
+   BOOST_TEST( produced->trxs_produced_total == 1u );
+   BOOST_TEST( produced->net_usage_bytes == trace->net_usage );
+   BOOST_TEST( produced->cpu_usage.count() == onblock_cpu_us + trace->total_cpu_usage_us.value );
+
+   BOOST_REQUIRE( incoming );
+   BOOST_TEST( incoming->head_block_num == b->block_num() );
+   BOOST_TEST( incoming->trxs_incoming_total == 1u );
+   BOOST_TEST( incoming->net_usage_bytes == trace->net_usage );
+   BOOST_TEST( incoming->cpu_usage.count() == produced->cpu_usage.count() );
+} FC_LOG_AND_RETHROW()
 
 // Regression test for the snapshot hardening invariant added in block_state(snapshot).
 // For any non-genesis block_state, core.latest_qc_claim() must equal header.qc_claim

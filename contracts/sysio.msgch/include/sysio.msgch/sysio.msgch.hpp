@@ -120,7 +120,8 @@ namespace sysio {
       /// The envelope must be for the chain's current epoch, from a member of
       /// the chain's active group. Refused until the chain's genesis advance has
       /// opened its epoch 1, and, once the epoch has reached consensus, unless it
-      /// is byte-identical to the accepted envelope.
+      /// is byte-identical to the accepted envelope. An envelope with a non-empty
+      /// `envelope_hash` is refused.
       ///
       /// A late delivery, for the chain's previous epoch, is admitted only from a
       /// member of the group that served it (`sysio.epoch` `previous_group`),
@@ -152,6 +153,9 @@ namespace sysio {
       /// for an epoch that already reached consensus. An epoch with a dispute is
       /// never decided here: while it is open, every version an eligible member has
       /// delivered that is not yet a candidate joins it (`sysio.chalg::addcands`).
+      /// An unsupported inbound type pins the majority winner in `inpending` and leaves dispatch
+      /// incomplete. `chkcons` retries that exact envelope after an upgrade, even if its original
+      /// quorum loses eligibility. No attestation effects or accepted chain tips commit meanwhile.
       /// Once an epoch is decided, `deliver` records a later delivery of the accepted
       /// bytes as delivered and refuses a differing one, in that epoch and, as a
       /// late delivery, in the next.
@@ -216,12 +220,13 @@ namespace sysio {
       /// targeted depot → outpost envelopes:
       ///   * `sysio.epoch::advance` — `OPERATORS`, `BATCH_OPERATOR_GROUPS`
       ///     to the outpost whose epoch closed.
-      ///   * `sysio.synd::desyndicate` — `DESYNDICATE_LIQ` releases from
-      ///     the destination's syndicated LIQ custody.
+      ///   * `sysio.synd::desyndicate` / `desyndorder` — `DESYNDICATE_LIQ` releases
+      ///     from the destination's syndicated LIQ custody.
+      ///   * `sysio.swap::emitconv` — `AUTO_CONVERT_LIQ` carries an authorized conversion snapshot.
       ///
-      /// Gated to sysio.epoch, sysio.opreg, sysio.synd, and msgch itself:
-      /// each sends under its own
-      /// {self, active} authority. The gate is required because a forged
+      /// AUTO_CONVERT_LIQ requires an inline sysio.swap sender and its active authorization.
+      /// Other types require authorization from sysio.epoch, sysio.opreg, sysio.synd or msgch itself.
+      /// Each producer sends under its own {self, active} authority. The gate is required because a forged
       /// READY attestation rides out inside the next group-signed outbound
       /// envelope, which the outpost authenticates by the group signature —
       /// not per-attestation origin — so an ungated queueout would let any
@@ -394,6 +399,20 @@ namespace sysio {
          SYSLIB_SERIALIZE(outpost_consensus_key, (chain_code))
       };
 
+      /// A majority-selected envelope blocked on an unsupported inbound type. The exact bytes and
+      /// winner survive retries and operator eligibility changes; accepted chain tips stay unchanged
+      /// until the whole envelope dispatches. At most one bounded envelope is retained per outpost.
+      struct [[sysio::table("inpending")]] pending_inbound_entry {
+         uint64_t chain_code;
+         uint32_t epoch_index;
+         checksum256 winning_checksum;
+         std::vector<char> raw_data;
+         SYSLIB_SERIALIZE(pending_inbound_entry, (chain_code)(epoch_index)(winning_checksum)(raw_data))
+      };
+
+      using pending_inbound_t =
+         sysio::kv::table<"inpending"_n, outpost_consensus_key, pending_inbound_entry>;
+
       /// Per-outpost consensus tracking for the current epoch.
       /// One row per outpost. Rows reused (not erased) to avoid RAM churn.
       ///
@@ -552,6 +571,15 @@ namespace sysio {
       };
 
       using att_seq_t = sysio::kv::table<"attseq"_n, att_seq_key, att_seq_entry>;
+      /// Tracks the first terminal registration result still owed to Ethereum.
+      struct [[sysio::table("nodereplycur")]] node_reply_cursor {
+         uint64_t id;     // always 0 (singleton row)
+         uint64_t next;   // first node registration result sequence not yet shipped
+
+         SYSLIB_SERIALIZE(node_reply_cursor, (id)(next))
+      };
+
+      using node_reply_cursor_t = sysio::kv::table<"nodereplycur"_n, att_seq_key, node_reply_cursor>;
 
       /// Audit-trail row for the durable envelope log. Pure metadata —
       /// `endpoints` (start/end ChainId pair from the inbound or outbound

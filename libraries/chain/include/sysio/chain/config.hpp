@@ -89,14 +89,13 @@ namespace sysio::chain::config {
      default_subjective_cpu_us / default_min_transaction_cpu_usage * minimal_transfer_net_usage;
 
   static constexpr uint32_t   default_max_trx_lifetime                     = 60*60; // 1 hour
-  static constexpr uint32_t   default_max_trx_delay                        = 45*24*3600; // 45 days
   static constexpr uint32_t   default_max_inline_action_size               = 512 * 1024;   // 512 KiB
   static constexpr uint16_t   default_max_inline_action_depth              = 4;
   static constexpr uint16_t   default_max_auth_depth                       = 6;
   static constexpr uint32_t   default_sig_cpu_bill_pct                     = 50 * percent_1; // billable percentage of signature recovery
   static constexpr uint32_t   default_produce_block_offset_ms              = 450;
   static constexpr uint32_t   default_production_pause_vote_timeout_ms     = 6u*1000u; // 6 seconds
-  static constexpr uint16_t   default_controller_thread_pool_size          = 4;
+  static constexpr uint16_t   default_controller_thread_pool_size          = 6;
   static constexpr uint16_t   default_vote_thread_pool_size                = 4;
   static constexpr uint32_t   default_max_action_return_value_size         = 1024;
   static constexpr uint32_t   default_max_reversible_blocks                = 3600u;
@@ -180,8 +179,7 @@ namespace sysio::chain::config {
  *  The number of sequential blocks produced by a single producer
  */
   static constexpr int producer_repetitions = 12;
-  static constexpr int max_producers = 125; // pre-savanna producer (proposer) limit
-  static constexpr int max_proposers = 64*1024; // savanna proposer (producer) limit
+  static constexpr int max_producers = 125; ///< most producers (proposers) a schedule may hold
 
   static constexpr size_t maximum_tracked_dpos_confirmations = 1024;     ///<
   static_assert(maximum_tracked_dpos_confirmations >= ((max_producers * 2 / 3) + 1) * producer_repetitions, "Settings never allow for DPOS irreversibility" );

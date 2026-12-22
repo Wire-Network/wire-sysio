@@ -16,7 +16,8 @@ namespace sysio::chain {
       duplicate,          // already added and ignore_duplicate=true
       added,              // inserted into an existing branch or started a new branch, but not best branch
       appended_to_head,   // new best head of current best branch; no fork switch
-      fork_switch         // new best head of new branch, fork switch to new branch
+      fork_switch,        // new best head of new branch, fork switch to new branch
+      staged              // not added yet: controller::accept_block staged it until its QC is checked
    };
 
    // Used for logging of comparison values used for best fork determination
@@ -184,4 +185,4 @@ namespace sysio::chain {
 } /// sysio::chain
 
 FC_REFLECT_ENUM( sysio::chain::fork_db_add_t,
-                 (failure)(duplicate)(added)(appended_to_head)(fork_switch) )
+                 (failure)(duplicate)(added)(appended_to_head)(fork_switch)(staged) )

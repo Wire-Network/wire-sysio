@@ -69,7 +69,7 @@ void blake2b_wrapper::blake2b_compress(blake2b_state *S, const uint8_t block[BLA
 
     for (i = 0; i < r; ++i) {
         ROUND(i % 10);
-        if (i % 100) {
+        if (i % 100 == 0) {
             yield();
         }
     }

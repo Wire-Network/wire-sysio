@@ -1,7 +1,6 @@
 /**
  * @file test_p2p_metrics.cpp
- * @brief Unit tests for the P2P per-connection metrics in `sysio::metrics::catalog_type` (suite
- *        `prometheus_p2p_metrics`).
+ * @brief Unit tests for the P2P metrics in `sysio::metrics::catalog_type` (suite `prometheus_p2p_metrics`).
  *
  * These pin down the SEC-69 hardening:
  * - per-connection series are keyed by the locally-observed {remote_ip, connection_id}, never the
@@ -18,6 +17,7 @@
 #include <vector>
 
 #include "../src/metrics.hpp"
+#include "report_value.hpp"
 
 using namespace sysio;
 using sysio::metrics::catalog_type;
@@ -44,7 +44,7 @@ make_snapshot(const std::vector<std::pair<uint32_t, const char*>>& conns) {
       cm.p2p_address         = "attacker-controlled-p2p-addr";
       stats.peers.push_back(std::move(cm));
    }
-   return net_plugin::p2p_connections_metrics(conns.size(), 0, std::move(stats));
+   return net_plugin::p2p_connections_metrics({.peers = conns.size()}, std::move(stats));
 }
 
 } // namespace
@@ -92,6 +92,23 @@ BOOST_AUTO_TEST_CASE(stale_series_removed_on_churn) {
       const std::string out = cat.report();
       BOOST_CHECK(out.find("2001:db8::1") == std::string::npos);
    }
+}
+
+// The connected peer, client and block producer counts are exported as they are, and replaced by the next snapshot.
+BOOST_AUTO_TEST_CASE(peer_and_client_counts_exported) {
+   catalog_type cat;
+   cat.update(net_plugin::p2p_connections_metrics({.peers = 2, .clients = 3, .bp_peers = 1},
+                                                  net_plugin::p2p_per_connection_metrics(0)));
+   std::string out = cat.report();
+   BOOST_CHECK_EQUAL(series_value(out, "nodeop_p2p_peers"), 2);
+   BOOST_CHECK_EQUAL(series_value(out, "nodeop_p2p_clients"), 3);
+   BOOST_CHECK_EQUAL(series_value(out, "nodeop_p2p_bp_peers"), 1);
+
+   cat.update(net_plugin::p2p_connections_metrics({.clients = 1}, net_plugin::p2p_per_connection_metrics(0)));
+   out = cat.report();
+   BOOST_CHECK_EQUAL(series_value(out, "nodeop_p2p_peers"), 0);
+   BOOST_CHECK_EQUAL(series_value(out, "nodeop_p2p_clients"), 1);
+   BOOST_CHECK_EQUAL(series_value(out, "nodeop_p2p_bp_peers"), 0);
 }
 
 /// Outbound transport failures expose only the closed enum category set.

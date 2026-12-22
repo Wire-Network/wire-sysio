@@ -78,10 +78,8 @@ if(IS_DIRECTORY "${sysioPrefixDir}/libraries")
 endif()
 # Also add vcpkg dirs if present (for Boost, OpenSSL, etc.).
 set(_sysio_vcpkg_triplet "@VCPKG_TARGET_TRIPLET@")
-if(NOT _sysio_vcpkg_triplet OR _sysio_vcpkg_triplet STREQUAL "@VCPKG_TARGET_TRIPLET@")
-    # Installed/build-tree SysioTester configs normally receive the configured
-    # vcpkg triplet above. This fallback is only for ad-hoc template
-    # consumption where CMake has not substituted @VCPKG_TARGET_TRIPLET@.
+if(NOT _sysio_vcpkg_triplet)
+    # Sysio was configured without a vcpkg triplet: assume the platform's default.
     if(APPLE)
         set(_sysio_vcpkg_triplet "arm64-osx")
     else()

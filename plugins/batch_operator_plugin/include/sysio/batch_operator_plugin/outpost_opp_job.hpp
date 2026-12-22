@@ -20,10 +20,10 @@ namespace sysio {
  * `outpost_client_plugin`) and a reference to a `depot_ops` (the WIRE-side
  * contract, owned by `batch_operator_plugin`). The batch operator plugin
  * constructs one per outpost chain the operator relays and schedules four cron
- * jobs against it, the first three at that chain's poll interval:
+ * jobs against it, outbound and backlog at that chain's poll interval:
  *
  *   - `outpost_opp_outbound_<id>` calls `run_outbound()` every cycle.
- *   - `outpost_opp_inbound_<id>`  calls `run_inbound()`  every cycle.
+ *   - `outpost_opp_inbound_<id>`  calls `run_inbound()`  every 3 s, whatever the epoch length.
  *   - `outpost_opp_backlog_<id>`  calls `run_backlog()`  every cycle.
  *   - `outpost_opp_follow_<id>`   calls `run_follow()`   every follow poll.
  *
@@ -82,7 +82,11 @@ public:
    /// Right after its own current-epoch delivery lands, asks the depot to push
    /// `sysio.msgch::chkcons` if the chain is due. Emits the
    /// `OUTPOST_{ETHEREUM|SOLANA}_DEPOT` debug event before each push. Skips an
-   /// epoch already delivered.
+   /// epoch already delivered. Off duty but in the group announced for the
+   /// next advance (`depot_ops::is_in_announced_group`), it reads the current
+   /// epoch's envelope and delivers nothing: a client that publishes from its
+   /// read (the Ethereum one, in that group's turns) publishes it, and the
+   /// depot needs it before it advances.
    void run_inbound();
 
    /// Report the outpost's outbound backlog to the depot
@@ -110,6 +114,11 @@ private:
    /// Run the outpost's crank (`client->crank_outpost`) for `epoch` unless this job ran it less than a chain minimum
    /// ago. A failure is logged and spends the chain minimum all the same.
    void crank_outpost(uint64_t chain_code, uint32_t epoch);
+
+   /// Read the outpost's envelope for `epoch_index`, bounded by `timeout`, for
+   /// what the read does, delivering nothing (see `run_inbound`). A failure is
+   /// logged and the next cycle reads again.
+   void read_inbound_for_publication(uint32_t epoch_index, fc::microseconds timeout);
 
    /// Deliver the outpost's envelope for `epoch_index` to the depot unless the
    /// depot already holds this operator's delivery of it, the outpost read and

@@ -273,23 +273,34 @@ the signer journal's lock and waits on no follow RPC. A message that does not fo
 reorg, or a node that skipped a log) clears it, and the next follow starts again; a range read while another path
 started the cache again is dropped.
 
-**Publishing.** The relay whose `epochIn` finalized the epoch publishes the envelope that call closed, once the
-finalization is as deep as the read confirmation, i.e. once `getFinalizedOutbound(epoch)` there is the record the
-call's receipt reported. The envelope is fixed then, and no reorg inside the window can turn the publication into
-a revert. The call's tick only notes it, and follows the messages the call emitted from its receipt; the job calls
-again every tick until the depot holds the envelope, and the first tick that finds the finalization settled
-publishes it from the cache (or the logs from the envelope's first-message block). A finalization that settles
-elsewhere than the call put it (a reorg undid the call) is dropped, and the read path publishes the settled one.
+**Publishing.** The group pays for one publication of each epoch; the outpost answers a repeat with a no-op that
+still pays for the envelope's calldata. The relay whose `epochIn` finalized the epoch publishes it in the same tick,
+from the block the call landed in (its tip block), without waiting for the finalization to settle: the publication
+takes the next nonce after the call, so no fork includes it without the call, and the outpost refuses any message
+list but the finalized one. Its messages come from the cache, which the call's receipt tops up, or the logs from the
+envelope's first-message block. If that publication does not land, the group publishes the epoch in turns counted
+from the tip block: the `PUBLICATION_FINALIZER_BLOCKS` (2) heads from it on are no seat's, then each seat of the group
+authorized to relay the epoch the outpost takes next (`pendingConsensus()`, `authorizedGroupIndexFor`,
+`batchOpGroups`) holds `PUBLICATION_TURN_BLOCKS` (1) in seat order, starting again after the last seat. A member
+publishes only on its own turn while the epoch is unpublished at the head. The tip block is the
+`OutboundEpochFinalized` log that matches the head's record, read back from the head to the epoch's first message,
+once per epoch and again when a reorg finalizes it anew. A relay with no seat, or no OPPInbound, has no turn.
 Publications go through the signer's journal (`submission_purpose::publish`) like `epochIn`, so they are repriced,
-replaced and settled the same way; one that fails is left to the read path and never fails the delivery. An epoch
-whose envelope is empty needs no publication: the outpost's tip publishes it in the same call that finalizes it.
+replaced and settled the same way, but a pending publication is sent again only while it is still the relay's to
+send (the epoch still waits, in the finalizer's heads or on the relay's turn); otherwise a zero-value cancel replaces
+it at its nonce, and the publication's signings are kept only to find a receipt and to price the cancel over, never
+sent again. A relay whose own earlier publication lands while it settles the journal sends no second one. The
+batch operator polls the read for the group announced for the next advance too, so the group holding the turns
+reads. A publication that fails is left to the turns and never fails the delivery. An empty envelope
+needs no publication: the outpost's tip publishes it in the call that finalizes it.
 
 **The previous envelope first.** The outpost takes in no epoch while the envelope answering the one before it is
 unpublished (`OPP_OutboundEpochNotPublished`), so at most one envelope ever waits for publication. Normally it was
 published long before: the depot builds the next epoch from it. A reorg can still drop the publication while the
 depot keeps its copy. Before every `epochIn` the relay checks for a waiting envelope at the block it decides from
-and publishes it first, through the journal at the earlier nonce; while its messages are not in hand, nothing is
-sent that tick. A call refused for a waiting envelope is read again at the head, like any stale refusal.
+and publishes it first on its turn, through the journal at the earlier nonce; off its turn, or while its messages are
+not in hand, nothing is sent that tick. A call refused for a waiting envelope is read again at the head, like any
+stale refusal.
 
 **Reading.** `read_inbound_envelope` reads `getFinalizedOutbound(epoch)` at the client's **read confirmation**,
 never at the head. That record fixes the envelope: its end on the chain, its message count and its timestamp,
@@ -297,16 +308,18 @@ and the header's previous-envelope hash is fixed by the earlier epochs. Every pu
 same bytes, so once the finalization is settled the publication need not be: a settled one is read from the
 `OPPEnvelope` logs of the recorded block, and one at the head is read from its block and delivered once it matches
 the settled record (epoch, timestamp, and exactly the messages that chain from the previous epoch's settled end to
-this one's). While the epoch is finalized but unpublished at the head, the read publishes it, the one envelope that
-can be waiting, from the cache (or, missing it, the `OutboundMessage` logs from the envelope's first-message block),
-re-chained against the finalized end before anything is paid for; it publishes nothing while a delivery holds the
-signer. `read_emitted_envelope_digest` (the underwriter's check) reads `outboundEnvelopes(epoch)` at the
-read confirmation. `read_outbound_backlog` reads `pendingOutbound()` at the read confirmation: the latest epoch
-the outpost finalized an envelope for, the messages no epoch has finalized yet, and when the oldest of them was
-emitted. The outpost records that message's block, not its time, and estimates the time from the block's age at
-12 seconds a slot, back from the reading block's timestamp; a missed slot makes the estimate later, never earlier.
-WIRE consensus on inbound is committed forward against these reads, so an
-operator that read a finalization a reorg then removes could reach WIRE-side consensus on it.
+this one's). While the epoch is finalized but unpublished at the head, settled or not, the read publishes it on the
+relay's turn (see Publishing), the one envelope that can be waiting, from the cache (or, missing it, the
+`OutboundMessage` logs from the envelope's first-message block), re-chained against the finalized end before
+anything is paid for; it publishes nothing while a delivery holds the signer. Publishing is not how the group checks
+the envelope: every relay checks the bytes it delivers against the settled record through its own node, and the
+depot compares the members' deliveries. `read_emitted_envelope_digest` (the underwriter's check) reads
+`outboundEnvelopes(epoch)` at the read confirmation. `read_outbound_backlog` reads `pendingOutbound()` at the read
+confirmation: the latest epoch the outpost finalized an envelope for, the messages no epoch has finalized yet, and
+when the oldest of them was emitted. The outpost records that message's block, not its time, and estimates the time
+from the block's age at 12 seconds a slot, back from the reading block's timestamp; a missed slot makes the estimate
+later, never earlier. WIRE consensus on inbound is committed forward against these reads, so an operator that read a
+finalization a reorg then removes could reach WIRE-side consensus on it.
 
 The read confirmation is one of:
 

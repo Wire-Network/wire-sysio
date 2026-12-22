@@ -6,6 +6,7 @@ if(BUILD_SYSTEM_CONTRACTS)
    target_include_directories(sysio.roa
       PUBLIC
       ${CMAKE_CURRENT_SOURCE_DIR}/../sysio.system/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/../sysio.andon/include
       ${CMAKE_CURRENT_SOURCE_DIR}/../sysio.authex/include
       ${CMAKE_CURRENT_SOURCE_DIR}/../sysio.opp.common/include
       ${CMAKE_CURRENT_SOURCE_DIR}/../../libraries/libfc-lite/include
@@ -23,6 +24,7 @@ if("native-module" IN_LIST SYSIO_WASM_RUNTIMES AND BUILD_SYSTEM_CONTRACTS)
       SOURCES        ${CMAKE_CURRENT_SOURCE_DIR}/sysio.roa.cpp
       INCLUDE_DIRS   ${CMAKE_CURRENT_SOURCE_DIR}
                      ${CMAKE_CURRENT_SOURCE_DIR}/../sysio.system/include
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../sysio.andon/include
                      ${CMAKE_CURRENT_SOURCE_DIR}/../sysio.authex/include
                      ${CMAKE_CURRENT_SOURCE_DIR}/../sysio.opp.common/include
                      ${CMAKE_CURRENT_SOURCE_DIR}/../../libraries/libfc-lite/include

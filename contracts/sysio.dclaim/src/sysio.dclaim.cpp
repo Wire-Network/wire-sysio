@@ -1,4 +1,5 @@
 #include <sysio.dclaim/sysio.dclaim.hpp>
+#include <sysio.authex/sysio.authex.hpp>
 
 #include <cstdint>
 #include <string>
@@ -130,7 +131,7 @@ void dclaim::claim(name wire_account) {
 void dclaim::linkswept(name wire_account, ChainKind chain, std::vector<char> native_pubkey) {
    require_auth(AUTHEX_ACCOUNT);
 
-   // Sweep an unmapped balance into the staker's pending_claims row.
+   // Sweep an unmapped balance into the staker's pclaims row.
    unmapped_t unmapped(get_self());
    auto uidx = unmapped.template get_index<"bychainad"_n>();
    auto uit = scan_find(uidx, chain_addr_key(chain, native_pubkey),
@@ -147,7 +148,7 @@ void dclaim::linkswept(name wire_account, ChainKind chain, std::vector<char> nat
 }
 
 // ---------------------------------------------------------------------------
-//  importseed — bootstrap pre-launch holders into unmapped_tokens
+//  importseed — bootstrap pre-launch holders into pclaims or unmapped
 // ---------------------------------------------------------------------------
 void dclaim::importseed(ChainKind chain, std::vector<import_credit> credits) {
    require_auth(get_self());
@@ -163,9 +164,14 @@ void dclaim::importseed(ChainKind chain, std::vector<import_credit> credits) {
       check(!credit.native_address.empty(), "empty native_address");
       if (credit.wire_atomic == 0) continue;
 
-      // Pre-launch holders remain unmapped until an AuthX link sweeps their credit.
-      credit_unmapped(get_self(), chain, credit.native_address,
-                  asset{ credit.wire_atomic, WIRE_SYM });
+      const asset amount{credit.wire_atomic, WIRE_SYM};
+      const name primary = chain == ChainKind::CHAIN_KIND_EVM
+         ? authex::funding_account_by_address(AUTHEX_ACCOUNT, credit.native_address) : name{};
+      if (primary != name{} && is_account(primary)) {
+         credit_pending(get_self(), primary, amount);
+      } else {
+         credit_unmapped(get_self(), chain, credit.native_address, amount);
+      }
    }
 }
 

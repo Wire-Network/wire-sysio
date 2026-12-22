@@ -83,10 +83,10 @@ namespace sysiosystem {
    /// next payout rather than being lost.
    static constexpr uint32_t max_rank_walk_rows     = 500;
    /// RAM moved from sysio's pool to a collateral-backed producer when `regproducer` first creates its row.
-   /// sysio sponsors a few permissions and links per account (auth_sponsor.hpp); this covers what producers add
-   /// beyond that: extra `owner`/`active` keys, the `regpeerkey` and `limitauthchg` rows, links past the cap and
-   /// WebAuthn or BLS key bytes. Granted once: producer rows are never erased. A multiple of `newaccount_ram`, so
-   /// it is exact at every sysio.roa byte price.
+   /// sysio sponsors permissions and links up to a per-account byte allowance (auth_sponsor.hpp); this covers what
+   /// producers add beyond that: the `regpeerkey` and `limitauthchg` rows, and keys and links past the allowance.
+   /// Granted once: producer rows are never erased. A multiple of `newaccount_ram`, so it is exact at every sysio.roa
+   /// byte price.
    static constexpr uint64_t regproducer_ram        = 4 * newaccount_ram;
 
    static constexpr uint32_t seconds_per_year      = 52 * 7 * 24 * 3600;
@@ -681,18 +681,14 @@ namespace sysiosystem {
          void limitauthchg( const name& account, const std::vector<name>& allow_perms, const std::vector<name>& disallow_perms );
 
          /**
-          * Set how many permissions and action links sysio sponsors per account (auth_sponsor.hpp), and an optional
-          * ceiling on the bytes moved to accounts across all of them. A lower limit stops new sponsorship only: what
-          * is already sponsored stays until its permission or link is removed.
+          * Set how many bytes of permissions and action links sysio sponsors per account (auth_sponsor.hpp). A lower
+          * limit stops new sponsorship only: what is already sponsored stays until its permission shrinks or its
+          * permission or link is removed.
           *
-          * @param max_permissions - sponsored permissions per account
-          * @param max_links - sponsored action links per account
-          * @param max_total_bytes - ceiling on the bytes moved to accounts, not counting sysio's own sponsorship rows;
-          *                          none when absent
+          * @param max_account_bytes - bytes sponsored per account, permissions and links together
           */
          [[sysio::action]]
-         void setauthspon( uint32_t max_permissions, uint32_t max_links,
-                           const std::optional<uint64_t>& max_total_bytes );
+         void setauthspon( uint32_t max_account_bytes );
 
          /**
           * Rescore a producer whose collateral standing just changed on sysio.opreg.

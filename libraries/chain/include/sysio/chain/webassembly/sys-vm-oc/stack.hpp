@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sysio/vm/stack_switch.hpp>
+
 #include <cstddef>
 
 namespace sysio { namespace chain { namespace sysvmoc {
@@ -39,10 +41,14 @@ struct execution_stack {
    /// Run `f` on the execution stack, or on the caller's stack when none is mapped.
    /// `f` must return normally: the stack switch carries no unwind information, so an exception cannot cross it.
    /// A `siglongjmp` out of `f` must target a `sigsetjmp` called inside `f`, never one on the caller's stack.
+   /// In AddressSanitizer builds the switch is announced to ASan (see sysio::vm::call_on_switched_stack).
    template<typename F>
    void run(F&& f) {
       if (stack_top) {
-         sysvmoc_switch_stack(stack_top, [](void* data) { (*static_cast<F*>(data))(); }, &f);
+         sysio::vm::call_on_switched_stack(static_cast<char*>(stack_top) - stack_size, stack_size, f,
+                                           [this](sysio::vm::stack_switch_entry entry, void* data) {
+                                              sysvmoc_switch_stack(stack_top, entry, data);
+                                           });
       } else {
          f();
       }

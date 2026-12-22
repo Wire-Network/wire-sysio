@@ -18,7 +18,8 @@ namespace fc {
      * Big integer modular exponentiation: (base ^ exponent) mod modulus.
      *
      * The operands are unsigned big-endian integers of any length; an empty operand is zero, and 0^0 is 1. Beyond a
-     * small fixed amount of work, the power is computed in steps with a call to `yield` after each.
+     * small fixed amount of work, the power is computed in steps with a call to `yield` after each. Leading zero bytes
+     * of the exponent are skipped in blocks, with a call to `yield` after each.
      *
      * @param base     The base.
      * @param exponent The exponent.

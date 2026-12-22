@@ -1,5 +1,6 @@
 #include <sysio/chain/abi_serializer.hpp>
 #include <sysio/chain/account_object.hpp>
+#include <sysio/chain/global_property_object.hpp>
 #include <sysio/testing/tester.hpp>
 #include <sysio/chain/wast_to_wasm.hpp>
 
@@ -18,9 +19,11 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <exception>
 #include <fstream>
 #include <limits>
+#include <string_view>
 #include <thread>
 
 #include <pthread.h>
@@ -89,7 +92,10 @@ public:
    low_stack_thread& operator=(const low_stack_thread&) = delete;
    ~low_stack_thread() { munmap(stack, stack_size); }
 
-   /// Runs `f` to completion on the thread and rethrows what it threw. `f` must not use Boost.Test assertions.
+   /// Runs `f` to completion on the thread and rethrows what it threw.
+   ///
+   /// Boost.Test has no lock and the tester `f` runs makes its own checks, so this thread makes no Boost.Test call
+   /// between starting the thread and joining it.
    template<typename F>
    void run(F&& f) {
       std::exception_ptr error;
@@ -109,8 +115,9 @@ public:
          return nullptr;
       }, &body);
       pthread_attr_destroy(&attr);
+      const int joined = created == 0 ? pthread_join(thread, nullptr) : 0;
       BOOST_REQUIRE_EQUAL(created, 0);
-      BOOST_REQUIRE_EQUAL(pthread_join(thread, nullptr), 0);
+      BOOST_REQUIRE_EQUAL(joined, 0);
       if(error)
          std::rethrow_exception(error);
    }
@@ -120,8 +127,9 @@ public:
       void* probe = mmap(nullptr, probe_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if(probe == MAP_FAILED)
          return false;
+      const auto probe_address = reinterpret_cast<std::uintptr_t>(probe);
       munmap(probe, probe_size);
-      return static_cast<char*>(probe) >= stack + stack_size;
+      return probe_address >= reinterpret_cast<std::uintptr_t>(stack + stack_size);
    }
 
 private:
@@ -170,7 +178,9 @@ void test_max_mutable_global_bytes(T& chain, int32_t n_globals, int32_t oversize
    std::string code = [&] {
       std::ostringstream ss;
       ss << "(module ";
-      ss << " (func $sysio_assert (import \"env\" \"sysio_assert\") (param i32 i32))";
+      ss << " (func $sysio_assert_message (import \"env\" \"sysio_assert_message\") (param i32 i32))";
+      ss << " (func $sysio_assert (param $cond i32) (param $msg i32)"
+            " (if (i32.eqz (get_local $cond)) (then (call $sysio_assert_message (get_local $msg) (i32.const 0)))))";
       ss << " (memory 1)";
       for(int i = 0; i < n_globals + oversize; i += 4)
          ss << "(global (mut i32) (i32.const " << i << "))";
@@ -220,7 +230,7 @@ static const char many_imports_wast[] = R"=====(
   (func (export "apply") (param i64 i64 i64))
 )
 )=====";
-static const char one_import[] =  "(func (import \"env\" \"abort\"))";
+static const char one_import[] =  "(func (import \"env\" \"action_data_size\") (result i32))";
 
 static const char many_globals_wast[] = R"=====(
 (module
@@ -430,7 +440,14 @@ BOOST_DATA_TEST_CASE_F(wasm_config_tester<savanna_validating_tester>, max_sectio
 
 static const char max_linear_memory_wast[] = R"=====(
 (module
-  (import "env" "sysio_assert" (func $$sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $$sysio_assert_message (param i32 i32)))
+  (func $$sysio_assert (param $$cond i32) (param $$msg i32) (local $$len i32)
+   (if (i32.eqz (get_local $$cond)) (then
+    (block $$done (loop $$scan
+     (br_if $$done (i32.eqz (i32.load8_u (i32.add (get_local $$msg) (get_local $$len)))))
+     (set_local $$len (i32.add (get_local $$len) (i32.const 1)))
+     (br $$scan)))
+    (call $$sysio_assert_message (get_local $$msg) (get_local $$len)))))
   (memory 4)
   (data (i32.const ${OFFSET}) "\11\22\33\44")
   (func (export "apply") (param i64 i64 i64)
@@ -639,24 +656,38 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( max_stack, T, wasm_config_testers ) {
 // read-only thread can end up with.
 BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_testers ) {
    enum class push_result { accepted, assert_failed, execution_error };
+   // The spinning transaction's own CPU limit, far shorter than the spin it interrupts.
+   constexpr uint8_t spin_max_cpu_usage_ms = 50;
+   // A block deadline turns on timed enforcement of that limit; this one is far longer, so it never fires first.
+   constexpr auto spin_block_deadline = fc::seconds(10);
+   // Printed just before the loop, so a trace that holds it shows the action reached the loop.
+   constexpr std::string_view spin_marker = "spinning";
+   // Where the contract keeps spin_marker in its memory.
+   constexpr int spin_marker_offset = 16;
 
    std::string code;
    {
       auto name_const = [](name n) { return std::to_string(static_cast<int64_t>(n.to_uint64_t())); };
       std::stringstream ss;
       ss << "(module "
-         << " (import \"env\" \"sysio_assert\" (func $assert (param i32 i32)))"
+         << " (import \"env\" \"sysio_assert_message\" (func $assert (param i32 i32)))"
          << " (import \"env\" \"sysio_exit\" (func $exit (param i32)))"
+         << " (import \"env\" \"print_fmt\" (func $print_fmt (param i32 i32 i32 i32)))"
          << " (memory 1)"
+         << " (data (i32.const " << spin_marker_offset << ") \"" << spin_marker << "\")"
          << " (func (export \"apply\") (param i64 i64 i64)"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("assert"_n) << "))"
          << "     (then (call $assert (i32.const 0) (i32.const 0))))"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("exit"_n) << "))"
-         << "     (then (call $exit (i32.const 0))))"
+         // Reached only if sysio_exit returns, which turns a clean exit into an execution error.
+         << "     (then (call $exit (i32.const 0)) (unreachable)))"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("trap"_n) << "))"
          << "     (then (unreachable)))"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("fault"_n) << "))"
-         << "     (then (drop (i32.load (i32.const -1))))))";
+         << "     (then (drop (i32.load (i32.const -1)))))"
+         << "   (if (i64.eq (get_local 2) (i64.const " << name_const("spin"_n) << "))"
+         << "     (then (call $print_fmt (i32.const " << spin_marker_offset << ") (i32.const " << spin_marker.size()
+         << ") (i32.const " << spin_marker_offset << ") (i32.const 0)) (loop (br 0)))))";
       // Never called. A large frame for sys-vm-jit to size its stack from.
       ss << " (func ";
       for(int i = 0; i < 1000; ++i)
@@ -671,7 +702,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
    push_result      exit_result   = push_result::assert_failed;
    push_result      trap_result   = push_result::accepted;
    push_result      fault_result  = push_result::accepted;
-   bool             mapped_above  = false;
+   bool             spin_cpu_exceeded = false;
+   bool             spin_reached_loop = false;
+   bool             mapped_above      = false;
    thread.run([&] {
       T chain;
       chain.produce_block();
@@ -686,11 +719,16 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       chain.set_wasm_params(params);
       chain.produce_block();
 
-      auto push = [&](name action) {
+      auto make_trx = [&](name action, uint8_t max_cpu_usage_ms = 0) {
          signed_transaction trx;
          trx.actions.push_back({{{"exits"_n,config::active_name}}, "exits"_n, action, {}});
          chain.set_transaction_headers(trx);
+         trx.max_cpu_usage_ms = max_cpu_usage_ms;
          trx.sign(chain.get_private_key( "exits"_n, "active" ), chain.get_chain_id());
+         return trx;
+      };
+      auto push = [&](name action) {
+         signed_transaction trx = make_trx(action);
          try {
             chain.push_transaction(trx);
          } catch(const sysio_assert_message_exception&) {
@@ -704,6 +742,15 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       exit_result   = push("exit"_n);
       trap_result   = push("trap"_n);
       fault_result  = push("fault"_n);
+      // The contract has run several times by now, so the limit lands while it executes rather than while it loads.
+      // The transaction's own limit runs from when it starts executing, not from before its signature is recovered,
+      // and an unbilled push is what enforces it.
+      {
+         signed_transaction trx   = make_trx("spin"_n, spin_max_cpu_usage_ms);
+         const auto         trace = chain.push_transaction(trx, fc::time_point::now() + spin_block_deadline, 0, true);
+         spin_cpu_exceeded = trace->except && trace->except->code() == tx_cpu_usage_exceeded::code_value;
+         spin_reached_loop = !trace->action_traces.empty() && trace->action_traces.front().console == spin_marker;
+      }
       mapped_above  = thread.maps_above_stack();
    });
 
@@ -714,6 +761,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
    BOOST_CHECK(exit_result == push_result::accepted);
    BOOST_CHECK(trap_result == push_result::execution_error);
    BOOST_CHECK(fault_result == push_result::execution_error);
+   BOOST_CHECK(spin_cpu_exceeded);
+   BOOST_CHECK(spin_reached_loop);
 }
 
 
@@ -879,19 +928,7 @@ BOOST_DATA_TEST_CASE_F( wasm_config_tester<savanna_validating_tester>, max_symbo
    test_max_symbol_bytes_export(*this, n_symbol, oversize, wast);
 }
 
-static const char max_symbol_import_wast[] = R"=====(
-(module
-  (func (import "env" "set_blockchain_parameters_packed") (param i32 i32))
-  (func (export "apply") (param i64 i64 i64))
-)
-)=====";
-
-// Skipped: No KV intrinsic name exceeds 32 chars (the minimum max_symbol_bytes).
-// Legacy db_idx_long_double_find_secondary (37 chars) was removed with DB->KV migration.
-BOOST_AUTO_TEST_CASE_TEMPLATE( max_symbol_bytes_import, T, wasm_config_testers ) {
-   (void)max_symbol_import_wast; // suppress unused
-   // Test is not feasible after KV migration: all KV import names are <= 32 chars.
-}
+// max_symbol_bytes on imports has no test: no intrinsic name is longer than 32 chars, the smallest max_symbol_bytes.
 
 static const std::vector<uint8_t> small_contract_wasm{
    0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00,
@@ -971,13 +1008,16 @@ static const char access_biggest_memory_wast[] = R"=====(
 )
 )=====";
 
+// Grows memory by the pages the action name holds, then copies nothing to one byte past the end of memory: an empty
+// copy may start anywhere up to the end, so this checks the address against the grown size.
 static const char intrinsic_biggest_memory_wast[] = R"=====(
 (module
   (import "env" "memcpy" (func $memcpy (param i32 i32 i32) (result i32)))
   (memory 0)
   (func (export "apply") (param i64 i64 i64)
     (drop (grow_memory (i32.wrap/i64 (get_local 2))))
-    (drop (call $memcpy (i32.mul (i32.wrap/i64 (get_local 2)) (i32.const 65536)) (i32.const 0) (i32.const 0)))
+    (drop (call $memcpy (i32.add (i32.mul (i32.wrap/i64 (get_local 2)) (i32.const 65536)) (i32.const 1))
+                        (i32.const 0) (i32.const 0)))
   )
 )
 )=====";
@@ -1098,58 +1138,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( max_pages, T, wasm_config_testers ) try {
    }
 } FC_LOG_AND_RETHROW()
 
-// sysio_exit is a host function: calling it takes a call frame on every runtime.
-static const char depth_assert_exit[] = R"=====(
-(module
- (import "env" "sysio_exit" (func $$sysio_exit (param i32)))
- (export "apply" (func $$apply))
- (func $$apply (param $$0 i64) (param $$1 i64) (param $$2 i64)
-  (if (i64.eq (get_global $$depth) (i64.const 1)) (then
-    (call $$sysio_exit (i32.const 0))
-  ))
-  (set_global $$depth
-   (i64.sub
-    (get_global $$depth)
-    (i64.const 1)
-   )
-  )
-  (call $$apply
-   (get_local $$0)
-   (get_local $$1)
-   (get_local $$2)
-  )
- )
- (global $$depth (mut i64) (i64.const ${MAX_DEPTH}))
-)
-)=====";
-
-// A memcpy of a constant size takes a call frame like any other host function call; sys-vm-oc inlines it.
-static const char depth_assert_const_memcpy[] = R"=====(
-(module
- (import "env" "memcpy" (func $$memcpy (param i32 i32 i32) (result i32)))
- (memory 1)
- (export "apply" (func $$apply))
- (func $$apply (param $$0 i64) (param $$1 i64) (param $$2 i64)
-  (if (i64.eq (get_global $$depth) (i64.const 1)) (then
-    (drop (call $$memcpy (i32.const 0) (i32.const 8) (i32.const 8)))
-    (return)
-  ))
-  (set_global $$depth
-   (i64.sub
-    (get_global $$depth)
-    (i64.const 1)
-   )
-  )
-  (call $$apply
-   (get_local $$0)
-   (get_local $$1)
-   (get_local $$2)
-  )
- )
- (global $$depth (mut i64) (i64.const ${MAX_DEPTH}))
-)
-)=====";
-
 BOOST_AUTO_TEST_CASE_TEMPLATE( call_depth, T, wasm_config_testers ) try {
    T chain;
 
@@ -1218,28 +1206,90 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( call_depth, T, wasm_config_testers ) try {
    chain.set_code("depth"_n, wasm_float_depth_one_over.c_str());
    BOOST_CHECK_THROW(pushit(), wasm_execution_error);
 
-   //wasm recursion that ends in sysio_exit
-   string exit_depth_okay = fc::format_string(depth_assert_exit, fc::mutable_variant_object()
-                                              ("MAX_DEPTH", max_call_depth));
-   chain.set_code("depth"_n, exit_depth_okay.c_str());
-   pushit();
+} FC_LOG_AND_RETHROW()
 
-   string exit_depth_one_over = fc::format_string(depth_assert_exit, fc::mutable_variant_object()
-                                              ("MAX_DEPTH", max_call_depth+1));
-   chain.set_code("depth"_n, exit_depth_one_over.c_str());
-   BOOST_CHECK_THROW(pushit(), wasm_execution_error);
+// Calls $descend as deep as the action name's value says, then makes HOST_CALL from the deepest call.
+static const char host_call_after_descent_wast[] = R"=====(
+(module
+ (import "env" "memcpy" (func $$memcpy (param i32 i32 i32) (result i32)))
+ (import "env" "sysio_exit" (func $$sysio_exit (param i32)))
+ (memory 1)
+ (data (i32.const 1024) "\08")
+ (func $$descend (param $$levels i32)
+  (if (get_local $$levels)
+   (then (call $$descend (i32.sub (get_local $$levels) (i32.const 1))))
+   (else ${HOST_CALL})
+  )
+ )
+ (func (export "apply") (param i64 i64 i64)
+  (call $$descend (i32.wrap/i64 (get_local 2)))
+ )
+)
+)=====";
 
-   //wasm recursion that ends in a memcpy of a constant size
-   string memcpy_depth_okay = fc::format_string(depth_assert_const_memcpy, fc::mutable_variant_object()
-                                              ("MAX_DEPTH", max_call_depth));
-   chain.set_code("depth"_n, memcpy_depth_okay.c_str());
-   pushit();
+/// A host call uses one level of call depth, whichever way the runtime implements the host function.
+BOOST_AUTO_TEST_CASE_TEMPLATE( host_call_uses_one_level_of_call_depth, T, wasm_config_testers ) try {
+   T chain;
+   chain.create_account("depth"_n);
+   chain.produce_block();
 
-   string memcpy_depth_one_over = fc::format_string(depth_assert_const_memcpy, fc::mutable_variant_object()
-                                              ("MAX_DEPTH", max_call_depth+1));
-   chain.set_code("depth"_n, memcpy_depth_one_over.c_str());
-   BOOST_CHECK_THROW(pushit(), wasm_execution_error);
+   // apply, the first $descend and the host call take three levels.
+   const uint32_t deepest = chain.control->get_global_properties().wasm_configuration.max_call_depth - 3;
 
+   auto set_host_call = [&](const std::string& host_call) {
+      chain.set_code("depth"_n, fc::format_string(host_call_after_descent_wast,
+                                                  fc::mutable_variant_object()("HOST_CALL", host_call)).c_str());
+      chain.produce_block();
+   };
+   auto push = [&](uint32_t levels) {
+      signed_transaction trx;
+      trx.actions.push_back({{{"depth"_n, config::active_name}}, "depth"_n, name(levels), {}});
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key("depth"_n, "active"), chain.get_chain_id());
+      chain.push_transaction(trx);
+   };
+
+   const std::vector<std::string> host_calls = {
+      // sys-vm-oc copies a constant size of 1 through 128 inline.
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 1)))",
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 8)))",
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 100)))",
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 128)))",
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.const 129)))",
+      // A size read from memory is not constant.
+      "(drop (call $memcpy (i32.const 0) (i32.const 256) (i32.load8_u (i32.const 1024))))",
+      "(call $sysio_exit (i32.const 0))"
+   };
+   for (const std::string& host_call : host_calls) {
+      BOOST_TEST_CONTEXT(host_call) {
+         set_host_call(host_call);
+         BOOST_CHECK_NO_THROW(push(deepest));
+         BOOST_CHECK_THROW(push(deepest + 1), wasm_execution_error);
+         BOOST_CHECK_THROW(push(deepest + 2), wasm_execution_error);
+      }
+   }
+
+   // At the limit the depth is what fails the call, before its arguments are checked.
+   set_host_call("(drop (call $memcpy (i32.const 0) (i32.const 1) (i32.const 8)))");
+   BOOST_CHECK_THROW(push(deepest), overlapping_memory_error);
+   BOOST_CHECK_THROW(push(deepest + 1), wasm_execution_error);
+
+   set_host_call("(call $sysio_exit (i32.const 1))");
+   BOOST_CHECK_EXCEPTION(push(deepest), wasm_execution_error,
+                         fc_exception_message_is("sysio_exit code must be 0, got 1"));
+   if (chain.get_config().wasm_runtime == wasm_interface::vm_type::sys_vm_oc) {
+      BOOST_CHECK_EXCEPTION(push(deepest + 1), wasm_execution_error,
+                            fc_exception_message_is("Exceeded call depth maximum"));
+   } else {
+      // The text after this prefix depends on the runtime and the architecture.
+      BOOST_CHECK_EXCEPTION(push(deepest + 1), wasm_execution_error,
+                            fc_exception_message_starts_with("sys-vm system failure: "));
+   }
+
+   // A source past the end of memory is the same exception at both depths.
+   set_host_call("(drop (call $memcpy (i32.const 0) (i32.const 65536) (i32.const 8)))");
+   BOOST_CHECK_THROW(push(deepest), wasm_execution_error);
+   BOOST_CHECK_THROW(push(deepest + 1), wasm_execution_error);
 } FC_LOG_AND_RETHROW()
 
 // This contract is one of the smallest that can be used to reset
@@ -1377,10 +1427,25 @@ static const char check_get_wasm_parameters_wast[] = R"======(
   (import "env" "get_wasm_parameters_packed" (func $get_wasm_parameters_packed (param i32 i32 i32) (result i32)))
   (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
   (import "env" "action_data_size" (func $action_data_size (result i32)))
-  (import "env" "memcmp" (func $memcmp (param i32 i32 i32) (result i32)))
   (import "env" "memset" (func $memset (param i32 i32 i32) (result i32)))
-  (import "env" "printhex" (func $printhex (param i32 i32)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
+  (func $memcmp (param $a i32) (param $b i32) (param $n i32) (result i32) (local $i i32) (local $x i32) (local $y i32)
+   (block $done (loop $scan
+    (br_if $done (i32.ge_u (get_local $i) (get_local $n)))
+    (set_local $x (i32.load8_u (i32.add (get_local $a) (get_local $i))))
+    (set_local $y (i32.load8_u (i32.add (get_local $b) (get_local $i))))
+    (if (i32.lt_u (get_local $x) (get_local $y)) (then (return (i32.const -1))))
+    (if (i32.gt_u (get_local $x) (get_local $y)) (then (return (i32.const 1))))
+    (set_local $i (i32.add (get_local $i) (i32.const 1)))
+    (br $scan)))
+   (i32.const 0))
   (memory 1)
   (func (export "apply") (param i64 i64 i64)
      (drop (call $read_action_data (i32.const 0) (call $action_data_size)))
@@ -1388,7 +1453,6 @@ static const char check_get_wasm_parameters_wast[] = R"======(
      (drop (call $get_wasm_parameters_packed (i32.const 256) (call $action_data_size) (i32.const 0)))
      (if (call $memcmp (i32.const 0) (i32.const 256) (call $action_data_size))
         (then
-          (call $printhex (i32.const 256) (call $action_data_size))
           (call $sysio_assert (i32.const 0) (i32.const 512))
         )
      )
@@ -1432,15 +1496,14 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( get_wasm_parameters_test, T, validating_testers )
       chain.push_transaction(trx);
    };
 
-   BOOST_CHECK_THROW(check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config(original_params))), unaccessible_api);
-
-   chain.set_privileged("test"_n);
-
+   // The account is not privileged: any contract may read the parameters.
    check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config(original_params)));
    // Extra space is left unmodified
    check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config(original_params), static_cast<unsigned char>(0xFF)));
-   // Does nothing if the buffer is too small
-   check_wasm_params(std::vector<char>(fc::raw::pack_size(uint32_t{0}) + fc::raw::pack_size(original_params) - 1, '\xFF'));
+   // A buffer one byte short gets the prefix
+   std::vector<char> short_by_one = fc::raw::pack(uint32_t{0}, wasm_config(original_params));
+   short_by_one.pop_back();
+   check_wasm_params(short_by_one);
 
    // Test case sanity check
    BOOST_CHECK_THROW(check_wasm_params(fc::raw::pack(uint32_t{0}, wasm_config{ 0,0,0,0,0,0,0,0,0,0,0 })), fc::exception);
@@ -1687,34 +1750,34 @@ static const char grow_past_addressable_pages_wast[] = R"=====(
 )
 )=====";
 
-// Action 1 grows an empty memory by 32768 pages and writes 42 at the start of page 30000. Action 2 grows it by 65536
-// pages and reads that byte, which must be zero. Both then pass memory to a host function.
+// Action 1 grows an empty memory by 32768 pages, action 2 by 65536. The start of page 30000 must be zero; the memset
+// host function then writes 42 there, which the module must read back.
 static const char grow_memory_wast[] = R"=====(
 (module
-  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32 i32)))
+  (import "env" "memset" (func $memset (param i32 i32 i32) (result i32)))
   (memory 0)
   (func (export "apply") (param i64 i64 i64)
     (if (i64.eq (get_local 2) (i64.const 1))
-      (then
-        (if (i32.ne (grow_memory (i32.const 32768)) (i32.const 0)) (then (unreachable)))
-        (i32.store8 (i32.const 1966080000) (i32.const 42))))
+      (then (if (i32.ne (grow_memory (i32.const 32768)) (i32.const 0)) (then (unreachable)))))
     (if (i64.eq (get_local 2) (i64.const 2))
-      (then
-        (if (i32.ne (grow_memory (i32.const 65536)) (i32.const 0)) (then (unreachable)))
-        (if (i32.load8_u (i32.const 1966080000)) (then (unreachable)))))
-    (call $sysio_assert_message (i32.const 1) (i32.const 0) (i32.const 1))
+      (then (if (i32.ne (grow_memory (i32.const 65536)) (i32.const 0)) (then (unreachable)))))
+    (if (i32.load8_u (i32.const 1966080000)) (then (unreachable)))
+    (drop (call $memset (i32.const 1966080000) (i32.const 42) (i32.const 1)))
+    (if (i32.ne (i32.load8_u (i32.const 1966080000)) (i32.const 42)) (then (unreachable)))
   )
 )
 )=====";
 
-// Starts with ${PAGES} pages, reads the start of page 30000, which must be zero, and passes memory to a host function.
+// Starts with ${PAGES} pages. The start of page 30000 must be zero; the memset host function then writes 42 there,
+// which the module must read back.
 static const char initial_memory_wast[] = R"=====(
 (module
-  (import "env" "sysio_assert_message" (func $$sysio_assert_message (param i32 i32 i32)))
+  (import "env" "memset" (func $$memset (param i32 i32 i32) (result i32)))
   (memory ${PAGES})
   (func (export "apply") (param i64 i64 i64)
     (if (i32.load8_u (i32.const 1966080000)) (then (unreachable)))
-    (call $$sysio_assert_message (i32.const 1) (i32.const 0) (i32.const 1))
+    (drop (call $$memset (i32.const 1966080000) (i32.const 42) (i32.const 1)))
+    (if (i32.ne (i32.load8_u (i32.const 1966080000)) (i32.const 42)) (then (unreachable)))
   )
 )
 )=====";

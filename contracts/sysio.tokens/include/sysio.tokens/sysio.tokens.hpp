@@ -25,7 +25,7 @@ namespace sysio {
     *    Composite PK = uint128 `(chain_code << 64) | token_code`. Carries
     *    `contract_addr` (the per-outpost address — equal to `Token.address`
     *    bytes for the chain-of-origin binding, distinct for wrapped versions
-    *    on other chains) and `is_native` (exactly one per Chain). Chain-native
+    *    on other chains) and `is_native` (at most one active per Chain). Chain-native
     *    decimal precision is NOT stored here — the depot's per-token precision
     *    lives on `sysio.tokens::token_row.precision` (the single source of
     *    truth); the outpost owns the
@@ -33,11 +33,11 @@ namespace sysio {
     *
     * ## Lifecycle (unified bootstrap + post-bootstrap):
     *
-    *  * `regtoken` / `regchaintoken`: priv-gated. Before the network
+    *  * `regtoken` / `regctok`: priv-gated. Before the network
     *    genesis (bootstrap window) sets `active=true` inline; else
     *    `active=false`.
-    *  * `activtoken` / `activchaintoken`: priv-gated. Sets `active=true`
-    *    exactly once. `activchaintoken` additionally enforces "exactly one
+    *  * `activtoken` / `activctok`: priv-gated. Sets `active=true`
+    *    exactly once. `activctok` additionally enforces "at most one active
     *    `is_native=true` per Chain" at activation time.
     */
    class [[sysio::contract("sysio.tokens")]] tokens : public contract {

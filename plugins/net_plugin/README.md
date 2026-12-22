@@ -38,12 +38,14 @@ violation is a hard failure rather than silent corruption.
 
 ### What it sends and receives
 
-- **Blocks.** During sync the node fetches blocks in chunks of `sync-fetch-span` from up to `sync-peer-limit`
-  peers. Outside sync, blocks are propagated as they are accepted. Block notices and block nacks let a peer
-  say it already has a block instead of receiving it again; `p2p-disable-block-nack` turns that off, and it
-  defaults to on for a producing node — when `producer-name` is configured and the option was not given
-  explicitly, block notice and nack are disabled and the choice is logged, so a producer always exchanges full
-  blocks.
+- **Blocks.** During sync the node fetches blocks in chunks of `sync-fetch-span` from up to `sync-peer-limit` peers.
+  It normally holds two chunks: once the newest chunk's last block has arrived and less than a chunk is left to
+  apply, it requests the next, so a chunk stays buffered while the next one is fetched. Blocks that other peers
+  deliver out of order can take it a little further ahead, and in irreversible read mode it may fetch further ahead
+  while finality pauses. Outside sync, blocks are propagated as they are accepted. Block notices and block nacks let
+  a peer say it already has a block instead of receiving it again; `p2p-disable-block-nack` turns that off, and it
+  defaults to on for a producing node — when `producer-name` is configured and the option was not given explicitly,
+  block notice and nack are disabled and the choice is logged, so a producer always exchanges full blocks.
 - **Transactions.** Accepted from peers only when `p2p-accept-transactions` is true, which also enables
   transaction acceptance in `chain_plugin`. Relay decisions come from the `transaction_ack` channel that
   `producer_plugin` publishes. `p2p-dedup-cache-expire-time-sec` bounds how long a transaction is remembered
@@ -103,8 +105,9 @@ peer without authentication. `producers` and `specified` both turn authenticatio
 is combined with `any` — and they share one authorization check, which accepts a key that is listed in
 `peer-key`, is the public half of a `peer-private-key` pair, or
 is one of this node's own producer signing keys. Those producer keys are loaded only when `producer-name` is
-configured, so on a non-producing node `producers` admits nothing by itself. `specified` additionally requires
-at least one `peer-key`, or startup fails.
+configured, so on a non-producing node `producers` admits nothing by itself. Authentication is mutual, so both
+require a `peer-private-key`, which the node signs with, and `specified` additionally requires at least one
+`peer-key`, or startup fails.
 
 `p2p-max-nodes-per-host` caps how many client nodes may connect from a single /24 (IPv4) or /48 (IPv6) subnet,
 and a connection over that cap is closed outright; it is checked on accept, before a BP peer can be recognized, so
@@ -217,15 +220,15 @@ as a `nodeop --<name>` argument.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `allowed-connection` | `any` | `any`, `producers`, `specified`, or `none`; may be repeated, and the values are combined. `any` alone accepts every peer without authentication; combining it with `producers` or `specified` still requires authentication. `producers` and `specified` share one check that accepts `peer-key` values, `peer-private-key` public halves, and this node's own producer signing keys (present only with `producer-name`). `specified` requires at least one `peer-key`; `producers` does not. `none` resets the accumulated policy to accept nobody, but only what precedes it — a value listed after `none` is still combined in. |
+| `allowed-connection` | `any` | `any`, `producers`, `specified`, or `none`; may be repeated, and the values are combined. `any` alone accepts every peer without authentication; combining it with `producers` or `specified` still requires authentication. `producers` and `specified` share one check that accepts `peer-key` values, `peer-private-key` public halves, and this node's own producer signing keys (present only with `producer-name`). Both require a `peer-private-key`. `specified` requires at least one `peer-key`; `producers` does not. `none` resets the accumulated policy to accept nobody, but only what precedes it — a value listed after `none` is still combined in. |
 | `peer-key` | unset | Public key of a peer allowed to connect; may be repeated. |
-| `peer-private-key` | unset | `[PublicKey, WIF private key]` tuple; may be repeated. |
+| `peer-private-key` | unset | `[PublicKey, WIF private key]` tuple; may be repeated. Required by `producers` and `specified`; the node authenticates to its peers with one of these keys. |
 
 ### Synchronization and relay
 
 | Option | Default | Meaning |
 |---|---|---|
-| `sync-fetch-span` | `1000` | Number of blocks to retrieve in one chunk from any individual peer during synchronization. |
+| `sync-fetch-span` | `1000` | Number of blocks to retrieve in one chunk from any individual peer during synchronization. Sync normally holds two chunks; blocks other peers deliver out of order, or irreversible read mode while finality pauses, can take it further ahead. |
 | `sync-peer-limit` | `3` | Number of peers to sync from. |
 | `p2p-accept-transactions` | `true` | Allow transactions received over the p2p network to be evaluated and relayed if valid. |
 | `p2p-disable-block-nack` | `false` | Disable block notice and block nack, so every received block is broadcast to all peers unless already received. Defaults to true when `producer-name` is configured, so a producing node always exchanges full blocks. |
@@ -284,7 +287,8 @@ Lines an operator should recognize:
 - Startup configuration failures name the option: an over-long or malformed `p2p-listen-endpoint`,
   `p2p-server-address`, or `p2p-peer-address` (`syntax host:port:[trx|blk]`), more `p2p-server-address` values
   than listen endpoints, `net-threads` or the keepalive interval not greater than 0, an over-long
-  `agent-name`, and `At least one peer-key must accompany 'allowed-connection=specified'`.
+  `agent-name`, `At least one peer-key must accompany 'allowed-connection=specified'`, and
+  `At least one peer-private-key must accompany 'allowed-connection=producers' or 'allowed-connection=specified'`.
 - `Unable to update bp producer peers, error: ...` on `p2p_log` — a configured `p2p-bp-gossip-endpoint` could
   not be published because signing its gossip message failed. The gossip key must be reachable through
   `producer_plugin`'s signature-provider set, which is populated only when `producer-name` is configured;

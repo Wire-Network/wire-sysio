@@ -72,7 +72,7 @@ struct interface_in_benchmark {
       trx->sign( chain->get_private_key( "payloadless"_n, "active" ), chain->control.get()->get_chain_id() );
 
       // construct a packed transaction
-      ptrx = std::make_unique<packed_transaction>(*trx, sysio::chain::packed_transaction::compression_type::zlib);
+      ptrx = std::make_unique<packed_transaction>(*trx);
 
       // build transaction context from the packed transaction
       timer = std::make_unique<platform_timer>();
@@ -225,7 +225,7 @@ void benchmark_bls_g1_weighted_sum_impl(const std::string& test_name, uint32_t n
    // set up bls_g1_weighted_sum to be benchmarked
    interface_in_benchmark interface;
    auto benchmarked_func = [&]() {
-      interface.interface->bls_g1_weighted_sum(g1_points, scalars, num_points, result);
+      interface.interface->bls_g1_weighted_sum(g1_points, scalars, result);
    };
 
    benchmarking(test_name, benchmarked_func);
@@ -270,7 +270,7 @@ void benchmark_bls_g2_weighted_sum_impl(const std::string& test_name, uint32_t n
    // set up bls_g2_weighted_sum to be benchmarked
    interface_in_benchmark interface;
    auto  benchmarked_func = [&]() {
-      interface.interface->bls_g2_weighted_sum(g2_points, scalars, num_points, result);
+      interface.interface->bls_g2_weighted_sum(g2_points, scalars, result);
    };
 
    benchmarking(test_name, benchmarked_func);
@@ -315,7 +315,7 @@ void benchmark_bls_pairing_impl(const std::string& test_name, uint32_t num_pairs
    // set up bls_pairing to be benchmarked
    interface_in_benchmark interface;
    auto  benchmarked_func = [&]() {
-      interface.interface->bls_pairing(g1_points, g2_points, num_pairs, result);
+      interface.interface->bls_pairing(g1_points, g2_points, result);
    };
 
    benchmarking(test_name, benchmarked_func);

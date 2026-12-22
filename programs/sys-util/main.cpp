@@ -12,6 +12,8 @@
 #include "actions/shiplog_actions.hpp"
 #include "actions/snapshot_actions.hpp"
 
+#include <cstdlib>
+#include <iostream>
 #include <memory>
 
 int main(int argc, char** argv) {
@@ -53,4 +55,12 @@ int main(int argc, char** argv) {
 
    // parse
    CLI11_PARSE(app, argc, argv);
+
+   // a command's output to stdout can still be buffered, so its write error may surface only here
+   std::cout.flush();
+   if (!std::cout) {
+      std::cerr << "Unable to write to stdout" << std::endl;
+      return EXIT_FAILURE;
+   }
+   return EXIT_SUCCESS;
 }

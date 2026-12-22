@@ -1258,6 +1258,14 @@ extract_inbound_effects(const std::vector<char>& envelope_bytes) {
                }
                break;
             }
+            case sysio::opp::types::ATTESTATION_TYPE_AUTO_CONVERT_LIQ: {
+               sysio::opp::attestations::AutoConvertLIQ conversion;
+               if (conversion.ParseFromString(entry.data()) && conversion.terms_id().size() == 32) {
+                  effects.push_back(inbound_effect{
+                     at, effect_shape::auto_convert_liq, std::nullopt, std::nullopt, conversion.terms_id()});
+               }
+               break;
+            }
             default:
                break;
          }
@@ -1274,7 +1282,8 @@ std::vector<std::vector<fc::network::solana::account_meta>> build_dispatch_manif
    const std::function<void()>&                  throw_if_past_deadline,
    const transfer_hook_reader&                   read_transfer_hook,
    const liq_pool_reader&                        read_liq_pool,
-   const std::string&                            log_label) {
+   const std::string&                            log_label,
+   const payout_destination_reader&              read_payout_destinations) {
    const auto& token_2022_program_id =
       fc::network::solana::system::program_ids::TOKEN_2022_PROGRAM;
 
@@ -1303,6 +1312,33 @@ std::vector<std::vector<fc::network::solana::account_meta>> build_dispatch_manif
       return *liq_pool_cache;
    };
 
+   using fc::network::solana::solana_public_key;
+   struct payout_destination {
+      solana_public_key preference;
+      std::optional<solana_public_key> account;
+   };
+   std::map<solana_public_key, payout_destination> payout_destinations;
+   auto load_payout_destinations = [&](const solana_public_key& mint) {
+      constexpr std::string_view seed = "liq_payout_destination";
+      for (const auto& effect : effects) {
+         if (effect.shape != effect_shape::desyndicate_liq || !effect.recipient ||
+             effect.attestation_index >= total_attestations || payout_destinations.contains(*effect.recipient)) {
+            continue;
+         }
+         const auto preference = fc::network::solana::system::find_program_address(
+            {std::vector<uint8_t>(seed.begin(), seed.end()), pubkey_seed(*effect.recipient), pubkey_seed(mint)},
+            program_id).first;
+         payout_destinations.emplace(*effect.recipient, payout_destination{preference, std::nullopt});
+      }
+      if (!read_payout_destinations || payout_destinations.empty()) return;
+      std::vector<solana_public_key> keys;
+      keys.reserve(payout_destinations.size());
+      for (const auto& [_, destination] : payout_destinations) keys.push_back(destination.preference);
+      const auto preferences = read_payout_destinations(keys);
+      FC_ASSERT(preferences.size() == keys.size(), "Solana payout preference batch has the wrong size");
+      size_t index = 0;
+      for (auto& [_, destination] : payout_destinations) destination.account = preferences[index++];
+   };
    std::vector<std::vector<fc::network::solana::account_meta>> per_attestation(total_attestations);
    for (const auto& effect : effects) {
       // The deadline is probed per effect, BEFORE its custody read: a build
@@ -1325,6 +1361,18 @@ std::vector<std::vector<fc::network::solana::account_meta>> build_dispatch_manif
       auto  add   = [&](const fc::network::solana::solana_public_key& key, bool is_writable) {
          record_terminal_account(metas, key, is_writable);
       };
+
+      if (effect.shape == effect_shape::auto_convert_liq) {
+         if (effect.conversion_terms_id) {
+            constexpr std::string_view seed = "auto_conversion";
+            const auto& terms = *effect.conversion_terms_id;
+            const auto address = fc::network::solana::system::find_program_address(
+               {std::vector<uint8_t>(seed.begin(), seed.end()), std::vector<uint8_t>(terms.begin(), terms.end())},
+               program_id).first;
+            add(address, true);
+         }
+         continue;
+      }
 
       // DESYNDICATE_LIQ: the depot releases a user's syndicated liqSOL. Everything
       // derives from the user's pubkey, the program's fixed pool PDAs and the mint
@@ -1360,7 +1408,11 @@ std::vector<std::vector<fc::network::solana::account_meta>> build_dispatch_manif
                  log_label, effect.attestation_index);
             continue;
          }
-         const auto& mint             = pool_opt->liqsol_mint;
+         const auto& mint = pool_opt->liqsol_mint;
+         if (payout_destinations.empty()) load_payout_destinations(mint);
+         const auto& destination = payout_destinations.at(*effect.recipient);
+         add(destination.preference, false);
+         const auto& preferred = destination.account;
          const auto  pool_authority   = derive_liqsol_pool_authority_pda(program_id);
          const auto  bucket_authority = derive_liqsol_bucket_authority_pda(program_id);
          const auto  pool_ata         = fc::network::solana::system::get_associated_token_address(
@@ -1376,6 +1428,10 @@ std::vector<std::vector<fc::network::solana::account_meta>> build_dispatch_manif
          add(user_ata, true);
          add(derive_liqsol_user_record_pda(program_id, pool_ata), true);
          add(derive_liqsol_user_record_pda(program_id, user_ata), true);
+         if (preferred && *preferred != user_ata) {
+            add(*preferred, true);
+            add(derive_liqsol_user_record_pda(program_id, *preferred), true);
+         }
          add(bucket_ata, false);
          add(mint, false);
          add(token_2022_program_id, false);
@@ -1396,10 +1452,14 @@ std::vector<std::vector<fc::network::solana::account_meta>> build_dispatch_manif
          const auto validation_pda = derive_extra_account_metas_pda(hook->program, mint);
          add(hook->program, false);
          add(validation_pda, false);
-         for (const auto& meta : resolve_hook_metas(hook->declared, hook->program, pool_ata, mint,
-                                                    user_ata, pool_authority, validation_pda)) {
-            add(meta.key, meta.is_writable);
-         }
+         const auto add_hook_accounts = [&](const auto& destination) {
+            for (const auto& meta : resolve_hook_metas(hook->declared, hook->program, pool_ata, mint,
+                                                       destination, pool_authority, validation_pda)) {
+               add(meta.key, meta.is_writable);
+            }
+         };
+         add_hook_accounts(user_ata);
+         if (preferred && *preferred != user_ata) add_hook_accounts(*preferred);
          continue;
       }
 
@@ -2504,7 +2564,22 @@ std::string outpost_solana_client::drain_dispatch(
          return mint_transfer_hook_for(custody_mint);
       },
       [&] { return syndicated_liq_pool(); },
-      to_string());
+      to_string(),
+      [&](const std::vector<fc::network::solana::solana_public_key>& keys) {
+         const auto accounts = read_multiple_accounts(keys, fc::network::solana::commitment_t::confirmed, std::nullopt);
+         std::vector<std::optional<fc::network::solana::solana_public_key>> destinations;
+         destinations.reserve(accounts.size());
+         for (const auto& account : accounts) {
+            if (!account || account->data.empty() || account->owner != _program_id) {
+               destinations.emplace_back();
+               continue;
+            }
+            const auto data = _program_client->decode_account_info_data("PayoutDestination", account->data);
+            destinations.emplace_back(fc::network::solana::solana_public_key::from_base58_string(
+               data.get_object()["token_account"].as_string()));
+         }
+         return destinations;
+      });
 
    // Settlement is a SEPARATE instruction, driven from the on-chain cursor.
    // The crank loop lives in `drive_dispatch_rounds`, factored over its RPC

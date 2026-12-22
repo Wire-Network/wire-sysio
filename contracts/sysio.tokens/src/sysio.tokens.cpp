@@ -104,7 +104,7 @@ void tokens::regctok(sysio::slug_name   chain_code,
    const auto now = current_time_ms();
    const bool bootstrap = epoch::in_bootstrap_window();
 
-   // Bootstrap inline-active path: enforce "exactly one is_native=true per chain".
+   // Bootstrap inline-active path: enforce "at most one active is_native=true per chain".
    if (bootstrap && is_native) {
       auto by_chain_idx = tbl.template get_index<"bychain"_n>();
       auto it  = by_chain_idx.lower_bound(chain_code.value);

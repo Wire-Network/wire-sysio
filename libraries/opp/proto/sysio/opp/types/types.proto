@@ -114,6 +114,8 @@ enum AttestationType {
   // 60948 was ATTESTATION_TYPE_REMIT_CONFIRM — removed; do not reuse.
   ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS = 60943;
   ATTESTATION_TYPE_NODE_OWNER_REG = 60949;
+  ATTESTATION_TYPE_NODE_OWNER_REG_V2 = 61000;     // Ethereum → depot
+  ATTESTATION_TYPE_NODE_OWNER_RESULT = 61001;     // depot → Ethereum
 
 
   // ---------------------------------------------------------------------------
@@ -126,6 +128,9 @@ enum AttestationType {
   ATTESTATION_TYPE_SYNDICATE_LIQ            = 60963; // 0xEE23  outpost → depot
   ATTESTATION_TYPE_LIQ_YIELD                = 60964; // 0xEE24  outpost → depot
   ATTESTATION_TYPE_DESYNDICATE_LIQ          = 60965; // 0xEE25  depot   → outpost
+  ATTESTATION_TYPE_SWAP_ORDER_APPROVAL     = 61002; // outpost -> depot
+  ATTESTATION_TYPE_SWAP_ORDER_UPDATE       = 61003; // outpost -> depot
+  ATTESTATION_TYPE_AUTO_CONVERT_LIQ        = 61004; // depot -> outpost
 }
 
 // Reason codes recorded by sysio.epoch::advance's emissions readiness gate

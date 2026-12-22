@@ -15,6 +15,9 @@
 #include "contract_test_support.hpp"
 #include "shadow_yield_reference.hpp"
 #include <sysio/opp/opp.hpp>
+#include <sysio/opp/depot/authex_link.hpp>
+#include <fc/crypto/ethereum/ethereum_types.hpp>
+#include <fc/crypto/hex.hpp>
 
 using namespace sysio::testing;
 using namespace sysio;
@@ -941,6 +944,7 @@ public:
    void deploy_chain_registry_once() {
       if (chain_registry_deployed) return;
       deploy_privileged(CHAINS_ACCOUNT, contracts::chains_wasm(), contracts::chains_abi(), chains_abi_ser);
+      sysio_system::test_support::initialize_depot_identity(*this, chains_abi_ser);
       chain_registry_deployed = true;
    }
 
@@ -1625,6 +1629,60 @@ BOOST_FIXTURE_TEST_CASE(joinchain_records_a_serving_membership, sysio_opreg_test
    BOOST_REQUIRE(served::membership(*this, opreg_abi_ser, "batchop.a"_n, kUnregisteredChain).is_null());
 } FC_LOG_AND_RETHROW() }
 
+BOOST_FIXTURE_TEST_CASE(evm_operator_signer_is_unique_and_pinned_while_serving, sysio_opreg_tester) { try {
+   constexpr auto first = "batchop.a"_n;
+   constexpr auto second = "batchop.b"_n;
+   BOOST_REQUIRE_EQUAL(success(), setconfig());
+   for (const auto owner : {first, second})
+      BOOST_REQUIRE_EQUAL(success(), regoperator(owner, OPERATOR_TYPE_BATCH, true));
+   setup_served_chain();
+
+   const auto shared = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   const auto pubkey = shared.get_public_key();
+   const auto native_address = fc::crypto::ethereum::address_to_bytes(pubkey);
+   const std::vector<char> address(native_address.begin(), native_address.end());
+   auto other_genesis = tester::default_genesis();
+   ++other_genesis.initial_configuration.max_inline_action_size;
+   const auto other_chain_id = other_genesis.compute_chain_id();
+   BOOST_REQUIRE(other_chain_id != get_chain_id());
+   const auto assignment = [&](name owner, const chain_id_type& wire_chain_id, uint64_t age_ms = 0) {
+      const uint64_t now = control->head().block_time().time_since_epoch().count() / 1000;
+      const uint64_t nonce = now - age_ms;
+      const auto proof = sysio_system::test_support::sign_evm_role(
+         shared, wire_chain_id, OPREG_ACCOUNT, "setevmopkey"_n, owner, EPOCH_CHAIN, address, nonce);
+      return mvo()("account", owner)("chain_code", codename_mvo(EPOCH_CHAIN))
+                  ("address", address)("proof", proof)("nonce", nonce);
+   };
+   abi_serializer authex_abi;
+   sysio_system::test_support::load_account_abi(*this, "sysio.authex"_n, authex_abi);
+   for (const auto owner : {first, second}) {
+      BOOST_REQUIRE_EQUAL(success(), sysio_system::test_support::push_contract_action_and_produce_block(
+         *this, "sysio.authex"_n, authex_abi, "sysio.authex"_n, "recordlink"_n,
+         mvo()("account", owner)("chain_kind", ChainKind::CHAIN_KIND_EVM)
+              ("pub_key", pubkey)("native_address", address)));
+   }
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: set an explicit Ethereum signer for this outpost"),
+                       served::join(*this, second, EPOCH_CHAIN, second));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: expired Ethereum wallet proof"),
+                       push_opreg_action(first, "setevmopkey"_n, assignment(first, get_chain_id(), 600001)));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: Ethereum wallet proof does not match the address"),
+                       push_opreg_action(first, "setevmopkey"_n, assignment(first, other_chain_id)));
+   const auto original = assignment(first, get_chain_id());
+   BOOST_REQUIRE_EQUAL(success(), push_opreg_action(first, "setevmopkey"_n, original));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: Ethereum signer is already reserved on this outpost"),
+                       push_opreg_action(second, "setevmopkey"_n, assignment(second, get_chain_id())));
+   BOOST_REQUIRE_EQUAL(success(), served::join(*this, first, EPOCH_CHAIN, first));
+   const auto clear = mvo()("account", first)("chain_code", codename_mvo(EPOCH_CHAIN));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: leave this outpost before changing its signer"),
+                       push_opreg_action(first, "clearevmkey"_n, clear));
+   BOOST_REQUIRE_EQUAL(success(), served::leave(*this, first, EPOCH_CHAIN));
+   BOOST_REQUIRE_EQUAL(success(), push_opreg_action(first, "clearevmkey"_n, clear));
+   produce_blocks(4);
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: operator signer proof nonce must increase"),
+                       push_opreg_action(first, "setevmopkey"_n, original));
+   BOOST_REQUIRE_EQUAL(success(), push_opreg_action(second, "setevmopkey"_n, assignment(second, get_chain_id())));
+} FC_LOG_AND_RETHROW() }
+
 /// `joinchain` refuses an account with no operator row, a non-batch operator, a slashed or a terminated
 /// operator, a chain that is not an active outpost, an operator with no link for the chain's kind, and
 /// an operator already serving the chain.
@@ -2162,6 +2220,64 @@ BOOST_FIXTURE_TEST_CASE(processbatch_preserves_terminated_bootstrapped_status, s
    auto op = get_operator(kEligibilityBatchOperator);
    BOOST_REQUIRE(OperatorStatus::OPERATOR_STATUS_TERMINATED ==
                  op[eligibility_field::status].as<OperatorStatus>());
+} FC_LOG_AND_RETHROW() }
+
+/// WNS-100: the callback decides from the operator's live row, not from the flags it carries. A stale
+/// demotion leaves an operator that still meets its minimum ACTIVE, and a stale promotion leaves one
+/// below its minimum UNKNOWN.
+BOOST_FIXTURE_TEST_CASE(processbatch_decides_from_the_live_row, sysio_opreg_tester) { try {
+   activate_batch_operator(kEligibilityBatchOperator);
+   BOOST_REQUIRE_EQUAL(success(), processbatch(
+      kEligibilityBatchOperator, /*was_eligible=*/true, /*is_eligible=*/false));
+   BOOST_REQUIRE(OperatorStatus::OPERATOR_STATUS_ACTIVE ==
+                 get_operator(kEligibilityBatchOperator)[eligibility_field::status].as<OperatorStatus>());
+
+   BOOST_REQUIRE_EQUAL(success(), withdraw(kEligibilityBatchOperator, "NTA", kTestMinBond));
+   BOOST_REQUIRE(OperatorStatus::OPERATOR_STATUS_UNKNOWN ==
+                 get_operator(kEligibilityBatchOperator)[eligibility_field::status].as<OperatorStatus>());
+   BOOST_REQUIRE_EQUAL(success(), processbatch(
+      kEligibilityBatchOperator, /*was_eligible=*/false, /*is_eligible=*/true));
+   BOOST_REQUIRE(OperatorStatus::OPERATOR_STATUS_UNKNOWN ==
+                 get_operator(kEligibilityBatchOperator)[eligibility_field::status].as<OperatorStatus>());
+} FC_LOG_AND_RETHROW() }
+
+/// WNS-100: `deposit` queues its custody transfer and then its eligibility callback. An operator whose code
+/// withdraws the deposit from that transfer's notification does so before the callback runs, so the
+/// callback finds the whole bond queued to leave and keeps the operator UNKNOWN.
+BOOST_FIXTURE_TEST_CASE(deposit_withdrawn_from_its_transfer_notification_stays_unknown, sysio_opreg_tester) { try {
+   constexpr uint64_t DEPOSIT = 5000;   // atomic WIRE units, also the batch minimum
+
+   BOOST_REQUIRE_EQUAL(success(), setconfig(
+      /*prune_delay=*/kDefaultPruneDelayMs,
+      /*max_consec_misses=*/kDefaultMaxConsecutiveMisses,
+      /*max_pct_misses_24h=*/kMaxAcceptedPctMisses24h,
+      /*min_pct_samples=*/kDefaultMinPctSamples,
+      /*terminate_window_ms=*/kTerminateWindowMs,
+      /*req_prod_collat=*/{},
+      /*req_batchop_collat=*/{make_chain_min_bond(kWireCodename, kWireCodename, DEPOSIT)},
+      /*req_uw_collat=*/{}));
+   BOOST_REQUIRE_EQUAL(success(),
+      regoperator(kEligibilityBatchOperator, OPERATOR_TYPE_BATCH, /*is_bootstrapped=*/false));
+   setup_wire_token_and_fund(kEligibilityBatchOperator, kWireFundingQuantity);
+
+   // The operator's code withdraws inline under its own active authority, which needs sysio.code.
+   set_code(kEligibilityBatchOperator, contracts::util::reenter_withdraw_wasm());
+   set_abi(kEligibilityBatchOperator, contracts::util::reenter_withdraw_abi().data());
+   {
+      authority a(get_public_key(kEligibilityBatchOperator, "active"));
+      a.accounts.push_back(permission_level_weight{ {kEligibilityBatchOperator, config::sysio_code_name}, 1 });
+      set_authority(kEligibilityBatchOperator, config::active_name, a, config::owner_name);
+   }
+   produce_blocks();
+
+   BOOST_REQUIRE_EQUAL(success(), deposit(kEligibilityBatchOperator, kWireCodename, DEPOSIT));
+
+   BOOST_REQUIRE(OperatorStatus::OPERATOR_STATUS_UNKNOWN ==
+                 get_operator(kEligibilityBatchOperator)[eligibility_field::status].as<OperatorStatus>());
+   const auto request = get_wtdw(kFirstWithdrawalRequestId);
+   BOOST_REQUIRE(!request.is_null());
+   BOOST_REQUIRE_EQUAL(DEPOSIT, request["amount"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, available(kEligibilityBatchOperator, kWireCodename, kWireCodename));
 } FC_LOG_AND_RETHROW() }
 
 /// Flushing a partial withdrawal erases its reservation before eligibility is
@@ -3437,32 +3553,40 @@ BOOST_FIXTURE_TEST_CASE(setconfig_stamps_collat_config_timestamp, sysio_opreg_te
    BOOST_REQUIRE(bops[0]["config_timestamp_ms"].as_uint64() > 0);
 } FC_LOG_AND_RETHROW() }
 
-// #3/#10: a TERMINATED operator with a still-queued withdraw must not abort flushwtdw. terminate
-// remits the operator's full unlocked balance (zeroing it), leaving the matured withdraw row to be
-// subtracted from a zero balance — pre-fix that underflowed and aborted the epoch-inline flushwtdw,
-// permanently stalling epoch advancement. The TERMINATED branch erases the row without subtracting.
-BOOST_FIXTURE_TEST_CASE(flushwtdw_terminated_operator_does_not_abort, sysio_opreg_tester) { try {
+/// WNS-102: terminate remits the operator's whole balance, queued withdrawals included, so it drops the
+/// queued requests. One left queued would mature against a later registration of the account and debit
+/// that registration's collateral.
+BOOST_FIXTURE_TEST_CASE(terminate_drops_queued_withdrawals, sysio_opreg_tester) { try {
+   constexpr uint64_t FIRST_BOND  = 500;
+   constexpr uint64_t QUEUED      = 200;
+   constexpr uint64_t SECOND_BOND = 300;
+
    BOOST_REQUIRE_EQUAL(success(), setconfig());
    BOOST_REQUIRE_EQUAL(success(),
-      regoperator("batchop.a"_n, OPERATOR_TYPE_BATCH, /*is_bootstrapped=*/false));
-   BOOST_REQUIRE_EQUAL(success(), bond_generic("batchop.a"_n, "NTA", 500));
+      regoperator(kEligibilityBatchOperator, OPERATOR_TYPE_BATCH, /*is_bootstrapped=*/false));
+   BOOST_REQUIRE_EQUAL(success(), bond_generic(kEligibilityBatchOperator, "NTA", FIRST_BOND));
+   BOOST_REQUIRE_EQUAL(success(), withdraw(kEligibilityBatchOperator, "NTA", QUEUED));
+   BOOST_REQUIRE(!get_wtdw(kFirstWithdrawalRequestId).is_null());
 
-   // Queue a withdraw of the full balance, then terminate (remits + zeroes the balance), leaving
-   // the queued row matured against a now-zero balance.
-   BOOST_REQUIRE_EQUAL(success(), withdraw("batchop.a"_n, "NTA", 500));
-   BOOST_REQUIRE(!get_wtdw(1).is_null());
-   BOOST_REQUIRE_EQUAL(success(), terminate("batchop.a"_n, "rolling-24h miss"));
-
-   // Flush at an epoch well past the withdraw's eligibility. Pre-fix this aborted with a
-   // "balance underflow"; the TERMINATED branch erases the matured row instead.
    BOOST_REQUIRE_EQUAL(success(),
-      push_opreg_action(EPOCH_ACCOUNT, "flushwtdw"_n, mvo()("economic_epoch", 1000000u)));
-   BOOST_REQUIRE(get_wtdw(1).is_null());   // matured row erased, not stuck re-throwing every advance
+      terminate(kEligibilityBatchOperator, std::string{kTestTerminationReason}));
+   BOOST_REQUIRE(get_wtdw(kFirstWithdrawalRequestId).is_null());
+   BOOST_REQUIRE_EQUAL(FIRST_BOND, get_remitclaim(kEligibilityBatchOperator, "NTA")["balance"].as_uint64());
+
+   // The account registers again and bonds; a flush past every wait leaves the new bond whole.
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(success(),
+      regoperator(kEligibilityBatchOperator, OPERATOR_TYPE_BATCH, /*is_bootstrapped=*/false));
+   BOOST_REQUIRE_EQUAL(success(), bond_generic(kEligibilityBatchOperator, "NTA", SECOND_BOND));
+   BOOST_REQUIRE_EQUAL(success(), flushwtdw(kFlushAllMaturedEpoch));
+
+   BOOST_REQUIRE_EQUAL(SECOND_BOND, depot_native_row(kEligibilityBatchOperator, "NTA")["balance"].as_uint64());
+   BOOST_REQUIRE_EQUAL(FIRST_BOND, get_remitclaim(kEligibilityBatchOperator, "NTA")["balance"].as_uint64());
 } FC_LOG_AND_RETHROW() }
 
 // SEC-78 / WSA-166: flushwtdw drains at most MAX_WTDW_FLUSH_PER_EPOCH matured rows per advance.
 // WIRE-376 limits each operator to one queued row, so this regression uses distinct operators to
-// retain coverage of the global work bound. Every operator is TERMINATED so each matured row takes
+// retain coverage of the global work bound. Every operator is SLASHED so each matured row takes
 // the erase-without-remit branch (no outpost/token infra needed); the bound lives above the per-row
 // branches and therefore holds regardless of which branch a row takes.
 BOOST_FIXTURE_TEST_CASE(flushwtdw_bounds_rows_per_epoch, sysio_opreg_tester) { try {
@@ -3486,7 +3610,7 @@ BOOST_FIXTURE_TEST_CASE(flushwtdw_bounds_rows_per_epoch, sysio_opreg_tester) { t
       BOOST_REQUIRE_EQUAL(success(), bond_generic(account, "NTA", i + 1));
       BOOST_REQUIRE_EQUAL(success(),
          withdraw(account, "NTA", i + 1));
-      BOOST_REQUIRE_EQUAL(success(), terminate(account, "rolling-24h miss"));
+      BOOST_REQUIRE_EQUAL(success(), slash(account, std::string{kTestSlashReason}));
       produce_blocks();
    }
 

@@ -316,6 +316,15 @@ endpoints probe_endpoints(fc::random_access_file& log, uint64_t size) {
    return e;
 }
 
+/// throws unless the probed log holds blocks first through last, and first is not after last
+void assert_range_in_log(const endpoints& e, uint32_t first, uint32_t last, const std::filesystem::path& stem) {
+   SYS_ASSERT(first >= e.first_block && first <= e.last_block, chain::plugin_exception,
+              "first block {} is outside the {}-{} range of {}.log", first, e.first_block, e.last_block, stem.string());
+   SYS_ASSERT(last >= e.first_block && last <= e.last_block, chain::plugin_exception,
+              "last block {} is outside the {}-{} range of {}.log", last, e.first_block, e.last_block, stem.string());
+   SYS_ASSERT(first <= last, chain::plugin_exception, "first block {} is after last block {}", first, last);
+}
+
 /// expected index content computed from the log itself
 struct computed_index {
    uint32_t              index_first = 0; ///< block number slot 0 corresponds to
@@ -661,6 +670,33 @@ std::pair<uint32_t, uint32_t> extract_byte_range(const std::filesystem::path& sr
    }
 }
 
+/**
+ * Truncate an intact, unpruned log and its index in place after last_block_to_keep, which must lie in the log
+ * before its last block. The log is cut at the end of the latest entry written for that block.
+ *
+ * @return bytes removed from the log file
+ */
+uint64_t truncate_after(fc::random_access_file& log, uint64_t size, const endpoints& e,
+                        const std::filesystem::path& stem, uint32_t last_block_to_keep, const progress_func& progress) {
+   position_lookup lookup(log, size, e, stem, progress);
+   const uint64_t  new_size = lookup.entry_end_of(last_block_to_keep);
+
+   {
+      fc::random_access_file rw_log(log_path_of(stem));
+      rw_log.resize(new_size);
+   }
+   if(lookup.used_file_index()) {
+      //the on-disk index was validated; kept entries' positions are unchanged, so shrinking suffices
+      fc::random_access_file index(index_path_of(stem));
+      index.resize((uint64_t(last_block_to_keep) - e.first_block + 1) * sizeof(uint64_t));
+   } else {
+      lookup.computed->slots.resize(uint64_t(last_block_to_keep) - lookup.computed->index_first + 1);
+      lookup.computed->last_block = last_block_to_keep;
+      write_index_file(index_path_of(stem), *lookup.computed);
+   }
+   return size - new_size;
+}
+
 } //anonymous namespace
 
 std::filesystem::path normalize_stem(const std::filesystem::path& p) {
@@ -859,47 +895,10 @@ std::pair<uint32_t, uint32_t> build_index(const std::filesystem::path& stem_in, 
    return {ci.first_block, ci.last_block};
 }
 
-uint64_t truncate_log(const std::filesystem::path& stem_in, uint32_t last_block_to_keep,
-                      const progress_func& progress) {
-   const std::filesystem::path stem = normalize_stem(stem_in);
-   fc::random_access_file      log  = open_log_readonly(stem);
-   const uint64_t              size = log.size();
-   const endpoints             e    = probe_endpoints(log, size);
-
-   SYS_ASSERT(e.valid_first && e.tail_ok, chain::plugin_exception, "{}.log is damaged; run repair instead of trim",
-              stem.string());
-   SYS_ASSERT(!e.pruned, chain::plugin_exception, "{}.log is pruned; vacuum it first", stem.string());
-   SYS_ASSERT(last_block_to_keep >= e.first_block && last_block_to_keep <= e.last_block, chain::plugin_exception,
-              "block {} is outside the {}-{} range of {}.log", last_block_to_keep, e.first_block, e.last_block,
-              stem.string());
-   if(last_block_to_keep == e.last_block)
-      return 0;
-
-   position_lookup lookup(log, size, e, stem, progress);
-   const uint64_t  new_size = lookup.entry_end_of(last_block_to_keep);
-
-   {
-      fc::random_access_file rw_log(log_path_of(stem));
-      rw_log.resize(new_size);
-   }
-   if(lookup.used_file_index()) {
-      //the on-disk index was validated; kept entries' positions are unchanged, so shrinking suffices
-      fc::random_access_file index(index_path_of(stem));
-      index.resize((uint64_t(last_block_to_keep) - e.first_block + 1) * sizeof(uint64_t));
-   } else {
-      lookup.computed->slots.resize(uint64_t(last_block_to_keep) - lookup.computed->index_first + 1);
-      lookup.computed->last_block = last_block_to_keep;
-      write_index_file(index_path_of(stem), *lookup.computed);
-   }
-   return size - new_size;
-}
-
 uint64_t extract_blocks(const std::filesystem::path& src_stem_in, const std::filesystem::path& dst_stem_in,
                         uint32_t first_block, uint32_t last_block, const progress_func& progress) {
    const std::filesystem::path src_stem = normalize_stem(src_stem_in);
    const std::filesystem::path dst_stem = normalize_stem(dst_stem_in);
-   SYS_ASSERT(first_block <= last_block, chain::plugin_exception, "first block {} is after last block {}",
-              first_block, last_block);
 
    fc::random_access_file src  = open_log_readonly(src_stem);
    const uint64_t         size = src.size();
@@ -907,9 +906,7 @@ uint64_t extract_blocks(const std::filesystem::path& src_stem_in, const std::fil
    SYS_ASSERT(e.valid_first && e.tail_ok, chain::plugin_exception, "{}.log is damaged; repair it first",
               src_stem.string());
    SYS_ASSERT(!e.pruned, chain::plugin_exception, "{}.log is pruned; vacuum it first", src_stem.string());
-   SYS_ASSERT(first_block >= e.first_block && last_block <= e.last_block, chain::plugin_exception,
-              "blocks {}-{} are outside the {}-{} range of {}.log", first_block, last_block, e.first_block,
-              e.last_block, src_stem.string());
+   assert_range_in_log(e, first_block, last_block, src_stem);
 
    position_lookup lookup(src, size, e, src_stem, progress);
    const uint64_t  begin_pos = lookup.entry_pos_of(first_block);
@@ -924,11 +921,12 @@ uint64_t extract_blocks(const std::filesystem::path& src_stem_in, const std::fil
    return end_pos - begin_pos;
 }
 
-uint64_t trim_front(const std::filesystem::path& stem_in, uint32_t first_block_to_keep,
-                    const progress_func& progress) {
+uint64_t trim_log(const std::filesystem::path& stem_in, std::optional<uint32_t> first_block_to_keep,
+                  std::optional<uint32_t> last_block_to_keep, const progress_func& progress) {
    const std::filesystem::path stem = normalize_stem(stem_in);
 
-   uint32_t last_block;
+   uint32_t first;
+   uint32_t last;
    uint64_t old_size;
    {
       fc::random_access_file log = open_log_readonly(stem);
@@ -937,19 +935,20 @@ uint64_t trim_front(const std::filesystem::path& stem_in, uint32_t first_block_t
       SYS_ASSERT(e.valid_first && e.tail_ok, chain::plugin_exception, "{}.log is damaged; run repair instead of trim",
                  stem.string());
       SYS_ASSERT(!e.pruned, chain::plugin_exception, "{}.log is pruned; vacuum it first", stem.string());
-      SYS_ASSERT(first_block_to_keep >= e.first_block && first_block_to_keep <= e.last_block, chain::plugin_exception,
-                 "block {} is outside the {}-{} range of {}.log", first_block_to_keep, e.first_block, e.last_block,
-                 stem.string());
-      if(first_block_to_keep == e.first_block)
-         return 0;
-      last_block = e.last_block;
+      first = first_block_to_keep.value_or(e.first_block);
+      last  = last_block_to_keep.value_or(e.last_block);
+      assert_range_in_log(e, first, last, stem);
+
+      if(first == e.first_block)
+         return last == e.last_block ? 0 : truncate_after(log, old_size, e, stem, last, progress);
    }
 
+   //a front trim copies the kept range, so it drops any trimmed tail in the same pass
    std::filesystem::path tmp_stem = stem;
    tmp_stem += std::string(tmp_suffix);
    remove_bundle(tmp_stem);
 
-   const uint64_t bytes = extract_blocks(stem, tmp_stem, first_block_to_keep, last_block, progress);
+   const uint64_t bytes = extract_blocks(stem, tmp_stem, first, last, progress);
 
    //the .log and .index renames are not atomic as a pair; a crash between them leaves the new log
    // beside the old index, but state_history_log regenerates a wrong-sized index on its next open,
@@ -1165,7 +1164,7 @@ repair_report repair_log(const std::filesystem::path& stem_in, repair_mode mode,
               "salvaged range {}-{} does not match the scan's {}-{}", got_first, got_last, rep.first_block,
               rep.last_block);
    if(!dst_stem_in) {
-      //as in trim_front, the two renames are not atomic as a pair; a crash between them leaves a
+      //as in trim_log, the two renames are not atomic as a pair; a crash between them leaves a
       // wrong-sized index that state_history_log regenerates on next open, so the bundle self-heals
       std::filesystem::rename(log_path_of(dst_stem), log_path_of(stem));
       std::filesystem::rename(index_path_of(dst_stem), index_path_of(stem));

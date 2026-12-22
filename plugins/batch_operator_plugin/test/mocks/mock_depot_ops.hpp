@@ -91,6 +91,7 @@ public:
       const chain_knobs knobs = knobs_of(chain_code);
       return knobs.elected || knobs.on_duty_while_paused;
    }
+   bool is_in_announced_group(uint64_t chain_code) const override { return knobs_of(chain_code).in_announced_group; }
    uint32_t current_epoch(uint64_t chain_code) const override { return knobs_of(chain_code).epoch; }
    /// The chain's `late_window_remaining` while it owes a late delivery, else zero.
    fc::microseconds late_window_left(uint64_t chain_code) const override {
@@ -136,6 +137,8 @@ public:
       bool             next_group_reports    = false;
       /// Whether `is_on_duty` answers true without `elected`: the operator sits on duty in a chain a dispute pauses.
       bool             on_duty_while_paused  = false;
+      /// What `is_in_announced_group` answers: the operator sits in the group taking duty at the next advance.
+      bool             in_announced_group    = false;
    };
 
    // Knobs callers can set before driving the job under test. They answer for
@@ -148,6 +151,7 @@ public:
    fc::microseconds late_window_remaining = default_late_window_remaining;
    bool             next_group_reports    = false;
    bool             on_duty_while_paused  = false;
+   bool             in_announced_group    = false;
    /// What `deliver_to_depot` answers once it records the call.
    sysio::push_outcome deliver_outcome = sysio::push_outcome::accepted;
    /// What `report_backlog` answers once it records the call.
@@ -198,7 +202,8 @@ private:
                          .chain_minimum         = chain_minimum,
                          .late_window_remaining = late_window_remaining,
                          .next_group_reports    = next_group_reports,
-                         .on_duty_while_paused  = on_duty_while_paused};
+                         .on_duty_while_paused  = on_duty_while_paused,
+                         .in_announced_group    = in_announced_group};
    }
 
    mutable std::mutex _mx;

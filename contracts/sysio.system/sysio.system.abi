@@ -109,16 +109,8 @@
             "base": "",
             "fields": [
                 {
-                    "name": "max_permissions",
+                    "name": "max_account_bytes",
                     "type": "uint32"
-                },
-                {
-                    "name": "max_links",
-                    "type": "uint32"
-                },
-                {
-                    "name": "max_total_bytes",
-                    "type": "uint64?"
                 }
             ]
         },
@@ -304,10 +296,6 @@
                 },
                 {
                     "name": "max_transaction_lifetime",
-                    "type": "uint32"
-                },
-                {
-                    "name": "max_transaction_delay",
                     "type": "uint32"
                 },
                 {
@@ -1464,16 +1452,8 @@
             "base": "",
             "fields": [
                 {
-                    "name": "max_permissions",
+                    "name": "max_account_bytes",
                     "type": "uint32"
-                },
-                {
-                    "name": "max_links",
-                    "type": "uint32"
-                },
-                {
-                    "name": "max_total_bytes",
-                    "type": "uint64?"
                 }
             ]
         },
@@ -2745,6 +2725,10 @@
         {
             "name": "viewnodedist",
             "result_type": "node_claim_result"
+        },
+        {
+            "name": "votesnaphash",
+            "result_type": "snap_record?"
         },
         {
             "name": "getpeerkeys",

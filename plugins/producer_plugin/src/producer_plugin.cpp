@@ -303,19 +303,20 @@ struct block_time_tracker {
       last_time_point = now;
    }
 
-   void populate_speculative_block_metrics(uint32_t block_num, account_name producer, const fc::time_point& now,
-                                           speculative_block_metrics& metrics) {
-      metrics.block_producer        = producer;
-      metrics.block_num             = block_num;
-      metrics.block_total_time_us   = (now - clear_time_point).count();
-      metrics.block_idle_us         = block_idle_time.count();
-      metrics.num_success_trx       = trx_success_num;
-      metrics.success_trx_time_us   = trx_success_time.count();
-      metrics.num_fail_trx          = trx_fail_num;
-      metrics.fail_trx_time_us      = trx_fail_time.count();
-      metrics.num_transient_trx     = transient_trx_num;
-      metrics.transient_trx_time_us = transient_trx_time.count();
-      metrics.block_other_time_us   = other_time.count();
+   /// @return the time tracked for block @p block_num of @p producer up to @p now
+   producer_plugin::block_time_metrics to_block_time_metrics(uint32_t block_num, account_name producer,
+                                                             const fc::time_point& now) const {
+      return {.block_producer     = producer,
+              .block_num          = block_num,
+              .block_total_time   = now - clear_time_point,
+              .block_idle_time    = block_idle_time,
+              .num_success_trx    = trx_success_num,
+              .success_trx_time   = trx_success_time,
+              .num_fail_trx       = trx_fail_num,
+              .fail_trx_time      = trx_fail_time,
+              .num_transient_trx  = transient_trx_num,
+              .transient_trx_time = transient_trx_time,
+              .block_other_time   = other_time};
    }
 
    void report(uint32_t block_num, account_name producer, const fc::time_point& now) {
@@ -434,6 +435,13 @@ struct implicit_production_pause_vote_tracker {
 
    vote_track_mode get_vote_track_mode() const {
       return _vote_track_mode.load(std::memory_order_relaxed);
+   }
+
+   /// @return the vote timeout that pauses production, empty when the pause is disabled
+   std::optional<fc::microseconds> get_vote_timeout() const {
+      if (get_vote_track_mode() == vote_track_mode::disabled)
+         return {};
+      return _vt.get_vote_timeout();
    }
 
    static bool is_active(vote_track_mode vtm) {
@@ -790,7 +798,7 @@ public:
    producer_plugin::runtime_options get_runtime_options() const {
       return {_max_transaction_time_ms,
               _max_irreversible_block_age_us.count() < 0 ? -1 : _max_irreversible_block_age_us.count() / 1'000'000,
-              get_produce_block_offset().count() / 1'000,
+              _produce_block_offset.count() / 1'000,
               chain_plug->chain().get_subjective_cpu_leeway() ? chain_plug->chain().get_subjective_cpu_leeway()->count()
                                                               : std::optional<int32_t>(),
               chain_plug->chain().get_greylist_limit()};
@@ -850,8 +858,8 @@ public:
    subjective_exempt_db                              _subjective_exempt_db;
    fc::microseconds                                  _max_irreversible_block_age_us;
    block_num_type                                    _max_reversible_blocks{3600}; // pause production when reached (30 minutes)
-   // produce-block-offset is in terms of the complete round, internally use calculated value for each block of round
-   fc::microseconds                                  _produce_block_cpu_effort;
+   // produce-block-offset-ms, in terms of the complete round; see produce_block_cpu_effort() for each block's share
+   fc::microseconds                                  _produce_block_offset;
    fc::time_point                                    _pending_block_deadline;
    uint32_t                                          _max_block_cpu_usage_threshold_us            = 0;
    uint32_t                                          _max_block_net_usage_threshold_bytes         = 0;
@@ -908,7 +916,8 @@ public:
    static constexpr auto _snapshot_provider_reused_request_log =
       "Snapshot provider mode: reusing persisted snapshot request {} (cadence {}, start {}, end {})";
 
-   std::function<void(speculative_block_metrics)> _update_speculative_block_metrics;
+   std::function<void(const producer_plugin::block_time_metrics&)> _update_produced_block_time_metrics;
+   std::function<void(const producer_plugin::block_time_metrics&)> _update_speculative_block_metrics;
 
    // ro for read-only
    struct ro_trx_t {
@@ -978,16 +987,19 @@ public:
    void repost_exhausted_transactions(const fc::time_point& deadline);
    bool push_read_only_transaction(transaction_metadata_ptr trx, next_function<transaction_trace_ptr> next);
 
-   void set_produce_block_offset(uint32_t produce_block_offset_ms) {
-      SYS_ASSERT(produce_block_offset_ms < (config::producer_repetitions * config::block_interval_ms), plugin_config_exception,
-                 "produce-block-offset-ms {} must be [0 - {})",
+   /// @return @p produce_block_offset_ms as a duration
+   /// @throws plugin_config_exception unless it is shorter than a production round
+   static fc::microseconds checked_produce_block_offset(int64_t produce_block_offset_ms) {
+      SYS_ASSERT(produce_block_offset_ms >= 0 &&
+                    produce_block_offset_ms < config::producer_repetitions * config::block_interval_ms,
+                 plugin_config_exception, "produce-block-offset-ms {} must be [0 - {})",
                  produce_block_offset_ms, config::producer_repetitions * config::block_interval_ms);
-      _produce_block_cpu_effort = fc::microseconds(config::block_interval_us - (produce_block_offset_ms*1000 / config::producer_repetitions) );
+      return fc::milliseconds(produce_block_offset_ms);
    }
 
-   fc::microseconds get_produce_block_offset() const {
-      return fc::milliseconds( (config::block_interval_ms * config::producer_repetitions) -
-                               ((_produce_block_cpu_effort.count() / 1000) * config::producer_repetitions) );
+   /// @return the time each block of a round may take, so the round leaves produce-block-offset-ms at its end
+   fc::microseconds produce_block_cpu_effort() const {
+      return fc::microseconds(config::block_interval_us - _produce_block_offset.count() / config::producer_repetitions);
    }
 
    bool implicitly_paused() const {
@@ -1060,11 +1072,8 @@ public:
       if (block_info) {
          auto[block_num, block_producer] = *block_info;
          fc::time_point now = fc::time_point::now();
-         if (_update_speculative_block_metrics) {
-            speculative_block_metrics metrics;
-            _time_tracker.populate_speculative_block_metrics(block_num, block_producer, now, metrics);
-            _update_speculative_block_metrics(metrics);
-         }
+         if (_update_speculative_block_metrics)
+            _update_speculative_block_metrics(_time_tracker.to_block_time_metrics(block_num, block_producer, now));
          _time_tracker.report(block_num, block_producer, now);
       }
       _time_tracker.clear();
@@ -1633,7 +1642,7 @@ void producer_plugin_impl::plugin_initialize(const boost::program_options::varia
    _account_fails.set_max_failures_per_account(options.at("subjective-account-max-failures").as<uint32_t>(),
                                                subjective_account_max_failures_window_size);
 
-   set_produce_block_offset(options.at("produce-block-offset-ms").as<uint32_t>());
+   _produce_block_offset = checked_produce_block_offset(options.at("produce-block-offset-ms").as<uint32_t>());
 
    _max_block_cpu_usage_threshold_us = options.at("max-block-cpu-usage-threshold-us").as<uint32_t>();
    SYS_ASSERT(_max_block_cpu_usage_threshold_us < config::block_interval_us,
@@ -1800,7 +1809,8 @@ void producer_plugin_impl::plugin_initialize(const boost::program_options::varia
       }
    }
 
-   auto production_pause_vote_timeout = fc::microseconds(options.at("production-pause-vote-timeout-ms").as<uint32_t>() * 1000u);
+   const fc::microseconds production_pause_vote_timeout =
+      fc::milliseconds(options.at("production-pause-vote-timeout-ms").as<uint32_t>());
    _implicit_pause_vote_tracker.init(chain, _producers, production_pause_vote_timeout);
 
    _snapshot_scheduler.set_db_path(_snapshots_dir);
@@ -2020,9 +2030,22 @@ bool producer_plugin::paused() const {
    return my->_pause_production || my->implicitly_paused();
 }
 
+std::optional<fc::microseconds> producer_plugin::get_production_pause_vote_timeout() const {
+   return my->_implicit_pause_vote_tracker.get_vote_timeout();
+}
+
 void producer_plugin_impl::update_runtime_options(const producer_plugin::runtime_options& options) {
-   chain::controller& chain             = chain_plug->chain();
-   bool               check_speculating = false;
+   chain::controller& chain = chain_plug->chain();
+
+   // Check every field before changing any, so a rejected request changes nothing. set_greylist_limit checks its
+   // argument before storing it, which makes it the last check and the first change.
+   std::optional<fc::microseconds> produce_block_offset;
+   if (options.produce_block_offset_ms) {
+      produce_block_offset = checked_produce_block_offset(*options.produce_block_offset_ms);
+   }
+   if (options.greylist_limit) {
+      chain.set_greylist_limit(*options.greylist_limit);
+   }
 
    if (options.max_transaction_time) {
       _max_transaction_time_ms = *options.max_transaction_time;
@@ -2030,24 +2053,19 @@ void producer_plugin_impl::update_runtime_options(const producer_plugin::runtime
 
    if (options.max_irreversible_block_age) {
       _max_irreversible_block_age_us = fc::seconds(*options.max_irreversible_block_age);
-      check_speculating              = true;
    }
 
-   if (options.produce_block_offset_ms) {
-      set_produce_block_offset(*options.produce_block_offset_ms);
-   }
-
-   if (check_speculating && in_speculating_mode()) {
-      abort_block();
-      schedule_production_loop();
+   if (produce_block_offset) {
+      _produce_block_offset = *produce_block_offset;
    }
 
    if (options.subjective_cpu_leeway_us) {
       chain.set_subjective_cpu_leeway(fc::microseconds(*options.subjective_cpu_leeway_us));
    }
 
-   if (options.greylist_limit) {
-      chain.set_greylist_limit(*options.greylist_limit);
+   if (options.max_irreversible_block_age && in_speculating_mode()) {
+      abort_block();
+      schedule_production_loop();
    }
 }
 
@@ -2506,7 +2524,7 @@ producer_plugin_impl::determine_pending_block_mode(const fc::time_point& now,
 
    // Calculate block deadline for both produced blocks and speculative blocks. Even though speculative blocks are
    // ephemeral, re-start them at block intervals so that speculative transactions execute with current block times.
-   _pending_block_deadline = block_timing_util::calculate_producing_block_deadline(_produce_block_cpu_effort, block_time);
+   _pending_block_deadline = block_timing_util::calculate_producing_block_deadline(produce_block_cpu_effort(), block_time);
    if (in_speculating_mode()) { // if we are producing, then produce block even if deadline has passed
       // For a speculative block there is no reason to start a block that will immediately be re-started.
       // Normally a block should come in during this time; if not, create a speculative block every block_interval_ms.
@@ -3180,7 +3198,7 @@ void producer_plugin_impl::schedule_production_loop() {
       if (is_configured_producer() && !production_disabled_by_policy()) {
          chain::controller& chain = chain_plug->chain();
          fc_dlog(_log, "Waiting till another block is received and scheduling Speculative/Production Change");
-         auto wake_time = block_timing_util::calculate_producer_wake_up_time(_produce_block_cpu_effort, chain.head().block_num(), calculate_pending_block_time(),
+         auto wake_time = block_timing_util::calculate_producer_wake_up_time(produce_block_cpu_effort(), chain.head().block_num(), calculate_pending_block_time(),
                                                                              _producers, chain.head_active_producers().producers);
          schedule_delayed_production_loop(this->weak_from_this(), wake_time);
       } else {
@@ -3217,7 +3235,7 @@ void producer_plugin_impl::schedule_maybe_produce_block(bool exhausted) {
 
    assert(in_producing_mode());
    // we succeeded but block may be exhausted
-   auto deadline = block_timing_util::calculate_producing_block_deadline(_produce_block_cpu_effort, chain.pending_block_time());
+   auto deadline = block_timing_util::calculate_producing_block_deadline(produce_block_cpu_effort(), chain.pending_block_time());
 
    if (!exhausted && deadline > fc::time_point::now()) {
       // ship this block off no later than its deadline
@@ -3367,6 +3385,10 @@ void producer_plugin_impl::produce_block() {
       _producing_round->signed_blocks.push_back({chain.head().id(), new_b->previous});
    fc::time_point now = fc::time_point::now();
    _time_tracker.add_other_time(now);
+   if (_update_produced_block_time_metrics) {
+      _update_produced_block_time_metrics(
+         _time_tracker.to_block_time_metrics(new_b->block_num(), new_b->producer, now));
+   }
    _time_tracker.report(new_b->block_num(), new_b->producer, now);
    _time_tracker.clear();
 }
@@ -3652,7 +3674,12 @@ const std::set<account_name>& producer_plugin::producer_accounts() const {
    return my->_producers;
 }
 
-void producer_plugin::register_update_speculative_block_metrics(std::function<void(speculative_block_metrics)> && fun) {
+void producer_plugin::register_update_produced_block_time_metrics(
+   std::function<void(const block_time_metrics&)>&& fun) {
+   my->_update_produced_block_time_metrics = std::move(fun);
+}
+
+void producer_plugin::register_update_speculative_block_metrics(std::function<void(const block_time_metrics&)>&& fun) {
    my->_update_speculative_block_metrics = std::move(fun);
 }
 

@@ -2,6 +2,7 @@
 #include "sysio.system/native.hpp"
 #include "sysio.system/emissions.hpp"
 
+#include <sysio.andon/sysio.andon.hpp>
 #include <sysio.authex/sysio.authex.hpp>
 #include <sysio.opp.common/evm_address.hpp>
 #include <sysio.opp.common/secp256k1_point.hpp>
@@ -43,6 +44,12 @@ namespace sysio {
 
         /// sysio's account-creation RAM pool takes 1/10 of every tier-1 allocation, carved out at activateroa.
         constexpr int64_t SYSIO_POOL_SHARE_DIVISOR{10};
+
+        /// `sysio.andon::pullacct`, which newuser sends when the account-creation rate reaches its threshold.
+        constexpr name ANDON_PULLACCT = "pullacct"_n;
+        /// The permission newuser declares on sysio.andon for that inline pull. sysio.roa is privileged, so the
+        /// chain skips the authority check, but the declared permission must exist.
+        constexpr name ANDON_PULL_PERMISSION = "active"_n;
 
         /// Maximum number of generated account names checked before newuser gives up.
         constexpr uint32_t MAX_ACCOUNT_NAME_ATTEMPTS{100};
@@ -679,10 +686,37 @@ namespace sysio {
     void roa::nodeownreg(const name& owner, const uint8_t& tier, const public_key& eth_pub_key,
                          const public_key& wire_pub_key,
                          const bytes& eth_address) {
-        // One authenticated depot claim owns creation and registration. Existing accounts are
-        // never eligible, even when the payload copies their public active key.
         require_auth(get_self());
+        register_node(owner, tier, eth_pub_key, wire_pub_key, eth_address);
+    }
 
+    void roa::regnodev2(checksum256 commit_id, name owner, uint8_t tier, const public_key& eth_pub_key,
+                       const public_key& wire_pub_key, const bytes& eth_address) {
+        require_auth(get_self());
+        node_results_t results(get_self());
+        auto by_commit = results.get_index<"bycommit"_n>();
+        if (by_commit.find(commit_id) != by_commit.end()) return;
+
+        const auto reason = register_node(owner, tier, eth_pub_key, wire_pub_key, eth_address);
+        record_node_result(commit_id, owner, tier, reason);
+    }
+
+    void roa::rejectnode(checksum256 commit_id, name owner, uint8_t tier) {
+        require_auth(get_self());
+        record_node_result(commit_id, owner, tier, reject_reason::NODE_OWNER_REJECT_REASON_INVALID_COMMIT);
+    }
+
+    void roa::record_node_result(checksum256 commit_id, name owner, uint8_t tier, reject_reason reason) {
+        node_results_t results(get_self());
+        auto by_commit = results.get_index<"bycommit"_n>();
+        if (by_commit.find(commit_id) != by_commit.end()) return;
+        uint64_t sequence = 1;
+        if (results.cbegin() != results.cend()) sequence = (--results.cend())->sequence + 1;
+        results.emplace(RAM_PAYER, node_result_key{sequence}, node_result{sequence, commit_id, owner, tier, reason});
+    }
+
+    roa::reject_reason roa::register_node(const name& owner, uint8_t tier, const public_key& eth_pub_key,
+                                        const public_key& wire_pub_key, const bytes& eth_address) {
         // ---- Envelope / system invariants (depot misuse) ----
         // Trust-OPP: well-formed traffic cannot trip these, so a failure means the depot has a bug
         // or the system is misconfigured -- abort loudly. These are NOT claim-payload errors.
@@ -714,19 +748,19 @@ namespace sysio {
         // transaction commits and the failure is queryable on Wire (no outbound error attestation).
 
         if (!valid_name_for_tier(owner, tier)) {
-            record_nodereg(owner, tier, REJECTED, NAME_INVALID, gen);
-            return;
+            record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_NAME_INVALID, gen);
+            return reject_reason::NODE_OWNER_REJECT_REASON_NAME_INVALID;
         }
 
         // Preserve the duplicate outcome for an already registered owner.
         nodeowners_t nodeowners(get_self(), gen);
         if (nodeowners.contains(nodeowner_key{owner.value})) {
-            record_nodereg(owner, tier, REJECTED, DUPLICATE, gen);
-            return;
+            record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_DUPLICATE, gen);
+            return reject_reason::NODE_OWNER_REJECT_REASON_DUPLICATE;
         }
         if (is_account(owner)) {
-            record_nodereg(owner, tier, REJECTED, ACCOUNT_EXISTS, gen);
-            return;
+            record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS, gen);
+            return reject_reason::NODE_OWNER_REJECT_REASON_ACCOUNT_EXISTS;
         }
         // A trusted import may have recorded a link before account creation. Never confirm
         // against a different depositor identity; recordlink intentionally keeps an existing link.
@@ -735,13 +769,13 @@ namespace sysio {
             auto by_namechain = links.get_index<"bynamechain"_n>();
             auto it = by_namechain.find(to_namechain_key(owner, opp::types::ChainKind::CHAIN_KIND_EVM));
             if (it != by_namechain.end() && it->pub_key != eth_pub_key) {
-                record_nodereg(owner, tier, REJECTED, LINK_KEY_MISMATCH, gen);
-                return;
+                record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_LINK_KEY_MISMATCH, gen);
+                return reject_reason::NODE_OWNER_REJECT_REASON_LINK_KEY_MISMATCH;
             }
         }
         if (nodeowner_count(get_self(), gen, tier) >= nodeowner_cap(tier)) {
-            record_nodereg(owner, tier, REJECTED, TIER_CAP_REACHED, gen);
-            return;
+            record_nodereg(owner, tier, REJECTED, reject_reason::NODE_OWNER_REJECT_REASON_TIER_CAP_REACHED, gen);
+            return reject_reason::NODE_OWNER_REJECT_REASON_TIER_CAP_REACHED;
         }
 
         // Allocation must run after the queued native newaccount. All effects, including the
@@ -759,8 +793,9 @@ namespace sysio {
                std::make_tuple(owner, opp::types::ChainKind::CHAIN_KIND_EVM, eth_pub_key,
                                eth_address)).send();
 
-        record_nodereg(owner, tier, CONFIRMED, NONE, gen);
-    };
+        record_nodereg(owner, tier, CONFIRMED, reject_reason::NODE_OWNER_REJECT_REASON_NONE, gen);
+        return reject_reason::NODE_OWNER_REJECT_REASON_NONE;
+    }
 
     void roa::nodeownfin(const name& owner, const uint8_t& tier) {
         require_auth(get_self());
@@ -771,7 +806,7 @@ namespace sysio {
 
     // ---- Private Helper Function ----
 
-    void roa::record_nodereg(const name& owner, uint8_t tier, uint8_t status, uint8_t reason,
+    void roa::record_nodereg(const name& owner, uint8_t tier, uint8_t status, reject_reason reason,
                              uint8_t network_gen) {
         nodeownerreg_t nodereg(get_self(), network_gen);
         auto reg_key = nodeownerreg_key{owner.value};
@@ -935,6 +970,9 @@ namespace sysio {
 
        check(is_tier1_node_owner(creator, state.network_gen), "Creator is not a registered tier-1 node owner");
 
+        // Account creation stops for everyone while the account-creation cord is pulled.
+        const auto clears = andon::check_account_creation_clear(andon::ANDON_ACCOUNT);
+
         // Hold the creator to its account limit before doing any work for the new account.
         sponsorcount_t sponsorships(get_self(), state.network_gen);
         auto sponsorship = get_sponsorship(sponsorships, creator);
@@ -1041,7 +1079,66 @@ namespace sysio {
             row.ram_weight.amount += ram_weight_amount;
         });
 
+        record_account_creation(clears);
+
         return new_username;
+    }
+
+    void roa::setacctrate(uint64_t threshold, uint32_t window_sec) {
+        require_auth(get_self());
+
+        check(threshold > 0, "threshold must be positive");
+        check(window_sec > 0 && window_sec % ACCOUNT_RATE_BUCKETS == 0, [] {
+            return "window_sec must be a positive multiple of " + std::to_string(ACCOUNT_RATE_BUCKETS);
+        });
+
+        acctratecfg_t config(get_self());
+        if (config.get_or_default(account_rate_config{}).window_sec != window_sec)
+            acctrate_t(get_self()).remove();
+
+        config.set(account_rate_config{
+            .threshold  = threshold,
+            .window_sec = window_sec,
+        }, RAM_PAYER);
+    }
+
+    void roa::record_account_creation(uint64_t clears) {
+        const auto config = acctratecfg_t(get_self()).get_or_default(account_rate_config{});
+        const uint32_t bucket_sec = config.window_sec / ACCOUNT_RATE_BUCKETS;
+        const time_point now = current_time_point();
+        const uint64_t now_bucket = static_cast<uint64_t>(now.sec_since_epoch()) / bucket_sec;
+
+        acctrate_t rate_table(get_self());
+        auto window = rate_table.get_or_default(account_rate_window{});
+
+        // Each clear starts a new window exactly once: the accounts that pulled the cord, and any made before
+        // governance cleared it, never count toward the next pull. Matching the cord's clear count rather than
+        // comparing times keeps every account made after a clear counted and tells apart clears in one block.
+        const bool new_clear = clears != window.clears_seen;
+
+        if (window.bucket_sec != bucket_sec || new_clear || now_bucket - window.head_bucket >= ACCOUNT_RATE_BUCKETS) {
+            window.bucket_sec = bucket_sec;
+            window.counts.assign(ACCOUNT_RATE_BUCKETS, 0);
+            window.clears_seen = clears;
+        } else {
+            // Zero the buckets between the last count and now, which the ring still holds from a window ago.
+            for (uint64_t bucket = window.head_bucket + 1; bucket <= now_bucket; ++bucket)
+                window.counts[bucket % ACCOUNT_RATE_BUCKETS] = 0;
+        }
+        window.head_bucket = now_bucket;
+        window.counts[now_bucket % ACCOUNT_RATE_BUCKETS] += 1;
+        rate_table.set(window, RAM_PAYER);
+
+        uint64_t created = 0;
+        for (const uint64_t count : window.counts) created += count;
+        if (created < config.threshold) return;
+
+        const std::string reason = "account creation rate reached " + std::to_string(created) +
+                                   " newuser accounts in " + std::to_string(config.window_sec) + " s (threshold " +
+                                   std::to_string(config.threshold) + ")";
+        print("sysio.roa::newuser: ", reason, "; pulling the account-creation cord\n");
+        action(permission_level{andon::ANDON_ACCOUNT, ANDON_PULL_PERMISSION}, andon::ANDON_ACCOUNT, ANDON_PULLACCT,
+               std::make_tuple(reason)).send();
     }
 
     void roa::setacctlim(uint64_t default_limit, uint32_t max_raise_multiplier_bps) {

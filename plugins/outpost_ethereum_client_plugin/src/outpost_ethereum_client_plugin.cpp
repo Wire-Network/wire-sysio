@@ -39,13 +39,9 @@ constexpr auto chain_id_resolution_max_backoff = fc::seconds(1);
 constexpr std::string_view cli_transaction_policy_client_id = "cli-client";
 constexpr auto unavailable_policy_limit = "n/a";
 constexpr auto chain_id_log_interval = fc::seconds(30);
-constexpr std::string_view outbound_http_failure_prefix = "Outbound HTTP ";
-constexpr std::string_view http_status_detail_prefix = "failed with status ";
-constexpr size_t http_status_code_width = 3;
 constexpr std::string_view standard_exception_cause = "std_exception";
 constexpr std::string_view invalid_rpc_response_cause = "invalid_rpc_response";
 constexpr std::string_view fc_exception_cause_prefix = "fc_exception:";
-constexpr std::string_view configuration_chain_id_mismatch_reason = "configuration_chain_id_mismatch";
 
 namespace transaction_policy_field {
 constexpr std::string_view chain_id = "chain_id";
@@ -238,29 +234,8 @@ ethereum_transaction_policy policy_from_configuration(const EvmClientConfigurati
 
 /** Return a bounded transport category without reflecting response bodies or endpoint credentials. */
 std::string sanitized_chain_id_failure_cause(const fc::exception& failure) {
-   const auto message = failure.top_message();
-   for (const auto failure_kind : magic_enum::enum_values<fc::http::failure_kind>()) {
-      const auto failure_name = fc::http::failure_kind_name(failure_kind);
-      const auto marker = std::string(outbound_http_failure_prefix) + std::string(failure_name) + ":";
-      const auto marker_position = message.find(marker);
-      if (marker_position == std::string::npos) continue;
-
-      std::string cause(failure_name);
-      if (failure_kind == fc::http::failure_kind::http_status) {
-         const auto status_position = message.find(
-            http_status_detail_prefix, marker_position + marker.size());
-         if (status_position != std::string::npos) {
-            const auto code_begin = status_position + http_status_detail_prefix.size();
-            const auto code_end = std::min(code_begin + http_status_code_width, message.size());
-            if (code_end - code_begin == http_status_code_width &&
-                std::ranges::all_of(message.substr(code_begin, http_status_code_width),
-                                    [](char digit) { return digit >= '0' && digit <= '9'; })) {
-               cause += ":" + message.substr(code_begin, http_status_code_width);
-            }
-         }
-      }
-      return cause;
-   }
+   if (const std::optional<fc::http::request_failure> request = fc::http::request_failure_of(failure))
+      return fc::http::to_string(*request);
    return std::string{fc_exception_cause_prefix} + failure.name();
 }
 
@@ -385,9 +360,10 @@ client_map load_cli_clients(
                  "Invalid {} spec for client '{}': signature provider id must not be empty",
                  option_name_client,
                  client_id);
-      SYS_ASSERT(!url.empty(),
+      SYS_ASSERT(fc::http::is_supported_endpoint_url(url),
                  chain::plugin_config_exception,
-                 "Invalid {} spec for client '{}': RPC URL must not be empty",
+                 "Invalid {} spec for client '{}': RPC URL must be an http or https URL with a valid host and no "
+                 "fragment",
                  option_name_client,
                  client_id);
 
@@ -499,8 +475,7 @@ public:
    /** Stage unresolved CLI connections alongside immutable pending entries. */
    void set_pending(std::vector<pending_client> pending) { _pending = std::move(pending); }
    /** Load and de-duplicate ABI files while preserving their parsed contract definitions. */
-   std::vector<file_abi_contracts_t>
-   load_abi_files(const std::vector<std::filesystem::path>& file_names) {
+   void load_abi_files(const std::vector<std::filesystem::path>& file_names) {
       for (const auto& filename : file_names) {
          FC_ASSERT_FMT(exists(filename), "File does not exist: {}", filename.string());
          auto file_path = std::filesystem::absolute(filename);
@@ -511,7 +486,6 @@ public:
          }
          _abi_files.emplace_back(file_path, fc::network::ethereum::abi::parse_contracts(file_path));
       }
-      return _abi_files;
    }
 
    /** Atomically replace the published client map after initialization succeeds. */
@@ -671,7 +645,8 @@ outpost_ethereum_client_plugin::create_outpost_client(const std::string& eth_cli
               chain::plugin_config_exception,
               "Outpost Ethereum client configuration rejected "
               "(reason_code={},chain={},client_id={},registry_chain_id={},client_chain_id={})",
-              configuration_chain_id_mismatch_reason,
+              client_config::client_config_reason_name(
+                 client_config::client_config_reason::chain_id_registry_mismatch),
               chain_name,
               eth_client_id,
               chain_id,

@@ -255,11 +255,11 @@ set_resource_limits( new_account_name, 0, 0, 0 );
 transfer_ram( get_self(), new_account_name, sysiosystem::newaccount_ram );  // 1144 bytes
 ```
 
-Permissions and action links the account adds later are billed to it by the chain, and sysio sponsors
-them: sysio.system's `updateauth` and `linkauth` handlers move the billed bytes from sysio's pool, up to
-a single-key permission's worth each, for up to 10 permissions and 10 links per account at a time
-(`setauthspon` changes the caps), and return them when the permission or link is removed. See
-`contracts/sysio.system/include/sysio.system/auth_sponsor.hpp`.
+Permissions and action links the account adds later, and keys it adds to `owner` and `active` past the
+one each starts with, are billed to it by the chain, and sysio sponsors them: sysio.system's
+`updateauth` and `linkauth` handlers move the billed bytes from sysio's pool, up to 4,320 bytes per
+account (`setauthspon` changes the allowance), and return them when the permission shrinks or the
+permission or link is removed. See `contracts/sysio.system/include/sysio.system/auth_sponsor.hpp`.
 
 For a **user** account making an ordinary contract-paid call, consensus never consults those zeros.
 It signs, the contract pays, the transaction succeeds. Opt into self-pay and they are consulted like
@@ -377,7 +377,7 @@ owner.
   of `ram_weight` pays for that policy's own row, and 0.0002 SYS more for each policy it then
   issues.
 
-Every other `sysio.roa` row — `roastate`, `acctlimcfg`, `nodeowners`, `nodeownerreg` — is billed
+Every other `sysio.roa` row — `roastate`, `acctlimcfg`, `acctratecfg`, `acctrate`, `nodeowners`, `nodeownerreg` — is billed
 to `sysio`. Membership, the `nodeowners` row, is what confers the ability to issue.
 
 ### What differs between tiers
@@ -408,8 +408,9 @@ already holds, and takes those bytes out of `sysio`'s share. A later redeploy go
 
 `sysio`'s pool is fully funded at activation, whether or not any node owner has registered. At
 1,144 bytes per account it supports roughly 6.04 million accounts. An account that also uses all of
-its sponsored permissions and links takes up to about 4.7 KB more (4,320 bytes moved to it and its
-row in sysio.system), so at full use the pool covers roughly 1.2 million accounts.
+its sponsorship allowance takes about 4.9 KB more: the 4,320 bytes moved to it, plus its row in
+sysio.system at 130 bytes, 16 per sponsored link and 12 per sponsored permission (610 bytes for 30
+links). At full use with 30 links per account, the pool covers roughly 1.1 million accounts.
 
 Rows a node owner causes bill that owner: a policy costs **204 bytes** (a 16-byte key and a 76-byte
 value over `billable_size_v<kv_object>` of 112), a sponsorship **144 bytes** (a 16-byte key and
@@ -820,7 +821,7 @@ The created account has **no CPU/NET policy** — and does not need one, because
 against contracts that carry their own. A user gets an account at no cost to themselves and can
 immediately use every provisioned contract on the network.
 
-Three limits worth knowing:
+Account creation is subject to four limits.
 
 - `newuser` is **tier-1 only**. Tiers 2 and 3 cannot use it.
 - Each tier-1 owner has an **account limit**, so a script that calls `newuser` in a loop stops
@@ -829,6 +830,13 @@ Three limits worth knowing:
   or time gate, but one call can multiply the current limit by at most 1.5, rounded up (the
   multiplier is also set by `setacctlim`, in basis points). An owner's limit is the larger of the
   default and the limit it last raised to, and it applies per network generation.
+- Every tier-1 owner's `newuser` calls together are held to an **account-creation rate**. Because an
+  owner can keep raising its own limit, the limit alone does not stop a compromised tier-1 key. When
+  the network-wide count in a sliding window reaches the threshold (90,000 accounts per 3,600 s, 25 a second,
+  until governance changes it with `setacctrate`), the `newuser` that reaches it pulls the
+  `sysio.andon` account-creation cord, and `newuser` is refused for everyone until a holder of
+  `sysio.andon@clear` clears it. Node-owner registration (`newnameduser`) is not counted and not
+  frozen. See the emergency-stop playbook's account-creation cord section.
 - Ordinary accounts cannot call the native `newaccount` directly: Wire gates it on the declared
   creator being privileged, which replaced Antelope's name-suffix ownership rule. A privileged
   creator that authorized the action can. For applications that means `sysio.roa` — `newuser`, or
@@ -918,8 +926,11 @@ and are omitted.
 | `newuser` | tier-1 node owner | Create a sponsored sub-account |
 | `raiseacctlim` | tier-1 node owner | Raise its own account limit, at most by the configured multiplier |
 | `setacctlim` | `sysio.roa` | Set the default account limit and the raise multiplier |
+| `setacctrate` | `sysio.roa` | Set the `newuser` rate (threshold and window) that pulls the account-creation cord |
 | `newnameduser` | `sysio.roa` | Privileged vanity-account creation; also called internally by `nodeownreg` |
 | `nodeownreg` | `sysio.roa` | Create and register a fresh node-owner account from an OPP attestation |
+| `regnodev2` | `sysio.roa` | Register a tracked Ethereum claim and record its terminal outcome by commitment ID |
+| `rejectnode` | `sysio.roa` | Record `INVALID_COMMIT` for a malformed tracked claim with a usable ID |
 | `nodeownfin` | `sysio.roa`, self-inline only | Allocate a validated claim after native account creation |
 | `forcereg` | `sysio.roa` | Register a node owner directly (governance/bootstrap) |
 | `activateroa` | `sysio.roa` | Activate ROA and set the initial byte price |
@@ -931,6 +942,7 @@ and are omitted.
 |---|---|---|
 | `roastate` | singleton | Activation flag, `total_sys`, `bytes_per_unit`, `network_gen` |
 | `nodeowners` | `network_gen` | Node owner rows: tier, total and allocated SYS |
+| `noderesults` | contract | Sequenced terminal outcomes with a commitment ID, owner, tier and typed reason. Read by `sysio.msgch::buildenv` for Ethereum. |
 | `policies` | issuer | One row per (issuer, owner) pair, billed to the issuer |
 | `sponsorcount` | `network_gen` | Per tier-1 owner: accounts sponsored and the limit it raised to |
 | `acctlimcfg` | singleton | Default account limit and the raise multiplier |
@@ -963,7 +975,7 @@ with executable tests. The transcript blocks reproduce actual test output.*
 ## NFT registration names
 
 Node-owner NFT claims create **new accounts only**.
-`sysio.msgch` dispatches `nodeownreg`, which rejects an existing name with
+`sysio.msgch` dispatches `nodeownreg` or `regnodev2`. Both reject an existing name with
 `ACCOUNT_EXISTS` (7), including when the claim copies its public active key.
 Already registered owners retain the `DUPLICATE` outcome. Rejection records an
 audit row without changing the account authority, AuthEx link or owner allocation.
@@ -974,7 +986,7 @@ the separate privileged governance/bootstrap path. AuthEx `recordlink` remains
 a sibling action of `nodeownfin`, so its DClaim sweep stays within the inline-depth limit.
 
 The Hub checks name availability before BAR commitment; this cannot reserve the
-name against a competing claim. A name taken before depot execution is rejected
-and the NFT remains subject to BAR's existing escrow/recovery rules. This change
-adds no automatic refund or recovery action. Deploy the coupled contracts as
+name against a competing claim. On rejection, the tracked BAR path uses the
+`NODE_OWNER_RESULT` reply for that commitment so the depositor can claim the
+refund. Deploy the coupled contracts as
 specified in [contract upgrade order](contract-upgrade-order.md#wire-439-node-owner-registration).

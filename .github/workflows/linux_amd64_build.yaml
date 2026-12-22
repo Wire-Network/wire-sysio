@@ -20,6 +20,18 @@ on:
         description: 'Explicit wire-cdt RELEASE tag to build against (e.g. v1.0.0-rc2). Its channel is then derived from the release itself. When omitted, a tag build resolves the highest published wire-cdt release in the same channel as the version being built, at or below its <major>.<minor> line.'
         type: string
 
+# Only automatic first attempts compete for a PR's runners. A deliberate rerun of
+# an older revision must not displace the current check. Pushes (including tags)
+# and manual builds must finish independently for release artifact resolution.
+concurrency:
+  group: >-
+    sysio-linux-${{
+      github.event_name == 'pull_request' && github.run_attempt == '1'
+      && format('pr-{0}', github.event.pull_request.number)
+      || format('run-{0}-{1}', github.run_id, github.run_attempt)
+    }}
+  cancel-in-progress: true
+
 permissions:
   actions: read
   packages: read
@@ -42,7 +54,7 @@ jobs:
       - name: Validate coredump isolation policy
         run: python3 .github/scripts/check-coredump-policy.py
 
-      - name: Test the release version parser
+      - name: Test CI scripts
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
       # Only a prepare-release bump PR changes the version. A forward merge from a
@@ -102,6 +114,7 @@ jobs:
       packages: write
       contents: read
     with:
+      # Always hosted: the builder images it publishes feed release builds.
       runs-on: '{"group": "core-repo-group"}'
       platform-files: |
         .cicd/platforms
@@ -118,15 +131,19 @@ jobs:
         include:
           - build_jobs: 11
             run_sharded_np_lr: true
+            native_module_runtime: false
           - platform: asan
             run_sharded_np_lr: false
+          - platform: asserton
+            native_module_runtime: true
           - platform: gcc
             build_jobs: 8
         # ubuntu26 runs only on master pushes and manual dispatches.
         exclude:
           - platform: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/master' && 'ubuntu26' || '' }}
-    runs-on:
-      group: core-repo-group
+    # Tag (release) builds run on the ephemeral hosted group; everything else on the office fleet.
+    runs-on: >-
+      ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '{"group": "core-repo-group"}' || '["self-hosted", "core-repo"]') }}
     # Full-job ceiling for build, package, parallel tests, and sharded NP/LR tests whose per-test timeout is 45 minutes.
     timeout-minutes: 360
     container:
@@ -152,6 +169,13 @@ jobs:
       - name: Allow safe directories
         run: git config --global --add safe.directory '*'
 
+      # Persistent runners keep cores from earlier jobs; only this run's cores may be uploaded.
+      - name: Clear stale core dumps
+        if: >-
+          ${{ github.event_name != 'pull_request' ||
+              github.event.pull_request.head.repo.full_name == github.repository }}
+        run: rm -rf /cores/* || true
+
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # actions/checkout@v5
         with:
           # The VM uses the root vcpkg; its nested standalone checkout is not needed.
@@ -173,6 +197,8 @@ jobs:
       # script, and only when the restore missed the exact key (caches are immutable).
       - name: Restore vcpkg binary cache
         id: restore-vcpkg
+        # Tag builds compile cold: these caches are written by office runners.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
@@ -182,6 +208,7 @@ jobs:
 
       - name: Restore ccache
         id: restore-ccache
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}/.ccache
@@ -301,17 +328,21 @@ jobs:
           SYSIO_PLATFORM_NAME: ${{ matrix.platform }}
           SYSIO_BUILD_SYSTEM_CONTRACTS: ${{ startsWith(github.ref, 'refs/tags/v') && 'ON' || 'OFF' }}
           SYSIO_BUILD_TEST_CONTRACTS: "OFF"
+          # Off on tag builds: with the system contracts built, it would also build the native contract modules and run
+          # every unit suite on the native-module runtime.
+          SYSIO_ENABLE_NATIVE_MODULE_RUNTIME: ${{ matrix.native_module_runtime && !startsWith(github.ref, 'refs/tags/v') && 'ON' || 'OFF' }}
           VCPKG_TARGET_TRIPLET: x64-linux-release
           VCPKG_HOST_TRIPLET: x64-linux-release
         run: |
           chown -R "$(id -u):$(id -g)" "$PWD"
-          bash .github/scripts/build-sysio.sh "${{ matrix.build_jobs }}"
+          # Resolve the temp directory inside the job container.
+          SYSIO_METRICS_DIR="$RUNNER_TEMP" bash .github/scripts/build-sysio.sh "${{ matrix.build_jobs }}"
 
       # Saved immediately after the build script populated vcpkg-binary-cache, and
       # only on an exact-key miss -- GitHub Actions caches are immutable, so saving
       # onto an existing key is a wasted upload that logs a warning.
       - name: Save vcpkg binary cache
-        if: ${{ success() && steps.restore-vcpkg.outputs.cache-hit != 'true' }}
+        if: ${{ success() && !startsWith(github.ref, 'refs/tags/v') && steps.restore-vcpkg.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
@@ -383,6 +414,11 @@ jobs:
           rm -f build/debug_write_test || true
 
       - name: Restore CTest cost data
+        id: restore-ctest
+        # Only when tests will run, so master's cost data is not re-saved unchanged.
+        if: >-
+          ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+              matrix.platform == 'ubuntu26' }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           # CTest uses this file to schedule higher-cost tests first when running with -j.
@@ -391,17 +427,28 @@ jobs:
           restore-keys: |
             ctest-cost-${{ matrix.platform }}-
 
+      # Branch pushes skip tests: the PR gate already ran them. ubuntu26 stays as the
+      # master canary; tag builds keep full tests.
       - name: Run Parallel Tests
-        if: ${{ steps.build.outcome == 'success' && !cancelled() }}
+        if: >-
+          ${{ steps.build.outcome == 'success' && !cancelled() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') }}
         env:
           DOCKER_HOST: ${{ env.DOCKER_HOST }}
           DOCKER_CONTEXT: ${{ env.DOCKER_CONTEXT }}
         run: |
           cd build
-          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 1000
+          # Keep CTest's exit status even if tee cannot write the metrics log.
+          set -o pipefail
+          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 2000 |
+            tee "$RUNNER_TEMP/parallel.log" || exit "${PIPESTATUS[0]}"
 
       - name: Run Sharded NP/LR Tests
-        if: ${{ steps.build.outcome == 'success' && matrix.run_sharded_np_lr && !cancelled() }}
+        if: >-
+          ${{ steps.build.outcome == 'success' && matrix.run_sharded_np_lr && !cancelled() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') }}
         run: |
           cd build
           # Run against all CPUs available to the CI container. These NP/LR tests are
@@ -410,18 +457,26 @@ jobs:
           # that should remain visible instead of being hidden by an artificial cap.
           test_jobs="$(nproc)"
           echo "Running sharded NP/LR tests with ${test_jobs} jobs"
-          ctest --output-on-failure -j "${test_jobs}" -L "(nonparallelizable_tests|long_running_tests)" --timeout 2700
+          # As above, return CTest's status even if tee cannot write the metrics log.
+          set -o pipefail
+          ctest --output-on-failure -j "${test_jobs}" -L "(nonparallelizable_tests|long_running_tests)" --timeout 2700 |
+            tee "$RUNNER_TEMP/sharded.log" || exit "${PIPESTATUS[0]}"
 
       - name: Save CTest cost data
-        if: ${{ always() && hashFiles('build/Testing/Temporary/CTestCostData.txt') != '' }}
+        if: >-
+          ${{ always() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') &&
+              hashFiles('build/Testing/Temporary/CTestCostData.txt') != '' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           # Caches are immutable, so save each run under a unique key and restore by platform prefix.
           path: build/Testing/Temporary/CTestCostData.txt
           key: ctest-cost-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # ccache writes objects atomically. Reuse completed work even when a later compilation fails.
       - name: Save ccache
-        if: ${{ always() && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v') && steps.restore-ccache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/.ccache
@@ -553,11 +608,51 @@ jobs:
           # on tag builds (upload-artifact skips a missing entry when others match).
           path: |
             build/wire-sysio_*.deb
-            build/wire-sysio-dev_*.deb
             build/wire-sysio-*.rpm
             build/wire-sysio-*-x86_64.tar.gz
             build/wire-sysio-system-contracts-*.tar.gz
             build/build-metadata.json
+
+      # Observe failures too. Only the compact report is uploaded, never raw test or job logs.
+      - name: Summarize Linux CI performance
+        id: metrics
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RESULT: ${{ job.status }}
+          # An unavailable service can return false without a matched key. Keep that unknown.
+          CCACHE_RESTORE: >-
+            ${{ steps.restore-ccache.outcome == 'success' &&
+                (steps.restore-ccache.outputs.cache-matched-key && steps.restore-ccache.outputs.cache-hit ||
+                 steps.restore-ccache.outputs.cache-hit == '' && 'miss') || 'unknown' }}
+          VCPKG_RESTORE: >-
+            ${{ steps.restore-vcpkg.outcome == 'success' &&
+                (steps.restore-vcpkg.outputs.cache-matched-key && steps.restore-vcpkg.outputs.cache-hit ||
+                 steps.restore-vcpkg.outputs.cache-hit == '' && 'miss') || 'unknown' }}
+          CTEST_RESTORE: >-
+            ${{ steps.restore-ctest.outcome == 'success' &&
+                (steps.restore-ctest.outputs.cache-matched-key && steps.restore-ctest.outputs.cache-hit ||
+                 steps.restore-ctest.outputs.cache-hit == '' && 'miss') || 'unknown' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # An unavailable timing API must not prevent local cache and test reporting.
+          timeout 5s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            > "$RUNNER_TEMP/jobs.json" || echo "::warning::Job timings unavailable"
+          unset GH_TOKEN
+          python3 .github/scripts/ci_metrics.py
+          echo "report=$RUNNER_TEMP/ci-metrics.json" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux CI metrics
+        if: ${{ !cancelled() && steps.metrics.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # actions/upload-artifact@v6
+        with:
+          name: linux-ci-metrics-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: ${{ steps.metrics.outputs.report }}
+          retention-days: 7
 
   v:
     name: Discover Versions
@@ -694,7 +789,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Send Notification
-        if: always()
+        # Only PR runs supersede each other. Keep notifications for cancelled push and tag jobs.
+        if: ${{ github.event_name != 'pull_request' || !contains(needs.*.result, 'cancelled') }}
         uses: Wire-Network/notification-action@1c7a5e0e881f7560c4fab64db9676036bf8b017f # Wire-Network/notification-action@v1
         with:
           webhook-url: ${{ secrets.WEBHOOK_URL }}

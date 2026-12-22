@@ -68,6 +68,7 @@ Options:
 #include <array>
 #include <bit>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <string>
 #include <string_view>
@@ -158,6 +159,23 @@ bool try_each_type(const std::tuple<Types...>&, auto&& func) {
    }(std::make_index_sequence<sizeof...(Types)>{});
 }
 
+/// Calls `func.template operator()<Type>()` for the member of `Types` whose unqualified name is `type_name`. Returns
+/// false when no member has that name or the call throws.
+template <typename... Types>
+bool try_type_named(const std::tuple<Types...>& types, const std::string& type_name, auto&& func) {
+   return try_each_type(types, [&]<typename Type>() {
+      const std::string demangled = boost::core::demangle(typeid(Type).name());
+      if (demangled.substr(demangled.find_last_of(':') + 1) != type_name)
+         return false;
+      try {
+         func.template operator()<Type>();
+         return true;
+      } catch (...) {
+         return false;
+      }
+   });
+}
+
 FC_DECLARE_EXCEPTION( explained_exception, 9000000, "explained exception, see error log" );
 FC_DECLARE_EXCEPTION( localized_exception, 10000000, "an error occured" );
 #define SYSC_ASSERT( TEST, ... ) \
@@ -190,6 +208,16 @@ std::filesystem::path determine_home_directory()
 std::string clean_output( std::string str ) {
    const bool escape_control_chars = false;
    return fc::escape_string( str, nullptr, escape_control_chars );
+}
+
+/// Writes `content` to the file at `path`, replacing it. Prints an error naming `path` and throws if the file cannot
+/// be opened, written or closed.
+void write_file(const string& path, std::string_view content) {
+   std::ofstream out(path, std::ios::binary);
+   SYSC_ASSERT( out.is_open(), "ERROR: Unable to open ${path} for writing", ("path", path) );
+   out << content;
+   out.close();
+   SYSC_ASSERT( !out.fail(), "ERROR: Unable to write ${path}", ("path", path) );
 }
 
 string default_url = "http://127.0.0.1:8888";
@@ -1894,11 +1922,6 @@ fc::sha256 parse_sha256_hex(std::string text) {
    return fc::sha256(text);
 }
 
-/// The head block time of the node, in milliseconds since the Unix epoch.
-uint64_t head_block_time_ms() {
-   return get_info().head_block_time.time_since_epoch().count() / fc::milliseconds(1).count();
-}
-
 /// `sign em_digest`: sign a 32-byte sha256 digest with an EM key the way nodeop checks an EM transaction signature.
 struct sign_em_digest_subcommand {
    string digest_hex;
@@ -2014,7 +2037,7 @@ constexpr auto action_createlink = "createlink"_n;
 } // namespace authex
 
 /// `system createlink`: link an Ethereum or Solana key to an account. createlink accepts a link only with that key's
-/// signature over `<public key>|<account>|<chain kind>|<nonce>|createlink auth`; this signs it the way the key's
+/// signature over `<public key>|<account>|<chain kind>|<nonce>|<WIRE chain ID>|createlink auth v2`; this signs it the way the key's
 /// wallet would (MetaMask personal_sign for EM, Solana signMessage for ED), through the host helper the contract
 /// tests share, and sends createlink authorized by the account.
 struct createlink_subcommand {
@@ -2042,11 +2065,13 @@ struct createlink_subcommand {
          const auto pub = key.get_public_key();
          // createlink pairs only EM with EVM and ED with SVM: any other key type is refused here, before sending.
          const auto chain_kind = authex_link::chain_kind_for(pub);
-         const uint64_t proof_nonce = nonce_opt->count() > 0 ? nonce : head_block_time_ms();
+         const auto info = get_info();
+         const uint64_t proof_nonce = nonce_opt->count() > 0 ? nonce
+            : info.head_block_time.time_since_epoch().count() / fc::milliseconds(1).count();
          const auto args = fc::mutable_variant_object()
             ("chain_kind", sysio::opp::types::ChainKind_Name(chain_kind))
             ("account", account)
-            ("sig", authex_link::sign(key, account.to_string(), chain_kind, proof_nonce).to_string({}, true))
+            ("sig", authex_link::sign(key, account.to_string(), chain_kind, proof_nonce, info.chain_id).to_string({}, true))
             ("pub_key", pub.to_string({}, true))
             ("nonce", proof_nonce);
          const auto permissions = get_account_permissions(tx_permission, {account, config::active_name});
@@ -2567,10 +2592,9 @@ int main( int argc, char** argv ) {
       fc::read_file_contents(wasm_file_name, wasm_str);
       SYS_ASSERT( !wasm_str.empty(), wasm_file_not_found, "Empty WASM file: {}", wasm_file_name );
       const string binary_wasm_header("\x00\x61\x73\x6d\x01\x00\x00\x00", 8);
-      if(wasm_str.compare(0, 8, binary_wasm_header)) {
-         std::cerr << localized("WARNING: ") << wasm_file_name << localized(" doesn't look like a binary WASM file. Is it something else, like WAST?") << std::endl;
-         return;
-      }
+      SYSC_ASSERT( wasm_str.starts_with(binary_wasm_header),
+                   "ERROR: ${file} doesn't look like a binary WASM file. Is it something else, like WAST?",
+                   ("file", wasm_file_name) );
       auto wasm_hash = fc::sha256::hash(wasm_str.data(), wasm_str.size());
       std::cout << "WASM hash: " << wasm_hash.str() << std::endl;
    });
@@ -2776,17 +2800,22 @@ int main( int argc, char** argv ) {
                                 ("name", n.to_string())("value", n.to_uint64_t())) << std::endl;
          any_success = true;
       } catch (const fc::exception&) {}
-      try {
-         size_t pos = 0;
-         uint64_t v = std::stoull(name_input, &pos, 0);
-         if (pos != name_input.size())
-            throw std::invalid_argument("trailing characters after number");
+      // Unsigned decimal, or hexadecimal with an explicit 0x prefix; no sign, whitespace or octal.
+      std::string_view digits = name_input;
+      int base = 10;
+      if (digits.starts_with("0x") || digits.starts_with("0X")) {
+         digits.remove_prefix(2);
+         base = 16;
+      }
+      uint64_t v = 0;
+      const char* const digits_end = digits.data() + digits.size();
+      const std::from_chars_result parsed = std::from_chars(digits.data(), digits_end, v, base);
+      if (parsed.ec == std::errc{} && parsed.ptr == digits_end) {
          name n{v};
          std::cout << localized("As uint64_t    : ${value} -> sysio::name: \"${name}\"",
                                 ("value", v)("name", n.to_string())) << std::endl;
          any_success = true;
-      } catch (const std::invalid_argument&) {
-      } catch (const std::out_of_range&) {}
+      }
       if (!any_success) {
          std::cerr << localized("ERROR: Input is neither a valid sysio::name nor a uint64_t") << std::endl;
          FC_THROW_EXCEPTION(explained_exception, "invalid name input");
@@ -2812,36 +2841,24 @@ int main( int argc, char** argv ) {
       if (!abi_file.empty()) {
          abi = json::from_file(abi_file).as<abi_def>();
       }
-      try {
-         abi_serializer s = abi ? abi_serializer(*abi, abi_serializer::create_yield_function( abi_serializer_max_time )) : abi_serializer{};
-         auto v = s.variant_to_binary(type, unpacked_json, fc::microseconds::maximum());
-         std::cout << fc::json::to_pretty_string(v) << std::endl;
-         success = true;
-      } catch (...) {}
-      if (!success) {
-         success = try_each_type(try_types{}, [&]<typename Type>() {
-            std::string type_name = boost::core::demangle(typeid(Type).name());
-            type_name = type_name.substr(type_name.find_last_of(':') + 1);
-            if (type == type_name) {
-               try {
-                  Type t;
-                  from_variant(unpacked_json, t);
-                  auto v = fc::raw::pack(t);
-                  std::cout << fc::json::to_pretty_string(v) << std::endl;
-                  return true;
-               } catch (...) {}
-            }
-            return false;
+      const abi_serializer s =
+         abi ? abi_serializer(*abi, abi_serializer::create_yield_function(abi_serializer_max_time))
+             : abi_serializer{};
+      // A built-in type of the same name is used only when the ABI does not define the type.
+      if (s.is_type(type, abi_serializer_max_time)) {
+         try {
+            auto v = s.variant_to_binary(type, unpacked_json, fc::microseconds::maximum());
+            std::cout << fc::json::to_pretty_string(v) << std::endl;
+            success = true;
+         } catch (...) {}
+      } else {
+         success = try_type_named(try_types{}, type, [&]<typename Type>() {
+            Type t;
+            from_variant(unpacked_json, t);
+            std::cout << fc::json::to_pretty_string(fc::raw::pack(t)) << std::endl;
          });
       }
-
-      if (!success) {
-         std::cerr << "ERROR: Unable to convert the JSON";
-         if (!type.empty()) {
-            std::cerr << " to type: " << type;
-         }
-         std::cerr << std::endl;
-      }
+      SYSC_ASSERT( success, "ERROR: Unable to convert the JSON to type: ${type}", ("type", type) );
    });
 
    // unpack hex
@@ -2852,26 +2869,49 @@ int main( int argc, char** argv ) {
    unpack_hex->add_option("--abi-file", abi_file, localized("The abi file that contains --type for unpacking"));
    unpack_hex->callback([&] {
       SYS_ASSERT( packed_hex.size() >= 2, misc_exception, "No packed HEX data found" );
+      SYS_ASSERT( packed_hex.size() % 2 == 0, misc_exception, "Packed HEX has an odd number of digits" );
       vector<char> packed_blob(packed_hex.size()/2);
       fc::from_hex(packed_hex, packed_blob.data(), packed_blob.size());
+      // Reads one value from the whole payload with `unpack`; bytes left after it fail the conversion.
+      auto unpack_whole = [&](const auto& unpack) -> fc::variant {
+         fc::datastream<const char*> ds(packed_blob.data(), packed_blob.size());
+         fc::variant value = unpack(ds);
+         FC_ASSERT( ds.remaining() == 0, "{} bytes left after the value", ds.remaining() );
+         return value;
+      };
+      auto print_builtin = [&]<typename Type>() {
+         std::cout << fc::json::to_pretty_string(unpack_whole([](fc::datastream<const char*>& ds) {
+            Type value;
+            fc::raw::unpack(ds, value);
+            return fc::variant(value);
+         })) << std::endl;
+      };
       bool success = false;
       if (!type.empty()) {
          std::optional<abi_def> abi;
          if (!abi_file.empty()) {
             abi = json::from_file(abi_file).as<abi_def>();
          }
-         try {
-            abi_serializer s = abi ? abi_serializer(*abi, abi_serializer::create_yield_function( abi_serializer_max_time )) : abi_serializer{};
-            auto v = s.binary_to_variant(type, packed_blob, fc::microseconds::maximum());
-            std::cout << fc::json::to_pretty_string(v) << std::endl;
-            success = true;
-         } catch (...) {}
+         const abi_serializer s =
+            abi ? abi_serializer(*abi, abi_serializer::create_yield_function(abi_serializer_max_time))
+                : abi_serializer{};
+         // A built-in type of the same name is used only when the ABI does not define the type.
+         if (s.is_type(type, abi_serializer_max_time)) {
+            try {
+               const fc::variant v = unpack_whole([&](fc::datastream<const char*>& ds) {
+                  return s.binary_to_variant(type, ds, fc::microseconds::maximum());
+               });
+               std::cout << fc::json::to_pretty_string(v) << std::endl;
+               success = true;
+            } catch (...) {}
+         } else {
+            success = try_type_named(try_types{}, type, print_builtin);
+         }
       } else {
          SYS_ASSERT( abi_file.empty(), misc_exception, "--type required if --abi-file specified");
          success = try_each_type(try_types{}, [&]<typename Type>(){
             try {
-               auto v = fc::raw::unpack<Type>( packed_blob );
-               std::cout << fc::json::to_pretty_string(v) << std::endl;
+               print_builtin.template operator()<Type>();
                return true;
             } catch(...) {}
             return false;
@@ -2883,6 +2923,7 @@ int main( int argc, char** argv ) {
             std::cerr << " to type: " << type;
          }
          std::cerr << std::endl;
+         FC_THROW_EXCEPTION( explained_exception, "unable to convert the packed hex" );
       }
    });
 
@@ -3081,14 +3122,11 @@ int main( int argc, char** argv ) {
 
       if( codeFilename.size() ){
          std::cout << localized("saving wasm to ${codeFilename}", ("codeFilename", codeFilename)) << std::endl;
-
-         std::ofstream out( codeFilename.c_str() );
-         out << wasm;
+         write_file(codeFilename, wasm);
       }
       if( abiFilename.size() ) {
          std::cout << localized("saving abi to ${abiFilename}", ("abiFilename", abiFilename)) << std::endl;
-         std::ofstream abiout( abiFilename.c_str() );
-         abiout << abi;
+         write_file(abiFilename, abi);
       }
    });
 
@@ -3104,8 +3142,7 @@ int main( int argc, char** argv ) {
           const auto abi = fc::json::to_pretty_string(fc::raw::unpack<abi_def>(raw_abi_blob));
           if (filename.size()) {
               std::cerr << localized("saving abi to ${filename}", ("filename", filename)) << std::endl;
-              std::ofstream abiout(filename.c_str());
-              abiout << abi;
+              write_file(filename, abi);
           } else {
               std::cout << abi << "\n";
           }

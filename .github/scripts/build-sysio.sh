@@ -23,6 +23,7 @@ export VCPKG_OVERLAY_TRIPLETS
 
 SYSIO_BUILD_SYSTEM_CONTRACTS="${SYSIO_BUILD_SYSTEM_CONTRACTS:-OFF}"
 SYSIO_BUILD_TEST_CONTRACTS="${SYSIO_BUILD_TEST_CONTRACTS:-OFF}"
+SYSIO_ENABLE_NATIVE_MODULE_RUNTIME="${SYSIO_ENABLE_NATIVE_MODULE_RUNTIME:-OFF}"
 
 # Release packages must contain system-contract artifacts rebuilt from source.
 # When enabled, require an explicit CDT_ROOT so a missing toolchain fails before
@@ -59,6 +60,7 @@ cmake_args=(
    -DVCPKG_OVERLAY_TRIPLETS="$VCPKG_OVERLAY_TRIPLETS"
    -DBUILD_SYSTEM_CONTRACTS="$SYSIO_BUILD_SYSTEM_CONTRACTS"
    -DBUILD_TEST_CONTRACTS="$SYSIO_BUILD_TEST_CONTRACTS"
+   -DENABLE_NATIVE_MODULE_RUNTIME="$SYSIO_ENABLE_NATIVE_MODULE_RUNTIME"
    -DENABLE_CCACHE=ON
    -DENABLE_TESTS=ON
 )
@@ -79,9 +81,17 @@ if [[ -n "${CMAKE_PREFIX_PATH:-}" ]]; then
    cmake_args+=(-DCMAKE_PREFIX_PATH="$CMAKE_PREFIX_PATH")
 fi
 
+# Optional Linux CI timings include vcpkg installation in configuration. Keep
+# measurements outside the build tree and never change a CMake exit status.
+start=$SECONDS
 cmake "${cmake_args[@]}"
+configured=$SECONDS
 
 cmake --build "$BUILD_DIR" -- -j "$BUILD_JOBS"
+if [[ -n "${SYSIO_METRICS_DIR:-}" ]]; then
+   printf '%d %d\n' "$((configured - start))" "$((SECONDS - configured))" > "$SYSIO_METRICS_DIR/cmake-times" || true
+   ccache --print-stats > "$SYSIO_METRICS_DIR/ccache-stats" || echo "::warning::Compiler statistics unavailable"
+fi
 
 echo "=== ccache statistics ==="
 ccache -s || true

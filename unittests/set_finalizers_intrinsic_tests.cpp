@@ -133,15 +133,18 @@ BOOST_FIXTURE_TEST_CASE(unknown_format_test, set_finalizers_fixture) try {
 BOOST_FIXTURE_TEST_CASE(bad_pubkey_length_test, set_finalizers_fixture) try {
    set_code_and_produce(set_finalizers_forward_wast);
 
-   abi_finalizer_policy pol;
-   pol.threshold = 1;
-   // 95-byte key — invalid BLS size. The wire-format guard fires before curve validation.
-   std::vector<uint8_t> short_pk(95, 0x42);
-   pol.finalizers.push_back({.description = "f", .weight = 1, .public_key = std::move(short_pk)});
-   auto bytes = fc::raw::pack(pol);
+   // 95- and 97-byte keys -- invalid BLS sizes. The wire-format guard fires before curve validation.
+   for (const size_t size : {95u, 97u}) {
+      BOOST_TEST_CONTEXT(size << "-byte key") {
+         abi_finalizer_policy pol;
+         pol.threshold = 1;
+         pol.finalizers.push_back({.description = "f", .weight = 1, .public_key = std::vector<uint8_t>(size, 0x42)});
+         auto bytes = fc::raw::pack(pol);
 
-   BOOST_CHECK_EXCEPTION(push_payload(bytes), wasm_execution_error,
-      fc_exception_message_contains("Invalid bls public key length"));
+         BOOST_CHECK_EXCEPTION(push_payload(bytes), wasm_execution_error,
+            fc_exception_message_is("Invalid bls public key length"));
+      }
+   }
 } FC_LOG_AND_RETHROW()
 
 // Empty finalizers rejected by validate().

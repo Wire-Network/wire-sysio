@@ -59,6 +59,7 @@ BOOST_AUTO_TEST_CASE(defaults) {
    mock_depot_ops d;
    BOOST_CHECK_EQUAL(d.is_elected(0), true);
    BOOST_CHECK_EQUAL(d.is_on_duty(0), true);
+   BOOST_CHECK_EQUAL(d.is_in_announced_group(0), false);
    BOOST_CHECK_EQUAL(d.current_epoch(0), 1u);
    BOOST_CHECK(d.late_window_left(0) == fc::microseconds());
    BOOST_CHECK_EQUAL(d.reports_backlog(0), true);
@@ -94,11 +95,13 @@ BOOST_AUTO_TEST_CASE(epoch_queries_answer_per_chain) {
                                                      .chain_minimum         = own_minimum,
                                                      .late_window_remaining = own_window_left,
                                                      .next_group_reports    = true,
-                                                     .on_duty_while_paused  = true};
+                                                     .on_duty_while_paused  = true,
+                                                     .in_announced_group    = true};
 
    BOOST_CHECK_EQUAL(d.current_epoch(own_chain), own_epoch);
    BOOST_CHECK_EQUAL(d.is_elected(own_chain), false);
    BOOST_CHECK_EQUAL(d.is_on_duty(own_chain), true);
+   BOOST_CHECK_EQUAL(d.is_in_announced_group(own_chain), true);
    BOOST_CHECK(d.late_window_left(own_chain) == own_window_left);
    BOOST_CHECK_EQUAL(d.reports_backlog(own_chain), true);
    BOOST_CHECK_EQUAL(d.is_decided(own_chain), true);
@@ -107,8 +110,8 @@ BOOST_AUTO_TEST_CASE(epoch_queries_answer_per_chain) {
    BOOST_CHECK_EQUAL(d.is_elected(default_chain), d.elected);
    BOOST_CHECK(d.late_window_left(default_chain) == fc::microseconds());
 
-   const std::vector<uint64_t> expected{own_chain, own_chain,     own_chain,     own_chain,    own_chain,
-                                        own_chain, own_chain,     default_chain, default_chain, default_chain};
+   const std::vector<uint64_t> expected{own_chain, own_chain, own_chain,     own_chain,     own_chain,    own_chain,
+                                        own_chain, own_chain, default_chain, default_chain, default_chain};
    BOOST_CHECK(d.epoch_queries == expected);
 }
 

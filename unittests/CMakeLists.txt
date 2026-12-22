@@ -88,9 +88,10 @@ set(UNIT_TEST_ARGS --report_level=detailed --log_level=test_suite --color_output
 # Suites that run no WASM, so that the runtime does not matter to them: one entry each, <suite>_unit_test.
 string(CONCAT UNIT_TEST_NO_RUNTIME_SUITES
     "^(be_key_codec|blake3_encoder|block_header|block_header_state|block_log_extraction|block_timestamp|"
+    "qc_batch_verifier|"
     "chainbase_fast_path|crypto_golden|ed25519|finality_core|finality_misc|int128|merkle_tree|name|"
     "protocol_feature_digest|resource_limits|softfloat_golden|softfloat_thread_local|sysvmoc_code_cache|"
-    "sysvmoc_signal_handler|thread_stack_size|transaction_dedup|wasm_jit_serialization)_tests?$")
+    "sysvmoc_intrinsic|sysvmoc_signal_handler|thread_stack_size|transaction_dedup|wasm_jit_serialization)_tests?$")
 # Suites whose checks depend on wall-clock time: transaction deadlines and interrupts through the platform timer, and
 # work timed against a budget. They run alone, so other tests' load does not move those times. The first list runs no
 # WASM, like the suites above.
@@ -115,11 +116,17 @@ boost_test_discover_tests(unit_test
 # One entry per suite per runtime, <suite without _tests>_unit_test_<runtime>, discovered from the built executable.
 # To run unit_test with all log from blockchain displayed, put "--verbose" after "--", i.e. "unit_test -- --verbose".
 # COST starts the longest suites first, even on a fresh run before ctest has measured them.
+set(UNIT_TEST_RUNTIME_EXCLUDE
+    "${UNIT_TEST_NO_RUNTIME_SUITES}|${UNIT_TEST_NO_RUNTIME_TIMED_SUITES}|${UNIT_TEST_TIMED_SUITES}|${UNIT_TEST_LARGE_MEMORY_SUITES}")
+if("native-module" IN_LIST SYSIO_WASM_RUNTIMES AND NOT BUILD_SYSTEM_CONTRACTS)
+  # native_overlay_tests loads the native contract .so files, which only a system contract build produces.
+  string(APPEND UNIT_TEST_RUNTIME_EXCLUDE "|^native_overlay_tests$")
+endif()
 boost_test_discover_tests(unit_test
         NAME @NAME@_unit_test_@RUNTIME@
         NAME_STRIP "s$" "_test$"
         RUNTIMES ${UNIT_TEST_RUNTIMES}
-        EXCLUDE "${UNIT_TEST_NO_RUNTIME_SUITES}|${UNIT_TEST_NO_RUNTIME_TIMED_SUITES}|${UNIT_TEST_TIMED_SUITES}|${UNIT_TEST_LARGE_MEMORY_SUITES}"
+        EXCLUDE "${UNIT_TEST_RUNTIME_EXCLUDE}"
         ARGS ${UNIT_TEST_ARGS}
         COST_BY_NAME "^(api_part[1-3]|wasm_part[1-3]|wasm_config_part[1-5])$" 5000
              "^(snapshot_part[12]|finality)$" 4000

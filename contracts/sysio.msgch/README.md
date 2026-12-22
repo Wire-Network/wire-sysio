@@ -55,6 +55,7 @@ Inbound/outbound OPP message chain management and consensus tracking contract.
 | `outqueue` | `kv::table` | Per-outpost count of queued general-lane attestations, capped at `MAX_QUEUED_ATTESTATIONS` |
 | `qreports` | `kv::table` | Outbound backlog reports, one row per (outpost, batch operator): the epoch it reported in, `pending_count` and `oldest_pending_at` (the report's time when zero or later). Each tally counts the outpost's rows of its current epoch from the eligible members of one group, its group on duty or its next group. Each report erases the outpost's rows of earlier epochs, so an outpost holds its current epoch's rows and, until its next report, its last reported epoch's: one per reporting member of those two groups, or of a group that a governance `schbatchgps` replaced mid-epoch, which the tally ignores |
 | `outenvelopes` | `kv::table` | Built outbound envelopes awaiting relay, with their canonical epoch digest |
+| `inpending` | `kv::table` | One blocked strict-majority winner per outpost: epoch, winning checksum and exact raw envelope bytes, retained until every type has a depot inbound handler |
 | `outpcons` | `kv::table` | Per-outpost consensus record: the latest accepted epoch and its winning checksum, the epoch and winner before it (`previous_epoch_index`, `previous_winning_checksum`, shifted on each acceptance), accepted envelope digest and inbound message-chain tip |
 | `attseq` | `kv::table` | Attestation sequence counter |
 | `envlog` | `kv::table` | Metadata-only envelope audit log; each outpost keeps its newest `2 * epoch_retention_envelope_log_count` rows |
@@ -71,7 +72,7 @@ Inbound/outbound OPP message chain management and consensus tracking contract.
 | `reportqueue` | batch operator (a member of the chain's group on duty or of its next group, the replacement announced in `sysio.epoch`'s `next_group`, `ACTIVE` in `sysio.opreg` and a member of the chain that is not `EVICTED`) | Report the outpost's outbound backlog for the chain's decided current epoch: `pending_count` queued messages, pending since `oldest_pending_ms` (Ethereum: its oldest queued message; Solana: zero; zero, or a time later than now, counts as now). The decided epoch proves the outpost emitted it, so no message that left in that emit counts. Replaces the operator's `qreports` row, erases the outpost's rows of earlier epochs and runs the tally of each group the reporter sits in (the announced group may share members with the group on duty, and a shared member's report counts toward both). Once a group's eligible members as many as a strict majority of its seats have reported in the current epoch, sends `sysio.epoch::notetraffic` since the majority-th earliest of their reported times, the earliest of the groups' when both have a majority; a group's majority counts only its own members' reports, so the announced group makes the chain due for a group on duty left without a majority of eligible reporters. Refused for a chain that is not an active outpost or has not started, for another epoch, for an undecided epoch (a disputed one included), and with a zero `pending_count`. A paused chain records the traffic but does not advance until it resumes |
 | `resolvedisp` | `sysio.chalg` | Dispatch the winning envelope of a resolved dispute and slash every operator whose delivery for the epoch differs from it, then record the chain's traffic at the resolution (`sysio.epoch::notetraffic`), so the chain becomes due and advances, putting any group `sysio.epoch` announced on duty |
 | `queueout` | `sysio.epoch`, `sysio.opreg`, `sysio.synd`, or `sysio.msgch` | Queue an outbound attestation for an outpost. Rejects `data` larger than `MAX_ATTESTATION_DATA_BYTES`, or `MAX_GENERAL_ATTESTATION_DATA_BYTES` (7,656) for a general-lane row, which must fit beside a full schedule lane, so every queued row ships. Also rejects a general-lane row once the outpost already holds `MAX_QUEUED_ATTESTATIONS` (512) of them. A general-lane row that finds the outpost's queue empty notifies `sysio.epoch`, which records the chain's traffic at now |
-| `buildenv` | `sysio.epoch` | Pack the outpost's `READY` attestations into its outbound envelope for the epoch: the schedule lane (`OPERATORS`, `BATCH_OPERATOR_GROUPS`) first, then the general lane in `queueout` order, up to `MAX_ENVELOPE_BYTES` and `MAX_ENVELOPE_ATTESTATIONS` (64). It reads only that outpost's rows. With nothing `READY` the envelope carries no attestations, since an outpost takes the depot's epochs in sequence. General-lane rows left behind record the chain's traffic since the oldest of them became ready (`sysio.epoch::notetraffic`) |
+| `buildenv` | `sysio.epoch` | Pack the outpost's `READY` attestations into its outbound envelope for the epoch: the schedule lane (`OPERATORS`, `BATCH_OPERATOR_GROUPS`) first, then up to eight pending Ethereum node-owner results, then the general lane in `queueout` order, up to `MAX_ENVELOPE_BYTES` and `MAX_ENVELOPE_ATTESTATIONS` (64). It reads only that outpost's rows. With nothing `READY` the envelope carries no attestations, since an outpost takes the depot's epochs in sequence. General-lane rows left behind record the chain's traffic since the oldest of them became ready (`sysio.epoch::notetraffic`) |
 
 ## Attestation routing
 
@@ -82,16 +83,42 @@ Inbound (outpost → depot):
   `TOKEN_KIND_LIQ` row on `sysio.tokens` bound to the proven outpost and, for a syndication, the
   user's key family is the outpost's own. After the envelope's last attestation it sends
   `sysio.synd::closeenv`, only when at least one of them reached `sysio.synd`.
-- `NODE_OWNER_REG` → `sysio.roa` (account creation and node-owner registration, recording the
-  outpost link).
-- Every other type is dropped. Every refusal is a logged drop, never an abort.
+- `NODE_OWNER_REG` → `sysio.roa::nodeownreg` for untracked Ethereum claims.
+- `NODE_OWNER_REG_V2` → `sysio.roa::regnodev2` for tracked Ethereum claims. Malformed tracked claims
+  with a usable commitment ID go to `sysio.roa::rejectnode`.
+- `SWAP_ORDER_APPROVAL` and `SWAP_ORDER_UPDATE` go to `sysio.swap`. The message
+  channel resolves the linked source and the proposed terms before forwarding.
+  The swap contract drops invalid, expired and replayed revisions without
+  aborting the envelope.
+- Every other type blocks the whole envelope before any attestation is marked `PROCESSED` or any
+  handler runs. This includes zero/omitted types, raw unknown or retired numbers, and defined types
+  with no depot inbound handler (`OPERATOR_ACTION`, `OPERATORS`, `BATCH_OPERATOR_GROUPS`,
+  `DESYNDICATE_LIQ`, `NODE_OWNER_RESULT`, `AUTO_CONVERT_LIQ`). Adding a schema member requires an explicit routing
+  decision at compile time.
 
-Outbound (depot → outpost), queued through `queueout`:
+A strict-majority envelope blocked on an unsupported type is pinned in `inpending`. `deliver` refuses
+another checksum for that epoch, and `chkcons` retries the exact bytes before re-tallying eligibility.
+Accepted chain tips, processed rows, value effects and epoch advancement wait for full dispatch;
+there is no partial prefix to replay. The diagnostic reports the chain, epoch, zero-based attestation
+index across all messages, and decoded type. Inspect the retained bytes for the original wire type.
+Upgrade `sysio.msgch` to supply the handler, then run the permissionless `chkcons(chain_code)` crank;
+a successful retry removes `inpending` and records `outpcons` once. There is no skip/blackhole action.
+
+For a dispute-selected envelope, a blocked dispatch reverts resolution, keeping the dispute open,
+its votes, pause and raw deliveries intact. After upgrading, retry `sysio.chalg::chkdispute`.
+Supported handlers retain their payload-specific refusal outcomes. An inline handler failure rolls
+back the entire transaction; it cannot leave a PROCESSED row or advance a chain tip.
+
+Outbound (depot → outpost):
 
 - `OPERATORS` and `BATCH_OPERATOR_GROUPS` from `sysio.epoch::advance(chain)`, to that chain's outpost.
   They form the schedule lane, which ships first and which the queue cap never refuses.
-- `DESYNDICATE_LIQ` from `sysio.synd::desyndicate`. A full queue refuses it, and the whole
-  `desyndicate` reverts.
+- `NODE_OWNER_RESULT` from `sysio.roa::noderesults`. `buildenv` reads the Ethereum reply lane
+  directly, advances its cursor only for results shipped, and records traffic when more are pending.
+- `DESYNDICATE_LIQ` carries holder and order-authorized returns. If the queue
+  is full when a return is requested, the producer transaction reverts.
+- `AUTO_CONVERT_LIQ` carries a standalone conversion snapshot from `sysio.swap`.
+  It uses an ordinary general-lane slot and can ship in any envelope.
 
 ## Dependencies
 
@@ -105,4 +132,4 @@ Outbound (depot → outpost), queued through `queueout`:
   chain's genesis),
   and records chain traffic on `sysio.epoch` (`notetraffic` from `buildenv`, `reportqueue` and `resolvedisp`; a `queueout`
   notification)
-- Routes inbound attestations to `sysio.synd` and `sysio.roa`; node-owner linking can indirectly sweep funded DClaim imports
+- Routes inbound attestations to `sysio.synd`, `sysio.swap` and `sysio.roa`; node-owner linking can indirectly sweep funded DClaim imports

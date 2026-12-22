@@ -1,5 +1,4 @@
 #include <sysio/chain/webassembly/sys-vm-oc/executor.hpp>
-#include <sysio/chain/webassembly/sys-vm-oc.hpp>
 #include <sysio/chain/webassembly/sys-vm-oc/chained_signal_handler.hpp>
 #include <sysio/chain/webassembly/sys-vm-oc/code_cache.hpp>
 #include <sysio/chain/webassembly/sys-vm-oc/memory.hpp>
@@ -7,6 +6,7 @@
 #include <sysio/chain/webassembly/sys-vm-oc/intrinsic_mapping.hpp>
 #include <sysio/chain/webassembly/sys-vm-oc/intrinsic.hpp>
 #include <sysio/chain/webassembly/sys-vm-oc/sys-vm-oc.h>
+#include <sysio/chain/webassembly/sys-vm-oc.hpp>
 #include <sysio/chain/webassembly/common.hpp>
 #include <sysio/chain/wasm_sysio_constraints.hpp>
 #include <sysio/chain/apply_context.hpp>
@@ -86,7 +86,8 @@ static intrinsic grow_memory_intrinsic SYSVMOC_INTRINSIC_INIT_PRIORITY("sysvmoc_
 
 //This is effectively overriding the sysio_exit intrinsic in wasm_interface
 static void sysio_exit(int32_t code) {
-   webassembly::sysvmoc::assert_host_call_depth();
+   webassembly::sysvmoc::check_host_call_depth();
+
    int exit_kind = SYSVMOC_EXIT_CLEAN_EXIT;
    try {
       assert_exit_code(code);
@@ -150,9 +151,9 @@ DEFINE_SYSVMOC_TRAP_INTRINSIC(sysvmoc_internal,unreachable) {
    SYSVMOC_THROW_INTERNAL_EXCEPTION(wasm_execution_error, "Unreachable reached");
 }
 
-/// Called by a memcpy of a constant size that codegen inlines, in place of the memcpy host function call.
 static void sys_vm_oc_check_memcpy_params(int32_t dest, int32_t src, int32_t length) {
-   webassembly::sysvmoc::assert_host_call_depth();
+   //this stands in for a call to the memcpy host function, so it uses one level of call depth like that call
+   webassembly::sysvmoc::check_host_call_depth();
 
    //make sure dest & src are zexted when converted from signed 32-bit to signed ptrdiff_t; length should always be small but do it too
    const unsigned udest = dest;

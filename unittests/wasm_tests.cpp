@@ -1,10 +1,12 @@
 #include <array>
 #include <chrono>
+#include <map>
 #include <thread>
 #include <utility>
 
 #include <sysio/chain/abi_serializer.hpp>
 #include <sysio/chain/account_object.hpp>
+#include <sysio/chain/code_object.hpp>
 #include <sysio/chain/exceptions.hpp>
 #include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/resource_limits.hpp>
@@ -28,6 +30,8 @@
 #include <fc/io/incbin.h>
 #include <fc/io/json.hpp>
 #include <fc/variant_object.hpp>
+
+#include <magic_enum/magic_enum.hpp>
 
 #include <test_common.hpp>
 #include "test_wasts.hpp"
@@ -563,24 +567,61 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( check_entry_behavior_2, T, validating_testers ) t
    BOOST_CHECK(!receipt.cpu_usage_us.empty());
 } FC_LOG_AND_RETHROW()
 
-BOOST_AUTO_TEST_CASE_TEMPLATE( entry_import, T, validating_testers ) try {
+// The intrinsics removed before launch can no longer be imported: setcode refuses the contract. Each import has the
+// signature the intrinsic had, so nothing but its absence refuses the module.
+BOOST_AUTO_TEST_CASE_TEMPLATE( removed_intrinsics_rejected, T, validating_testers ) try {
    T chain;
 
-   chain.create_accounts( {"enterimport"_n} );
+   chain.create_accounts( {"removed"_n} );
    chain.produce_block();
 
-   chain.set_code("enterimport"_n, entry_import_wast);
+   struct import_case {
+      std::string_view name;
+      std::string_view signature;
+   };
+   const auto import_only = [](const import_case& import) {
+      return fmt::format(R"=====(
+(module
+ (import "env" "{}" (func {}))
+ (func (export "apply") (param i64 i64 i64))
+)
+)=====", import.name, import.signature);
+   };
 
-   signed_transaction trx;
-   action act;
-   act.account = "enterimport"_n;
-   act.name = ""_n;
-   act.authorization = vector<permission_level>{{"enterimport"_n,config::active_name}};
-   trx.actions.push_back(act);
+   // The module itself is fine: with an intrinsic that exists, setcode accepts it.
+   chain.set_code("removed"_n, import_only({"action_data_size", "(result i32)"}).c_str());
 
-   chain.set_transaction_headers(trx);
-   trx.sign(chain.get_private_key( "enterimport"_n, "active" ), chain.get_chain_id());
-   BOOST_CHECK_THROW(chain.push_transaction(trx), abort_called);
+   constexpr import_case removed_intrinsics[] = {
+      {"publication_time",                 "(result i64)"},
+      {"transaction_size",                 "(result i32)"},
+      {"expiration",                       "(result i32)"},
+      {"tapos_block_num",                  "(result i32)"},
+      {"tapos_block_prefix",               "(result i32)"},
+      {"set_proposed_producers_ex",        "(param i64 i32 i32) (result i64)"},
+      {"get_blockchain_parameters_packed", "(param i32 i32) (result i32)"},
+      {"set_blockchain_parameters_packed", "(param i32 i32)"},
+      {"memcmp",                           "(param i32 i32 i32) (result i32)"},
+      {"sysio_assert",                     "(param i32 i32)"},
+      {"abort",                            ""},
+      {"prints",                           "(param i32)"},
+      {"prints_l",                         "(param i32 i32)"},
+      {"printi",                           "(param i64)"},
+      {"printui",                          "(param i64)"},
+      {"printi128",                        "(param i32)"},
+      {"printui128",                       "(param i32)"},
+      {"printsf",                          "(param f32)"},
+      {"printdf",                          "(param f64)"},
+      {"printqf",                          "(param i32)"},
+      {"printn",                           "(param i64)"},
+      {"printhex",                         "(param i32 i32)"},
+   };
+   for (const import_case& removed : removed_intrinsics) {
+      BOOST_TEST_CONTEXT(removed.name) {
+         BOOST_CHECK_EXCEPTION(chain.set_code("removed"_n, import_only(removed).c_str()), wasm_serialization_error,
+                               fc_exception_message_contains(
+                                  fmt::format("no mapping for imported function {}", removed.name)));
+      }
+   }
 } FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_CASE_TEMPLATE( entry_db, T, validating_testers ) try {
@@ -1202,7 +1243,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( check_table_maximum, T, validating_testers ) try 
 
    chain.produce_block();
 
-   //run a few tests with new, proper syntax, call_indirect
+   //run a few tests with new, proper syntax, call_indirect; it compiles to the same code, so clear that first
+   chain.set_code("tbl"_n, vector<uint8_t>{});
    chain.set_code("tbl"_n, table_checker_proper_syntax_wast);
    chain.produce_block();
 
@@ -1245,6 +1287,125 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( check_table_maximum, T, validating_testers ) try 
 
    //an element that is out of range and has no mmap access permission either (should be a trapped segv)
    BOOST_CHECK_EXCEPTION(chain.push_transaction(trx), sysio::chain::wasm_execution_error, [](const sysio::chain::wasm_execution_error &e) {return true;});
+   }
+} FC_LOG_AND_RETHROW()
+
+namespace {
+
+/// Result of the wasm function in table entry 2.
+constexpr uint64_t indirect_wasm_i32_result = 7;
+/// Result of the wasm function in table entry 3.
+constexpr uint64_t indirect_wasm_i64_result = 11;
+
+/// Table entries 0 and 1 are the host functions is_account (i32 result) and current_receiver (i64 result); entries 2
+/// and 3 are wasm functions with i32 and i64 results. Each action calls one entry through call_indirect and returns
+/// the result as 8 bytes.
+const char call_indirect_result_type_wast[] = R"=====(
+(module
+ (import "env" "set_action_return_value" (func $set_action_return_value (param i32 i32)))
+ (import "env" "is_account" (func $is_account (param i64) (result i32)))
+ (import "env" "current_receiver" (func $current_receiver (result i64)))
+ (type $i64_to_i32 (func (param i64) (result i32)))
+ (type $i64_to_i64 (func (param i64) (result i64)))
+ (type $to_i32 (func (result i32)))
+ (type $to_i64 (func (result i64)))
+ (memory 1)
+ (table 4 anyfunc)
+ (elem (i32.const 0) $is_account $current_receiver $wasm_i32 $wasm_i64)
+ (func $wasm_i32 (type $to_i32) (result i32) (i32.const 7))
+ (func $wasm_i64 (type $to_i64) (result i64) (i64.const 11))
+ (export "apply" (func $apply))
+ (func $apply (param $receiver i64) (param $account i64) (param $action i64)
+  (if (i64.eq (get_local $action) (i64.const 0))
+   (then (i64.store (i32.const 0) (call_indirect (type $i64_to_i64) (get_local $receiver) (i32.const 0)))))
+  (if (i64.eq (get_local $action) (i64.const 1))
+   (then (i32.store (i32.const 0) (call_indirect (type $to_i32) (i32.const 1)))))
+  (if (i64.eq (get_local $action) (i64.const 2))
+   (then (i64.store (i32.const 0) (call_indirect (type $to_i64) (i32.const 2)))))
+  (if (i64.eq (get_local $action) (i64.const 3))
+   (then (i32.store (i32.const 0) (call_indirect (type $to_i32) (i32.const 3)))))
+  (if (i64.eq (get_local $action) (i64.const 4))
+   (then (i64.store (i32.const 0)
+                    (i64.extend_u/i32 (call_indirect (type $i64_to_i32) (get_local $receiver) (i32.const 0))))))
+  (if (i64.eq (get_local $action) (i64.const 5))
+   (then (i64.store (i32.const 0) (call_indirect (type $to_i64) (i32.const 1)))))
+  (if (i64.eq (get_local $action) (i64.const 6))
+   (then (i64.store (i32.const 0) (i64.extend_u/i32 (call_indirect (type $to_i32) (i32.const 2))))))
+  (if (i64.eq (get_local $action) (i64.const 7))
+   (then (i64.store (i32.const 0) (call_indirect (type $to_i64) (i32.const 3)))))
+  (call $set_action_return_value (i32.const 0) (i32.const 8))
+ )
+)
+)=====";
+
+/// Actions of call_indirect_result_type_wast, by the raw value of the action name.
+enum class indirect_call : uint64_t {
+   host_i32_as_i64, ///< is_account through a type with an i64 result
+   host_i64_as_i32, ///< current_receiver through a type with an i32 result
+   wasm_i32_as_i64, ///< the i32 wasm function through a type with an i64 result
+   wasm_i64_as_i32, ///< the i64 wasm function through a type with an i32 result
+   host_i32,        ///< is_account through its own type
+   host_i64,        ///< current_receiver through its own type
+   wasm_i32,        ///< the i32 wasm function through its own type
+   wasm_i64,        ///< the i64 wasm function through its own type
+};
+
+} // namespace
+
+// call_indirect checks the result type of the called function, for wasm and host functions, on every runtime
+BOOST_AUTO_TEST_CASE_TEMPLATE( call_indirect_checks_result_type, T, validating_testers ) try {
+   T chain;
+   const name account = "indirect"_n;
+
+   chain.create_accounts( {account} );
+   chain.produce_block();
+   chain.set_code(account, call_indirect_result_type_wast);
+   chain.produce_block();
+
+   // Return values of the actions the validating node applies, by transaction id
+   std::map<transaction_id_type, bytes> validator_results;
+   const boost::signals2::scoped_connection validator_connection = chain.validating_node->applied_transaction().connect(
+      [&](std::tuple<const transaction_trace_ptr&, const packed_transaction_ptr&> applied) {
+         const transaction_trace_ptr& trace = std::get<0>(applied);
+         if (!trace->action_traces.empty() && trace->action_traces.front().receiver == account)
+            validator_results[trace->id] = trace->action_traces.front().return_value;
+      });
+
+   const auto make_transaction = [&](indirect_call call) {
+      signed_transaction trx;
+      trx.actions.emplace_back(vector<permission_level>{{account, config::active_name}}, account,
+                               name(magic_enum::enum_integer(call)), bytes{});
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key(account, "active"), chain.get_chain_id());
+      return trx;
+   };
+
+   // A function type that differs only in the result type does not match
+   for (const indirect_call call : {indirect_call::host_i32_as_i64, indirect_call::host_i64_as_i32,
+                                    indirect_call::wasm_i32_as_i64, indirect_call::wasm_i64_as_i32}) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(call)) {
+         signed_transaction trx = make_transaction(call);
+         BOOST_CHECK_THROW(chain.push_transaction(trx), wasm_execution_error);
+      }
+      chain.produce_block();
+   }
+
+   // The function's own type matches, and both nodes return its result
+   const std::array<std::pair<indirect_call, uint64_t>, 4> matching = {{
+      {indirect_call::host_i32, 1}, // the receiver is an account
+      {indirect_call::host_i64, account.to_uint64_t()},
+      {indirect_call::wasm_i32, indirect_wasm_i32_result},
+      {indirect_call::wasm_i64, indirect_wasm_i64_result},
+   }};
+   for (const auto& [call, expected] : matching) {
+      BOOST_TEST_CONTEXT(magic_enum::enum_name(call)) {
+         signed_transaction trx = make_transaction(call);
+         const transaction_trace_ptr trace = chain.push_transaction(trx);
+         chain.produce_block();
+         BOOST_CHECK_EQUAL(fc::raw::unpack<uint64_t>(trace->action_traces.at(0).return_value), expected);
+         BOOST_REQUIRE(validator_results.contains(trx.id()));
+         BOOST_CHECK_EQUAL(fc::raw::unpack<uint64_t>(validator_results.at(trx.id())), expected);
+      }
    }
 } FC_LOG_AND_RETHROW()
 
@@ -1309,12 +1470,12 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( trigger_serialization_errors, T, validating_teste
    T chain;
 
    chain.produce_block();
-   const vector<uint8_t> proper_wasm = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x02, 0x60, 0x03, 0x7f, 0x7f, 0x7f,
-                                         0x00, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00, 0x02, 0x0e, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x73,
-                                         0x68, 0x61, 0x32, 0x35, 0x36, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x04, 0x04, 0x01, 0x70, 0x00,
-                                         0x00, 0x05, 0x03, 0x01, 0x00, 0x20, 0x07, 0x09, 0x01, 0x05, 0x61, 0x70, 0x70, 0x6c, 0x79, 0x00,
-                                         0x01, 0x0a, 0x0c, 0x01, 0x0a, 0x00, 0x41, 0x04, 0x41, 0x05, 0x41, 0x10, 0x10, 0x00, 0x0b, 0x0b,
-                                         0x0b, 0x01, 0x00, 0x41, 0x04, 0x0b, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f };
+   const vector<uint8_t> proper_wasm = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x02, 0x60, 0x04, 0x7f, 0x7f, 0x7f,
+                                         0x7f, 0x00, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00, 0x02, 0x0e, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06,
+                                         0x73, 0x68, 0x61, 0x32, 0x35, 0x36, 0x00, 0x00, 0x03, 0x02, 0x01, 0x01, 0x04, 0x04, 0x01, 0x70,
+                                         0x00, 0x00, 0x05, 0x03, 0x01, 0x00, 0x20, 0x07, 0x09, 0x01, 0x05, 0x61, 0x70, 0x70, 0x6c, 0x79,
+                                         0x00, 0x01, 0x0a, 0x0e, 0x01, 0x0c, 0x00, 0x41, 0x04, 0x41, 0x05, 0x41, 0x10, 0x41, 0x20, 0x10,
+                                         0x00, 0x0b, 0x0b, 0x0b, 0x01, 0x00, 0x41, 0x04, 0x0b, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f };
 
    const vector<uint8_t> malformed_wasm = { 0x00, 0x61, 0x03, 0x0d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0d, 0x02, 0x60, 0x03, 0x7f, 0x7f, 0x7f,
                                             0x00, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00, 0x02, 0x0e, 0x01, 0x03, 0x65, 0x6e, 0x76, 0x06, 0x73,
@@ -1679,8 +1840,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( fuzz, T, validating_testers ) try {
       BOOST_CHECK_THROW(chain.set_code("fuzzy"_n, wasm), wasm_serialization_error);
    }
    {
+      // Refused for its nesting, before its imports are resolved: it imports two names the host does not have.
       vector<uint8_t> wasm(gdeep_loops_ext_reportData, gdeep_loops_ext_reportData + gdeep_loops_ext_reportSize);
-      BOOST_CHECK_THROW(chain.set_code("fuzzy"_n, wasm), wasm_exception);
+      BOOST_CHECK_EXCEPTION(chain.set_code("fuzzy"_n, wasm), wasm_serialization_error,
+                            fc_exception_message_is("nested structures validation failure"));
    }
    {
       vector<uint8_t> wasm(g80k_deep_loop_with_retData, g80k_deep_loop_with_retData + g80k_deep_loop_with_retSize);
@@ -2474,7 +2637,14 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( net_usage_tests, T, validating_testers ) try {
       std::string code = R"=====(
    (module
    (import "env" "require_auth" (func $require_auth (param i64)))
-   (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+   (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+   (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+    (if (i32.eqz (get_local $cond)) (then
+     (block $done (loop $scan
+      (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+      (set_local $len (i32.add (get_local $len) (i32.const 1)))
+      (br $scan)))
+     (call $sysio_assert_message (get_local $msg) (get_local $len)))))
       (table 0 anyfunc)
       (memory $0 1)
       (export "apply" (func $apply))
@@ -2527,7 +2697,14 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( weighted_net_usage_tests, T, validating_testers )
       std::string code = R"=====(
    (module
    (import "env" "require_auth" (func $require_auth (param i64)))
-   (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+   (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
+   (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+    (if (i32.eqz (get_local $cond)) (then
+     (block $done (loop $scan
+      (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+      (set_local $len (i32.add (get_local $len) (i32.const 1)))
+      (br $scan)))
+     (call $sysio_assert_message (get_local $msg) (get_local $len)))))
       (table 0 anyfunc)
       (memory $0 1)
       (export "apply" (func $apply))
@@ -2572,6 +2749,66 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( weighted_net_usage_tests, T, validating_testers )
    mgr.set_account_limits(acc2, -1, 100000000, -1, false); // set a big weight for other account
    BOOST_REQUIRE_EQUAL(false, check(128));
 
+} FC_LOG_AND_RETHROW()
+
+/// Replacing an account's only copy of a code removes its row. The instantiation cache drops the code at once when
+/// it was first used in the replacing block, and otherwise once that block is irreversible.
+BOOST_AUTO_TEST_CASE_TEMPLATE( setcode_replacement_evicts_cached_code, T, validating_testers ) try {
+   T chain;
+   const account_name account = "replaceable"_n;
+   chain.create_account(account);
+   chain.produce_block();
+
+   const std::vector<uint8_t> replaced_wasm    = test_contracts::payloadless_wasm();
+   const std::vector<uint8_t> replacement_wasm = test_contracts::noop_wasm();
+   const digest_type replaced_hash =
+      fc::sha256::hash(reinterpret_cast<const char*>(replaced_wasm.data()), replaced_wasm.size());
+   const digest_type replacement_hash =
+      fc::sha256::hash(reinterpret_cast<const char*>(replacement_wasm.data()), replacement_wasm.size());
+
+   const std::vector<permission_level> auth{{account, config::active_name}};
+   auto set_code_action = [&](const std::vector<uint8_t>& wasm) {
+      return action(auth, setcode{.account   = account,
+                                  .vmtype    = 0,
+                                  .vmversion = 0,
+                                  .code      = bytes(wasm.begin(), wasm.end())});
+   };
+   const action run_replaced(auth, account, "doit"_n, bytes{});
+   auto push = [&](std::vector<action> actions) {
+      signed_transaction trx;
+      trx.actions = std::move(actions);
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key(account, "active"), chain.get_chain_id());
+      chain.push_transaction(trx);
+   };
+   auto has_code_row = [&](const digest_type& hash) {
+      return chain.control->db().template find<code_object, by_code_hash>(
+                boost::make_tuple(hash, uint8_t{0}, uint8_t{0})) != nullptr;
+   };
+   auto is_cached = [&](const digest_type& hash) {
+      return chain.control->get_wasm_interface().is_code_cached(hash, 0, 0);
+   };
+
+   // Set, run and replace in one transaction: the replaced row is created and removed in its undo session.
+   push({set_code_action(replaced_wasm), run_replaced, set_code_action(replacement_wasm)});
+   BOOST_TEST(!has_code_row(replaced_hash));
+   BOOST_TEST(has_code_row(replacement_hash));
+   BOOST_TEST(!is_cached(replaced_hash));
+   chain.produce_block();
+
+   // Set in one block, then run and replace in the next.
+   push({set_code_action(replaced_wasm)});
+   chain.produce_block();
+   const uint32_t replacing_block = chain.control->head().block_num() + 1;
+   push({run_replaced, set_code_action(replacement_wasm)});
+   BOOST_TEST(!has_code_row(replaced_hash));
+   BOOST_TEST(is_cached(replaced_hash));
+   for (uint32_t i = 0; i < 10 && chain.last_irreversible_block_num() < replacing_block; ++i) {
+      BOOST_TEST(is_cached(replaced_hash));
+      chain.produce_block();
+   }
+   BOOST_REQUIRE_GE(chain.last_irreversible_block_num(), replacing_block);
+   BOOST_TEST(!is_cached(replaced_hash));
 } FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -2620,11 +2857,10 @@ const char empty_data_at_initial_memory_end_wast[] = R"=====(
 
 const char data_at_initial_memory_end_wast[] = R"=====(
 (module
- (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
  (memory 1)
  (data (i32.const 65535) "x")
  (func (export "apply") (param i64 i64 i64)
-  (call $sysio_assert (i32.eq (i32.load8_u (i32.const 65535)) (i32.const 120)) (i32.const 0))
+  (if (i32.ne (i32.load8_u (i32.const 65535)) (i32.const 120)) (then (unreachable)))
  )
 )
 )=====";
@@ -2667,29 +2903,23 @@ void append_name(std::vector<uint8_t>& out, std::string_view name) {
    out.insert(out.end(), name.begin(), name.end());
 }
 
-/// A module importing env.sysio_assert as function 0 and defining apply as function 1 with `body` (no locals,
-/// without the final end), one memory page, `extra_exports` after apply, `data` as its data section payload if any,
-/// and a custom section named `custom_name` if not empty.
+/// A module whose function 0 is apply with `body` (no locals, without the final end), with one memory page,
+/// `extra_exports` after apply, `data` as its data section payload if any, and a custom section named `custom_name` if
+/// not empty.
 std::vector<uint8_t> make_apply_module(const std::vector<uint8_t>& body,
                                        const std::vector<std::string>& extra_exports = {},
                                        const std::vector<uint8_t>& data = {}, std::string_view custom_name = {}) {
    std::vector<uint8_t> wasm = { 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00 };
-   append_section(wasm, 1, { 0x02, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00,   // (i64, i64, i64) -> ()
-                             0x60, 0x02, 0x7f, 0x7f, 0x00 });          // (i32, i32) -> ()
-   std::vector<uint8_t> imports = { 0x01 };
-   append_name(imports, "env");
-   append_name(imports, "sysio_assert");
-   imports.insert(imports.end(), { 0x00, 0x01 });
-   append_section(wasm, 2, imports);
+   append_section(wasm, 1, { 0x01, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00 }); // (i64, i64, i64) -> ()
    append_section(wasm, 3, { 0x01, 0x00 });
    append_section(wasm, 5, { 0x01, 0x00, 0x01 });
    std::vector<uint8_t> exports;
    append_leb128(exports, 1 + extra_exports.size());
    append_name(exports, "apply");
-   exports.insert(exports.end(), { 0x00, 0x01 });
+   exports.insert(exports.end(), { 0x00, 0x00 });
    for(const std::string& name : extra_exports) {
       append_name(exports, name);
-      exports.insert(exports.end(), { 0x00, 0x01 });
+      exports.insert(exports.end(), { 0x00, 0x00 });
    }
    append_section(wasm, 7, exports);
    std::vector<uint8_t> function = { 0x00 };
@@ -2709,6 +2939,9 @@ std::vector<uint8_t> make_apply_module(const std::vector<uint8_t>& body,
    }
    return wasm;
 }
+
+/// Traps unless the i32 on the stack is 42: i32.const 42, i32.ne, if, unreachable, end.
+constexpr std::array<uint8_t, 7> trap_unless_42 = { 0x41, 0x2a, 0x47, 0x04, 0x40, 0x00, 0x0b };
 
 /// Pushes an action with no data and no name to `account`, in a block of its own.
 template<typename T>
@@ -2866,7 +3099,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( padded_alignment_encoding, T, validating_testers 
       body.insert(body.end(), { 0x41, 0x00, 0x28 });                 // i32.const 0, i32.load
       append_leb128(body, load_alignment, 5);
       body.push_back(0x00);
-      body.insert(body.end(), { 0x41, 0x2a, 0x46, 0x41, 0x00, 0x10, 0x00 }); // assert it is 42
+      body.insert(body.end(), trap_unless_42.begin(), trap_unless_42.end());
       return body;
    };
    chain.set_code("padalign"_n, make_apply_module(make_body(2)));
@@ -2885,8 +3118,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( data_segment_memory_index, T, validating_testers 
    chain.create_accounts({"dataindex"_n});
    chain.produce_block();
 
-   const std::vector<uint8_t> body = { 0x41, 0x00, 0x2d, 0x00, 0x00,               // i32.load8_u of byte 0
-                                       0x41, 0x2a, 0x46, 0x41, 0x00, 0x10, 0x00 }; // assert it is 42
+   std::vector<uint8_t> body = { 0x41, 0x00, 0x2d, 0x00, 0x00 };                   // i32.load8_u of byte 0
+   body.insert(body.end(), trap_unless_42.begin(), trap_unless_42.end());
    const std::vector<uint8_t> data = { 0x01, 0x01, 0x41, 0x00, 0x0b, 0x01, 0x2a }; // memory 1, offset 0: 42
    chain.set_code("dataindex"_n, make_apply_module(body, {}, data));
    push_empty_action(chain, "dataindex"_n);

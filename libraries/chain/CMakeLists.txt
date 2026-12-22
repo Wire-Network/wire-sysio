@@ -87,6 +87,7 @@ add_library( sysio_chain
              finalizer.cpp
              fork_database.cpp
              qc.cpp
+             qc_batch_verifier.cpp
              finality_core.cpp
              controller.cpp
              authorization_manager.cpp

@@ -10,7 +10,7 @@
 
 namespace sysio::chain::sysvmoc {
 
-/// Native persistent cache header, retaining the packed SYSVMOC2 file layout.
+/// Native persistent cache header, retaining the packed SYSVMOC file layout.
 struct code_cache_header {
    /**
     * Cache magic for the current intrinsic table and generated-code layout.

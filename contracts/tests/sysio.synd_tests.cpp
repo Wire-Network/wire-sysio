@@ -13,6 +13,7 @@
 #include <fc/crypto/base58.hpp>
 #include <fc/crypto/elliptic_ed.hpp>
 #include <fc/crypto/elliptic_em.hpp>
+#include <fc/crypto/ethereum/ethereum_types.hpp>
 #include <fc/crypto/hex.hpp>
 #include <fc/crypto/public_key.hpp>
 #include <fc/crypto/sha256.hpp>
@@ -97,6 +98,10 @@ constexpr std::string_view QUEUE_YIELD_HEADROOM = "-- yield exceeds the shadow's
 constexpr std::string_view QUEUE_INVALID_BURNED = "-- request ruled INVALID; the envelope is burned and INVALID";
 constexpr std::string_view QUEUE_INVALID_BURNING =
    "-- request ruled INVALID; burning the envelope's items continues next step, the pair waits";
+constexpr std::string_view QUEUE_INVALID_CLAIM =
+   "-- request ruled INVALID; the envelope's items are burned, the forfeit's claim waits for a crank, the pair waits";
+constexpr std::string_view QUEUE_SETTLING_ISSUE =
+   "-- an INVALID envelope of the pair is not settled yet; the envelope stays WAITING";
 /// Console fragments of the queue step and `linkswept` while the andon cord is pulled.
 constexpr std::string_view QUEUE_FROZEN =
    "sysio.synd::queue: the andon cord is pulled; releases, deliveries and burns wait for the clear";
@@ -241,6 +246,7 @@ public:
       deploy(AUTHEX_ACCOUNT, contracts::authex_wasm(), contracts::authex_abi(), authex_abi_ser);
       deploy(DCLAIM_ACCOUNT, contracts::dclaim_wasm(), contracts::dclaim_abi(), dclaim_abi_ser);
       deploy(CHAINS_ACCOUNT, contracts::chains_wasm(), contracts::chains_abi(), chains_abi_ser);
+      sysio_system::test_support::initialize_depot_identity(*this, chains_abi_ser);
       deploy(TOKENS_ACCOUNT, contracts::tokens_wasm(), contracts::tokens_abi(), tokens_abi_ser);
       deploy(TOKEN_ACCOUNT,  contracts::token_wasm(),  contracts::token_abi(),  token_abi_ser);
       deploy(MSGCH_ACCOUNT,  contracts::msgch_wasm(),  contracts::msgch_abi(),  msgch_abi_ser);
@@ -396,7 +402,7 @@ public:
       return push(AUTHEX_ACCOUNT, authex_abi_ser, account, "createlink"_n, mvo()
          ("chain_kind", kind)("account", account.to_string())
          ("sig", sysio_system::test_support::sign_createlink(priv, account.to_string(), kind,
-                                                             nonce))
+                                                             nonce, get_chain_id()))
          ("pub_key", priv.get_public_key())("nonce", nonce));
    }
 
@@ -1516,6 +1522,33 @@ BOOST_FIXTURE_TEST_CASE(createlink_sweeps_parked_from_synd, sysio_synd_tester) t
    BOOST_REQUIRE_EQUAL(alice_wire + static_cast<int64_t>(3 * UNIT), wire_balance("alice"_n));
 } FC_LOG_AND_RETHROW()
 
+BOOST_FIXTURE_TEST_CASE(shared_ethereum_link_routes_import_and_sweep_to_first_account, sysio_synd_tester) try {
+   constexpr auto evm = ChainKind::CHAIN_KIND_EVM;
+   constexpr auto first = "bob"_n;
+   constexpr auto second = "alice"_n;
+   const auto key = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em).get_public_key();
+   const auto pubkey = em_bytes(key);
+   const auto address_bytes = fc::crypto::ethereum::address_to_bytes(key);
+   const std::vector<char> address(address_bytes.begin(), address_bytes.end());
+   BOOST_REQUIRE_EQUAL(success(), importsynd(ETH, LIQETH, {credit(pubkey, 30 * UNIT)}));
+   BOOST_REQUIRE_EQUAL(success(), addyield("carol"_n, 3 * UNIT, LIQETH_SYM));
+
+   for (const auto account : {first, second}) {
+      BOOST_REQUIRE_EQUAL(success(), push(AUTHEX_ACCOUNT, authex_abi_ser, AUTHEX_ACCOUNT, "recordlink"_n, mvo()
+         ("account", account)("chain_kind", evm)("pub_key", key)("native_address", address)));
+   }
+   BOOST_REQUIRE_EQUAL(30 * UNIT, parked_balance(LIQETH, evm, pubkey));
+   BOOST_REQUIRE_EQUAL(success(), sweep(second, evm));
+   BOOST_REQUIRE_EQUAL(success(), sweep(first, evm));
+   BOOST_REQUIRE_EQUAL(success(), importsynd(ETH, LIQETH, {credit(pubkey, 7 * UNIT)}));
+
+   BOOST_REQUIRE(parked_row(LIQETH, evm, pubkey).is_null());
+   BOOST_CHECK_EQUAL(37 * UNIT, liq_balance(first, LIQETH_SYM));
+   BOOST_CHECK_EQUAL(3 * UNIT, liq_owed(first, LIQETH_SYM));
+   BOOST_CHECK_EQUAL(0, liq_balance(second, LIQETH_SYM));
+   BOOST_CHECK_EQUAL(0, liq_owed(second, LIQETH_SYM));
+} FC_LOG_AND_RETHROW()
+
 // sysio.liq's `creditowed` is sysio.synd's alone: it moves WIRE from sysio.synd into sysio.liq and
 // banks it on the holder's row, which claims it like any yield -- a row it has to create included.
 BOOST_FIXTURE_TEST_CASE(liq_creditowed_banks_wire_for_the_holder_and_requires_synd, sysio_synd_tester) try {
@@ -1772,6 +1805,228 @@ std::vector<std::vector<uint64_t>> retsent_notices(sysio_synd_tester& t) {
    return notices;
 }
 
+BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_independently, sysio_synd_tester) try {
+   constexpr auto holder = "alice"_n;
+   constexpr uint64_t seed = 1'000 * UNIT;
+   constexpr uint64_t input = 10 * UNIT;
+   const auto source_pair = symbol::from_string("9,ETHPOOL");
+   const auto destination_pair = symbol::from_string("9,SOLPOOL");
+   const auto linked = ed_signer();
+
+   abi_serializer holder_abi;
+   deploy(holder, contracts::util::reenter_desyndicate_wasm(), contracts::util::reenter_desyndicate_abi(),
+          holder_abi, false);
+   authority auth(get_public_key(holder, "active"));
+   auth.accounts.push_back(permission_level_weight{{holder, config::sysio_code_name}, 1});
+   set_authority(holder, config::active_name, auth, config::owner_name);
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(config::default_max_inline_action_depth,
+                       control->get_global_properties().configuration.max_inline_action_depth);
+
+   BOOST_REQUIRE_EQUAL(success(), link_svm(holder, linked));
+   BOOST_REQUIRE_EQUAL(success(), liq_mint(holder, LIQETH, input));
+   BOOST_REQUIRE_EQUAL(success(), create_pool(ETH, LIQETH, source_pair, seed, seed, 30, 0, 86'400, 30, 1000));
+   BOOST_REQUIRE_EQUAL(success(), create_pool(SOLANA, LIQSOL, destination_pair, seed, seed, 30, 0, 86'400, 30, 1000));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.desynd_fee_bps = 100}));
+
+   const auto authorize = [&](uint64_t id, uint64_t max_fee, int64_t min_return,
+                              const std::vector<char>& key) {
+      return push(SWAP_ACCOUNT, swap_abi_ser, holder, "authorder"_n, mvo()
+         ("holder", holder)("id", id)
+         ("input", asset(input, LIQETH_SYM))("min_return", asset(min_return, LIQSOL_SYM))("max_fee", max_fee)
+         ("destination", mvo()
+            ("linked_key", key)
+            ("token_account", std::string(64, 'b'))("pool", std::string(64, 'c'))
+            ("terms_id", std::vector<char>{})("min_native", uint64_t{1})("deadline", uint64_t{4'000'000'000})));
+   };
+   const auto execute = [&](uint64_t id) {
+      return push(holder, holder_abi, holder, "execswap"_n, mvo()("id", id));
+   };
+   const auto pool_liq = [&](symbol pair) {
+      return swap_pool_row(pair)["pool1"]["quantity"].as<asset>().get_amount();
+   };
+
+   const auto linked_key = ed_bytes(linked.get_public_key());
+   BOOST_REQUIRE_EQUAL(success(), authorize(1, 0, UNIT, linked_key));
+   BOOST_REQUIRE_EQUAL(success(), authorize(2, UNIT, UNIT, linked_key));
+   BOOST_REQUIRE_EQUAL(success(), authorize(3, UNIT, UNIT, ed_bytes(ed_key())));
+   // For these pool reserves 9.7 LIQSOL clears the AMM minimum but misses it after the 1% return fee.
+   BOOST_REQUIRE_EQUAL(success(), authorize(4, UNIT, 97 * UNIT / 10, linked_key));
+   const auto source_before = pool_liq(source_pair);
+   const auto destination_before = pool_liq(destination_pair);
+   const auto supply_before = supply(LIQSOL_SYM);
+   const auto assert_unsettled = [&] {
+      BOOST_CHECK_EQUAL(liq_balance(holder, LIQETH_SYM), input);
+      BOOST_CHECK_EQUAL(pool_liq(source_pair), source_before);
+      BOOST_CHECK_EQUAL(pool_liq(destination_pair), destination_before);
+      BOOST_CHECK_EQUAL(supply(LIQSOL_SYM), supply_before);
+      BOOST_CHECK_EQUAL(feepot_balance(LIQSOL), 0u);
+      BOOST_CHECK(return_ids().empty());
+      BOOST_CHECK(attestation_row(1).is_null());
+   };
+   BOOST_REQUIRE(mentions(execute(1), "fee"));
+   assert_unsettled();
+   BOOST_REQUIRE(mentions(execute(3), "swap order: linked wallet changed"));
+   assert_unsettled();
+   BOOST_REQUIRE(mentions(execute(4), "swap order: net return below minimum"));
+   assert_unsettled();
+
+   BOOST_REQUIRE_EQUAL(success(), execute(2));
+   BOOST_REQUIRE(executed(SWAP_ACCOUNT, "finishorder"_n));
+   BOOST_REQUIRE(executed(SYND_ACCOUNT, "desyndorder"_n));
+   BOOST_REQUIRE(executed(SWAP_ACCOUNT, "doneorder"_n));
+   BOOST_CHECK_EQUAL(liq_balance(holder, LIQETH_SYM), 0);
+   BOOST_CHECK_EQUAL(liq_balance(holder, LIQSOL_SYM), 0);
+   BOOST_CHECK_EQUAL(pool_liq(source_pair), source_before + input);
+
+   const auto payout = attestation_row(1);
+   BOOST_REQUIRE(!payout.is_null());
+   BOOST_CHECK(attestation_row(2).is_null());
+   BOOST_CHECK_EQUAL(payout["type"].as_string(), "ATTESTATION_TYPE_DESYNDICATE_LIQ");
+   const auto data = payout["data"].as<std::vector<char>>();
+   sysio::opp::attestations::DesyndicateLIQ message;
+   BOOST_REQUIRE(message.ParseFromArray(data.data(), static_cast<int>(data.size())));
+   BOOST_CHECK_EQUAL(message.request_id(), 1u);
+   BOOST_CHECK_EQUAL(message.amount().token_code(), slug_value(LIQSOL));
+   const auto net = message.amount().amount();
+   const auto fee = feepot_balance(LIQSOL);
+   BOOST_CHECK_GE(net, UNIT);
+   BOOST_CHECK_GT(fee, 0u);
+   BOOST_CHECK_EQUAL(supply(LIQSOL_SYM), supply_before - net);
+   BOOST_CHECK_EQUAL(message.total_syndicated(), supply_before - net);
+   const auto settled = decode(swap_abi_ser, "order_record",
+      get_row_by_id(SWAP_ACCOUNT, holder, "swaporders"_n, 2));
+   BOOST_REQUIRE(!settled.is_null());
+   BOOST_CHECK_EQUAL(settled["status"].as_string(), "executed");
+   BOOST_CHECK_EQUAL(settled["conversion_amount"].as_uint64(), net);
+   BOOST_CHECK_EQUAL(liq_balance(SYND_ACCOUNT, LIQSOL_SYM), fee);
+   BOOST_CHECK_EQUAL(pool_liq(destination_pair), destination_before - net - fee);
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: order is not pending"), execute(2));
+
+   BOOST_REQUIRE_EQUAL(success(), set_epoch(4));
+   BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
+   BOOST_CHECK(attestation_row(1).is_null());
+   BOOST_CHECK(attestation_row(2).is_null());
+   const auto row = decode(msgch_abi_ser, "outbound_envelope",
+      get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outenvelopes"_n, 1));
+   BOOST_REQUIRE(!row.is_null());
+   const auto packed = row["raw_envelope"].as<std::vector<char>>();
+   sysio::opp::Envelope envelope;
+   BOOST_REQUIRE(envelope.ParseFromArray(packed.data(), static_cast<int>(packed.size())));
+   BOOST_REQUIRE_EQUAL(envelope.messages_size(), 1);
+   const auto& attestations = envelope.messages(0).payload().attestations();
+   BOOST_REQUIRE_EQUAL(attestations.size(), 1);
+   BOOST_CHECK(attestations[0].type() == ATTESTATION_TYPE_DESYNDICATE_LIQ);
+   BOOST_CHECK_EQUAL(sent_epoch(1), 4u);
+
+   // Ordinary outbound producers, and a top-level SWAP_ACCOUNT call, cannot queue a conversion.
+   for (const auto caller : {SYND_ACCOUNT, MSGCH_ACCOUNT, SWAP_ACCOUNT}) {
+      BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: invalid inline sender"),
+         push(MSGCH_ACCOUNT, msgch_abi_ser, caller, "queueout"_n, mvo()
+            ("chain_code", slug_value(SOLANA))
+            ("attest_type", static_cast<uint32_t>(ATTESTATION_TYPE_AUTO_CONVERT_LIQ))
+            ("data", std::vector<char>{})));
+   }
+   BOOST_CHECK(attestation_row(2).is_null());
+   const auto call_order = [&](name caller, name action) {
+      return push(SWAP_ACCOUNT, swap_abi_ser, caller, action, mvo()("holder", holder)("id", 2));
+   };
+   const auto read_conversion = [&](uint64_t id) {
+      const auto conversion = attestation_row(id);
+      BOOST_REQUIRE(!conversion.is_null());
+      BOOST_CHECK_EQUAL(conversion["type"].as_string(), "ATTESTATION_TYPE_AUTO_CONVERT_LIQ");
+      const auto bytes = conversion["data"].as<std::vector<char>>();
+      sysio::opp::attestations::AutoConvertLIQ request;
+      BOOST_REQUIRE(request.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+      return request;
+   };
+   BOOST_REQUIRE_EQUAL(success(), call_order("bob"_n, "emitconv"_n));
+   const auto request = read_conversion(2);
+   const auto terms = settled["destination"]["terms_id"].as<std::vector<char>>();
+   BOOST_CHECK_EQUAL(request.terms_id(), std::string(terms.begin(), terms.end()));
+   BOOST_CHECK_EQUAL(request.revision(), 0u);
+   BOOST_CHECK_EQUAL(request.chain_code(), slug_value(SOLANA));
+   BOOST_CHECK_EQUAL(request.input().token_code(), slug_value(LIQSOL));
+   BOOST_CHECK_EQUAL(request.input().amount(), net);
+   BOOST_CHECK_EQUAL(request.user().address(), message.user().address());
+   BOOST_CHECK_EQUAL(request.token_account(), std::string(32, '\xbb'));
+   BOOST_CHECK_EQUAL(request.pool(), std::string(32, '\xcc'));
+   BOOST_CHECK_EQUAL(request.min_native(), 1u);
+   BOOST_CHECK_EQUAL(request.deadline(), 4'000'000'000u);
+   BOOST_CHECK(!request.cancelled());
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
+
+   BOOST_CHECK(mentions(call_order("bob"_n, "cancelorder"_n), "missing authority of alice"));
+   BOOST_REQUIRE_EQUAL(success(), call_order(holder, "cancelorder"_n));
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: conversion already cancelled"), call_order(holder, "cancelorder"_n));
+   BOOST_REQUIRE_EQUAL(success(), call_order("bob"_n, "emitconv"_n));
+   BOOST_CHECK(!read_conversion(2).cancelled());
+   const auto cancellation = read_conversion(3);
+   BOOST_CHECK_EQUAL(cancellation.terms_id(), request.terms_id());
+   BOOST_CHECK_EQUAL(cancellation.revision(), 1u);
+   BOOST_CHECK(cancellation.cancelled());
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
+
+   BOOST_REQUIRE_EQUAL(success(), set_epoch(5));
+   BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
+   BOOST_CHECK(attestation_row(2).is_null());
+   BOOST_CHECK(attestation_row(3).is_null());
+   BOOST_CHECK_EQUAL(sent_epoch(1), 4u);
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE(ethereum_payout_preference_confers_no_swap_spending_authority, sysio_synd_tester) try {
+   constexpr auto holder = "alice"_n;
+   constexpr auto funding = "bob"_n;
+   constexpr auto evm = ChainKind::CHAIN_KIND_EVM;
+   constexpr uint64_t seed = 1'000 * UNIT;
+   constexpr uint64_t input = 10 * UNIT;
+   constexpr uint64_t max_fee = std::numeric_limits<uint64_t>::max();
+   const auto signer = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   const auto key = signer.get_public_key();
+   const auto pubkey = em_bytes(key);
+   const auto native = fc::crypto::ethereum::address_to_bytes(key);
+   const std::vector<char> address(native.begin(), native.end());
+   for (const auto account : {funding, holder}) {
+      BOOST_REQUIRE_EQUAL(success(), push(AUTHEX_ACCOUNT, authex_abi_ser, AUTHEX_ACCOUNT, "recordlink"_n, mvo()
+         ("account", account)("chain_kind", evm)("pub_key", key)("native_address", address)));
+   }
+   const uint64_t nonce = control->head().block_time().time_since_epoch().count() / 1000;
+   const auto proof = sysio_system::test_support::sign_evm_role(
+      signer, get_chain_id(), SYND_ACCOUNT, "setevmpayout"_n, holder, ETH, address, nonce);
+   BOOST_REQUIRE_EQUAL(success(), push(SYND_ACCOUNT, synd_abi_ser, holder, "setevmpayout"_n, mvo()
+      ("holder", holder)("chain_code", codename_mvo(ETH))("address", address)("proof", proof)("nonce", nonce)));
+
+   BOOST_REQUIRE_EQUAL(success(), create_pool(SOLANA, LIQSOL, symbol::from_string("9,SOLPOOL"), seed, seed, 30, 0, 86'400, 30, 1000));
+   BOOST_REQUIRE_EQUAL(success(), create_pool(ETH, LIQETH, symbol::from_string("9,ETHPOOL"), seed, seed, 30, 0, 86'400, 30, 1000));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(ETH, LIQETH, {}));
+   for (const auto account : {holder, funding}) {
+      BOOST_REQUIRE_EQUAL(success(), liq_mint(account, LIQSOL, input));
+      BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, account, "authorder"_n, mvo()
+         ("holder", account)("id", 1)
+         ("input", asset(input, LIQSOL_SYM))("min_return", asset(UNIT, LIQETH_SYM))("max_fee", max_fee)
+         ("destination", mvo()
+            ("linked_key", pubkey)("token_account", std::vector<char>{})("pool", std::vector<char>{})
+            ("terms_id", std::vector<char>{})("min_native", uint64_t{1})("deadline", uint64_t{4'000'000'000}))));
+   }
+   const auto execute = [&](name account) {
+      return push(SWAP_ACCOUNT, swap_abi_ser, account, "execorder"_n, mvo()("holder", account)("id", 1));
+   };
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: Ethereum spending wallet must fund the holder"), execute(holder));
+   BOOST_CHECK_EQUAL(liq_balance(holder), input);
+   BOOST_REQUIRE(return_ids().empty());
+   BOOST_REQUIRE(attestation_row(1).is_null());
+
+   BOOST_REQUIRE_EQUAL(success(), liq_mint(holder, LIQETH, UNIT));
+   BOOST_REQUIRE_EQUAL(success(), push(SYND_ACCOUNT, synd_abi_ser, holder, "desyndevm"_n, mvo()
+      ("holder", holder)("quantity", asset(UNIT, LIQETH_SYM))("max_fee", max_fee)("expected_address", address)));
+   BOOST_CHECK(return_row(1)["pubkey"].as<std::vector<char>>() == pubkey);
+
+   BOOST_REQUIRE_EQUAL(success(), execute(funding));
+   BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, funding, "emitconv"_n,
+      mvo()("holder", funding)("id", 1)));
+   BOOST_CHECK_EQUAL(attestation_row(3)["type"].as_string(), "ATTESTATION_TYPE_AUTO_CONVERT_LIQ");
+} FC_LOG_AND_RETHROW()
+
 /// A `returns` row records the epoch of the outbound envelope that carried its DESYNDICATE_LIQ: 0 while the
 /// attestation is queued, then the epoch `buildenv` built the envelope at. Desyndications that ride one
 /// envelope share its epoch; a later envelope's epoch leaves earlier rows as they were.
@@ -1932,6 +2187,66 @@ BOOST_FIXTURE_TEST_CASE(retsent_stamps_each_return_once_for_its_own_outpost, sys
    BOOST_REQUIRE(
       console_has("sysio.synd::retsent: DROP -- the return already records the envelope that carried it"));
    BOOST_REQUIRE_EQUAL(7u, sent_epoch(1));
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE(evm_payout_rotation_pins_accepted_destination_and_refuses_stale_intent, sysio_synd_tester) try {
+   constexpr auto holder = "alice"_n;
+   constexpr auto fee_cap = std::numeric_limits<uint64_t>::max();
+   constexpr uint64_t amount = 10 * UNIT;
+   const auto first = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   const auto second = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   auto other_genesis = tester::default_genesis();
+   ++other_genesis.initial_configuration.max_inline_action_size;
+   const auto other_chain_id = other_genesis.compute_chain_id();
+   BOOST_REQUIRE(other_chain_id != get_chain_id());
+   const auto set_destination = [&](const fc::crypto::private_key& key) {
+      const auto pub = key.get_public_key();
+      const auto native = fc::crypto::ethereum::address_to_bytes(pub);
+      const std::vector<char> address(native.begin(), native.end());
+      const uint64_t nonce = control->head().block_time().time_since_epoch().count() / 1000;
+      const auto submit = [&](const chain_id_type& wire_chain_id) {
+         const auto proof = sysio_system::test_support::sign_evm_role(
+            key, wire_chain_id, SYND_ACCOUNT, "setevmpayout"_n, holder, ETH, address, nonce);
+         return push(SYND_ACCOUNT, synd_abi_ser, holder, "setevmpayout"_n, mvo()
+            ("holder", holder)("chain_code", codename_mvo(ETH))("address", address)("proof", proof)("nonce", nonce));
+      };
+      BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum wallet proof does not match the address"), submit(other_chain_id));
+      BOOST_REQUIRE_EQUAL(success(), submit(get_chain_id()));
+      return address;
+   };
+   const auto withdraw = [&](const std::vector<char>& address) {
+      return push(SYND_ACCOUNT, synd_abi_ser, holder, "desyndevm"_n, mvo()
+         ("holder", holder)("quantity", asset(amount, LIQETH_SYM))
+         ("max_fee", fee_cap)("expected_address", address));
+   };
+   BOOST_REQUIRE_EQUAL(success(), liq_mint(holder, LIQETH, 100 * UNIT));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(ETH, LIQETH, {}));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum payout destination changed or is unset"),
+                       withdraw(std::vector<char>(20, 0)));
+   const auto& resources = control->get_resource_limits_manager();
+   const auto holder_ram = resources.get_account_ram_usage(holder);
+   const auto system_ram = resources.get_account_ram_usage(config::system_account_name);
+   const auto old_address = set_destination(first);
+   BOOST_CHECK_EQUAL(resources.get_account_ram_usage(holder), holder_ram);
+   BOOST_CHECK_GT(resources.get_account_ram_usage(config::system_account_name), system_ram);
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("use desyndevm with the expected Ethereum payout address"),
+      push(SYND_ACCOUNT, synd_abi_ser, holder, "desyndicate"_n, mvo()
+         ("holder", holder)("quantity", asset(amount, LIQETH_SYM))("max_fee", fee_cap)));
+   BOOST_REQUIRE_EQUAL(success(), withdraw(old_address));
+   const auto system_ram_before_rotation = resources.get_account_ram_usage(config::system_account_name);
+   const auto next_address = set_destination(second);
+   BOOST_CHECK_EQUAL(resources.get_account_ram_usage(holder), holder_ram);
+   BOOST_CHECK_EQUAL(resources.get_account_ram_usage(config::system_account_name), system_ram_before_rotation);
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum payout destination changed or is unset"), withdraw(old_address));
+   BOOST_CHECK_EQUAL(liq_balance(holder, LIQETH_SYM), 90 * UNIT);
+   BOOST_REQUIRE_EQUAL(success(), withdraw(next_address));
+   const auto assert_key = [&](uint64_t request_id, const fc::crypto::private_key& signer) {
+      const auto row = return_row(request_id);
+      BOOST_REQUIRE(!row.is_null());
+      BOOST_CHECK(row["pubkey"].as<std::vector<char>>() == em_bytes(signer.get_public_key()));
+   };
+   assert_key(1, first);
+   assert_key(2, second);
 } FC_LOG_AND_RETHROW()
 
 /// A return lives until its outpost has consumed the envelope that carried it. Built but not yet consumed,
@@ -2314,7 +2629,8 @@ BOOST_FIXTURE_TEST_CASE(desyndicate_charges_the_fee_and_queues_the_net_amount, s
    BOOST_REQUIRE_EQUAL(success(), liq_mint("alice"_n, LIQSOL, 100 * UNIT));
    BOOST_REQUIRE_EQUAL(success(), link_svm("alice"_n, ed_signer()));
    BOOST_REQUIRE_EQUAL(success(),
-                       setconfig(SOLANA, LIQSOL, {.desynd_fee_bps = 250, .desynd_burst = 100 * UNIT}));
+                       setconfig(SOLANA, LIQSOL, {.desynd_fee_bps = 250, .desynd_burst = 100 * UNIT,
+                                                 .desynd_refill = 0}));
 
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 40 * UNIT));
    // 2.5% of 40 is 1: the holder pays 40, the fee pot keeps 1, 39 are burned and queued to the outpost.
@@ -3953,6 +4269,106 @@ BOOST_FIXTURE_TEST_CASE(an_invalid_ruling_burns_a_held_envelope_the_queue_moved_
    BOOST_REQUIRE_EQUAL(before - static_cast<int64_t>(HELD_AMOUNT), supply());
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>((last - 1) * UNIT), liq_balance("alice"_n));
    BOOST_REQUIRE_EQUAL(last + 1, queue_epoch());
+} FC_LOG_AND_RETHROW()
+
+// `closeenv` runs two inline levels below the action that reached consensus. Its step burns an INVALID envelope's
+// items and leaves the forfeit's `sysio.bond::claim`, whose `sysio.liq::claim` and transfer nest two levels deeper,
+// to a crank, and issues none of the pair's requests until then, so the forfeit funds the next request's bounty.
+// Lowering the depth limit by two gives a top-level `closeenv` the depth it has inside consensus.
+BOOST_FIXTURE_TEST_CASE(closeenv_leaves_an_invalid_envelopes_claim_to_crank, sysio_synd_held_tester) try {
+   constexpr uint16_t CLOSEENV_DEPTH = 2;   // deliver or chkcons, then evalcons, then closeenv
+   const auto set_inline_depth = [&](uint16_t depth) {
+      chain_config params            = control->get_global_properties().configuration;
+      params.max_inline_action_depth = depth;
+      base_tester::push_action(config::system_account_name, "setparams"_n, config::system_account_name,
+                               mvo()("params", params));
+      produce_block();
+      BOOST_REQUIRE_EQUAL(depth, control->get_global_properties().configuration.max_inline_action_depth);
+   };
+   // sysio.bond holds the bond, so its claim pulls the yield it is owed with an inline `sysio.liq::claim`.
+   BOOST_REQUIRE_EQUAL(success(), addyield("carol"_n, UNIT));
+   BOOST_REQUIRE_EQUAL(success(), rule(held_id, false));
+   const uint64_t forfeit = bond_request(held_id)["forfeit_pending"].as_uint64();
+   BOOST_REQUIRE_GT(forfeit, UNIT);
+   // The fee pot is empty, so only the forfeit can fund the next request's bounty.
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.bounty = UNIT}));
+   BOOST_REQUIRE_EQUAL(0u, feepot_balance(LIQSOL));
+   const int64_t  before = supply();
+   const uint32_t cursor = queue_epoch();
+
+   set_inline_depth(config::default_max_inline_action_depth - CLOSEENV_DEPTH);
+   syndicate_and_close(2, 2, pubkey, LIQSOL, UNIT);
+   BOOST_REQUIRE(console_has(QUEUE_INVALID_CLAIM));
+   fc::variant envelope = envelope_row(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(REQUEST_INVALID, envelope["outcome"].as_string());
+   BOOST_REQUIRE_EQUAL(STATE_HELD, envelope["state"].as_string());
+   BOOST_REQUIRE_EQUAL(HELD_AMOUNT, envelope["burned"].as_uint64());
+   BOOST_REQUIRE(item_row(1).is_null());
+   BOOST_REQUIRE_EQUAL(forfeit, bond_request(held_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(cursor, queue_epoch());
+   BOOST_REQUIRE(console_has(QUEUE_SETTLING_ISSUE));
+   BOOST_REQUIRE_EQUAL(STATE_WAITING, envelope_row(SOLANA, LIQSOL, 2)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(before + static_cast<int64_t>(UNIT) - static_cast<int64_t>(HELD_AMOUNT), supply());
+
+   set_inline_depth(config::default_max_inline_action_depth);
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_REQUIRE(console_has(QUEUE_INVALID_BURNED));
+   envelope = envelope_row(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(STATE_INVALID, envelope["state"].as_string());
+   BOOST_REQUIRE_EQUAL(HELD_AMOUNT, envelope["burned"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, bond_request(held_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(2u, queue_epoch());
+   // The same crank settles first, then issues the next request with its whole bounty out of the forfeit.
+   const fc::variant next = envelope_row(SOLANA, LIQSOL, 2);
+   BOOST_REQUIRE_EQUAL(STATE_REQUESTED, next["state"].as_string());
+   BOOST_REQUIRE_EQUAL(UNIT, bond_request(next["request_id"].as_uint64())["bounty"].as_uint64());
+   BOOST_REQUIRE_EQUAL(forfeit - UNIT, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(before + static_cast<int64_t>(UNIT) - static_cast<int64_t>(HELD_AMOUNT), supply());
+} FC_LOG_AND_RETHROW()
+
+// An INVALID envelope holds its pair's issuance until it is settled, across steps. Epoch 1 cannot release (the
+// syndication bucket is empty) and stays at the front of the queue, so a one-unit crank looks at it alone, never
+// reaches epoch 2's settlement, and must not issue epoch 3's request out of the still empty fee pot.
+BOOST_FIXTURE_TEST_CASE(an_unsettled_invalid_envelope_holds_its_pairs_issuance, sysio_synd_tester) try {
+   const auto pubkey = ed_bytes(ed_key());
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.synd_burst = 0, .synd_refill = 0, .bounty = UNIT}));
+   syndicate_and_close(1, 1, pubkey, LIQSOL, UNIT);
+   underwrite_envelope(SOLANA, LIQSOL, 1);
+   syndicate_and_close(2, 2, pubkey, LIQSOL, 10 * UNIT);
+   underwrite_envelope(SOLANA, LIQSOL, 2);
+   const uint64_t invalid_id = envelope_row(SOLANA, LIQSOL, 2)["request_id"].as_uint64();
+   // sysio.bond holds the bond, so its claim pulls the yield it is owed with an inline `sysio.liq::claim`.
+   BOOST_REQUIRE_EQUAL(success(), addyield("carol"_n, UNIT));
+   BOOST_REQUIRE_EQUAL(success(), rule(invalid_id, false));
+   const uint64_t forfeit = bond_request(invalid_id)["forfeit_pending"].as_uint64();
+   BOOST_REQUIRE_GT(forfeit, UNIT);
+   BOOST_REQUIRE_EQUAL(0u, feepot_balance(LIQSOL));
+
+   // closeenv burns epoch 2's item, leaves its claim to a crank and issues nothing.
+   syndicate_and_close(3, 3, pubkey, LIQSOL, UNIT);
+   BOOST_REQUIRE(console_has(QUEUE_INVALID_CLAIM));
+   BOOST_REQUIRE(console_has(QUEUE_SETTLING_ISSUE));
+   BOOST_REQUIRE_EQUAL(STATE_WAITING, envelope_row(SOLANA, LIQSOL, 3)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(1u, ledger_row(SOLANA, LIQSOL)["unsettled_invalid"].as<uint32_t>());
+
+   // A one-unit crank stops at epoch 1: the settlement stays owed and epoch 3 stays WAITING.
+   BOOST_REQUIRE_EQUAL(success(), crank(1));
+   BOOST_REQUIRE(console_has(QUEUE_SETTLING_ISSUE));
+   BOOST_REQUIRE_EQUAL(STATE_WAITING, envelope_row(SOLANA, LIQSOL, 3)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(forfeit, bond_request(invalid_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, feepot_balance(LIQSOL));
+   BOOST_REQUIRE_EQUAL(1u, ledger_row(SOLANA, LIQSOL)["unsettled_invalid"].as<uint32_t>());
+
+   // A crank that reaches epoch 2 settles it, then issues epoch 3's request with the whole bounty.
+   BOOST_REQUIRE_EQUAL(success(), crank());
+   BOOST_REQUIRE_EQUAL(STATE_INVALID, envelope_row(SOLANA, LIQSOL, 2)["state"].as_string());
+   BOOST_REQUIRE_EQUAL(0u, bond_request(invalid_id)["forfeit_pending"].as_uint64());
+   BOOST_REQUIRE_EQUAL(0u, ledger_row(SOLANA, LIQSOL)["unsettled_invalid"].as<uint32_t>());
+   const fc::variant next = envelope_row(SOLANA, LIQSOL, 3);
+   BOOST_REQUIRE_EQUAL(STATE_REQUESTED, next["state"].as_string());
+   BOOST_REQUIRE_EQUAL(UNIT, bond_request(next["request_id"].as_uint64())["bounty"].as_uint64());
+   BOOST_REQUIRE_EQUAL(forfeit - UNIT, feepot_balance(LIQSOL));
 } FC_LOG_AND_RETHROW()
 
 // Two held envelopes at once: the envelopes between and after them release, and each ruling is processed when it

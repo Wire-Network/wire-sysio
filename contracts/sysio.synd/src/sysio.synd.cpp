@@ -1,4 +1,5 @@
 #include <sysio.synd/sysio.synd.hpp>
+#include <sysio.swap/swap_order.hpp>
 #include <sysio.andon/sysio.andon.hpp>
 
 #include <limits>
@@ -9,6 +10,7 @@
 #include <sysio/system.hpp>
 #include <sysio/opp/attestations/attestations.pb.hpp>
 #include <sysio.authex/sysio.authex.hpp>
+#include <sysio.opp.common/evm_wallet_proof.hpp>
 #include <sysio.bond/sysio.bond.hpp>
 #include <sysio.chains/sysio.chains.hpp>
 #include <sysio.epoch/sysio.epoch.hpp>
@@ -173,6 +175,10 @@ constexpr std::string_view empty_bucket_reason    = "syndication bucket is empty
 constexpr std::string_view yield_headroom_reason  = "yield exceeds the shadow's headroom; the item waits";
 constexpr std::string_view frozen_burn_reason     =
    "request ruled INVALID while the andon cord is pulled; the burn waits for the clear, the pair waits";
+constexpr std::string_view invalid_claim_reason   =
+   "request ruled INVALID; the envelope's items are burned, the forfeit's claim waits for a crank, the pair waits";
+constexpr std::string_view settling_issue_reason  =
+   "an INVALID envelope of the pair is not settled yet; the envelope stays WAITING";
 
 /// What a queue step prints once while the `sysio.andon` cord is pulled.
 constexpr std::string_view frozen_step_note =
@@ -334,14 +340,9 @@ synd::parked_key parked_key_of(sysio::slug_name token_code, ChainKind chain_kind
                            .pubkey     = pubkey};
 }
 
-/// The account `pubkey` has linked on `chain_kind`, or an empty name. Never throws.
-name linked_account(ChainKind chain_kind, const std::vector<char>& pubkey) {
-   const auto pk = public_key_from_op_address(chain_kind, pubkey);
-   if (!pk) return name{};   // no link could hold these bytes
-   sysio::authex::links_t links(synd::AUTHEX_ACCOUNT);
-   auto                   by_pubkey = links.get_index<"bypubkey"_n>();
-   const auto             it        = by_pubkey.find(pubkey_to_checksum256(*pk));
-   return it == by_pubkey.end() ? name{} : it->username;
+/// The WIRE account that receives wallet-addressed credits, or an empty name.
+name funding_account(ChainKind chain_kind, const std::vector<char>& pubkey) {
+   return authex::funding_account_by_key(synd::AUTHEX_ACCOUNT, chain_kind, pubkey);
 }
 
 /// The pubkey `account` has linked on `chain_kind`, or `std::nullopt`. Never throws.
@@ -526,7 +527,7 @@ synd::bucket_row tick_bucket(name self, sysio::slug_name chain_code, sysio::slug
 /// Linked accounts receive a ledger credit, including contracts and this custodian itself.
 /// No recipient code executes; only genuinely unlinked identities need parked principal.
 name deliverable_account(name self, ChainKind chain_kind, const std::vector<char>& pubkey) {
-   const name account = linked_account(chain_kind, pubkey);
+   const name account = funding_account(chain_kind, pubkey);
    return account != name{} && is_account(account) ? account : name{};
 }
 
@@ -572,9 +573,11 @@ bool synchronize(name self, synd::envelope_row& row) {
       synd::ledger_t ledger(self);
       const synd::ledger_key key{row.chain_code.value, row.token_code.value};
       auto lrow = ledger.try_get(key);
-      if (lrow && lrow->queue_epoch > row.epoch_index) {
-         lrow->queue_epoch = row.epoch_index;
-         ledger.set(ram_payer, key, *lrow);
+      if (lrow) {
+         const bool rewind = lrow->queue_epoch > row.epoch_index;
+         if (rewind) lrow->queue_epoch = row.epoch_index;
+         if (row.outcome == outcome::INVALID) ++lrow->unsettled_invalid;
+         if (rewind || row.outcome == outcome::INVALID) ledger.set(ram_payer, key, *lrow);
       }
    }
    action(active_of(self), synd::BOND_ACCOUNT, ack_action, std::make_tuple(req->id)).send();
@@ -591,6 +594,14 @@ void note(sysio::slug_name chain_code, sysio::slug_name token_code, uint32_t epo
 /// A permissionless step's `limit`, clamped to `synd::MAX_CRANK_LIMIT`.
 uint32_t bounded_limit(uint32_t limit) { return std::min(limit, synd::MAX_CRANK_LIMIT); }
 
+/// The action a queue step runs in. `closeenv` runs two inline levels below the action that reached consensus,
+/// so its step sends no `sysio.bond::claim`: the claim's `sysio.liq::claim` and that claim's transfer would
+/// nest past the chain's inline depth limit.
+enum class step_caller : uint8_t {
+   crank,
+   closeenv,
+};
+
 /// One bounded underwriting or release pass. Each owns its work/examination budget and pair cursor;
 /// underwriting also uses a separate per-pair epoch cursor so release backlogs cannot stall issuance.
 /// Both refresh reached outcomes before decisions. Only the release pass may move funds, and it waits
@@ -601,11 +612,16 @@ public:
    static constexpr uint32_t EXAMINE_FACTOR = 4;
 
    /// A step of at most `limit` work units and `EXAMINE_FACTOR * limit` examinations, run by the contract
-   /// `self`.
-   queue_step(name self, uint32_t limit, bool underwriting = false)
-      : underwriting_(underwriting), self_(self), left_(limit), looks_(static_cast<uint32_t>(std::min<uint64_t>(
-                                            uint64_t{EXAMINE_FACTOR} * limit, std::numeric_limits<uint32_t>::max()))),
-        now_(current_time_point()), frozen_(andon::pulled(andon::ANDON_ACCOUNT)) {}
+   /// `self` inside `caller`.
+   queue_step(name self, uint32_t limit, step_caller caller, bool underwriting = false)
+      : underwriting_(underwriting)
+      , caller_(caller)
+      , self_(self)
+      , left_(limit)
+      , looks_(static_cast<uint32_t>(
+           std::min<uint64_t>(uint64_t{EXAMINE_FACTOR} * limit, std::numeric_limits<uint32_t>::max())))
+      , now_(current_time_point())
+      , frozen_(andon::pulled(andon::ANDON_ACCOUNT)) {}
 
    /// Run every shadow's pair, in shadow-symbol order from the pair the last step ran out on, wrapping
    /// around, until the budget or the examination cap is spent. Every pair visited costs one examination
@@ -739,8 +755,13 @@ private:
          if (!underwriting_ && row->state == synd::envelope_state::RELEASABLE && !unbonded && !frozen_) {
             release_items(*row, config, st);
          }
-         if (underwriting_ && row->state == synd::envelope_state::WAITING && !unbonded && spend())
-            issue_request(*row, config);
+         if (underwriting_ && row->state == synd::envelope_state::WAITING && !unbonded) {
+            if (settling(lkey)) {
+               note(row->chain_code, row->token_code, row->epoch_index, settling_issue_reason);
+            } else if (spend()) {
+               issue_request(*row, config);
+            }
+         }
          // The outcome's snapshots (`forfeit`, `bounty_returned`) are only ever written with the outcome.
          if (row->state != before || row->outcome != outcome || row->request_id != request_id ||
              row->released != released || row->burned != burned) {
@@ -826,7 +847,8 @@ private:
    /// and a request row pruned since the snapshot was fully paid, so its tokens sit in this contract's
    /// row). What the envelope released is burned out of the forfeit, and the rest, with the returned
    /// bounty, goes to the fee pot. The envelope is INVALID and the pair moves on. The claimed tokens
-   /// arrive by the claim's inline transfer, which runs before the burn sent after it.
+   /// arrive by the claim's inline transfer, which runs before the burn sent after it. A step `closeenv`
+   /// runs stops before a claim it would send, and the pair waits for a `crank` to send it.
    void invalidate(synd::envelope_row& row, const liq::currency_stats& st, bool& unbonded) {
       // Burns and the claim that pulls the forfeit wait for the cord to clear; the outcome and its snapshot
       // are already recorded, so nothing is lost if sysio.bond prunes the request meanwhile.
@@ -863,13 +885,31 @@ private:
          return;
       }
 
-      if (bond::settlement_due(synd::BOND_ACCOUNT, row.request_id, self_) > 0) send_claim(row.request_id);
+      if (bond::settlement_due(synd::BOND_ACCOUNT, row.request_id, self_) > 0) {
+         if (caller_ == step_caller::closeenv) {
+            note(row.chain_code, row.token_code, row.epoch_index, invalid_claim_reason);
+            unbonded = true;
+            return;
+         }
+         send_claim(row.request_id);
+      }
       const uint64_t repaid = std::min(row.released, row.forfeit);
       burn(row, repaid);
       add_to_feepot(self_, row.token_code, code, opp::safe::add_sat_u64(row.forfeit - repaid, row.bounty_returned));
       row.state = synd::envelope_state::INVALID;
+      mark_settled(row);
       log_burn(self_, row);
       note(row.chain_code, row.token_code, row.epoch_index, invalid_burned_reason);
+   }
+
+   /// Take INVALID envelope `row`, now settled, off its pair's `unsettled_invalid`.
+   void mark_settled(const synd::envelope_row& row) {
+      synd::ledger_t         ledger(self_);
+      const synd::ledger_key key{row.chain_code.value, row.token_code.value};
+      auto                   lrow = ledger.try_get(key);
+      if (!lrow || lrow->unsettled_invalid == 0) return;
+      --lrow->unsettled_invalid;
+      ledger.set(ram_payer, key, *lrow);
    }
 
    /// Burn `amount` of `row`'s token out of this contract's `sysio.liq` row, which holds it, and count
@@ -1108,7 +1148,14 @@ private:
       return *pair_.pool;
    }
 
+   /// Whether pair `key` has an INVALID envelope not settled yet: read at issuance, after this walk's refreshes.
+   bool settling(const synd::ledger_key& key) const {
+      const auto lrow = synd::ledger_t(self_).try_get(key);
+      return lrow && lrow->unsettled_invalid > 0;
+   }
+
    bool                    underwriting_; ///< issuance pass independent of release budget and cursor
+   step_caller             caller_;            ///< the action the step runs in
    name                    self_;              ///< this contract
    uint32_t                left_;              ///< work units left
    uint32_t                looks_;             ///< examinations left
@@ -1117,6 +1164,13 @@ private:
    pair_state              pair_;              ///< the pair being walked
 
 };
+
+/// The release pass, then the underwriting pass, each of `limit` work units, run by the contract `self` inside
+/// `caller`.
+void run_passes(name self, uint32_t limit, step_caller caller) {
+   queue_step(self, limit, caller).run();
+   queue_step(self, limit, caller, true).run();
+}
 
 /// Receipt payloads are authenticated by their immediate emitter, not a user-supplied signer.
 void require_receipt_origin(name self) {
@@ -1242,7 +1296,8 @@ void synd::closeenv(sysio::slug_name chain_code, uint32_t epoch_index, checksum2
       row->state = envelope_state::WAITING;
       envelopes.set(ram_payer, key, *row);
    }
-   crank(CLOSEENV_QUEUE_LIMIT);
+   sync(CLOSEENV_QUEUE_LIMIT);
+   run_passes(get_self(), CLOSEENV_QUEUE_LIMIT, step_caller::closeenv);
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,8 +1349,7 @@ void synd::crank(uint32_t limit) {
    // does not choose the CPU this contract pays: a larger limit is clamped.
    limit = bounded_limit(limit);
    sync(limit);
-   queue_step(get_self(), limit).run();
-   queue_step(get_self(), limit, true).run();
+   run_passes(get_self(), limit, step_caller::crank);
 }
 
 void synd::syncenv(sysio::slug_name chain_code, sysio::slug_name token_code, uint32_t epoch_index) {
@@ -1524,7 +1578,9 @@ void synd::sweep(name account, ChainKind chain_kind) {
    andon::check_clear(andon::ANDON_ACCOUNT);
    const auto pubkey = linked_pubkey(account, chain_kind);
    check(pubkey.has_value(), no_link_message.data());
-   deliver_parked(account, chain_kind, *pubkey);
+   const name primary = deliverable_account(get_self(), chain_kind, *pubkey);
+   check(primary != name{}, no_link_message.data());
+   deliver_parked(primary, chain_kind, *pubkey);
 }
 
 void synd::linkswept(name account, ChainKind chain_kind, std::vector<char> pubkey) {
@@ -1537,7 +1593,9 @@ void synd::linkswept(name account, ChainKind chain_kind, std::vector<char> pubke
       sysio::print(std::string(frozen_linkswept_note));
       return;
    }
-   deliver_parked(account, chain_kind, pubkey);
+   const name recipient = chain_kind == ChainKind::CHAIN_KIND_EVM
+      ? deliverable_account(get_self(), chain_kind, pubkey) : account;
+   if (recipient != name{}) deliver_parked(recipient, chain_kind, pubkey);
 }
 
 // ---------------------------------------------------------------------------
@@ -1548,8 +1606,44 @@ synd::desynd_quote synd::quotedesynd(slug_name chain_code, slug_name token_code,
    return assert_desynd_fee(assert_desynd_config(get_self(), chain_code, token_code, quantity), quantity);
 }
 
+void synd::setevmpayout(name holder, sysio::slug_name chain_code, std::vector<char> address,
+                        const signature& proof, uint64_t nonce) {
+   require_auth(holder);
+   check(outpost_kind(chain_code) == ChainKind::CHAIN_KIND_EVM, "payout destination requires an EVM outpost");
+   evm_payouts_t payouts(get_self());
+   const payout_key key{chain_code, holder};
+   const auto current = payouts.try_get(key);
+   check(!current || nonce > current->nonce, "payout proof nonce must increase");
+   const auto pubkey = opp::verify_evm_wallet(get_self(), "setevmpayout"_n, holder, chain_code, address, proof, nonce);
+   payouts.set(ram_payer, key, evm_payout{chain_code, holder, std::move(address),
+                                      std::vector<char>(pubkey.begin(), pubkey.end()), nonce});
+}
+
 void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
+   desyndicate_to(holder, quantity, max_fee, nullptr);
+}
+
+void synd::desyndevm(name holder, asset quantity, uint64_t max_fee, std::vector<char> expected_address) {
+   desyndicate_to(holder, quantity, max_fee, &expected_address);
+}
+
+void synd::desyndicate_to(name holder, asset quantity, uint64_t max_fee,
+                          const std::vector<char>* expected_address) {
    const permission_level holder_authority = opp::forwarded_authority(holder);
+   request_return(holder, quantity, max_fee, holder_authority, 0, nullptr, expected_address);
+}
+
+void synd::desyndorder(name holder, uint64_t id) {
+   using namespace opp::swap_order;
+   require_sender(swap_account);
+   const auto order = orders(swap_account, holder.value).get(order_key{id}, "swap order: order not found");
+   check(order.status == state::returning, "swap order: no output to return");
+   request_return(holder, order.output, order.max_fee, {}, id, &order);
+}
+
+void synd::request_return(name holder, asset quantity, uint64_t max_fee, permission_level holder_authority,
+                          uint64_t order_id, const opp::swap_order::order_record* order,
+                          const std::vector<char>* expected_address) {
    andon::check_clear(andon::ANDON_ACCOUNT);
    check(quantity.is_valid() && quantity.amount > 0, quantity_message.data());
    liq::stats                statstable(LIQ_ACCOUNT);
@@ -1559,7 +1653,23 @@ void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
 
    const auto kind = outpost_kind(st.chain_code);
    check(kind.has_value(), not_outpost_message.data());
-   const auto pubkey = linked_pubkey(holder, *kind);
+   auto pubkey = linked_pubkey(holder, *kind);
+   if (*kind == ChainKind::CHAIN_KIND_EVM) {
+      const auto payout = evm_payouts_t(get_self()).try_get(payout_key{st.chain_code, holder});
+      if (expected_address) {
+         check(payout && payout->address == *expected_address, "Ethereum payout destination changed or is unset");
+         pubkey = payout->pubkey;
+      } else if (order && payout) {
+         check(payout->pubkey == order->destination.linked_key, "Ethereum payout destination changed");
+         pubkey = payout->pubkey;
+      } else {
+         check(!payout, "use desyndevm with the expected Ethereum payout address");
+         check(!pubkey || funding_account(*kind, *pubkey) == holder,
+               "set an explicit Ethereum payout destination for this node account");
+      }
+   } else {
+      check(!expected_address, "an Ethereum payout requires an EVM outpost");
+   }
    check(pubkey.has_value(), holder_unlinked_msg.data());
 
    // The pair's desyndication bucket, ticked to now, must hold the whole quantity;
@@ -1568,6 +1678,19 @@ void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
    const auto config = assert_desynd_config(get_self(), st.chain_code, st.token_code, quantity_units);
    const auto quote = assert_desynd_fee(config, quantity_units);
    check(quote.fee <= max_fee, desynd_max_fee_message.data());
+   if (order) {
+      check((*kind == opp::types::CHAIN_KIND_SVM && order->destination.linked_key.size() == opp::swap_order::solana_key_size) ||
+            (*kind == opp::types::CHAIN_KIND_EVM && order->destination.linked_key.size() == opp::swap_order::ethereum_key_size),
+            "swap order: wrong destination chain family");
+      check(*pubkey == order->destination.linked_key, "swap order: linked wallet changed");
+      // An explicit Ethereum payout authorizes receipt, while conversion can
+      // spend the wallet's existing LIQ under its standing allowance.
+      if (*kind == ChainKind::CHAIN_KIND_EVM) {
+         check(funding_account(*kind, *pubkey) == holder,
+               "swap order: Ethereum spending wallet must fund the holder");
+      }
+      check(quote.net >= static_cast<uint64_t>(order->min_return.amount), "swap order: net return below minimum");
+   }
    bucket_row     bucket = tick_bucket(get_self(), st.chain_code, st.token_code, bucket_direction::DESYNDICATION,
                                        config.desynd_burst, config.desynd_refill, current_time_point());
    check(quantity_units <= bucket.level, desynd_budget_message.data());
@@ -1586,8 +1709,11 @@ void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
    // contract under `holder@active` and the net is burned out of this contract's row. sysio.liq
    // settles both rows first, so the holder keeps the yield it earned.
    add_to_feepot(get_self(), st.token_code, st.supply.symbol.code(), fee);
-   action(holder_authority, LIQ_ACCOUNT, transfer_action,
-          std::make_tuple(holder, get_self(), quantity, std::string{desyndicate_memo})).send();
+   if (order)
+      action(active_of(get_self()), LIQ_ACCOUNT, opp::swap_order::order_move_action, std::make_tuple(holder, order_id)).send();
+   else
+      action(holder_authority, LIQ_ACCOUNT, transfer_action,
+             std::make_tuple(holder, get_self(), quantity, std::string{desyndicate_memo})).send();
    action(active_of(get_self()), LIQ_ACCOUNT, burn_action, std::make_tuple(st.token_code, amount)).send();
 
    syndcounters_t counters(get_self());
@@ -1597,7 +1723,7 @@ void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
    counters.set(c, ram_payer);
 
    expire_consumed_returns(get_self(), st.chain_code);
-   returns_t(get_self()).set(ram_payer, return_key{request_id}, return_row{
+   const return_row row{
       .request_id = request_id,
       .holder = holder,
       .chain_code = st.chain_code,
@@ -1605,11 +1731,23 @@ void synd::desyndicate(name holder, asset quantity, uint64_t max_fee) {
       .chain_kind = *kind,
       .pubkey = *pubkey,
       .amount = amount,
-   });
+   };
+   returns_t(get_self()).set(ram_payer, return_key{request_id}, row);
 
-   // send() queues children: the transfer may re-enter desyndicate before either burn has run.
-   // Read outstanding only in the final child, after this request's transfer and burn finish.
-   action(active_of(get_self()), get_self(), emitdesynd_action, std::make_tuple(request_id)).send();
+   if (order) {
+      // ordmove and burn do not notify other contracts. The requested burn
+      // is the only change to outstanding before the queued message runs.
+      // Queue beside those actions so an inline keeper fits the default depth.
+      const auto outstanding = liq::outstanding_of(LIQ_ACCOUNT, st);
+      check(outstanding >= amount, "swap order: burn exceeds outstanding LIQ");
+      queue_desyndication(row, outstanding - amount);
+      action(active_of(get_self()), opp::swap_order::swap_account, opp::swap_order::order_done_action,
+             std::make_tuple(holder, order_id, static_cast<int64_t>(amount))).send();
+   } else {
+      // The holder-authorized transfer can reenter through notifications.
+      // Read live outstanding after this return and any nested burns have run.
+      action(active_of(get_self()), get_self(), emitdesynd_action, std::make_tuple(request_id)).send();
+   }
 }
 
 void synd::emitdesynd(uint64_t request_id) {
@@ -1617,13 +1755,16 @@ void synd::emitdesynd(uint64_t request_id) {
    const auto row = returns_t(get_self()).get(return_key{request_id}, outstanding_return_not_found_msg);
    const auto st = liq::find_stat_by_token(LIQ_ACCOUNT, row.token_code);
    check(st.has_value(), no_shadow_reason.data());
+   queue_desyndication(row, liq::outstanding_of(LIQ_ACCOUNT, *st));
+}
 
+void synd::queue_desyndication(const return_row& row, uint64_t outstanding) {
    opp::attestations::DesyndicateLIQ msg;
    msg.chain_code = row.chain_code.value;
    msg.user       = opp::types::ChainAddress{row.chain_kind, row.pubkey};
    msg.amount     = opp::types::TokenAmount{row.token_code.value, static_cast<int64_t>(row.amount)};
-   msg.request_id = request_id;
-   msg.total_syndicated = liq::outstanding_of(LIQ_ACCOUNT, *st);
+   msg.request_id = row.request_id;
+   msg.total_syndicated = outstanding;
    // `no_size{}`: raw protobuf bytes, the form the outpost decodes the attestation `data` field as
    // (the same encoding sysio.opreg's emitters use).
    std::vector<char> encoded;
@@ -1803,7 +1944,7 @@ void synd::deliver_parked(name account, ChainKind chain_kind, const std::vector<
 
 void synd::credit_by_pubkey(sysio::slug_name token_code, symbol_code sym, ChainKind chain_kind,
                             const std::vector<char>& pubkey, uint64_t amount) {
-   const name account = linked_account(chain_kind, pubkey);
+   const name account = deliverable_account(get_self(), chain_kind, pubkey);
    if (account != name{}) {
       action(active_of(get_self()), LIQ_ACCOUNT, mint_action, std::make_tuple(account, token_code, amount)).send();
       return;

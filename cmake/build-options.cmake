@@ -13,6 +13,7 @@ option(ENABLE_WEXTRA "Enable `-Wextra` compilation flag." Off)
 option(DISABLE_LLVM_LINKAGE_OVERRIDE "Disable LLVM linkage override" OFF)
 
 option(ENABLE_OC "Enable sysvm-oc on supported platforms" ON)
+option(ENABLE_NATIVE_MODULE_RUNTIME "Enable the native-module runtime outside Debug builds, which always enable it" OFF)
 option(SYSIO_ENABLE_DEVELOPER_OPTIONS "enable developer options for WIRE" OFF)
 
 option(ENABLE_MULTIVERSION_PROTOCOL_TEST "Enable nodeop multiversion protocol test" OFF)

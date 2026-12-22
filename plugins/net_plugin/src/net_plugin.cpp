@@ -9,11 +9,13 @@
 #include <sysio/net_plugin/queued_buffer.hpp>
 #include <sysio/net_plugin/net_logger.hpp>
 #include <sysio/net_plugin/net_utils.hpp>
+#include <sysio/net_plugin/abandoned_sync_peers.hpp>
 #include <sysio/net_plugin/auto_bp_peering.hpp>
 #include <sysio/net_plugin/local_txn_cache.hpp>
 #include <sysio/net_plugin/message_rate_limiter.hpp>
 #include <sysio/net_plugin/peer_auth.hpp>
 #include <sysio/net_plugin/peer_scoring.hpp>
+#include <sysio/net_plugin/sync_ahead.hpp>
 #include <sysio/chain/types.hpp>
 #include <sysio/chain/global_property_object.hpp>
 #include <sysio/chain/controller.hpp>
@@ -187,7 +189,10 @@ namespace sysio {
       constexpr static auto stage_str( stages s );
       bool set_state( stages newstate );
       bool is_sync_required( uint32_t fork_db_head_block_num ) const REQUIRES(sync_mtx);
-      bool is_sync_request_ahead_allowed(block_num_type blk_num) const REQUIRES(sync_mtx);
+      /// Whether a refused sync-ahead check also posts the controller to apply the blocks it holds.
+      enum class kick_controller_t { no, yes };
+      bool is_sync_request_ahead_allowed(block_num_type blk_num, kick_controller_t kick = kick_controller_t::yes) const
+         REQUIRES(sync_mtx);
       void request_next_chunk( const connection_ptr& conn = connection_ptr() ) REQUIRES(sync_mtx);
       connection_ptr find_next_sync_node(); // call with locked mutex
       void start_sync( const connection_ptr& c, uint32_t target ); // locks mutex
@@ -195,6 +200,8 @@ namespace sysio {
       /// Complete LIB catchup when the local fork DB root has already reached the known peer root.
       bool complete_lib_catchup_if_root_reached( uint32_t fork_db_root_num ) REQUIRES(sync_mtx);
       bool verify_catchup( const connection_ptr& c, uint32_t num, const block_id_type& id ); // locks mutex
+      /// Restarts lib catchup from the fork database root: the next request starts there.
+      void restart_lib_catchup_from_root() REQUIRES(sync_mtx);
    public:
       enum class closing_mode {
          immediately,  // closing connection immediately
@@ -205,11 +212,21 @@ namespace sysio {
       static void send_block_nack_resets();
       bool syncing_from_peer() const { return sync_state == lib_catchup; }
       bool is_lib_catchup() const { return sync_state == lib_catchup; }
+      /// Whether more blocks of the requested sync ranges are due after block `blk_num`: catching up to LIB, below the
+      /// end of the last range requested. thread safe
+      bool more_sync_blocks_due( block_num_type blk_num );
       void sync_reset_fork_db_root_num( const connection_ptr& conn, bool closing );
       void sync_timeout(const connection_ptr& c, const boost::system::error_code& ec);
       void sync_wait(const connection_ptr& c);
       void sync_reassign_fetch( const connection_ptr& c );
       void rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode );
+      /// Called on the dispatcher strand when blocks staged from `sender` were dropped because a QC or the producer
+      /// signatures of a block among them failed their check. Restarts lib catchup from the fork database root,
+      /// whether or not `sender` is still connected and wherever the dropped blocks lie, since they may be on a branch
+      /// below the fork database head; and closes the sync source, unless it is `sender`, to reconnect without
+      /// penalty, since its blocks after the dropped ones cannot link.
+      /// @return the sync source closed, if any
+      connection_ptr staged_blocks_dropped( connection_id_t sender );
       void sync_recv_block( const connection_ptr& c, const block_id_type& blk_id, uint32_t blk_num,
                             const fc::microseconds& blk_latency );
       void recv_handshake( const connection_ptr& c, const handshake_message& msg, uint32_t nblk_combined_latency );
@@ -390,7 +407,9 @@ namespace sysio {
                             std::weak_ptr<connection> from_connection,
                             timer_type which);
 
-      void add(connection_ptr c);
+      /// Add c, unless it is outbound and the table already holds a connection to its peer address.
+      /// @return false when c was not added
+      bool add(connection_ptr c);
       /// Validate and retain an operator-supplied peer, then attempt to connect. Unparseable endpoints are
       /// rejected without being retained, so addresses the node refuses do not accumulate in the supplied-peer
       /// set that later reconnect and inbound-acceptance scans iterate.
@@ -417,6 +436,9 @@ namespace sysio {
 
       template <typename UnaryPredicate>
       bool any_of_block_connections(UnaryPredicate&& p) const;
+
+      /// @return true while c is in the connection table
+      bool contains(const connection_ptr& c) const;
 
    }; // connections_manager
 
@@ -459,6 +481,17 @@ namespace sysio {
       chain_plugin*                         chain_plug = nullptr;
       producer_plugin*                      producer_plug = nullptr;
       /** @} */
+
+      /// Sender of the last block accepted: blocks the controller holds staged (controller::accept_block) come from
+      /// it, as other senders' blocks commit them first. Dispatcher strand only.
+      std::optional<connection_id_t>        staged_sender;
+      /// Before accepting a block from `cid`: if another sender's blocks may be staged, has the controller check and
+      /// add them, so a failure is laid to that sender, which is then rejected. Dispatcher strand.
+      /// @return false if they failed: sync starts over, and a block building on them would not link
+      bool commit_blocks_staged_by_other( connection_id_t cid );
+      /// Peers whose blocks on their way build on blocks dropped by the last failed handoff: until one of a peer's
+      /// blocks links again, one that does not link is dropped without penalty. Dispatcher strand only.
+      abandoned_sync_peers                  abandoned_peers;
 
       alignas(hardware_destructive_interference_sz)
       fc::mutex                             expire_timer_mtx;
@@ -715,6 +748,12 @@ namespace sysio {
 
       fc::sha256              conn_node_id;
       string                  short_conn_node_id;
+      /// Drawn at random for each session and sent in its handshakes; the peer's peer_auth_message signs over it.
+      /// Strand only.
+      fc::sha256              auth_nonce;
+      /// The peer's auth_nonce from its first handshake of the session, which our peer_auth_message signs over.
+      /// Strand only.
+      fc::sha256              peer_auth_nonce;
       string                  listen_address; // address sent to peer in handshake
       string                  log_p2p_address;
       string                  log_remote_endpoint_ip;
@@ -853,6 +892,9 @@ namespace sysio {
 
       void send_gossip_bp_peers_initial_message();
       void send_gossip_bp_peers_message();
+      /// Sends our peer_auth_message, signed over the peer's auth_nonce, then the initial bp gossip, which the peer's
+      /// session gate accepts once our peer_auth_message has authenticated us.
+      void send_peer_auth();
    public:
       static void send_gossip_bp_peers_message_to_bp_peers();
 
@@ -1393,6 +1435,7 @@ namespace sysio {
          socket_open = true;
          connection_start_time = get_time();
          session_start_time = std::chrono::steady_clock::now();
+         fc::rand_bytes( auth_nonce.data(), auth_nonce.data_size() );
          reset_peer_authentication_state();
          start_read_message();
          return true;
@@ -1412,7 +1455,7 @@ namespace sysio {
 
    // thread safe, all atomics
    bool connection::current() const {
-      return (connected() && !peer_syncing_from_us);
+      return (connected() && !peer_syncing_from_us && peer_authenticated);
    }
 
    // thread safe
@@ -1472,6 +1515,8 @@ namespace sysio {
          conn_node_id = fc::sha256();
          last_block_nack_request_message_id = block_id_type{};
       }
+      auth_nonce = fc::sha256();
+      peer_auth_nonce = fc::sha256();
       reset_peer_authentication_state();
       peer_fork_db_root_num.store( 0, std::memory_order_relaxed );
       peer_ping_time_ns = std::numeric_limits<decltype(peer_ping_time_ns)::value_type>::max();
@@ -2258,26 +2303,26 @@ namespace sysio {
    }
 
    // called from c's connection strand
-   bool sync_manager::is_sync_request_ahead_allowed(block_num_type blk_num) const REQUIRES(sync_mtx) {
-      if (blk_num >= sync_last_requested_num && sync_last_requested_num < sync_known_fork_db_root_num) {
-         // do not allow to get too far ahead (sync_fetch_span) of chain head
-         // use chain head instead of fork head so we do not get too far ahead of applied blocks
-         uint32_t head_num = my_impl->get_chain_head_num();
-         block_num_type num_blocks_not_applied = blk_num > head_num ? blk_num - head_num : 0;
-         if (num_blocks_not_applied < sync_fetch_span) {
-            fc_dlog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} head {} fork_db size {}",
-                    sync_fetch_span, blk_num, head_num, my_impl->chain_plug->chain().fork_db_size());
-            return true;
-         }
+   bool sync_manager::is_sync_request_ahead_allowed(block_num_type blk_num, kick_controller_t kick) const
+      REQUIRES(sync_mtx) {
+      // do not allow to get too far ahead (sync_fetch_span) of chain head
+      // use chain head instead of fork head so we do not get too far ahead of applied blocks
+      const uint32_t     head_num = my_impl->get_chain_head_num();
+      const sync_ahead_t ahead    = sync_ahead_check(blk_num, sync_last_requested_num, sync_known_fork_db_root_num,
+                                                     sync_next_expected_num, head_num, sync_fetch_span);
+      if (ahead == sync_ahead_t::allowed) {
+         fc_dlog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} head {} fork_db size {}",
+                 sync_fetch_span, blk_num, head_num, my_impl->chain_plug->chain().fork_db_size());
+         return true;
+      }
 
+      if (ahead == sync_ahead_t::too_far_ahead) {
          controller& cc = my_impl->chain_plug->chain();
          if (cc.get_read_mode() == db_read_mode::IRREVERSIBLE) {
             auto fork_db_head = cc.fork_db_head();
             auto calculated_lib = fork_db_head.irreversible_blocknum();
-            auto num_blocks_that_can_be_applied = calculated_lib > head_num ? calculated_lib - head_num : 0;
-            // add blocks that can potentially be applied as they are not in the fork_db yet
-            num_blocks_that_can_be_applied += blk_num > fork_db_head.block_num() ? blk_num - fork_db_head.block_num() : 0;
-            if (num_blocks_that_can_be_applied < sync_fetch_span) {
+            if (sync_ahead_while_finality_paused(blk_num, head_num, fork_db_head.block_num(), calculated_lib,
+                                                 sync_fetch_span)) {
                if (head_num )
                   fc_ilog(p2p_blk_log, "sync ahead allowed past sync-fetch-span {}, block {} for paused lib {}, head {}, fork_db size {}",
                           sync_fetch_span, blk_num, calculated_lib, head_num, cc.fork_db_size());
@@ -2289,9 +2334,11 @@ namespace sysio {
                  blk_num, head_num, cc.fork_db_head().block_num(), cc.fork_db_head().irreversible_blocknum(),
                  sync_fetch_span, cc.fork_db_size());
 
-         // make sure controller is processing blocks, might have been interrupted and need a kick
-         fc_dlog(p2p_blk_log, "sync post process_incoming_block to app thread, block {}", blk_num);
-         my_impl->producer_plug->process_blocks();
+         if (kick == kick_controller_t::yes) {
+            // make sure controller is processing blocks, might have been interrupted and need a kick
+            fc_dlog(p2p_blk_log, "sync post process_incoming_block to app thread, block {}", blk_num);
+            my_impl->producer_plug->process_blocks();
+         }
       }
 
       fc_dlog(p2p_blk_log, "sync ahead not allowed. block {}, sync_last_requested_num {}, sync-fetch-span {}",
@@ -2577,6 +2624,14 @@ namespace sysio {
       }
    }
 
+   // called from dispatcher strand
+   bool sync_manager::more_sync_blocks_due( block_num_type blk_num ) {
+      if( !is_lib_catchup() )
+         return false;
+      fc::lock_guard g( sync_mtx );
+      return blk_num < sync_last_requested_num;
+   }
+
    // called from connection strand
    void sync_manager::rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode ) {
       c->block_status_monitor_.rejected();
@@ -2584,10 +2639,8 @@ namespace sysio {
       {
          // reset sync on rejected block
          fc::lock_guard g( sync_mtx );
-         if (sync_last_requested_num != 0 && blk_num <= sync_next_expected_num-1) { // no need to reset if we already reset and are syncing again
-            sync_last_requested_num = 0;
-            sync_next_expected_num = my_impl->get_fork_db_root_num() + 1;
-         }
+         if (sync_last_requested_num != 0 && blk_num <= sync_next_expected_num-1) // no need to reset if we already reset and are syncing again
+            restart_lib_catchup_from_root();
       }
       if( mode == closing_mode::immediately || c->block_status_monitor_.max_events_violated()) {
          c->adjust_peer_score(peer_scoring::max_violated);
@@ -2598,6 +2651,33 @@ namespace sysio {
          peer_dlog(p2p_blk_log, c, "rejected block {}, sending handshake", blk_num);
          c->send_handshake();
       }
+   }
+
+   void sync_manager::restart_lib_catchup_from_root() REQUIRES(sync_mtx) {
+      sync_last_requested_num = 0;
+      sync_next_expected_num = my_impl->get_fork_db_root_num() + 1;
+   }
+
+   // called from the dispatcher strand
+   connection_ptr sync_manager::staged_blocks_dropped( connection_id_t sender ) {
+      connection_ptr source;
+      {
+         fc::lock_guard g( sync_mtx );
+         // the dropped blocks must come again, even with no request outstanding, as when the sender left
+         restart_lib_catchup_from_root();
+         if( sync_source && sync_source->connection_id != sender )
+            source = sync_source;
+         else if( !sync_source && sync_state == lib_catchup )
+            request_next_chunk();
+      }
+      if( source ) {
+         // closing the sync source requests the next range, from the fork database root, of another peer
+         peer_ilog( p2p_blk_log, source, "blocks staged from connection {} failed their checks; closing to "
+                                         "reconnect and sync again from block {}",
+                    sender, my_impl->get_fork_db_root_num() + 1 );
+         source->close( true );
+      }
+      return source;
    }
 
    // called from c's connection strand if c != nullptr,
@@ -2716,13 +2796,16 @@ namespace sysio {
                   }
                }
             } else { // blk_applied
-               controller& cc = my_impl->chain_plug->chain();
-               if (cc.get_read_mode() == db_read_mode::IRREVERSIBLE) {
-                  // When in irreversible mode, we do not get an accepted_block signal until the block is irreversible.
-                  // Use last received number instead so when end of range is reached we check the IRREVERSIBLE conditions below.
-                  blk_num = sync_next_expected_num-1;
-               }
-               if (is_sync_request_ahead_allowed(blk_num)) {
+               // Judge from the newest block received in order, so the next range is requested while the last one
+               // is applied; outside irreversible mode never from below the block applied, so a range whose blocks
+               // arrived out of order is requested again once its end is applied (sync_recheck_num). In irreversible
+               // mode this runs when a block is added to the fork database or made irreversible.
+               const db_read_mode read_mode = my_impl->chain_plug->chain().get_read_mode();
+               blk_num = sync_recheck_num(blk_num, sync_next_expected_num, read_mode);
+               // outside irreversible mode a block was just applied, so the controller needs no kick
+               const auto kick =
+                  read_mode == db_read_mode::IRREVERSIBLE ? kick_controller_t::yes : kick_controller_t::no;
+               if (is_sync_request_ahead_allowed(blk_num, kick)) {
                   fc_dlog(p2p_blk_log, "Requesting blocks, head: {} fhead {} blk_num: {} sync_next_expected_num {} "
                                        "sync_last_requested_num: {}",
                           my_impl->get_chain_head_num(), my_impl->get_fork_db_head_num(),
@@ -3811,6 +3894,7 @@ namespace sysio {
 
          conn_node_id = msg.node_id;
          short_conn_node_id = conn_node_id.short_id();
+         peer_auth_nonce = msg.auth_nonce;
 
          uint32_t fork_db_root_num = my_impl->get_fork_db_root_num();
 
@@ -3844,38 +3928,27 @@ namespace sysio {
             send_handshake( handshake_send::always );
          }
 
-         // Send peer_auth_message AFTER our handshake so the peer has our node_id
-         // (via conn_node_id) before it needs to verify our auth signature.
-         // Must post to strand because send_handshake() above also posts, and we
-         // need the handshake to be enqueued first on the wire.
-         // Mark peer as unauthenticated until we receive their peer_auth_message.
-         if( my_impl->needs_auth() ) {
-            peer_authenticated.store(false, std::memory_order_relaxed);
-            auto auth_key = my_impl->get_authentication_key();
-            if( auth_key != chain::public_key_type() ) {
-               auto digest = peer_auth::compute_auth_digest(conn_node_id, my_impl->node_id, my_impl->chain_id);
-               auto sig = my_impl->sign_compact(auth_key, digest);
-               if( sig != chain::signature_type() ) {
-                  peer_auth_message auth_msg;
-                  auth_msg.key = auth_key;
-                  auth_msg.sig = sig;
-                  boost::asio::post(strand, [c = shared_from_this(), auth_msg]() {
-                     if( !c->closed() )
-                        c->enqueue( net_message(auth_msg) );
-                  });
-               }
-            }
-         }
-
          // The session gate opens after the initial generation-1 handshake passes
          // validation; later heartbeat handshakes keep the session state current.
          peer_session_established.store(true, std::memory_order_relaxed);
-         // Queue initial gossip behind any handshake/auth frames posted above so
-         // the peer's own session gate can accept it.
-         boost::asio::post(strand, [c = shared_from_this()]() {
-            if( !c->closed() )
-               c->send_gossip_bp_peers_initial_message();
-         });
+         if( my_impl->needs_auth() ) {
+            // Unauthenticated until its peer_auth_message verifies. The dialer signs now. The responder signs once
+            // the dialer's signature verifies, in handle_message(peer_auth_message), so it signs nothing for a peer
+            // that has not authenticated.
+            peer_authenticated.store(false, std::memory_order_relaxed);
+            if( !incoming() ) {
+               boost::asio::post(strand, [c = shared_from_this()]() {
+                  if( !c->closed() )
+                     c->send_peer_auth();
+               });
+            }
+         } else {
+            // Queue initial gossip behind the handshake posted above so the peer's session gate can accept it.
+            boost::asio::post(strand, [c = shared_from_this()]() {
+               if( !c->closed() )
+                  c->send_gossip_bp_peers_initial_message();
+            });
+         }
       }
 
       // Defer sync negotiation until peer is authenticated. The auth exchange
@@ -3895,7 +3968,8 @@ namespace sysio {
          peer_dlog( p2p_msg_log, this, "Ignoring peer_auth_message, allowed-connection=any" );
          return;
       }
-      auto digest = peer_auth::compute_auth_digest(my_impl->node_id, conn_node_id, my_impl->chain_id);
+      const fc::sha256 digest =
+         peer_auth::compute_auth_digest(my_impl->node_id, conn_node_id, my_impl->chain_id, auth_nonce);
       chain::public_key_type recovered;
       try {
          recovered = fc::crypto::public_key::recover(msg.sig, digest);
@@ -3918,6 +3992,10 @@ namespace sysio {
          return;
       }
       peer_ilog( p2p_conn_log, this, "Peer authenticated successfully" );
+      // The responder signs now that the dialer has authenticated. It queues its peer_auth_message before marking
+      // the dialer authenticated, which lets broadcasts reach the dialer, so the dialer gets it first.
+      if( incoming() )
+         send_peer_auth();
       peer_authenticated.store(true, std::memory_order_relaxed);
       // An earlier session's benign_other (an expired grace window, say) only governs redialing. This session has
       // authenticated, so clear it; left set, should_sync_from() would keep this peer out of sync after one span.
@@ -4251,6 +4329,16 @@ namespace sysio {
    }
 
    // called from connection strand
+   void connection::send_peer_auth() {
+      // plugin_initialize requires a peer-private-key when peers must authenticate, so there is a key to sign with
+      const chain::public_key_type auth_key = my_impl->get_authentication_key();
+      const fc::sha256 digest =
+         peer_auth::compute_auth_digest(conn_node_id, my_impl->node_id, my_impl->chain_id, peer_auth_nonce);
+      enqueue( net_message(peer_auth_message{.key = auth_key, .sig = my_impl->sign_compact(auth_key, digest)}) );
+      send_gossip_bp_peers_initial_message();
+   }
+
+   // called from connection strand
    void connection::send_gossip_bp_peers_initial_message() {
       if (!my_impl->bp_gossip_enabled())
          return;
@@ -4336,13 +4424,22 @@ namespace sysio {
          fork_db_add_t fork_db_add_result = fork_db_add_t::failure;
          bool unlinkable = false;
          sync_manager::closing_mode close_mode = sync_manager::closing_mode::immediately;
+         // blocks staged from another sender are checked first, so a failure among them is laid to that sender
+         if( !my_impl->commit_blocks_staged_by_other( cid ) ) {
+            fc_dlog( p2p_blk_log, "dropping block {} {}..., which may build on failed staged blocks, connection - {}",
+                     ptr->block_num(), id.short_id(), cid );
+            return;
+         }
+         // while sync blocks keep coming, old ones are staged and their QCs checked together
+         const bool stage = my_impl->sync_master->more_sync_blocks_due( ptr->block_num() );
+         const block_id_type fork_db_head_before = cc.fork_db_head().id();
          try {
             const bool from_the_future = net_utils::rejects_block_from_the_future(
                cc.is_producer_node(), cc.is_finalizer_node(), *ptr, fc::time_point::now());
             SYS_ASSERT(!from_the_future, block_from_the_future,
                        "received a block from the future, rejecting it: {}", id);
             // this will return empty optional<block_handle> if block is not linkable
-            controller::accepted_block_result abh = cc.accept_block( id, ptr, received_time );
+            controller::accepted_block_result abh = cc.accept_block( id, ptr, received_time, stage );
             fork_db_add_result = abh.add_result;
             obh = std::move(abh.block);
             unlinkable = fork_db_add_result == fork_db_add_t::failure;
@@ -4360,6 +4457,12 @@ namespace sysio {
             fc_wlog( p2p_blk_log, "bad block connection - {}: #{} {}...: unknown exception",
                      cid, ptr->block_num(), id.short_id());
          }
+         my_impl->staged_sender = cid; // any blocks staged now are this sender's
+         if( exception || (unlinkable && cc.fork_db_head().id() != fork_db_head_before) ) {
+            // blocks staged before it may have been added: those before a QC that failed its check, or every one
+            // when it did not extend them
+            my_impl->producer_plug->process_blocks();
+         }
          if( exception || unlinkable) {
             if (unlinkable) {
                // A block below the fork database root is unlinkable because its parent has left the fork database.
@@ -4376,6 +4479,11 @@ namespace sysio {
                   });
                   return;
                }
+               if( my_impl->abandoned_peers.is_abandoned( cid ) ) {
+                  fc_dlog( p2p_blk_log, "dropping block {} {}..., of a sync range abandoned when staged blocks "
+                                        "failed, connection - {}", ptr->block_num(), id.short_id(), cid );
+                  return;
+               }
                fc_dlog(p2p_blk_log, "unlinkable_block {} : {}, previous {} : {}",
                        ptr->block_num(), id, block_header::num_from_id(ptr->previous), ptr->previous);
             }
@@ -4387,6 +4495,14 @@ namespace sysio {
          }
 
          assert(obh);
+         my_impl->abandoned_peers.linked( cid ); // it links: its sync range is no longer the abandoned one
+         if( fork_db_add_result == fork_db_add_t::staged ) {
+            // not in the fork database until its QC is checked with the blocks staged with it
+            c->block_status_monitor_.accepted();
+            if( cc.fork_db_head().id() != fork_db_head_before ) // blocks staged before it were added
+               my_impl->producer_plug->process_blocks();
+            return;
+         }
          uint32_t block_num = obh->block_num();
          fc_dlog( p2p_blk_log, "validated block header, forkdb add {}, broadcasting immediately, connection - {}, blk num = {}, id = {}",
                   fork_db_add_result, cid, block_num, obh->id() );
@@ -4508,6 +4624,45 @@ namespace sysio {
             }
          });
       }
+   }
+
+   // called from dispatcher strand
+   bool net_plugin_impl::commit_blocks_staged_by_other( connection_id_t cid ) {
+      if( !staged_sender || *staged_sender == cid )
+         return true;
+      const connection_id_t sender = *staged_sender;
+      staged_sender.reset();
+      controller& cc = chain_plug->chain();
+      try {
+         const controller::accepted_block_result r = cc.commit_staged_blocks();
+         if( r.add_result == fork_db_add_t::appended_to_head || r.add_result == fork_db_add_t::fork_switch ) {
+            producer_plug->received_block( r.block->block_num(), r.add_result );
+            producer_plug->process_blocks();
+         }
+         return true;
+      } catch( const fc::exception& ex ) {
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their checks: {}", sender, ex.to_string() );
+      } catch( const std::exception& ex ) {
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their checks: {}", sender, ex.what() );
+      } catch( ... ) {
+         fc_wlog( p2p_blk_log, "blocks staged from connection {} failed their checks: unknown exception", sender );
+      }
+      producer_plug->process_blocks(); // the blocks before the failed one were added
+      // sync starts over whether or not the sender is still connected; the lookup only rejects it
+      const connection_ptr source = sync_master->staged_blocks_dropped( sender );
+      // blocks on their way from this block's sender, and from the sync source closed, build on the dropped ones; this
+      // sender is marked even when its range just ended and it is no longer the sync source
+      abandoned_peers.abandon( cid, source ? std::optional{source->connection_id} : std::nullopt );
+      const uint32_t blk_num = cc.fork_db_head().block_num() + 1; // for the rejection, past the blocks added
+      connections.any_of_connections( [sender, blk_num]( const connection_ptr& c ) {
+         if( c->connection_id != sender )
+            return false;
+         boost::asio::post( c->strand, [c, blk_num]() {
+            my_impl->sync_master->rejected_block( c, blk_num, sync_manager::closing_mode::immediately );
+         } );
+         return true;
+      } );
+      return false;
    }
 
    // called from application thread
@@ -4633,6 +4788,7 @@ namespace sysio {
       hello.network_version = static_cast<uint16_t>(net_version);
       hello.chain_id = my_impl->chain_id;
       hello.node_id = my_impl->node_id;
+      hello.auth_nonce = auth_nonce;
       hello.fork_db_root_id = chain_info.fork_db_root_id;
       hello.fork_db_head_id = chain_info.fork_db_head_id;
       hello.chain_head_id = chain_info.head_id;
@@ -4716,7 +4872,7 @@ namespace sysio {
            "   myprod,myhostname2.com:9876,[2001:0db8:85a3:0000:0000:8a2e:0370:7334]"
            )
          ( "agent-name", bpo::value<string>()->default_value("Wire Agent"), "The name supplied to identify this node amongst the peers.")
-         ( "allowed-connection", bpo::value<vector<string>>()->multitoken()->default_value({"any"}, "any"), "Can be 'any' or 'producers' or 'specified' or 'none'. If 'specified', peer-key must be specified at least once. If only 'producers', peer-key is not required. 'producers' and 'specified' may be combined.")
+         ( "allowed-connection", bpo::value<vector<string>>()->multitoken()->default_value({"any"}, "any"), "Can be 'any' or 'producers' or 'specified' or 'none'. If 'specified', peer-key must be specified at least once. If only 'producers', peer-key is not required. 'producers' and 'specified' may be combined, and both require a peer-private-key.")
          ( "peer-key", bpo::value<vector<string>>()->composing()->multitoken(), "Optional public key of peer allowed to connect.  May be used multiple times.")
          ( "peer-private-key", bpo::value<vector<string>>()->composing()->multitoken(),
            "Tuple of [PublicKey, WIF private key] (may specify multiple times)")
@@ -4727,7 +4883,9 @@ namespace sysio {
          ( "net-threads", bpo::value<uint16_t>()->default_value(my->thread_pool_size),
            "Number of worker threads in net_plugin thread pool" )
          ( "sync-fetch-span", bpo::value<uint32_t>()->default_value(def_sync_fetch_span),
-           "Number of blocks to retrieve in a chunk from any individual peer during synchronization")
+           "Number of blocks to retrieve in a chunk from any individual peer during synchronization. Sync normally "
+           "holds two chunks; blocks other peers deliver out of order, or irreversible read mode while finality "
+           "pauses, can take it further ahead")
          ( "sync-peer-limit", bpo::value<uint32_t>()->default_value(3),
            "Number of peers to sync from")
          ( "peer-log-format", bpo::value<string>()->default_value( "[\"${_peer} - ${_sid}\" - ${_cid} ${_ip}:${_port}] " ),
@@ -4899,6 +5057,12 @@ namespace sysio {
                auth_config.private_keys[key_id_to_wif_pair.first] = fc::crypto::private_key::from_string( key_id_to_wif_pair.second );
             }
          }
+
+         // Peers that authenticate to this node require it to authenticate to them.
+         SYS_ASSERT( !auth_config.needs_auth() || !auth_config.private_keys.empty(),
+                     plugin_config_exception,
+                     "At least one peer-private-key must accompany 'allowed-connection=producers' or "
+                     "'allowed-connection=specified'" );
 
          chain_id = chain_plug->get_chain_id();
          fc::rand_pseudo_bytes( node_id.data(), node_id.data_size());
@@ -5126,6 +5290,11 @@ namespace sysio {
       return connections.size();
    }
 
+   bool connections_manager::contains(const connection_ptr& c) const {
+      std::shared_lock g(connections_mtx);
+      return connections.get<by_connection>().contains(c);
+   }
+
    void connections_manager::add_supplied_peers(const vector<string>& peers ) {
       std::lock_guard g(connections_mtx);
       supplied_peers.insert( peers.begin(), peers.end() );
@@ -5169,11 +5338,14 @@ namespace sysio {
       }
    }
 
-   void connections_manager::add( connection_ptr c ) {
+   bool connections_manager::add( connection_ptr c ) {
       std::lock_guard g( connections_mtx );
+      if( !c->incoming() && find_connection_i( c->peer_address() ) )
+         return false;
       connections.insert( connection_detail{
          .host = c->incoming() ? std::nullopt : std::optional<std::string>{c->peer_address()},
          .c = std::move(c)} );
+      return true;
    }
 
    // called by API
@@ -5205,12 +5377,17 @@ namespace sysio {
       }
 
       connection_ptr c = std::make_shared<connection>( peer_address, listen_address );
+      // before the dial, which completes only for a connection in the table
+      if (!add(c)) {
+         return "already connected"; // added by another thread since the check above
+      }
       if (c->resolve_and_connect()) {
-         add(std::move(c));
          fc_dlog( p2p_conn_log, "Adding connection to {}", peer_address);
          return "added connection";
       }
 
+      std::lock_guard g( connections_mtx );
+      connections.get<by_connection>().erase( c );
       return "connection failed";
    }
 
@@ -5263,8 +5440,15 @@ namespace sysio {
       boost::asio::post(strand, [c, host, port]() {
          auto resolver = std::make_shared<tcp::resolver>( my_impl->thread_pool.get_executor() );
          resolver->async_resolve(host, port, boost::asio::bind_executor(c->strand,
-            [resolver, c, host, port]
+            [resolver, c, socket=c->socket, host, port]
             ( const boost::system::error_code& err, const tcp::resolver::results_type& results ) {
+               // a close during the resolve ends this dial, as it replaces the socket; a connection no longer in the
+               // table must not open a session, which nothing could find to close
+               if( socket != c->socket || !my_impl->connections.contains(c) ) {
+                  fc_dlog( p2p_conn_log, "Abandoning connect to {}:{}, connection - {} closed or removed",
+                           host, port, c->connection_id );
+                  return;
+               }
                if( !err ) {
                   c->connect( results );
                } else {
@@ -5372,13 +5556,8 @@ namespace sysio {
 
    // called from any thread
    void connections_manager::connection_monitor(const std::weak_ptr<connection>& from_connection) {
-      size_t num_rm = 0, num_clients = 0, num_peers = 0, num_bp_peers = 0;
-      // bp peer addresses whose producers have left scheduling proximity: outbound connections to
-      // them are pruned below (a supplied peer is never pruned). Always empty when auto bp
-      // peering is not enabled — a config check, no locks — so nodes not participating in bp
-      // gossip pay no per-connection cost (the empty() gate below short-circuits).
-      // Computed before acquiring connections_mtx (it takes the bp gossip mutexes).
-      const auto bp_addresses_to_drop = my_impl->gossip_bp_addresses_to_drop();
+      size_t num_rm = 0;
+      net_plugin::p2p_connection_counts counts;
       auto cleanup = [&num_rm, this](vector<connection_ptr>&& reconnecting, vector<connection_ptr>&& removing) {
          for( auto& c : reconnecting ) {
             if (!c->resolve_and_connect()) {
@@ -5392,10 +5571,18 @@ namespace sysio {
             index.erase(c);
          }
       };
-      auto max_time = fc::time_point::now().safe_add(max_cleanup_time);
       std::vector<connection_ptr> reconnecting, removing;
       auto from = from_connection.lock();
       std::unique_lock g( connections_mtx );
+      // bp peer addresses whose producers have left scheduling proximity: outbound connections to
+      // them are pruned below (a supplied peer is never pruned). Always empty when auto bp
+      // peering is not enabled — a config check, no locks — so nodes not participating in bp
+      // gossip pay no per-connection cost (the empty() gate below short-circuits).
+      // Computed under the same hold of connections_mtx that prunes: a list computed before it could
+      // name a producer scheduled, and dialed, since.
+      const auto bp_addresses_to_drop = my_impl->gossip_bp_addresses_to_drop();
+      // from here, so that each pass gets to its first connection however long the list took
+      auto max_time = fc::time_point::now().safe_add(max_cleanup_time);
       auto& index = connections.get<by_connection>();
       auto it = (from ? index.find(from) : index.begin());
       if (it == index.end()) it = index.begin();
@@ -5406,7 +5593,7 @@ namespace sysio {
             cleanup(std::move(reconnecting), std::move(removing));
             fc_dlog( p2p_conn_log, "Exiting connection monitor early, ran out of time: {}", max_time - fc::time_point::now() );
             fc_ilog( p2p_conn_log, "p2p client connections: {}/{}, peer connections: {}/{}",
-                    num_clients, max_client_count, num_peers, supplied_peers.size() );
+                    counts.clients, max_client_count, counts.peers, supplied_peers.size() );
             start_conn_timer( std::chrono::milliseconds( 1 ), wit, timer_type::check ); // avoid exhausting
             return;
          }
@@ -5421,25 +5608,16 @@ namespace sysio {
                         peer_addr, c->connection_id );
                c->close();
                ++num_rm;
-               removing.push_back(c);
-               ++it;
+               it = index.erase(it);
                continue;
             }
          }
-         if (c->bp_connection != connection::bp_connection_type::non_bp) {
-            ++num_bp_peers;
-         } else if (c->incoming()) {
-            ++num_clients;
-         } else {
-            ++num_peers;
-         }
+         counts.add(*c);
 
          if (!c->socket_is_open() && c->state() != connection::connection_state::connecting) {
             if (!c->incoming()) {
-               --num_peers;
                reconnecting.push_back(c);
             } else {
-               --num_clients;
                ++num_rm;
                removing.push_back(c);
             }
@@ -5449,9 +5627,9 @@ namespace sysio {
       g.unlock();
       cleanup(std::move(reconnecting), std::move(removing));
 
-      if( num_clients > 0 || num_peers > 0 ) {
+      if( counts.clients > 0 || counts.peers > 0 ) {
          fc_ilog(p2p_conn_log, "p2p client connections: {}/{}, peer connections: {}/{} block producer peers: {}",
-                 num_clients, max_client_count, num_peers, supplied_peers.size(), num_bp_peers);
+                 counts.clients, max_client_count, counts.peers, supplied_peers.size(), counts.bp_peers);
       }
       fc_dlog( p2p_conn_log, "connection monitor, removed {} connections", num_rm );
       start_conn_timer( connector_period, {}, timer_type::check );
@@ -5463,17 +5641,11 @@ namespace sysio {
       auto from = from_connection.lock();
       std::shared_lock g(connections_mtx);
       const auto& index = connections.get<by_connection>();
-      size_t num_clients = 0, num_peers = 0, num_bp_peers = 0;
+      net_plugin::p2p_connection_counts counts;
       net_plugin::p2p_per_connection_metrics per_connection(index.size());
       for (auto it = index.begin(); it != index.end(); ++it) {
          const connection_ptr& c = it->c;
-         if(c->bp_connection != connection::bp_connection_type::non_bp) {
-            ++num_bp_peers;
-         } else if(c->incoming()) {
-            ++num_clients;
-         } else {
-            ++num_peers;
-         }
+         counts.add(*c);
          fc::unique_lock g_conn(c->conn_mtx);
          if (c->unique_conn_node_id.empty()) { // still connecting, use temp id so that non-connected peers are reported
             if (!c->p2p_address.empty()) {
@@ -5513,7 +5685,7 @@ namespace sysio {
          });
       }
       g.unlock();
-      update_p2p_connection_metrics({num_peers+num_bp_peers, num_clients, std::move(per_connection)});
+      update_p2p_connection_metrics({counts, std::move(per_connection)});
       start_conn_timer( connector_period, {}, timer_type::stats );
    }
 } // namespace sysio

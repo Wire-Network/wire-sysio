@@ -245,16 +245,6 @@ namespace sysio {
             return arr;
          }
 
-         /**
-          * Prints fixed_bytes as a hexidecimal string
-          *
-          * @param val to be printed
-          */
-         inline void print()const {
-            auto arr = extract_as_byte_array();
-            printhex(static_cast<const void*>(arr.data()), arr.size());
-         }
-
          /// @cond OPERATORS
 
          friend bool operator == <>(const fixed_bytes<Size> &c1, const fixed_bytes<Size> &c2);

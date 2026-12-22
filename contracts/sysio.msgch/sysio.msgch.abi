@@ -298,6 +298,20 @@
             ]
         },
         {
+            "name": "node_reply_cursor",
+            "base": "",
+            "fields": [
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "next",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "outbound_envelope",
             "base": "",
             "fields": [
@@ -400,6 +414,28 @@
                 {
                     "name": "chain_code",
                     "type": "uint64"
+                }
+            ]
+        },
+        {
+            "name": "pending_inbound_entry",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "winning_checksum",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "raw_data",
+                    "type": "bytes"
                 }
             ]
         },
@@ -618,6 +654,14 @@
             ]
         },
         {
+            "name": "inpending",
+            "type": "pending_inbound_entry",
+            "index_type": "i64",
+            "key_names": ["chain_code"],
+            "key_types": ["uint64"],
+            "table_id": 12836
+        },
+        {
             "name": "messages",
             "type": "message_entry",
             "index_type": "i64",
@@ -641,6 +685,14 @@
                     "table_id": 13591
                 }
             ]
+        },
+        {
+            "name": "nodereplycur",
+            "type": "node_reply_cursor",
+            "index_type": "i64",
+            "key_names": ["id"],
+            "key_types": ["uint64"],
+            "table_id": 41617
         },
         {
             "name": "outenvelopes",
@@ -734,6 +786,14 @@
                     "value": 60949
                 },
                 {
+                    "name": "ATTESTATION_TYPE_NODE_OWNER_REG_V2",
+                    "value": 61000
+                },
+                {
+                    "name": "ATTESTATION_TYPE_NODE_OWNER_RESULT",
+                    "value": 61001
+                },
+                {
                     "name": "ATTESTATION_TYPE_SYNDICATE_LIQ",
                     "value": 60963
                 },
@@ -744,6 +804,18 @@
                 {
                     "name": "ATTESTATION_TYPE_DESYNDICATE_LIQ",
                     "value": 60965
+                },
+                {
+                    "name": "ATTESTATION_TYPE_SWAP_ORDER_APPROVAL",
+                    "value": 61002
+                },
+                {
+                    "name": "ATTESTATION_TYPE_SWAP_ORDER_UPDATE",
+                    "value": 61003
+                },
+                {
+                    "name": "ATTESTATION_TYPE_AUTO_CONVERT_LIQ",
+                    "value": 61004
                 }
             ]
         },

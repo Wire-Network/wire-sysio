@@ -41,6 +41,7 @@ namespace fc
             return save_to_file( variant(v), fi, pretty );
          }
 
+         /// Writes `v` as JSON to `fi`; returns false if the file could not be opened, written, flushed or closed.
          static bool     save_to_file( const variant& v, const std::filesystem::path& fi, const bool pretty = true );
          static variant  from_file( const std::filesystem::path& p, const parse_type ptype = parse_type::legacy_parser, const uint32_t max_depth = DEFAULT_MAX_RECURSION_DEPTH );
 

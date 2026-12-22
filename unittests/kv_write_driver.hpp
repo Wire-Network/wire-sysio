@@ -49,7 +49,7 @@ static_assert(std::has_unique_object_representations_v<kv_write_header>);
 inline constexpr char kv_write_wast[] = R"=====(
 (module
   (import "env" "read_action_data" (func $read_action_data (param i32 i32) (result i32)))
-  (import "env" "sysio_assert" (func $sysio_assert (param i32 i32)))
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32)))
   (import "env" "kv_set" (func $kv_set (param i32 i64 i32 i32 i32 i32 i32) (result i32)))
   (import "env" "kv_erase" (func $kv_erase (param i32 i32 i32) (result i32)))
   (import "env" "kv_idx_store" (func $kv_idx_store (param i32 i64 i32 i32 i32 i32) (result i32)))
@@ -62,7 +62,23 @@ inline constexpr char kv_write_wast[] = R"=====(
   (import "env" "kv_idx_find" (func $kv_idx_find (param i32 i64 i32 i32 i32 i32) (result i32)))
   (import "env" "kv_idx_read" (func $kv_idx_read (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "env" "kv_idx_destroy" (func $kv_idx_destroy (param i32)))
-  (import "env" "memcmp" (func $memcmp (param i32 i32 i32) (result i32)))
+  (func $sysio_assert (param $cond i32) (param $msg i32) (local $len i32)
+   (if (i32.eqz (get_local $cond)) (then
+    (block $done (loop $scan
+     (br_if $done (i32.eqz (i32.load8_u (i32.add (get_local $msg) (get_local $len)))))
+     (set_local $len (i32.add (get_local $len) (i32.const 1)))
+     (br $scan)))
+    (call $sysio_assert_message (get_local $msg) (get_local $len)))))
+  (func $memcmp (param $a i32) (param $b i32) (param $n i32) (result i32) (local $i i32) (local $x i32) (local $y i32)
+   (block $done (loop $scan
+    (br_if $done (i32.ge_u (get_local $i) (get_local $n)))
+    (set_local $x (i32.load8_u (i32.add (get_local $a) (get_local $i))))
+    (set_local $y (i32.load8_u (i32.add (get_local $b) (get_local $i))))
+    (if (i32.lt_u (get_local $x) (get_local $y)) (then (return (i32.const -1))))
+    (if (i32.gt_u (get_local $x) (get_local $y)) (then (return (i32.const 1))))
+    (set_local $i (i32.add (get_local $i) (i32.const 1)))
+    (br $scan)))
+   (i32.const 0))
   (memory 2)
   (export "memory" (memory 0))
   (data (i32.const 65000) "unexpected kv status\00")

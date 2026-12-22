@@ -5,6 +5,9 @@
 #include <sysio/system.hpp>
 
 #include <algorithm>
+#include <array>
+#include <optional>
+#include <variant>
 
 namespace sysiosystem {
 
@@ -24,6 +27,41 @@ namespace sysiosystem {
       template <typename T>
       int64_t row_ram(const T& value) {
          return static_cast<int64_t>(row_key_bytes + sysio::pack_size(value) + auth_sponsor::kv_row_overhead_ram);
+      }
+
+      /// The chain's `heap_size` for a key: what it holds outside the key's element. Fixed-size keys (K1, R1, EM,
+      /// Ed25519) live inside it. WebAuthn keeps its packed form in a chainbase string, and a `shared_bytes` key
+      /// (BLS) its bytes without the presence flag CDT packs. A new key type fails to compile here until it is mapped.
+      struct key_heap_ram {
+         template <std::size_t Size>
+         uint64_t operator()(const std::array<uint8_t, Size>&) const {
+            return 0;
+         }
+
+         uint64_t operator()(const sysio::webauthn_public_key& key) const {
+            return auth_sponsor::heap_key_ram(sysio::pack_size(key));
+         }
+
+         template <std::size_t Size>
+         uint64_t operator()(const sysio::shared_bytes<Size>&) const {
+            return auth_sponsor::heap_key_ram(Size);
+         }
+      };
+
+      /// What the chain bills a permission holding `auth` (`billable_ram_size`).
+      uint64_t billed_ram(const authority& auth) {
+         uint64_t heap_bytes = 0;
+         for (const key_weight& k : auth.keys)
+            heap_bytes += std::visit(key_heap_ram{}, k.key);
+         return auth_sponsor::permission_ram(auth.keys.size(), heap_bytes, auth.accounts.size());
+      }
+
+      /// What sysio sponsors for `permission` billed at `billed`: all of it, except owner and active, which the
+      /// account holds a one-key authority of from creation.
+      uint64_t sponsorable_ram(name permission, uint64_t billed) {
+         if (permission != system_contract::owner_permission && permission != system_contract::active_permission)
+            return billed;
+         return billed > auth_sponsor::creation_baseline_ram ? billed - auth_sponsor::creation_baseline_ram : 0;
       }
 
       /// The rows one hook reads and writes for one account.
@@ -47,6 +85,32 @@ namespace sysiosystem {
             , state(state_global.get_or_default(auth_sponsor_state{}))
             , config(auth_sponsor_config_global(self_account).get_or_default(auth_sponsor_config{})) {}
 
+         /// `permission`'s entry in `row`, or `row.permissions.end()`.
+         std::vector<sponsored_permission>::iterator find_permission(name permission) {
+            return std::find_if(row.permissions.begin(), row.permissions.end(),
+                                [&](const sponsored_permission& p) { return p.permission == permission; });
+         }
+
+         /// The link for `code::type` in `row`, or `row.links.end()`.
+         std::vector<sponsored_link>::iterator find_link(name code, name type) {
+            return std::find_if(row.links.begin(), row.links.end(),
+                                [&](const sponsored_link& l) { return l.code == code && l.type == type; });
+         }
+
+         /// Bytes sponsored for the account in `row`, permissions and links together.
+         uint64_t sponsored_bytes() const {
+            uint64_t bytes = row.links.size() * uint64_t{auth_sponsor::link_ram};
+            for (const sponsored_permission& p : row.permissions)
+               bytes += p.bytes;
+            return bytes;
+         }
+
+         /// What the allowance leaves for an entry holding `held` of the account's sponsored bytes.
+         uint64_t room_for(uint64_t held) const {
+            const uint64_t others = sponsored_bytes() - held;
+            return others < config.max_account_bytes ? config.max_account_bytes - others : 0;
+         }
+
          /// How much sysio's own RAM grows when `row` and the totals are written.
          int64_t row_growth() const {
             const int64_t stored_ram = stored ? row_ram(*stored) : 0;
@@ -62,12 +126,7 @@ namespace sysiosystem {
             // sysio's usage decides only whether to sponsor, never how much. A transaction can move it for a while,
             // and then at worst that transaction fails at its end, or its account pays as without sponsorship.
             const int64_t free_ram = limit - get_ram_usage(self);
-            if (free_ram < static_cast<int64_t>(bytes) + growth)
-               return false;
-            if (!config.max_total_bytes)
-               return true;
-            const uint64_t ceiling = *config.max_total_bytes;
-            return state.total_bytes <= ceiling && bytes <= ceiling - state.total_bytes;
+            return free_ram >= static_cast<int64_t>(bytes) + growth;
          }
 
          /// Move `bytes` of sysio's RAM quota to the account.
@@ -82,6 +141,17 @@ namespace sysiosystem {
             if (ram_limit(account) >= 0 && ram_limit(self) >= 0)
                transfer_ram(account, self, bytes);
             state.total_bytes -= std::min(state.total_bytes, bytes);
+         }
+
+         /// Record `bytes` for `permission` in `row`, dropping its entry at zero.
+         void record(name permission, uint32_t bytes) {
+            auto entry = find_permission(permission);
+            if (entry == row.permissions.end())
+               row.permissions.push_back(sponsored_permission{.permission = permission, .bytes = bytes});
+            else if (bytes == 0)
+               row.permissions.erase(entry);
+            else
+               entry->bytes = bytes;
          }
 
          /// Write the account's row, erasing it once empty, and the totals.
@@ -99,41 +169,35 @@ namespace sysiosystem {
 
    } // namespace
 
-   void sponsor_permission(name self, name account, name permission, uint32_t gift) {
-      if (permission == system_contract::owner_permission || permission == system_contract::active_permission)
-         return;
+   void sponsor_permission(name self, name account, name permission, const authority& auth) {
+      const uint64_t target = sponsorable_ram(permission, billed_ram(auth));
       sponsorship s(self, account);
-      auto entry = std::find_if(s.row.permissions.begin(), s.row.permissions.end(),
-                                [&](const sponsored_permission& p) { return p.permission == permission; });
-      if (entry != s.row.permissions.end()) {
-         if (gift == entry->bytes)
-            return;
-         if (gift < entry->bytes) {
-            // The authority shrank, and the chain freed at least the difference in this action.
-            s.give_back(entry->bytes - gift);
-         } else {
-            const uint64_t extra = gift - entry->bytes;
-            if (!sponsorable(self, account) || !s.can_fund(extra, 0))
-               return; // the account pays the difference
-            s.gift(extra);
-         }
-         entry->bytes = gift;
+      const auto     entry    = s.find_permission(permission);
+      const uint32_t recorded = entry == s.row.permissions.end() ? 0 : entry->bytes;
+      // Growth stops at the allowance, but a lowered allowance never takes back what is recorded. The result is at
+      // most max(recorded, max_account_bytes), so it fits the record.
+      const auto bytes = static_cast<uint32_t>(std::min(target, std::max<uint64_t>(recorded, s.room_for(recorded))));
+      if (bytes == recorded)
+         return;
+      if (bytes < recorded) {
+         // The authority shrank, and the chain freed at least the difference in this action.
+         s.give_back(recorded - bytes);
+         s.record(permission, bytes);
          s.save();
          return;
       }
-      if (!sponsorable(self, account) || s.row.permissions.size() >= s.config.max_permissions)
+      if (!sponsorable(self, account))
          return;
-      s.row.permissions.push_back(sponsored_permission{.permission = permission, .bytes = gift});
-      if (!s.can_fund(gift, s.row_growth()))
-         return;
-      s.gift(gift);
+      s.record(permission, bytes);
+      if (!s.can_fund(bytes - recorded, s.row_growth()))
+         return; // the account pays the difference
+      s.gift(bytes - recorded);
       s.save();
    }
 
    void reclaim_permission(name self, name account, name permission) {
       sponsorship s(self, account);
-      auto entry = std::find_if(s.row.permissions.begin(), s.row.permissions.end(),
-                                [&](const sponsored_permission& p) { return p.permission == permission; });
+      auto entry = s.find_permission(permission);
       if (entry == s.row.permissions.end())
          return;
       const uint32_t bytes = entry->bytes;
@@ -144,9 +208,8 @@ namespace sysiosystem {
 
    void sponsor_link(name self, name account, name code, name type) {
       sponsorship s(self, account);
-      const bool sponsored = std::any_of(s.row.links.begin(), s.row.links.end(),
-                                         [&](const sponsored_link& l) { return l.code == code && l.type == type; });
-      if (sponsored || !sponsorable(self, account) || s.row.links.size() >= s.config.max_links)
+      const bool sponsored = s.find_link(code, type) != s.row.links.end();
+      if (sponsored || !sponsorable(self, account) || s.room_for(0) < auth_sponsor::link_ram)
          return;
       s.row.links.push_back(sponsored_link{.code = code, .type = type});
       if (!s.can_fund(auth_sponsor::link_ram, s.row_growth()))
@@ -157,8 +220,7 @@ namespace sysiosystem {
 
    void reclaim_link(name self, name account, name code, name type) {
       sponsorship s(self, account);
-      auto entry = std::find_if(s.row.links.begin(), s.row.links.end(),
-                                [&](const sponsored_link& l) { return l.code == code && l.type == type; });
+      auto entry = s.find_link(code, type);
       if (entry == s.row.links.end())
          return;
       s.row.links.erase(entry);
@@ -166,14 +228,10 @@ namespace sysiosystem {
       s.save();
    }
 
-   void system_contract::setauthspon(uint32_t max_permissions, uint32_t max_links,
-                                     const std::optional<uint64_t>& max_total_bytes) {
+   void system_contract::setauthspon(uint32_t max_account_bytes) {
       require_auth(get_self());
       auth_sponsor_config_global(get_self())
-         .set(auth_sponsor_config{.max_permissions = max_permissions,
-                                  .max_links       = max_links,
-                                  .max_total_bytes = max_total_bytes},
-              get_self());
+         .set(auth_sponsor_config{.max_account_bytes = max_account_bytes}, get_self());
    }
 
 } // namespace sysiosystem

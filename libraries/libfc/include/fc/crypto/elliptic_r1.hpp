@@ -23,6 +23,11 @@ namespace fc {
     typedef std::array<char,72>          signature;
     typedef std::array<unsigned char,65> compact_signature;
 
+    /**
+     * ECDSA key recovery (SEC1 4.1.6) into @p eckey, for R1 and WebAuthn signatures.
+     * @return 1 when a key is recovered, 0 or less when none is
+     * @throws fc::exception when r or s of @p ecsig is outside [1, n-1]
+     */
     int ECDSA_SIG_recover_key_GFp(EC_KEY *eckey, ECDSA_SIG *ecsig, const unsigned char *msg, int msglen, int recid, int check);
 
     /**
@@ -42,6 +47,8 @@ namespace fc {
            public_key( const public_key_data& v );
            public_key( const public_key_point_data& v );
 
+           /// Recovers the key that signed @p digest, from either s of a signature.
+           /// @throws fc::exception when no key is recovered, or r or s is outside [1, n-1]
            static public_key recover( const compact_signature& c, const fc::sha256& digest );
 
            bool valid()const;

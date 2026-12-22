@@ -4,7 +4,27 @@
     "types": [],
     "structs": [
         {
+            "name": "account_cord_state",
+            "base": "cord_state",
+            "fields": [
+                {
+                    "name": "clears",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "clear",
+            "base": "",
+            "fields": [
+                {
+                    "name": "note",
+                    "type": "string"
+                }
+            ]
+        },
+        {
+            "name": "clearacct",
             "base": "",
             "fields": [
                 {
@@ -40,6 +60,16 @@
                     "type": "string"
                 }
             ]
+        },
+        {
+            "name": "pullacct",
+            "base": "",
+            "fields": [
+                {
+                    "name": "reason",
+                    "type": "string"
+                }
+            ]
         }
     ],
     "actions": [
@@ -49,12 +79,30 @@
             "ricardian_contract": ""
         },
         {
+            "name": "clearacct",
+            "type": "clearacct",
+            "ricardian_contract": ""
+        },
+        {
             "name": "pull",
             "type": "pull",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "pullacct",
+            "type": "pullacct",
             "ricardian_contract": ""
         }
     ],
     "tables": [
+        {
+            "name": "acctcord",
+            "type": "account_cord_state",
+            "index_type": "i64",
+            "key_names": ["name"],
+            "key_types": ["name"],
+            "table_id": 375
+        },
         {
             "name": "cord",
             "type": "cord_state",

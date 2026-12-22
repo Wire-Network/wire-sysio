@@ -1,3 +1,4 @@
+#include <sysio.swap/swap_order.hpp>
 #include <sysio.liq/sysio.liq.hpp>
 #include <sysio.andon/sysio.andon.hpp>
 #include <sysio.chains/sysio.chains.hpp>
@@ -214,14 +215,40 @@ void liq::queueyield(symbol_code sym) {
 void liq::transfer(name from, name to, asset quantity, string memo) {
    check(from != to, "cannot transfer to self");
    require_auth(from);
+   move_liq(from, to, quantity, memo, true);
+}
+
+void liq::ordmove(name holder, uint64_t id) {
+   using namespace opp::swap_order;
+   const name receiver = get_sender();
+   check(receiver == swap_account || receiver == SYND_ACCOUNT, "swap order: invalid custodian");
+   require_sender(receiver);
+   const auto order = orders(swap_account, holder.value).get(order_key{id}, "swap order: order not found");
+   check(holder != receiver, "cannot transfer to self");
+   if (receiver == swap_account && order.status == state::exchanging) {
+      move_liq(holder, swap_account, order.input, "swap order input", false);
+      return;
+   }
+   check(order.status == state::returning, "swap order: invalid transfer stage");
+   // All three order moves are internal ledger actions. Emitting a notification
+   // for the intermediate credit alone would inflate balances tracked by listeners.
+   if (receiver == swap_account)
+      move_liq(swap_account, holder, order.output, "swap order output", false);
+   else
+      move_liq(holder, SYND_ACCOUNT, order.output, "swap order return", false);
+}
+
+void liq::move_liq(name from, name to, asset quantity, const string& memo, bool notify) {
    check(is_account(to), "to account does not exist");
    // While the cord is pulled only a transfer INTO a custody contract passes: bonds, challenges, holds and
    // desyndications keep flowing in, and nothing leaves.
    if (!andon::is_custody(to)) andon::check_clear(andon::ANDON_ACCOUNT);
    const currency_stats st = stat_of(quantity.symbol.code());
 
-   require_recipient(from);
-   require_recipient(to);
+   if (notify) {
+      require_recipient(from);
+      require_recipient(to);
+   }
 
    check(quantity.is_valid(), invalid_quantity_msg);
    check(quantity.amount > 0, "must transfer positive quantity");

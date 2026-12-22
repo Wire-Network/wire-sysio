@@ -20,11 +20,13 @@
 
 #include <magic_enum/magic_enum.hpp>
 #include <sysio/opp/types/types.pb.hpp>
+#include <sysio.opp.common/evm_address.hpp>
 
 namespace sysio {
 
-  /// Pack `(account, chain)` into the uint128 key used by the
-  /// `links.bynamechain` secondary index. The chain identifier is
+  /// Pack `(account, chain kind)` into the uint128 key used by the
+  /// `links.bynamechain` secondary index, so an account holds one link per
+  /// chain kind, shared by every chain of that kind. The kind is
   /// the proto-canonical `opp::types::ChainKind` (legacy host-side
   /// `fc::crypto::chain_kind_t` carries identical numeric values and
   /// is intentionally NOT used here — contract code stays on the
@@ -257,7 +259,7 @@ namespace sysio {
      * private key (an all-zero or other small-order ED key, or EM bytes off the curve) fails proof
      * verification and is never inserted. Duplicate-key detection uses the verified recovered key.
      *
-     * @param chain_kind The chain identifier from `opp::types::ChainKind`
+     * @param chain_kind The chain kind from `opp::types::ChainKind`
      *                   (CHAIN_KIND_EVM / CHAIN_KIND_SVM).
      *                   Wire-side legacy `fc::crypto::chain_kind_t` is host-only.
      *                   TODO @jglanz: SUI variant removed in the data-model refactor; revisit when
@@ -284,21 +286,18 @@ namespace sysio {
      * `require_auth(get_self())`; idempotent and non-throwing so the trust-OPP depot dispatch is
      * never aborted. Only an EVM link with an EM key that is a secp256k1 curve point is recorded;
      * anything else -- every SVM link, a key of another curve, or EM bytes off the curve -- is
-     * silently ignored before insertion or sweeping, because a link without a signature by its key
-     * must not reach the OPERATORS roster `sysio.epoch::advance` builds from this table. SVM links
-     * exist only through createlink. With a 20-byte `native_address`, a successful or idempotent
-     * link also sweeps matching pre-link DClaim rewards. A malformed address skips only the sweep,
-     * not link insertion. A missing or non-privileged sysio.dclaim deployment likewise skips the
-     * sweep. An identical recordlink can retry before node-owner registration completes; after
-     * registration, nodeownreg's duplicate gate returns before this action, so remediation requires
-     * governance to push recordlink or linkswept as sysio.authex@active.
+     * silently ignored before insertion or sweeping. SVM links exist only through createlink.
+     * The trusted caller supplies the 20-byte address derived from the verified depositor key.
+     * The first link becomes the permanent funding destination. Any DClaim sweep uses that
+     * destination, including a retry or later node-owner link. A missing or non-privileged
+     * sysio.dclaim deployment skips the inline sweep.
      *
      * Unlike createlink, this does NOT enforce a unique `pub_key`: one external wallet may hold
      * several WireNodes NFTs and back several Wire accounts, so one ETH key -> many accounts is
-     * permitted here. Idempotency is per (account, chain) via the `bynamechain` index.
+     * permitted here. Idempotency is per (account, chain kind) via the `bynamechain` index.
      *
      * @param account    The WIRE account to link.
-     * @param chain_kind The external chain identifier (opp::types::ChainKind).
+     * @param chain_kind The external chain kind (opp::types::ChainKind).
      * @param pub_key        The external chain's public key, Wire format.
      * @param native_address Raw external-chain address used to find unmapped DClaim rewards.
      */
@@ -318,16 +317,20 @@ namespace sysio {
     /**
      * @brief The links table stores the mapping between the WIRE account name and their external chain identity. SCOPE: Default
      *
-     * `sysio.epoch::advance` copies an operator's rows verbatim into the OPERATORS roster each outpost
-     * seats signers from, so every stored key must be one that can sign: an SVM row exists only
-     * after createlink verified an ed25519 signature by its key, and an EVM row holds either the key
-     * createlink recovered from a signature or, through recordlink, a validated secp256k1 point from
-     * a node-owner deposit.
+     * An account has at most one AuthX link per chain kind, and all outposts of that kind share the
+     * linked identity. EVM batch rosters use the signer reserved for each outpost, which can differ
+     * from the linked key.
+     *
+     * `sysio.epoch::advance` copies an operator's rows into the OPERATORS roster each outpost seats
+     * signers from, except the EVM row on an EVM outpost, which takes that reserved signer instead. So
+     * every stored key must be one that can sign: an SVM row exists only after createlink verified an
+     * ed25519 signature by its key, and an EVM row holds either the key createlink recovered from a
+     * signature or, through recordlink, a validated secp256k1 point from a node-owner deposit.
      */
     struct [[sysio::table("links")]] links_s {
       uint64_t key;
       name username;                          // Wire account name of the user
-      opp::types::ChainKind chain_kind;       // The external chain identifier (proto-canonical)
+      opp::types::ChainKind chain_kind;       // The external chain kind (proto-canonical)
       public_key pub_key;                     // External chain's Public key in PUB_XX_ format.
 
       uint128_t by_namechain() const { return to_namechain_key(username, chain_kind); }
@@ -348,6 +351,48 @@ namespace sysio {
         kv::index<"bypubkey"_n, const_mem_fun<links_s, checksum256, &links_s::by_pub_key>>,
         kv::index<"bychain"_n, const_mem_fun<links_s, uint64_t, &links_s::by_chain>>
     >;
+
+    struct funding_key {
+      checksum256 pubkey_hash;
+      SYSLIB_SERIALIZE(funding_key, (pubkey_hash))
+    };
+
+    /// The first WIRE account bound to this Ethereum key. A node-owner link
+    /// can share the key, but wallet-addressed credits always use this row.
+    struct [[sysio::table("funding")]] funding_row {
+      checksum256 pubkey_hash;
+      checksum256 address_hash;
+      name account;
+
+      checksum256 by_address() const { return address_hash; }
+
+      SYSLIB_SERIALIZE(funding_row, (pubkey_hash)(address_hash)(account))
+    };
+
+    using funding_t = kv::table<"funding"_n, funding_key, funding_row,
+        kv::index<"byaddress"_n, const_mem_fun<funding_row, checksum256, &funding_row::by_address>>>;
+
+    static name funding_account_by_address(name contract, const bytes& address) {
+      if (address.size() != opp::evm_address_size) return {};
+      funding_t funding(contract);
+      auto by_address = funding.get_index<"byaddress"_n>();
+      auto it = by_address.find(sha256(address.data(), address.size()));
+      return it == by_address.end() ? name{} : it->account;
+    }
+
+    static name funding_account_by_key(name contract, opp::types::ChainKind chain, const bytes& key) {
+      const auto pk = public_key_from_op_address(chain, key);
+      if (!pk) return {};
+      const auto hash = pubkey_to_checksum256(*pk);
+      if (chain == opp::types::ChainKind::CHAIN_KIND_EVM) {
+        const auto primary = funding_t(contract).try_get(funding_key{hash});
+        return primary ? primary->account : name{};
+      }
+      links_t links(contract);
+      auto by_pubkey = links.get_index<"bypubkey"_n>();
+      auto it = by_pubkey.find(hash);
+      return it == by_pubkey.end() ? name{} : it->username;
+    }
 
     private:
     // ----- Helper methods -----

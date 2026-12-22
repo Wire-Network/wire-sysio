@@ -34,15 +34,17 @@ BOOST_AUTO_TEST_CASE(deterministic) {
    auto a  = make_node_id(0x01);
    auto b  = make_node_id(0x02);
    auto ch = make_chain_id(0xAA);
-   BOOST_CHECK_EQUAL(compute_auth_digest(a, b, ch), compute_auth_digest(a, b, ch));
+   auto n  = make_node_id(0x10);
+   BOOST_CHECK_EQUAL(compute_auth_digest(a, b, ch, n), compute_auth_digest(a, b, ch, n));
 }
 
 BOOST_AUTO_TEST_CASE(asymmetric) {
    auto a  = make_node_id(0x01);
    auto b  = make_node_id(0x02);
    auto ch = make_chain_id(0xAA);
-   // digest(A,B,C) != digest(B,A,C) — anti-replay property
-   BOOST_CHECK_NE(compute_auth_digest(a, b, ch), compute_auth_digest(b, a, ch));
+   auto n  = make_node_id(0x10);
+   // digest(A,B,C,N) != digest(B,A,C,N): what a peer signs is not what it verifies, even under one nonce
+   BOOST_CHECK_NE(compute_auth_digest(a, b, ch, n), compute_auth_digest(b, a, ch, n));
 }
 
 BOOST_AUTO_TEST_CASE(varies_with_chain_id) {
@@ -50,7 +52,8 @@ BOOST_AUTO_TEST_CASE(varies_with_chain_id) {
    auto b   = make_node_id(0x02);
    auto ch1 = make_chain_id(0xAA);
    auto ch2 = make_chain_id(0xBB);
-   BOOST_CHECK_NE(compute_auth_digest(a, b, ch1), compute_auth_digest(a, b, ch2));
+   auto n   = make_node_id(0x10);
+   BOOST_CHECK_NE(compute_auth_digest(a, b, ch1, n), compute_auth_digest(a, b, ch2, n));
 }
 
 BOOST_AUTO_TEST_CASE(varies_with_node_ids) {
@@ -58,8 +61,16 @@ BOOST_AUTO_TEST_CASE(varies_with_node_ids) {
    auto b  = make_node_id(0x02);
    auto c  = make_node_id(0x03);
    auto ch = make_chain_id(0xAA);
-   BOOST_CHECK_NE(compute_auth_digest(a, b, ch), compute_auth_digest(a, c, ch));
-   BOOST_CHECK_NE(compute_auth_digest(a, b, ch), compute_auth_digest(c, b, ch));
+   auto n  = make_node_id(0x10);
+   BOOST_CHECK_NE(compute_auth_digest(a, b, ch, n), compute_auth_digest(a, c, ch, n));
+   BOOST_CHECK_NE(compute_auth_digest(a, b, ch, n), compute_auth_digest(c, b, ch, n));
+}
+
+BOOST_AUTO_TEST_CASE(varies_with_nonce) {
+   auto a  = make_node_id(0x01);
+   auto b  = make_node_id(0x02);
+   auto ch = make_chain_id(0xAA);
+   BOOST_CHECK_NE(compute_auth_digest(a, b, ch, make_node_id(0x10)), compute_auth_digest(a, b, ch, make_node_id(0x11)));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -222,41 +233,51 @@ BOOST_AUTO_TEST_CASE(wrong_digest_no_match) {
 }
 
 BOOST_AUTO_TEST_CASE(bidirectional_auth) {
-   // Simulate a full A <-> B authentication exchange
+   // A full exchange: A dials B. Each signs over the other's node id first and the other's session nonce.
    auto priv_a = fc::crypto::private_key::generate();
    auto pub_a  = priv_a.get_public_key();
    auto priv_b = fc::crypto::private_key::generate();
    auto pub_b  = priv_b.get_public_key();
 
+   auto node_a  = make_node_id(0x0A);
+   auto node_b  = make_node_id(0x0B);
+   auto chain   = make_chain_id(0xCC);
+   auto nonce_a = make_node_id(0x1A);
+   auto nonce_b = make_node_id(0x1B);
+
+   // A signs for B, and B verifies it with its own node id first and its own nonce
+   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, nonce_b));
+   BOOST_CHECK_EQUAL(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_b, node_a, chain, nonce_b)), pub_a);
+
+   // B signs for A, and A verifies it
+   auto sig_b = priv_b.sign(compute_auth_digest(node_a, node_b, chain, nonce_a));
+   BOOST_CHECK_EQUAL(fc::crypto::public_key::recover(sig_b, compute_auth_digest(node_a, node_b, chain, nonce_a)), pub_b);
+}
+
+BOOST_AUTO_TEST_CASE(signature_from_another_session_fails) {
+   // A signature for B's earlier session does not verify in B's next one, though both claim the same node ids.
+   auto priv_a = fc::crypto::private_key::generate();
+   auto pub_a  = priv_a.get_public_key();
    auto node_a = make_node_id(0x0A);
    auto node_b = make_node_id(0x0B);
    auto chain  = make_chain_id(0xCC);
 
-   // A signs: digest(remote=B, my=A, chain) — what A sends to B
-   auto digest_a_sends = compute_auth_digest(node_b, node_a, chain);
-   auto sig_a = priv_a.sign(digest_a_sends);
+   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, make_node_id(0x1B)));
+   BOOST_CHECK_NE(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_b, node_a, chain, make_node_id(0x2B))),
+                  pub_a);
+}
 
-   // B verifies A's auth: digest(my=B, remote=A, chain) — note B flips the perspective
-   // But wait: B recomputes as digest(remote_for_B=A's_node, my_for_B=B's_node)
-   // Actually the protocol: when receiving, verifier computes digest(my_node_id, conn_node_id, chain)
-   // So B computes: digest(B_node, A_node, chain)
-   // But A signed: digest(B_node, A_node, chain) — same thing!
-   auto digest_b_verifies = compute_auth_digest(node_b, node_a, chain);
-   auto recovered_a = fc::crypto::public_key::recover(sig_a, digest_b_verifies);
-   BOOST_CHECK_EQUAL(recovered_a, pub_a);
+BOOST_AUTO_TEST_CASE(own_signature_sent_back_fails) {
+   // A's signature for B, sent back to A as B's, does not verify, even when B echoed A's nonce as its own.
+   auto priv_a = fc::crypto::private_key::generate();
+   auto pub_a  = priv_a.get_public_key();
+   auto node_a = make_node_id(0x0A);
+   auto node_b = make_node_id(0x0B);
+   auto chain  = make_chain_id(0xCC);
+   auto nonce  = make_node_id(0x1A);
 
-   // B signs: digest(remote=A, my=B, chain) — what B sends to A
-   auto digest_b_sends = compute_auth_digest(node_a, node_b, chain);
-   auto sig_b = priv_b.sign(digest_b_sends);
-
-   // A verifies B's auth
-   auto digest_a_verifies = compute_auth_digest(node_a, node_b, chain);
-   auto recovered_b = fc::crypto::public_key::recover(sig_b, digest_a_verifies);
-   BOOST_CHECK_EQUAL(recovered_b, pub_b);
-
-   // Cross-replay: A's signature should NOT verify under B's digest
-   auto cross_recovered = fc::crypto::public_key::recover(sig_a, digest_b_sends);
-   BOOST_CHECK_NE(cross_recovered, pub_a);
+   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, nonce));
+   BOOST_CHECK_NE(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_a, node_b, chain, nonce)), pub_a);
 }
 
 BOOST_AUTO_TEST_CASE(get_auth_key_empty) {

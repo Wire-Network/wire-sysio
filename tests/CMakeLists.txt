@@ -41,6 +41,8 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/bootstrap_disconnect_test.py ${CMAKE_
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/distributed-transactions-test.py ${CMAKE_CURRENT_BINARY_DIR}/distributed-transactions-test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sysio_util_bls_test.py ${CMAKE_CURRENT_BINARY_DIR}/sysio_util_bls_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sysio_util_snapshot_info_test.py ${CMAKE_CURRENT_BINARY_DIR}/sysio_util_snapshot_info_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sysio_util_block_log_test.py ${CMAKE_CURRENT_BINARY_DIR}/sysio_util_block_log_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sysio_util_json_output_test.py ${CMAKE_CURRENT_BINARY_DIR}/sysio_util_json_output_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/metamask/push_metamask_trx.py     ${CMAKE_CURRENT_BINARY_DIR}/metamask/push_metamask_trx.py     COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/metamask/metamask-sign.html       ${CMAKE_CURRENT_BINARY_DIR}/metamask/metamask-sign.html       COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/metamask/README.md                ${CMAKE_CURRENT_BINARY_DIR}/metamask/README.md                COPYONLY)
@@ -137,6 +139,8 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/multisig_review_test.py ${CMAKE_CURRE
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/interrupt_read_only_trx_test.py ${CMAKE_CURRENT_BINARY_DIR}/interrupt_read_only_trx_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/resource_monitor_plugin_test.py ${CMAKE_CURRENT_BINARY_DIR}/resource_monitor_plugin_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/light_validation_sync_test.py ${CMAKE_CURRENT_BINARY_DIR}/light_validation_sync_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_staged_qc_test.py ${CMAKE_CURRENT_BINARY_DIR}/sync_staged_qc_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/sync_staged_qc_forged_peer_test.py ${CMAKE_CURRENT_BINARY_DIR}/sync_staged_qc_forged_peer_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/proto_abi_test.py ${CMAKE_CURRENT_BINARY_DIR}/proto_abi_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/nodeownreg_test.py ${CMAKE_CURRENT_BINARY_DIR}/nodeownreg_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/clio_set_syscode_test.py ${CMAKE_CURRENT_BINARY_DIR}/clio_set_syscode_test.py COPYONLY)
@@ -326,6 +330,8 @@ add_p_test(NAME sysio_util_bls_test COMMAND tests/sysio_util_bls_test.py)
 add_p_test(NAME clio_em_key_test COMMAND tests/clio_em_key_test.py)
 add_p_test(NAME clio_sign_message_test COMMAND tests/clio_sign_message_test.py)
 add_p_test(NAME sysio_util_snapshot_info_test COMMAND tests/sysio_util_snapshot_info_test.py)
+add_p_test(NAME sysio_util_block_log_test COMMAND tests/sysio_util_block_log_test.py)
+add_p_test(NAME sysio_util_json_output_test COMMAND tests/sysio_util_json_output_test.py)
 
 # Fast, cluster-free check that the hand-maintained Solana OPP outpost IDL stub
 # still matches wire-solana's generated IDL. Skips loudly when the sibling
@@ -354,6 +360,9 @@ add_lr_test(NAME resource_monitor_plugin_test COMMAND tests/resource_monitor_plu
 add_lr_test(NAME nodeop_repeat_transaction_lr_test COMMAND tests/nodeop_high_transaction_test.py -v -p 4 -n 8 --num-transactions 1000 --max-transactions-per-second 500 --send-duplicates)
 
 add_np_test(NAME light_validation_sync_test COMMAND tests/light_validation_sync_test.py -v)
+add_np_test(NAME sync_staged_qc_test COMMAND tests/sync_staged_qc_test.py -v)
+add_np_test(NAME sync_staged_qc_forged_peer_test COMMAND tests/sync_staged_qc_forged_peer_test.py -v)
+add_np_test(NAME sync_staged_qc_handoff_test COMMAND tests/sync_staged_qc_forged_peer_test.py -v --handoff)
 add_np_test(NAME proto_abi_test COMMAND tests/proto_abi_test.py -v)
 add_np_test(NAME nodeownreg_test COMMAND tests/nodeownreg_test.py -v)
 add_np_test(NAME clio_system_createlink_test COMMAND tests/clio_system_createlink_test.py -v)

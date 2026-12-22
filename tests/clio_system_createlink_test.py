@@ -3,14 +3,13 @@
 """Test for ``clio system createlink``, which links an Ethereum or Solana key to an account: it signs the
 sysio.authex::createlink ownership proof with that key the way the key's wallet would, then sends createlink.
 
-On a one-node chain whose bootstrap deploys sysio.authex and a privileged sysio.dclaim:
+On a one-node chain bootstrapped with an initialized sysio.chains proof domain:
 
   * The proof clio puts in the action (built with ``-s -d -u`` and a fixed ``--nonce``, so nothing is sent) matches
-    known answers from implementations independent of libfc. For a Solana (``PVT_ED_``) key the whole signature is
-    pinned (from Python ``cryptography`` over the wallet payload, the lowercase hex of the printable-mapped sha256 of
-    the message; Ed25519 is deterministic). For an Ethereum key, as ``PVT_EM_`` and as the raw ``0x`` hex
-    MetaMask exports, ``clio sign em_digest_recover`` recovers the key from the signature over the reference
-    keccak256 digest of the message. (libfc's EIP-191 signer is pinned to eth_account by clio_em_key_test.)
+    the signatures for a reference message constructed with the live WIRE chain ID. For Solana, Python computes
+    the printable-mapped SHA-256 payload and the wallet message command signs its lowercase hex. For Ethereum,
+    the signature recovers the key over the Keccak-256 digest of that message. The offline signing tests and
+    OPP host tests cover the fixed external reference vectors.
   * The proof binds the account and the nonce, and the nonce defaults to the head block time.
   * Sent, an ED link (key given as an option) and an EM link (raw hex typed at the prompt) each add the links row.
   * Refused before anything is sent: a K1 key, an invalid account name, and a key that does not parse, reported as
@@ -20,16 +19,18 @@ On a one-node chain whose bootstrap deploys sysio.authex and a privileged sysio.
 Whether the contract accepts every proof shape is covered by contracts/tests/sysio.authex_tests.cpp, which signs
 through the same host helper (sysio::opp::depot::authex_link) as this command.
 
-Vectors (regenerate only deliberately, from the reference implementation):
+Reference inputs:
     account "alice", nonce 1767225600000 (2026-01-01T00:00:00Z)
     ED key: the ed25519 seed 0x01..0x20
     EM key: the secret 0x46 * 32 (the EIP-155 example key)
 """
 
 import datetime
+import hashlib
 import json
 import re
 import subprocess
+from copy import copy
 
 from TestHarness import Cluster, Node, TestHelper, Utils, WalletMgr, createAccountKeys
 
@@ -41,6 +42,7 @@ OTHER_ACCOUNT = "bob"
 NONCE = 1767225600000
 
 AUTHEX = "sysio.authex"
+CHAINS = "sysio.chains"
 CREATELINK = "createlink"
 LINKS_TABLE = "links"
 CHAIN_KIND_EVM = "CHAIN_KIND_EVM"
@@ -48,12 +50,10 @@ CHAIN_KIND_SVM = "CHAIN_KIND_SVM"
 
 ED_PRIVATE = "PVT_ED_2Ana1pUpv2ZbMVkwF5FXapYeBEjdxDatLn7nvJkhgTSdZd8hbDHTd21as7EAsg7ypityqfsw2pMQKJcVDVcAEsd"
 ED_PUBLIC = "PUB_ED_9C6hybhQ6Aycep9jaUnP6uL9ZYvDjUp1aSkFWPUFJtpj"
-ED_SIGNATURE = ("SIG_ED_ivgGc8ismkQ6a83ZZQbDcigJvHZd8vpuDcjDsQUAGXeC1SPSWycUW2d4LFSE6GNhy8tvUM4n2z3azdGFUivSVLmfxUZ9"
-                "iBWbgwPCG9TU1JpJDWitWUg6DwH8L5fReUAWJ2v")
 
 EM_SECRET = "0x4646464646464646464646464646464646464646464646464646464646464646"
 EM_PRIVATE = "PVT_EM_" + EM_SECRET
-EM_DIGEST = "53d6ccc910ded561976f11ec3863e5e1eeb8ed93f84a33d0381734e893b336c8"
+EM_COMPRESSED_PUBLIC = "PUB_EM_024bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb493382"
 
 K1_PRIVATE = "PVT_K1_Xx4wsMynSZ39WiwEn8wzRL9trcKK33ZzwaZKJmymYx5UTjKvv"
 
@@ -78,6 +78,30 @@ def run_clio(node, *cmd, stdin=None):
     if Utils.Debug:
         Print("cmd: %s" % " ".join(a if not a.startswith("PVT_") else "PVT_(hidden)" for a in full))
     return subprocess.run(full, capture_output=True, text=True, input=stdin)
+
+
+def initialize_depot_identity(node):
+    registry = copy(cluster.sysioAccount)
+    registry.name = CHAINS
+    trans = node.createAccount(registry, cluster.sysioAccount, stakedDeposit=0)
+    assert trans is not None and node.waitForTransactionInBlock(Node.getTransId(trans))
+    contract_dir = cluster.contractsPath / CHAINS
+    for action, extension in (("setcode", "wasm"), ("setabi", "abi")):
+        result = run_clio(node, "system", action, CHAINS, str(contract_dir / f"{CHAINS}.{extension}"), "-j")
+        assert_sent(node, result, f"{action} {CHAINS}")
+
+    launch_args = cluster.biosNode.cmd
+    genesis = launch_args[launch_args.index("--genesis-json") + 1]
+    timestamp = launch_args[launch_args.index("--genesis-timestamp") + 1]
+    expected = subprocess.run([Utils.SysioClientPath, "chain-state", "genesis-id", genesis,
+                               "--genesis-timestamp", timestamp],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    assert expected == node.getInfo()["chain_id"], "Connected WIRE chain does not match the fixture genesis"
+    result = run_clio(node, "push", "action", CHAINS, "setdepotid", json.dumps({"chain_id": expected}),
+                      "-p", f"{CHAINS}@active", "-j")
+    assert_sent(node, result, "setdepotid")
+    rows = node.getTableRows(CHAINS, CHAINS, "depotid")
+    assert [row.get("value", row)["chain_id"] for row in rows] == [expected], rows
 
 
 def createlink(node, account, private_key, *options, via_prompt=False):
@@ -115,11 +139,11 @@ def links_of(node, account):
     return sorted((row["chain_kind"], row["pub_key"]) for row in links(node) if row["username"] == account)
 
 
-def assert_sent(node, res):
-    """Assert createlink was accepted and wait until its transaction is in a block."""
-    assert res.returncode == 0, "createlink failed: stderr: %s\nstdout: %s" % (res.stderr, res.stdout)
+def assert_sent(node, res, operation=CREATELINK):
+    """Assert the action was accepted and wait until its transaction is in a block."""
+    assert res.returncode == 0, f"{operation} failed: stderr: {res.stderr}\nstdout: {res.stdout}"
     trans_id = Node.getTransId(json.loads(res.stdout))
-    assert node.waitForTransactionInBlock(trans_id), "createlink %s never reached a block" % trans_id
+    assert node.waitForTransactionInBlock(trans_id), f"{operation} {trans_id} never reached a block"
 
 
 def assert_refused(res, reason, by_contract=False):
@@ -144,11 +168,20 @@ def new_ed_key():
     return re.search(r"Private key: (\S+)", out).group(1), re.search(r"Public key: (\S+)", out).group(1)
 
 
+def reference_message(node, public_key, chain_kind):
+    chain_id = node.getInfo()["chain_id"]
+    return f"{public_key}|{ACCOUNT}|{chain_kind}|{NONCE}|{chain_id}|createlink auth v2"
+
+
 def test_ed_proof_matches_reference(node):
-    """A Solana key signs the reference proof: the whole action data equals the known answer."""
+    """The CLI signs the Solana proof for the ID reported by its target node."""
+    digest = hashlib.sha256(reference_message(node, ED_PUBLIC, 3).encode()).digest()
+    payload = bytes(byte % 94 + 33 for byte in digest).hex()
+    signed = run_clio(node, "sign", "ed_message", "--message", payload, stdin=ED_PRIVATE + "\n")
+    assert signed.returncode == 0, signed.stderr
     data = proof(node, ED_PRIVATE)
-    assert data == {"chain_kind": CHAIN_KIND_SVM, "account": ACCOUNT, "sig": ED_SIGNATURE, "pub_key": ED_PUBLIC,
-                    "nonce": NONCE}, data
+    assert data == {"chain_kind": CHAIN_KIND_SVM, "account": ACCOUNT, "sig": json.loads(signed.stdout)["sig"],
+                    "pub_key": ED_PUBLIC, "nonce": NONCE}, data
 
 
 def test_em_proof_matches_reference(node):
@@ -159,7 +192,9 @@ def test_em_proof_matches_reference(node):
     assert data["chain_kind"] == CHAIN_KIND_EVM and data["nonce"] == NONCE, data
     assert data["sig"].startswith("SIG_EM_"), data
 
-    res = run_clio(node, "sign", "em_digest_recover", data["sig"], EM_DIGEST)
+    hashed = run_clio(node, "convert", "keccak256", reference_message(node, EM_COMPRESSED_PUBLIC, 2))
+    assert hashed.returncode == 0, hashed.stderr
+    res = run_clio(node, "sign", "em_digest_recover", data["sig"], hashed.stdout.strip())
     assert res.returncode == 0, res.stderr
     assert re.search(r"Public key: (\S+)", res.stdout).group(1) == data["pub_key"], res.stdout
 
@@ -219,6 +254,7 @@ try:
     accounts = createAccountKeys(2)
     accounts[0].name, accounts[1].name = ACCOUNT, OTHER_ACCOUNT
     wallet = walletMgr.create("ignition", [cluster.sysioAccount])
+    initialize_depot_identity(node)
     for account in accounts:
         walletMgr.importKey(account, wallet, ignoreDupKeyWarning=True)
         # Not waitForTransBlock: it asks for --retry-num-blocks, which this node does not enable.

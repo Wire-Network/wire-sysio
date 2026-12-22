@@ -3,6 +3,7 @@ add_executable( test_chain_plugin
         test_block_channels.cpp
         test_trx_retry_db.cpp
         test_trx_finality_status_processing.cpp
+        test_snapshot_attestation_tracker.cpp
         plugin_config_test.cpp
         main.cpp
         )

@@ -124,7 +124,7 @@ to a row, and snapshots do no referential check. See [Orphaned index entries](#o
 | Secondary key | Fixed by type | `max_kv_secondary_key_size`, default 256, up to 512 |
 | Prefix | None | 512, the absolute limit |
 | Table namespace | 64-bit names | `table_id` up to 65535, then `kv_invalid_table_id` |
-| Read buffers | Bounds checked by the VM | Same, through `span` and `aligned_ptr` |
+| Read buffers | Bounds checked by the VM | Same, through `span` and `value_ptr` |
 
 `seek` has no size limit, and it needs none. It is not copied, and comparing it against a stored key stops at the end of
 the shorter one, which is at most 512 bytes.

@@ -99,6 +99,60 @@ BOOST_AUTO_TEST_CASE(run_inbound_skips_when_not_on_duty) {
    BOOST_CHECK(depot.deliver_calls.empty());
 }
 
+/// Off duty but in the group taking duty at the next advance, the job reads the current epoch's envelope, so a client
+/// that publishes from its read takes its turn, and delivers nothing: no depot query, push, debug event or chkcons.
+BOOST_AUTO_TEST_CASE(run_inbound_reads_without_delivering_in_the_announced_group) {
+   auto client = make_client(CHAIN_KIND_EVM, 0, 31337);
+   mock_depot_ops depot;
+   depot.elected            = false;
+   depot.in_announced_group = true;
+   client->inbound_response = [](const auto&) { return std::vector<char>{'e', 'n', 'v'}; };
+
+   outpost_opp_job job(client, depot);
+   job.run_inbound();
+
+   BOOST_REQUIRE_EQUAL(client->inbound_calls.size(), 1u);
+   BOOST_CHECK_EQUAL(client->inbound_calls[0].epoch_index, depot.epoch);
+   BOOST_CHECK(client->inbound_calls[0].deadline == kDeadline);
+   BOOST_CHECK(depot.has_delivered_calls.empty());
+   BOOST_CHECK(depot.deliver_calls.empty());
+   BOOST_CHECK(depot.emitted_events.empty());
+   BOOST_CHECK(depot.chkcons_if_due_calls.empty());
+}
+
+/// A read for the publication that fails is logged, and the next cycle reads again.
+BOOST_AUTO_TEST_CASE(run_inbound_survives_a_failed_read_in_the_announced_group) {
+   auto client = make_client(CHAIN_KIND_EVM, 0, 31337);
+   mock_depot_ops depot;
+   depot.elected            = false;
+   depot.in_announced_group = true;
+   client->inbound_response = [](const auto&) -> std::vector<char> {
+      FC_THROW_EXCEPTION(fc::timeout_exception, "outpost read timed out");
+   };
+
+   outpost_opp_job job(client, depot);
+   BOOST_CHECK_NO_THROW(job.run_inbound());
+   BOOST_CHECK_NO_THROW(job.run_inbound());
+   BOOST_CHECK_EQUAL(client->inbound_calls.size(), 2u);
+   BOOST_CHECK(depot.deliver_calls.empty());
+}
+
+/// On duty and in the announced group alike, the job delivers the current epoch, reading it once.
+BOOST_AUTO_TEST_CASE(run_inbound_delivers_once_on_duty_in_the_announced_group) {
+   auto client = make_client(CHAIN_KIND_EVM, 0, 31337);
+   mock_depot_ops depot;
+   depot.in_announced_group = true;
+   const std::vector<char> raw{'b', 'o', 't', 'h'};
+   client->inbound_response = [raw](const auto&) { return raw; };
+
+   outpost_opp_job job(client, depot);
+   job.run_inbound();
+
+   BOOST_CHECK_EQUAL(client->inbound_calls.size(), 1u);
+   BOOST_REQUIRE_EQUAL(depot.deliver_calls.size(), 1u);
+   BOOST_CHECK(depot.deliver_calls[0].raw_messages == raw);
+}
+
 /// While a dispute pauses the chain nobody is elected on it, but a member of the group on duty still delivers the
 /// current epoch, whose version the depot adds to the dispute's candidates. Outbound stays with the elected group.
 BOOST_AUTO_TEST_CASE(run_inbound_delivers_the_current_epoch_on_duty_while_paused) {

@@ -3,7 +3,7 @@
  *
  * These tests verify the chain-level functions that the WASM intrinsics
  * (set_resource_limits, get_resource_limits, is_privileged, set_privileged,
- * is_feature_activated, get/set_blockchain_parameters_packed, etc.) delegate to.
+ * is_feature_activated, get/set_parameters_packed, etc.) delegate to.
  *
  * Uses the validating_tester framework since these functions require real
  * blockchain state (apply_context, controller, resource_limits_manager).
@@ -111,7 +111,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(block_number_progression, T, validating_testers) {
 
 // ============================================================================
 // Blockchain Parameters: get/set chain configuration
-// Tests the chain config that get/set_blockchain_parameters_packed
+// Tests the chain config that the get/set_parameters_packed
 // WASM intrinsics operate on.
 // ============================================================================
 
@@ -206,8 +206,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(feature_activation_state, T, validating_testers) {
 // ============================================================================
 // Packed Structure Stability: chain_config_v0
 // Verifies that the serialized layout of chain_config doesn't accidentally
-// change (field added/removed/reordered), which would break the
-// get/set_blockchain_parameters_packed WASM intrinsics.
+// change (field added/removed/reordered).
 // ============================================================================
 
 BOOST_AUTO_TEST_CASE_TEMPLATE(chain_config_packed_stability, T, validating_testers) {
@@ -222,10 +221,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(chain_config_packed_stability, T, validating_teste
 
    // Verify packed size is stable.
    // If this changes, the packed WASM intrinsic format has changed.
-   // 72 = 8 (uint64) + 7x4 (uint32) + 4 (lifetime) + 4 (delay) + 4 (inline_size)
+   // 68 = 8 (uint64) + 7x4 (uint32) + 4 (lifetime) + 4 (inline_size)
    //    + 2 (inline_depth) + 2 (auth_depth) + 4x4 (action_return, kv_key, kv_value, kv_sec_key)
    //    + 4 (notify_cpu_stipend)
-   BOOST_CHECK_EQUAL(packed.size(), 72u);
+   BOOST_CHECK_EQUAL(packed.size(), 68u);
 
    // Round-trip: unpack and verify all fields match
    chain_config_v0 unpacked;
@@ -241,7 +240,6 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(chain_config_packed_stability, T, validating_teste
    BOOST_CHECK_EQUAL(unpacked.max_transaction_cpu_usage, v0.max_transaction_cpu_usage);
    BOOST_CHECK_EQUAL(unpacked.min_transaction_cpu_usage, v0.min_transaction_cpu_usage);
    BOOST_CHECK_EQUAL(unpacked.max_transaction_lifetime, v0.max_transaction_lifetime);
-   BOOST_CHECK_EQUAL(unpacked.max_transaction_delay, v0.max_transaction_delay);
    BOOST_CHECK_EQUAL(unpacked.max_inline_action_size, v0.max_inline_action_size);
    BOOST_CHECK_EQUAL(unpacked.max_inline_action_depth, v0.max_inline_action_depth);
    BOOST_CHECK_EQUAL(unpacked.max_authority_depth, v0.max_authority_depth);

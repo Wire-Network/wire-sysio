@@ -61,6 +61,8 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( test_doitforever_cpu_limit, T, payloadless_tester
    chain.create_accounts( {"payloadless"_n} );
    chain.set_code( "payloadless"_n, test_contracts::payloadless_wasm() );
    chain.set_abi( "payloadless"_n, test_contracts::payloadless_abi() );
+   // Runs the contract once, so a runtime that compiles it on first use has done so before the timed transaction.
+   chain.push_action( "payloadless"_n, "doit"_n, "payloadless"_n, mutable_variant_object() );
 
    BOOST_CHECK_EXCEPTION( sysio::test_utils::push_trx( chain, payloadless_doitforever_action{},
                                                        5000, 10, 200, false, {}, "payloadless"_n ),

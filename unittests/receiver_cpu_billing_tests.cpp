@@ -57,8 +57,10 @@ constexpr int64_t     cpu_weight = 10'000'000'000; ///< ample CPU for the accoun
 // A handler either stays inside the stipend or is measured to run well past it.
 /// The notify_cpu_stipend the fixture sets: well above a no-op handler on every runtime. A frame's CPU is wall-clock
 /// time, so a case that bills a no-op handler nothing sets ample_stipend(), which a descheduled frame stays inside.
-constexpr int64_t     stipend_us         = 1000;
-constexpr int64_t     long_frame_us      = 4 * stipend_us; ///< long_spins() keeps a frame busy at least this long
+constexpr int64_t     stipend_us         = 250;
+/// long_spins() keeps a frame busy at least this long when calibrated. The same loop count can run several times faster
+/// later, so this is many times any stipend a case expects the frame to run past.
+constexpr int64_t     long_frame_us      = 16 * stipend_us;
 constexpr auto        stopped_spin_time  = std::chrono::minutes( 5 ); ///< stopped_spin_memo() runs at least this long
 constexpr uint64_t    stopped_spin_factor = stopped_spin_time / std::chrono::microseconds( long_frame_us );
 constexpr uint32_t    first_long_spins   = 1000;
@@ -70,8 +72,8 @@ constexpr uint32_t    many_notifications = 50;
 constexpr auto        frame_pause        = std::chrono::milliseconds( 200 ); ///< a pause in a frame, past any stipend
 constexpr uint8_t     short_trx_max_cpu_ms = 20; ///< a transaction limit that frame_pause runs past
 /// long_spins() times this runs past short_trx_max_cpu_ms even when a frame runs several times faster than calibrated.
-constexpr uint32_t    overrun_spin_factor = 20;
-static_assert( overrun_spin_factor * long_frame_us >= 4 * int64_t{ short_trx_max_cpu_ms } * 1000 );
+constexpr uint32_t    overrun_spin_factor = 40;
+static_assert( overrun_spin_factor * long_frame_us >= 8 * int64_t{ short_trx_max_cpu_ms } * 1000 );
 constexpr uint8_t     paused_trx_max_cpu_ms = 100; ///< the transaction's limit when a pause outlasts the block
 constexpr auto        paused_block_time  = std::chrono::milliseconds( 200 ); ///< that push's block deadline
 constexpr auto        block_pause        = std::chrono::milliseconds( 400 ); ///< a pause past that block deadline
@@ -114,8 +116,9 @@ uint32_t most_past_stipend( int64_t elapsed_us, int64_t stipend = stipend_us ) {
 
 /**
  * The fastest of calibration_runs successful measurements. Host descheduling can push an otherwise short sample
- * past the chain's CPU limit; discard only that typed failure, with a bounded number of attempts. Successful samples
- * retain their original shared block; a rejected sample starts a fresh block before measuring again.
+ * past the chain's transaction or block CPU limit; discard only those typed failures, with a bounded number of
+ * attempts. Successful samples retain their original shared block; a rejected sample starts a fresh block before
+ * measuring again.
  * An exhausted candidate fails calibration; it never authorizes a larger CPU budget or an unmeasured loop count.
  */
 template<typename Measure, typename AdvanceBlock>
@@ -129,6 +132,8 @@ std::optional<int64_t> fastest_calibration_sample( Measure&& measure, AdvanceBlo
          ++completed;
       } catch( const tx_cpu_usage_exceeded& ) {
          // A failed transaction is rolled back and supplies no elapsed sample.
+         rejected = true;
+      } catch( const block_cpu_usage_exceeded& ) {
          rejected = true;
       }
       if( rejected ) advance_block();
@@ -419,17 +424,18 @@ struct receiver_cpu_tester : validating_tester {
 
 BOOST_AUTO_TEST_SUITE(receiver_cpu_billing_tests)
 
-BOOST_AUTO_TEST_CASE( calibration_rejects_a_cpu_limit_outlier_but_requires_three_successful_samples ) {
+BOOST_AUTO_TEST_CASE( calibration_rejects_cpu_limit_outliers_but_requires_three_successful_samples ) {
    uint32_t attempts = 0, blocks = 0;
    const auto fastest = fastest_calibration_sample( [&]( uint32_t attempt ) -> int64_t {
       ++attempts;
       if( attempt == 0 ) FC_THROW_EXCEPTION( tx_cpu_usage_exceeded, "rejected calibration sample" );
-      return long_frame_us + calibration_runs - attempt;
+      if( attempt == 1 ) FC_THROW_EXCEPTION( block_cpu_usage_exceeded, "rejected calibration sample" );
+      return long_frame_us + calibration_runs + 1 - attempt;
    }, [&] { ++blocks; } );
    BOOST_REQUIRE( fastest );
    BOOST_TEST( *fastest == long_frame_us );
-   BOOST_TEST( attempts == calibration_runs + 1 );
-   BOOST_TEST( blocks == 1u );
+   BOOST_TEST( attempts == calibration_runs + 2 );
+   BOOST_TEST( blocks == 2u );
 }
 
 BOOST_AUTO_TEST_CASE( successful_calibration_samples_keep_their_original_shared_block ) {
@@ -526,16 +532,16 @@ BOOST_FIXTURE_TEST_CASE( stipend_follows_setparams, receiver_cpu_tester ) try {
    check_billed( before, { token_account, game } );
    produce_and_check_validator( { token_account, alice, game } );
 
-   // 0 turns the stipend off: a handler that returns at once bills the game, and a contract with no CPU cannot
-   // receive.
+   // 0 turns the stipend off: a short handler bills the game, and a contract with no CPU cannot receive. The handlers
+   // spin, as one that returns at once can measure 0 us and bill nothing.
    set_notify_cpu_stipend( 0 );
    before  = cpu_windows( { token_account, alice, game } );
-   trace   = transfer( alice, game, amount, "" );
+   trace   = transfer( alice, game, amount, spin_memo );
    receipt = entries( trace );
    BOOST_REQUIRE_EQUAL( receipt.size(), 2u );
    BOOST_TEST( receipt[1] > 0u );
    check_billed( before, { token_account, game } );
-   BOOST_CHECK_EXCEPTION( transfer( alice, idle, amount, "" ), tx_cpu_usage_exceeded,
+   BOOST_CHECK_EXCEPTION( transfer( alice, idle, amount, spin_memo ), tx_cpu_usage_exceeded,
                           fc_exception_message_contains( idle_over_its_limit ) );
    produce_and_check_validator( { token_account, alice, game, idle } );
 } FC_LOG_AND_RETHROW()
@@ -639,7 +645,9 @@ BOOST_FIXTURE_TEST_CASE( cold_module_load_takes_none_of_the_stipend, receiver_cp
    auto receipt = entries( trace );
    BOOST_REQUIRE_EQUAL( receipt.size(), 2u );
    BOOST_TEST( receipt[1] == 0u );
-   BOOST_TEST( trace->elapsed.count() - trace->total_cpu_usage_us.value > stipend_us ); // the load, billed to no one
+   // A WASM runtime's load runs past the stipend. native-module's is a dlopen of a prebuilt library, far shorter.
+   if( get_config().wasm_runtime != wasm_interface::vm_type::native_module )
+      BOOST_TEST( trace->elapsed.count() - trace->total_cpu_usage_us.value > stipend_us ); // the load, billed to no one
    check_billed( before, { token_account } );
    produce_and_check_validator( { token_account, alice, cold } );
 } FC_LOG_AND_RETHROW()
@@ -860,8 +868,8 @@ BOOST_FIXTURE_TEST_CASE( stipend_is_shared_by_the_frames_billed_to_the_contract,
    produce_and_check_validator( { token_account, alice, game } );
 
    // The entry leaves out of its frames' elapsed time one stipend and the little time outside the frames. A stipend
-   // for each frame would leave out a second one.
-   BOOST_TEST( least_left_out_of_game_frames( n ) < stipend_us + stipend_us / 2 );
+   // for each frame would leave out two.
+   BOOST_TEST( least_left_out_of_game_frames( n ) < 2 * stipend_us );
    produce_and_check_validator( { token_account, alice, game } );
 } FC_LOG_AND_RETHROW()
 

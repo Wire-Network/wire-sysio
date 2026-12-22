@@ -31,8 +31,9 @@ eligibility needs every one of them met. Posting extra of one token buys you not
 sysio.authex::createlink(chain_kind, account, sig, pub_key, nonce)
 ```
 
-Sign this once per active outpost chain, with your Ethereum and Solana keys respectively.
-`regoperator` refuses an account that lacks a link for any active outpost chain.
+`regoperator` requires one link for each chain kind used by active outposts. Call `createlink`
+once for each kind your account is missing. For example, if Ethereum, Base and Solana are
+active, one EVM link covers Ethereum and Base, and one SVM link covers Solana.
 
 The `nonce` is a millisecond timestamp and is rejected if it is more than ten minutes old, so
 generate it at signing time.
@@ -93,9 +94,9 @@ ties between equal scores. Registering again, or parking and returning, keeps it
 
 It also moves 4,576 bytes of RAM from the system pool to your account. The keys producers usually add
 (a claim key for `claimpay` and `claimremit`, the snapshot key a provider node votes with, an operations
-key) are permissions and action links, which sysio sponsors for every account up to 10 of each. The
-grant pays for the rest: extra `owner`/`active` keys, the `regpeerkey` and `limitauthchg` rows, links
-past 10, and WebAuthn or BLS key bytes. Producer rows are never erased, so the grant comes once per
+key, extra `owner`/`active` keys) are permissions and action links, which sysio sponsors for every
+account up to 4,320 bytes. The grant pays for the rest: the `regpeerkey` and `limitauthchg` rows, and
+keys and links past that allowance. Producer rows are never erased, so the grant comes once per
 account; genesis producers, which keep a single key, receive none.
 
 Creating a producer row, or reactivating one parked with `unregprod`, succeeds only after
@@ -173,7 +174,7 @@ your bond multiplies your score.
 
 | # | Action | Data |
 |---|---|---|
-| 1 | `sysio.authex::createlink` | once per active outpost the account is not linked to yet (see below) |
+| 1 | `sysio.authex::createlink` | once per chain kind of the active outposts the account is not linked to yet (see below) |
 | 2 | `sysio.opreg::regoperator` | `{"account":"myproducer1","type":"OPERATOR_TYPE_PRODUCER","is_bootstrapped":false}` |
 | 3 | `sysio.opreg::deposit` | one per required token: `{"account":"myproducer1","token_code":"LIQETH","amount":"200000000"}` |
 | 4 | `sysio::regproducer` | `{"producer":"myproducer1","producer_key":"PUB_K1_...","url":"","location":0}` |
@@ -249,7 +250,7 @@ clio push transaction register.json
 
 **Or one action per transaction.** The same actions can be sent one at a time. Each needs the one
 before it to be in a block; waiting for it to become irreversible is the safest choice. Start with
-one `clio system createlink`, without `-s -d`, for each outpost the account is not linked to yet:
+one `clio system createlink`, without `-s -d`, for each chain kind the account is not linked to yet:
 `regoperator` refuses an account that lacks a link, with `missing authex link for outpost chain`.
 The permission keys are public keys, set in shell variables first: the provider node's snapshot key
 and the monitor's key.
@@ -448,10 +449,9 @@ re-registering before your next round costs you nothing provided you still meet 
 requirements; if governance raised a collateral minimum while you were parked, top up first.
 
 Termination does not forfeit them either, but re-registering alone does not make you payable:
-termination credits your whole bond to your `claimremit` claim, and `regoperator` starts a new
-`UNKNOWN` registration with no bond. Cancel any withdrawal still queued from before termination with
-`cancelwtdw`: the queue is per account, so it would reserve part of the new bond and be paid out of
-it when it matures. Then post every required bond again, and call `regproducer`: termination reset
+termination credits your whole bond to your `claimremit` claim, queued withdrawals included, and
+drops those withdrawals; `regoperator` starts a new `UNKNOWN` registration with no bond. Post every
+required bond again, and call `regproducer`: termination reset
 your seniority and registration order, and you accrue seniority again only once you register again.
 If your producer row was parked, the call is also what makes you payable. The held blocks are paid
 at the first payout after that. Slashing is the exception: a slashed producer can never be payable

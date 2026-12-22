@@ -1,4 +1,6 @@
 add_executable( test_net_plugin
+        abandoned_dial_unittest.cpp
+        abandoned_sync_peers_unittest.cpp
         auto_bp_peering_unittest.cpp
         block_from_the_future_unittest.cpp
         block_nack_default_unittest.cpp
@@ -10,10 +12,12 @@ add_executable( test_net_plugin
         message_rate_limiter_unittest.cpp
         rate_limit_parse_unittest.cpp
         net_msg_wire_unittest.cpp
+        p2p_connection_counts_unittest.cpp
         peer_auth_unittest.cpp
         peer_scoring_unittest.cpp
         queued_buffer_unittest.cpp
         subnet_mask_unittest.cpp
+        sync_ahead_unittest.cpp
         main.cpp
 )
 target_link_libraries( test_net_plugin net_plugin sysio_testing sysio_chain_wrap )

@@ -38,17 +38,19 @@ the collateral each has bonded, and the outpost chains each batch operator serve
 | `setconfig` | `sysio.opreg` | Set the eviction rails, the prune delay and the per-role minimum bonds. `terminate_window_ms` must span `terminate_min_pct_samples` duty epochs (one per `epoch_duration_sec`) of every chain's epoch schedule |
 | `regoperator` | the account, or `sysio.opreg` | Register an operator. Only `sysio.opreg` registers a bootstrapped one. An account registering itself needs a `sysio.authex` link for every active outpost, except a batch operator, whose links `joinchain` checks. A terminated account registers again once its balances are drained and no schedule seats it, its last seat's books included; the new registration serves no chain and forfeits the account's unsettled batch duty from the earlier one |
 | `joinchain` | the operator, or `sysio.opreg` | Serve one active outpost: see below |
+| `setevmopkey` | the operator | Reserve an Ethereum signer for one outpost with a wallet proof and an increasing nonce. Leave service and wait for outstanding seats to clear before changing the signer. |
+| `clearevmkey` | the operator | Release the signer under the same service restrictions. The last nonce remains recorded. |
 | `leavechain` | the operator | Stop serving one outpost: see below |
 | `deposit` | the operator | Bond WIRE or a shadow LIQ token |
 | `withdraw` | the operator | Queue a withdrawal; it stops counting toward the operator's available balance at once |
 | `cancelwtdw` | the operator | Cancel a queued withdrawal |
 | `flushwtdw` | `sysio.epoch` | Release matured withdrawals into `remitclaims` (from `tickeconomy`): see below |
 | `available` | read-only | An operator's spendable balance for one (chain, token) |
-| `processprod`, `processbatch`, `processuw` | `sysio.opreg` | Eligibility transitions after a balance change |
+| `processprod`, `processbatch`, `processuw` | `sysio.opreg` | Eligibility transitions after a balance change, decided from the operator's live row |
 | `slash` | `sysio.chalg` | Seize the operator's collateral and mark it `SLASHED` |
 | `recorddel` | `sysio.epoch` | Record one member's delivery result for a duty epoch of one chain, at the advance after it |
 | `termcheck` | `sysio.epoch` | Evict a batch operator from one chain when its rolling log there breaches a rail: see below |
-| `terminate` | `sysio.opreg` | Terminate an operator globally: its collateral is credited to `remitclaims` |
+| `terminate` | `sysio.opreg` | Terminate an operator globally: its whole collateral, queued withdrawals included, is credited to `remitclaims` and its queued withdrawals are dropped |
 | `claimremit` | the operator | Pull one token's credited collateral or yield |
 | `sweepyield` | permissionless | Pull the shadow yield `sysio.liq` owes the registry into its yield pool |
 | `claimyield` | permissionless | Credit an operator's earned shadow yield to its WIRE claim |
@@ -83,8 +85,10 @@ A batch operator chooses the outpost chains it serves. Each chain runs its own g
 is `SERVING`.
 
 - **`joinchain(account, chain_code)`** needs a batch operator that is neither `SLASHED` nor
-  `TERMINATED`, an active outpost, and the operator's `sysio.authex` link for the chain's kind, since
-  the chain's roster carries the operator's address from it. With no row the operator becomes
+  `TERMINATED` and an active outpost. An Ethereum roster carries the operator's reserved signer.
+  When joining for the first time, an operator with its wallet's funding account can reserve that
+  wallet implicitly. Other operators sharing the wallet must prove a distinct signer with
+  `setevmopkey`. Solana rosters use the operator's AuthX link. With no membership row the operator becomes
   `SERVING`. A `LEFT` operator that the chain's schedule still seats cancels its leave: it is `SERVING`
   again with its join time and rails unchanged. An `EVICTED` operator rejoins only once that chain's schedule
   holds none of its seats, and a rejoin with no seat restarts the join time. A seat stays in the schedule until
