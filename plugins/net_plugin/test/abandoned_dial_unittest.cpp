@@ -5,6 +5,7 @@
 #include <sysio/testing/tester.hpp>
 
 #include <fc/io/json.hpp>
+#include <fc/scoped_exit.hpp>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -16,6 +17,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <dlfcn.h>
+#include <netdb.h>
 
 #include "test_ports.hpp"
 
@@ -38,6 +42,20 @@ bool wait_until(Pred&& pred) {
    }
    return true;
 }
+
+/// Controls the getaddrinfo() below, which every name this program resolves goes through. asio calls it for one name at
+/// a time, on a thread of its own.
+struct name_service {
+   std::atomic<bool> held{false};    ///< lookups wait for release()
+   std::atomic<bool> down{false};    ///< lookups fail
+   std::atomic<uint32_t> lookups{0}; ///< lookups started
+   std::atomic<uint32_t> failures{0};
+
+   void release() {
+      held = false;
+      held.notify_all();
+   }
+} names;
 
 /// A listening peer that never answers. It keeps every session opened to it.
 class silent_peer {
@@ -101,12 +119,20 @@ public:
       net_thread_released.notify_all();
    }
 
+   /// Wait until the connection monitor has run at least twice more. It runs as often as the metrics callback.
+   /// @return whether it has
+   bool wait_for_connection_monitor() {
+      const uint32_t updates = metrics_updates;
+      return wait_until([&]() { return metrics_updates >= updates + 3; });
+   }
+
 private:
    void run() {
       try {
          app->initialize<sysio::net_plugin>(argv.size(), argv.data());
          sysio::net_plugin& plugin = app->get_plugin<sysio::net_plugin>();
          plugin.register_update_p2p_connection_metrics([this](sysio::net_plugin::p2p_connections_metrics) {
+            ++metrics_updates;
             net_thread_held = true;
             net_thread_released.wait(false);
          });
@@ -131,12 +157,26 @@ private:
    std::vector<char*> argv;
    std::atomic<bool> net_thread_held{false};
    std::atomic<bool> net_thread_released{false};
+   std::atomic<uint32_t> metrics_updates{0};
    std::atomic<sysio::net_plugin*> started{nullptr};
    appbase::scoped_app app;
    std::thread app_thread;
 };
 
 } // namespace
+
+/// Takes the place of the C library's getaddrinfo() in this program, and calls it unless `names` says otherwise.
+extern "C" int getaddrinfo(const char* __restrict node, const char* __restrict service,
+                           const addrinfo* __restrict hints, addrinfo** __restrict result) {
+   static const auto resolve = reinterpret_cast<decltype(&::getaddrinfo)>(dlsym(RTLD_NEXT, "getaddrinfo"));
+   ++names.lookups;
+   names.held.wait(true);
+   if (names.down) {
+      ++names.failures;
+      return EAI_AGAIN;
+   }
+   return resolve(node, service, hints, result);
+}
 
 BOOST_AUTO_TEST_SUITE(abandoned_dial_tests)
 
@@ -189,6 +229,54 @@ BOOST_AUTO_TEST_CASE(concurrent_connects) {
       BOOST_REQUIRE_EQUAL(net.disconnect(peer_address), "connection removed");
       BOOST_REQUIRE(net.connections().empty());
    }
+}
+
+/// A connection is dialed once while its peer address resolves, however often the connection monitor runs meanwhile.
+BOOST_AUTO_TEST_CASE(redial_while_resolving) {
+   const uint16_t peer_port = get_port(port_category::p2p, 1);
+   const uint16_t other_port = get_port(port_category::p2p, 2);
+   const std::string peer_address = "127.0.0.1:" + std::to_string(peer_port);
+   silent_peer peer(peer_port);
+   silent_peer other_peer(other_port);
+   held_node node;
+   sysio::net_plugin& net = node.net();
+   node.release_net_thread();
+   BOOST_REQUIRE_EQUAL(net.connect(peer_address), "added connection");
+   BOOST_REQUIRE(wait_until([&]() { return peer.accept_waiting() > 0; }));
+
+   const auto on_exit = fc::make_scoped_exit([]() { names.release(); });
+   const uint32_t lookups = names.lookups;
+   names.held = true;
+   peer.close_sessions();
+   BOOST_REQUIRE(wait_until([&]() { return names.lookups > lookups; })); // redialed
+   BOOST_REQUIRE(node.wait_for_connection_monitor());
+
+   // names are resolved in order, so any further dial of the first peer is over once the other one is connected
+   BOOST_REQUIRE_EQUAL(net.connect("127.0.0.1:" + std::to_string(other_port)), "added connection");
+   names.release();
+   BOOST_REQUIRE(wait_until([&]() { return other_peer.accept_waiting() > 0; }));
+   BOOST_TEST(names.lookups == lookups + 2);
+   BOOST_TEST(wait_until([&]() {
+      return std::ranges::any_of(net.connections(), [&](const sysio::connection_status& status) {
+         return status.peer == peer_address && status.is_socket_open;
+      });
+   }));
+   BOOST_TEST(peer.accept_waiting() == 1u);
+}
+
+/// A connection is still redialed after its peer address has failed to resolve often enough for its dials to back off.
+BOOST_AUTO_TEST_CASE(redial_after_resolve_failures) {
+   const uint16_t peer_port = get_port(port_category::p2p, 1);
+   silent_peer peer(peer_port);
+   held_node node;
+   node.release_net_thread();
+
+   const auto on_exit = fc::make_scoped_exit([]() { names.down = false; });
+   names.down = true;
+   BOOST_REQUIRE_EQUAL(node.net().connect("127.0.0.1:" + std::to_string(peer_port)), "added connection");
+   BOOST_REQUIRE(wait_until([&]() { return names.failures >= 10; }));
+   names.down = false;
+   BOOST_TEST(wait_until([&]() { return peer.accept_waiting() > 0; }));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

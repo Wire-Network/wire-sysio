@@ -740,6 +740,8 @@ namespace sysio {
    public:
       boost::asio::strand<tcp::socket::executor_type> strand;
       std::shared_ptr<tcp::socket>     socket; // only accessed through strand after construction
+      /// True once a dial has started on the current socket, which is dialed at most once. Strand only.
+      bool                             socket_dialed{false};
 
       fc::message_buffer<1024*1024>    pending_message_buffer;
       std::size_t                      outstanding_read_bytes{0}; // accessed only from strand threads
@@ -1492,6 +1494,7 @@ namespace sysio {
       socket->shutdown( tcp::socket::shutdown_both, ec );
       socket->close( ec );
       socket.reset( new tcp::socket( my_impl->thread_pool.get_executor() ) );
+      socket_dialed = false;
       flush_queues();
       peer_syncing_from_us = false;
       block_status_monitor_.reset();
@@ -5414,6 +5417,13 @@ namespace sysio {
       }
 
       boost::asio::post(strand, [c, host, port]() {
+         // the connection monitor redials a closed connection on every pass, even one whose last dial still resolves
+         if( c->socket_dialed ) {
+            fc_dlog( p2p_conn_log, "Skipping connect to {}:{}, connection - {} is being dialed",
+                     host, port, c->connection_id );
+            return;
+         }
+         c->socket_dialed = true;
          auto resolver = std::make_shared<tcp::resolver>( my_impl->thread_pool.get_executor() );
          resolver->async_resolve(host, port, boost::asio::bind_executor(c->strand,
             [resolver, c, socket=c->socket, host, port]
@@ -5430,8 +5440,7 @@ namespace sysio {
                } else {
                   fc_wlog( p2p_conn_log, "Unable to resolve {}:{} {}",
                            host, port, err.message() );
-                  c->set_state(connection::connection_state::closed);
-                  ++c->consecutive_immediate_connection_close;
+                  c->close( false );
                }
          } ) );
       } );
