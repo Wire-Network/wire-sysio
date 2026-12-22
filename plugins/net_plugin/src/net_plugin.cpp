@@ -963,6 +963,9 @@ namespace sysio {
 
       /// Reset the pre-session and peer-auth ordinary-frame gates.
       void reset_peer_authentication_state();
+      /// Clear an earlier session's benign_other, which only governs redialing, once this session is accepted; left
+      /// set, should_sync_from() would keep this peer out of sync after one span. Called from connection strand.
+      void clear_benign_no_retry();
 
       void queue_write(msg_type_t net_msg,
                        std::optional<block_num_type> block_num,
@@ -1381,6 +1384,11 @@ namespace sysio {
    void connection::reset_peer_authentication_state() {
       peer_authenticated.store(my_impl->initial_peer_authenticated(), std::memory_order_relaxed);
       peer_session_established.store(false, std::memory_order_relaxed);
+   }
+
+   void connection::clear_benign_no_retry() {
+      if( no_retry == go_away_reason::benign_other )
+         no_retry = go_away_reason::no_reason;
    }
 
    connection_status connection::get_status()const {
@@ -3936,6 +3944,8 @@ namespace sysio {
                   });
                }
             }
+         } else {
+            clear_benign_no_retry(); // with authentication, handle_message(peer_auth_message) clears it
          }
 
          // The session gate opens after the initial generation-1 handshake passes
@@ -3990,10 +4000,7 @@ namespace sysio {
       }
       peer_ilog( p2p_conn_log, this, "Peer authenticated successfully" );
       peer_authenticated.store(true, std::memory_order_relaxed);
-      // An earlier session's benign_other (an expired grace window, say) only governs redialing. This session has
-      // authenticated, so clear it; left set, should_sync_from() would keep this peer out of sync after one span.
-      if( no_retry == go_away_reason::benign_other )
-         no_retry = go_away_reason::no_reason;
+      clear_benign_no_retry();
       // Re-process peer's handshake now that auth is complete; initial
       // handshake handling deferred sync negotiation while the peer was gated.
       {

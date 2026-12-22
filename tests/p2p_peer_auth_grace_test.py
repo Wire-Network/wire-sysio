@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the peer-authentication grace window on raw sockets against one nodeop.
+"""Exercise the peer-authentication grace window, and sync after a redial, on raw sockets against nodeop.
 
 Under ``allowed-connection specified`` a peer has one heartbeat timeout from the start of its
 session to send a valid peer_auth_message. An honest dialer can sign only after the acceptor's
@@ -14,11 +14,14 @@ handshake reaches it, so a keepalive tick inside that round trip must not close 
   rejected as soon as they arrive.
 * ``redial_sync``: a node whose grace window closed its outgoing session redials, authenticates a
   producing peer, and syncs span after span from it.
+* ``redial_sync_any``: the same under the default ``allowed-connection any``, where no peer authenticates. The first
+  session is refused because its peer opens it past generation 1.
 
 The peer signs with a stdlib-only secp256k1 implementation, since the CI image has no Python crypto
 package.
 """
 
+import functools
 import json
 import secrets
 import select
@@ -322,46 +325,42 @@ def run_rejected_auth(case_index, args):
         stop_node(node, args)
 
 
-def run_redial_sync(case_index, args):
-    """A session redialed after a grace-window close authenticates and syncs every span from its peer.
+def check_redial_sync(name, case_index, args, launch_source, launch_sync, refuse_first_session):
+    """A session redialed after a benign_other close syncs every span from its peer.
 
-    The sync node's first session goes to a test acceptor that never authenticates, so its own grace window
-    closes the session with benign_other. Its redial reaches a producing node through a relay. Once that
-    session authenticates, the sync node must keep requesting spans from it, not drop its only peer from sync.
+    The sync node's first session goes to a test acceptor, and refuse_first_session(peer, accepted) makes the node
+    close it with benign_other. Its redial reaches a producing node through a relay. The sync node must keep
+    requesting spans from that session, not drop its only peer from sync.
     """
     peer_port = Utils.getPort(Utils.PortAlternateP2P, case_index)
-    genesis_path, bios_key = write_genesis(Path(Utils.DataPath) / "redial_sync")
+    genesis_path, bios_key = write_genesis(Path(Utils.DataPath) / name)
     source = sync_node = relay = None
     peers = []
     with listen(peer_port) as listener:
         try:
-            source, source_p2p_port = launch_node("redial_sync/source", producer_args(bios_key), genesis_path)
+            source, source_p2p_port = launch_source(f"{name}/source", producer_args(bios_key), genesis_path)
             irreversible_target = SYNC_SPANS * SYNC_FETCH_SPAN
             assert wait_for_block(source, "last_irreversible_block_num", irreversible_target,
                                   time.monotonic() + PRODUCTION_TIMEOUT_SECONDS), \
                 f"Producing node did not reach irreversible block {irreversible_target}"
-            sync_node, _ = launch_node("redial_sync/sync",
+            sync_node, _ = launch_sync(f"{name}/sync",
                                        ["--p2p-peer-address", f"{LOOPBACK}:{peer_port}",
                                         "--sync-fetch-span", str(SYNC_FETCH_SPAN)],
-                                       genesis_path, identity=TRUSTED_KEY_TEXT, trusted=NODE_KEY_TEXT)
+                                       genesis_path)
 
             connection = accept_connection(listener, sync_node, time.monotonic() + STARTUP_TIMEOUT_SECONDS)
             assert connection is not None, f"Sync node did not dial; see {sync_node.data_dir / 'stderr.txt'}"
             accepted = time.monotonic()
-            peers.append(RawPeer(connection, "unauthenticated acceptor"))
+            peers.append(RawPeer(connection, "refused acceptor"))
             first = peers[-1]
-            answer_handshake(first)
-            close_deadline = (accepted + OUTGOING_HEARTBEAT_TIMEOUT_SECONDS + KEEPALIVE_SECONDS +
-                              SCHEDULING_ALLOWANCE_SECONDS)
-            assert first.run_until(lambda: first.go_away is not None, close_deadline), \
-                "Sync node kept a peer that never authenticated past its grace window"
+            refuse_first_session(first, accepted)
             assert first.go_away is GoAwayReason.benign_other, \
-                f"Grace-window close sent go_away {first.describe_go_away()}"
+                f"Sync node closed its first session with go_away {first.describe_go_away()}"
 
             redial_deadline = (first.go_away_time + REDIAL_CLEANUP_PERIODS * CONNECTION_CLEANUP_PERIOD_SECONDS +
                                SCHEDULING_ALLOWANCE_SECONDS)
             connection = accept_connection(listener, sync_node, redial_deadline)
-            assert connection is not None, "Sync node did not redial after its grace window closed the session"
+            assert connection is not None, "Sync node did not redial after closing its first session"
             upstream = connect(source_p2p_port, "relay to the producing node")
             peers.append(upstream)
             relay = Relay(connection, upstream.connection)
@@ -371,12 +370,11 @@ def run_redial_sync(case_index, args):
             sync_target = source_info["last_irreversible_block_num"]
             synced = wait_for_block(sync_node, "head_block_num", sync_target, time.monotonic() + SYNC_TIMEOUT_SECONDS)
             log = node_log(sync_node)
-            assert SYNC_PEER_DROPPED_LOG not in log, \
-                "Sync node dropped its only, authenticated peer from sync after a span"
+            assert SYNC_PEER_DROPPED_LOG not in log, "Sync node dropped its only peer from sync after a span"
             assert synced, f"Sync node did not sync to block {sync_target}"
             assert log.count(SYNC_REQUEST_LOG) > 1, "Sync node synced without requesting more than one span"
-            Utils.Print(f"PASS: redial_sync, synced to block {sync_target} in "
-                        f"{log.count(SYNC_REQUEST_LOG)} spans after a grace-window redial")
+            Utils.Print(f"PASS: {name}, synced to block {sync_target} in {log.count(SYNC_REQUEST_LOG)} spans "
+                        f"after a redial")
         finally:
             if relay is not None:
                 relay.stop()
@@ -386,11 +384,39 @@ def run_redial_sync(case_index, args):
             stop_node(source, args)
 
 
+def run_redial_sync(case_index, args):
+    """Under allowed-connection specified, a session redialed after a grace-window close authenticates and syncs."""
+    def never_authenticate(peer, accepted):
+        """Handshake without authenticating until the node's grace window closes the session."""
+        answer_handshake(peer)
+        close_deadline = (accepted + OUTGOING_HEARTBEAT_TIMEOUT_SECONDS + KEEPALIVE_SECONDS +
+                          SCHEDULING_ALLOWANCE_SECONDS)
+        assert peer.run_until(lambda: peer.go_away is not None, close_deadline), \
+            "Sync node kept a peer that never authenticated past its grace window"
+
+    launch_sync = functools.partial(launch_node, identity=TRUSTED_KEY_TEXT, trusted=NODE_KEY_TEXT)
+    check_redial_sync("redial_sync", case_index, args, launch_node, launch_sync, never_authenticate)
+
+
+def run_redial_sync_any(case_index, args):
+    """Under the default allowed-connection any, a session redialed after a refused first handshake syncs."""
+    def open_past_first_generation(peer, _accepted):
+        """Answer the node's handshake with one that skips the initial generation."""
+        assert peer.run_until(lambda: peer.handshake_generations, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
+            "Sync node sent no handshake on its first session"
+        peer.send_handshake(peer.chain_id, generation=INITIAL_GENERATION + 1)
+        assert peer.run_until(lambda: peer.go_away is not None, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
+            "Sync node did not refuse a session opened past generation 1"
+
+    check_redial_sync("redial_sync_any", case_index, args, launch_nodeop, launch_nodeop, open_past_first_generation)
+
+
 CASES = {
     "late_auth": run_late_auth,
     "auth_timeout": run_auth_timeout,
     "rejected_auth": run_rejected_auth,
     "redial_sync": run_redial_sync,
+    "redial_sync_any": run_redial_sync_any,
 }
 
 
