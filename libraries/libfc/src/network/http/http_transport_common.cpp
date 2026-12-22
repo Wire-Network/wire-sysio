@@ -54,16 +54,8 @@ bool is_success_status(uint32_t status) {
 }
 
 void throw_public_failure(const transport_failure& failure) {
-   const auto category = std::string(failure_kind_name(failure.kind));
-   if (failure.kind == failure_kind::cancelled) {
-      FC_THROW_EXCEPTION(fc::canceled_exception, "Outbound HTTP {}: {}", category, failure.what());
-   }
-   if (failure.kind == failure_kind::timeout_connect || failure.kind == failure_kind::timeout_header ||
-       failure.kind == failure_kind::timeout_read || failure.kind == failure_kind::timeout_idle ||
-       failure.kind == failure_kind::timeout_total) {
-      FC_THROW_EXCEPTION(fc::timeout_exception, "Outbound HTTP {}: {}", category, failure.what());
-   }
-   FC_THROW("Outbound HTTP {}: {}", category, failure.what());
+   throw_request_failure(request_failure{.kind = failure.kind, .status = failure.status},
+                         "Outbound HTTP " + std::string(failure_kind_name(failure.kind)) + ": " + failure.what());
 }
 
 std::optional<time_point> effective_total_deadline(const request_options& options) {
@@ -150,6 +142,49 @@ void throw_if_operation_failed(const error_code& error, const std::optional<oper
 
 bool is_safe_network_host(std::string_view host) {
    return is_safe_network_host_impl(host);
+}
+
+bool is_supported_endpoint_url(std::string_view raw_url) {
+   if (raw_url.contains('#'))
+      return false;
+   try {
+      const url parsed{std::string(raw_url)};
+      return (parsed.proto() == "http" || parsed.proto() == "https") && parsed.host() &&
+             is_safe_network_host_impl(*parsed.host());
+   } catch (const std::exception&) {
+      return false;
+   }
+}
+
+std::string to_string(const request_failure& failure) {
+   std::string label(failure_kind_name(failure.kind));
+   if (failure.status)
+      label += ":" + std::to_string(*failure.status);
+   return label;
+}
+
+request_failure_carrier::~request_failure_carrier() = default;
+
+std::optional<request_failure> request_failure_of(const fc::exception& error) {
+   if (const auto* carrier = dynamic_cast<const request_failure_carrier*>(&error))
+      return carrier->failure();
+   return std::nullopt;
+}
+
+void throw_request_failure(const request_failure& failure, const std::string& message) {
+   fc::log_message log = FC_LOG_MESSAGE(error, "{}", message);
+   switch (failure.kind) {
+   case failure_kind::cancelled:
+      throw request_exception<fc::canceled_exception>(std::move(log), failure);
+   case failure_kind::timeout_connect:
+   case failure_kind::timeout_header:
+   case failure_kind::timeout_read:
+   case failure_kind::timeout_idle:
+   case failure_kind::timeout_total:
+      throw request_exception<fc::timeout_exception>(std::move(log), failure);
+   default:
+      throw request_exception<fc::exception>(std::move(log), failure);
+   }
 }
 
 void client_impl::validate_policy(const request_options& policy) {
