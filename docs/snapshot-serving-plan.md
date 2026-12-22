@@ -158,11 +158,12 @@ Role exclusivity is enforced at startup: `snapshot-producer-name` cannot be used
 
 ### Snapshot Verification on Load
 
-When a node starts with `--snapshot-endpoint`, it captures the auto-fetched snapshot's block number, block ID, and BLAKE3 root hash. Before replay, it validates the required ABI schemas and checks enabled state and cadence directly in the loaded snapshot. After replay, it captures the resulting startup configuration for the running node. Configuration and cadence rejections tell the operator to delete the loaded chain state before restarting without `--snapshot-endpoint`. Once the node syncs and LIB advances past the snapshot block, it verifies the tuple against on-chain `snaprecords`:
+When a node starts with `--snapshot-endpoint`, it captures the auto-fetched snapshot's block number, block ID, and BLAKE3 root hash. Before replay, it validates the required ABI schemas and checks enabled state and cadence directly in the loaded snapshot. After replay, it captures the resulting startup configuration for the running node. Configuration and cadence rejections tell the operator to delete the loaded chain state before restarting without `--snapshot-endpoint`. Once the node syncs and LIB advances past the snapshot block, it verifies the tuple against the one the finalizing `votesnaphash` returned, taken from the blocks it executes (see `docs/snapshot-attestation.md`, section 4):
 
-- **Invalid system ABI or missing/incompatible table schemas:** Fatal startup error before replay.
+- **Invalid system ABI or missing/incompatible table schemas or vote result type:** Fatal startup error before replay.
+- **Retained reversible blocks:** Fatal startup error before download.
 - **Disabled or invalid startup configuration/cadence:** Fatal error before startup completes.
-- **No record or persistent table-read failure after sync and grace:** Fatal error.
+- **No irreversible attested tuple after sync and grace:** Fatal error.
 - **Block ID and hash match:** Success — snapshot integrity confirmed.
 - **Block ID or hash mismatch:** Fatal error; node shuts down.
 
@@ -305,17 +306,19 @@ Manual `--snapshot` is the operator-trusted escape hatch and bypasses attestatio
 | Specifically requested block differs from returned metadata | **FATAL** — rejected before download |
 | Loaded snapshot height outside its own cadence | **FATAL** — rejected before replay with state-deletion guidance |
 | Loaded snapshot head differs from endpoint metadata | **FATAL** — rejected before replay |
-| Missing/incompatible `snaprecords` or `snapconfig` schema | **FATAL** — startup rejected before replay |
+| Retained reversible blocks (`reversible/fork_db.dat`) | **FATAL** — rejected before download |
+| Missing/incompatible `snaprecords` or `snapconfig` schema, or `votesnaphash` result type | **FATAL** — startup rejected before replay |
 | Malformed/disabled startup configuration or zero spacing | **FATAL** — rejected before startup completes |
-| No record or persistent read failure after grace | **FATAL** — shutdown |
+| No irreversible attested tuple after grace | **FATAL** — shutdown |
 | Block ID or hash mismatch | **FATAL** — shutdown |
-| Block ID and hash match | Success |
+| Block ID and hash match | Success; the pending marker is removed |
+| Restart on state still holding `snapshot-attestation-pending.json` | **FATAL** — startup rejected with state-deletion guidance |
 
-**Retry-based verification:** The attestation check (`verify_snapshot_attestation()`) runs on each irreversible block after the snapshot block. In the real-world flow, a snapshot is taken first, then providers independently generate their own snapshots (which can take minutes), submit votes, reach quorum, and the attestation becomes irreversible. The bootstrap node loads the snapshot, syncs forward, and eventually reaches the block containing the attestation record.
+**Retry-based verification:** The attestation check (`verify_snapshot_attestation()`) runs on each irreversible block after the snapshot block. In the real-world flow, a snapshot is taken first, then providers independently generate their own snapshots (which can take minutes), submit votes, reach quorum, and the attestation becomes irreversible. The bootstrap node loads the snapshot, syncs forward, and eventually executes the block whose vote finalizes the height. That tuple counts once its block is irreversible and an irreversible block's QC claim reaches it.
 
-The auto-fetched snapshot must contain a valid system ABI with compatible physical `snaprecords` and `snapconfig` table identifiers, keys, and value schemas. Its configuration row must enable a nonzero K, contain a positive spacing, and classify the loaded height as scheduled. These checks run before replay using the fixed binary KV row without an ABI decode, queue, timeout or retry. After replay, a second direct read captures the running node's startup value. Configuration and cadence rejections tell the operator to delete the loaded chain state before restarting without `--snapshot-endpoint`. The record check then retries on each finalized block while the node is still catching up (finalized block time more than ~30 seconds behind wall-clock), and it applies the same retry behavior to transient table-read failures. At the live tip, both missing records and read failures remain pending for `floor(min(block_spacing, 25000) / 2)` finalized blocks past the snapshot height, capped at 12,500 independently of untrusted state. After that grace, the node shuts down because the remote source is untrusted without an on-chain record.
+The auto-fetched snapshot must contain a valid system ABI with compatible physical `snaprecords` and `snapconfig` table identifiers, keys, and value schemas. Its configuration row must enable a nonzero K, contain a positive spacing, and classify the loaded height as scheduled. These checks run before replay using the fixed binary KV row without an ABI decode, queue, timeout or retry. After replay, a second direct read captures the running node's startup value. Configuration and cadence rejections tell the operator to delete the loaded chain state before restarting without `--snapshot-endpoint`. The check then retries on each finalized block while the node is still catching up (finalized block time more than ~30 seconds behind wall-clock). At the live tip, a missing tuple remains pending for `floor(min(block_spacing, 25000) / 2)` finalized blocks past the snapshot height, capped at 12,500 independently of untrusted state. After that grace, the node shuts down because the remote source is untrusted without an on-chain attestation. Until verification succeeds, the state directory holds `snapshot-attestation-pending.json`, and a restart on that state is refused.
 
-**Note:** ABI compatibility is verified before replay. Record existence and the attested block ID/hash are verified after sync, because the node cannot query later on-chain state before it has replayed to that state.
+**Note:** ABI compatibility is verified before replay. The attested block ID/hash are verified after sync, because the attesting vote lands in blocks after the snapshot height.
 
 ---
 
@@ -346,11 +349,12 @@ For a complete operator setup guide — including the snapshot permission, attes
 - Storage: monotonic producer votes, finalization purge, historical-height closure, disagreement error 9001, and `getsnaphash` behavior
 **Chain-plugin policy tests** (`plugins/chain_plugin/test/plugin_config_test.cpp`):
 - direct startup KV reads, post-replay governance state, and successful deliberate replay termination
-- transient table-read retry/grace behavior and decoder-timeout floor
-- pre-replay `snaprecords`/`snapconfig` schema validation, enabled-configuration policy, recovery diagnostics, and trusted manual-snapshot bypass
+- grace-window boundaries and the attestation tracker (forks, QC-claim coverage, ignored traces)
+- pre-replay `snaprecords`/`snapconfig`/vote-result schema validation, enabled-configuration policy, recovery diagnostics, and trusted manual-snapshot bypass
 - loaded block-ID and root-hash tuple matching
 - endpoint metadata must honor an explicitly requested block and identify the loaded scheduled snapshot head exactly
-- real auto-fetch download, enabled-config preflight, retained-block replay, and terminal tuple verification
+- real auto-fetch download, enabled-config preflight, retained-block replay and live sync, and terminal tuple verification
+- rejection of a snapshot whose state differs from the attested one, of retained reversible blocks, and of a restart before verification
 - disabled attestation configuration rejected before startup completes
 
 **Unit tests** (`unittests/snapshot_attest_tests.cpp` — 5 tests):

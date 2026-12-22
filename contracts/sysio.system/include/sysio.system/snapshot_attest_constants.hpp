@@ -60,6 +60,9 @@ inline constexpr auto table_snapconfig = "snapconfig";
 /// ABI struct stored by the final snapshot-attestation record table.
 inline constexpr auto type_snap_record = "snap_record";
 
+/// ABI result type of the provider vote action: the record it writes when it finalizes a tuple, else no value.
+inline constexpr auto result_type_votesnaphash = "snap_record?";
+
 /// ABI struct stored by the snapshot-attestation configuration table.
 inline constexpr auto type_snap_config = "snap_config";
 
