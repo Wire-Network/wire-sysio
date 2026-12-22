@@ -33,6 +33,8 @@ class bp_connection_manager {
    using address_set_t = boost::unordered_flat_set<std::string>;
 
    gossip_bp_index_t      gossip_bps;
+   /// on-chain peer key each p2p-bp-gossip-endpoint account was last signed for with
+   std::unordered_map<account_name, public_key_type>  last_signed_keys GUARDED_BY(gossip_bps.mtx);
 
    struct bp_gossip_endpoint_t {
       std::string server_endpoint;      // externally known inbound endpoint host:port
@@ -287,11 +289,15 @@ public:
             initial_gossip_msg_factory.set_initial_send_buffer(signed_empty);
          }
          fc::lock_guard g(gossip_bps.mtx);
-         const auto& prod_idx = gossip_bps.index.get<by_producer>();
+         last_signed_keys[bp_account] = *key;
+         auto& prod_idx = gossip_bps.index.get<by_producer>();
          for (const gossip_bp_peers_message::signed_bp_peer& peer : peers) {
             if (store_gossip_bp(prod_idx.find(gossip_bp_key(peer)), peer))
                changed = true;
          }
+         // no more endpoints than that are configured, so there is an entry of another one to drop
+         while (prod_idx.count(bp_account) > max_bp_gossip_peers_per_producer)
+            prod_idx.erase(displaceable_gossip_bp(bp_account));
       }
       return changed;
    }
@@ -334,6 +340,29 @@ public:
          fc_dlog(p2p_msg_log, "bp peer {} {} collides with a held entry, not stored", peer.producer_name,
                  peer.server_endpoint());
       return stored;
+   }
+
+   /// @return true when peer is for an endpoint this node is configured with
+   bool is_configured_endpoint(const gossip_bp_peers_message::signed_bp_peer& peer) const {
+      const auto i = config.my_bp_gossip_accounts.find(peer.producer_name);
+      return i != config.my_bp_gossip_accounts.end() &&
+             std::ranges::any_of(i->second, [&peer](const bp_gossip_endpoint_t& e) {
+                return e.server_endpoint == peer.server_endpoint() &&
+                       e.outbound_ip_address == peer.outbound_ip_address();
+             });
+   }
+
+   /// @return the entry of producer that makes room for another: the earliest-expiring one that is not for an endpoint
+   ///         this node is configured with, or the end of the by_producer index when there is none
+   gossip_bp_index_t::by_producer_iterator displaceable_gossip_bp(account_name producer) REQUIRES(gossip_bps.mtx) {
+      auto& prod_idx = gossip_bps.index.get<by_producer>();
+      auto earliest = prod_idx.end();
+      const auto r = prod_idx.equal_range(producer);
+      for (auto i = r.first; i != r.second; ++i) {
+         if (!is_configured_endpoint(*i) && (earliest == prod_idx.end() || i->expiration() < earliest->expiration()))
+            earliest = i;
+      }
+      return earliest;
    }
 
    /// Evict the entries of gossip_bps that expire at or before now
@@ -401,6 +430,7 @@ public:
       return initial_gossip_msg_factory.get_initial_send_buffer();
    }
 
+   /// @return the message of every held entry, null when there is none
    const send_buffer_type& get_gossip_bp_send_buffer(gossip_buffer_factory& factory) {
       return factory.get_send_buffer(gossip_bps);
    }
@@ -596,7 +626,8 @@ public:
    /// that have expired are evicted. An entry replaces the held entry of its gossip_bp_key() only when it expires
    /// later, so an entry that differs only in its signature changes nothing. A producer holds at most
    /// max_bp_gossip_peers_per_producer entries: an entry of a new key displaces its earliest-expiring entry when it
-   /// expires later than that one, and is not stored otherwise.
+   /// expires later than that one, and is not stored otherwise. An entry for an endpoint this node is configured with
+   /// is never displaced.
    /// @return true when an entry was stored
    bool update_gossip_bps(const gossip_bp_peers_message& msg) {
       // providing us with full set
@@ -614,18 +645,15 @@ public:
                changed = true;
             continue;
          }
-         auto r = idx.equal_range(peer.producer_name);
-         auto earliest = idx.end();
-         if (std::cmp_greater_equal(std::distance(r.first, r.second), max_bp_gossip_peers_per_producer)) {
-            earliest = std::min_element(r.first, r.second, [](const auto& a, const auto& b) {
-               return a.expiration() < b.expiration();
-            });
-            if (peer.expiration() <= earliest->expiration())
-               continue; // expires no later than every entry the producer holds
+         auto displaced = idx.end();
+         if (idx.count(peer.producer_name) >= max_bp_gossip_peers_per_producer) {
+            displaced = displaceable_gossip_bp(peer.producer_name);
+            if (displaced == idx.end() || peer.expiration() <= displaced->expiration())
+               continue; // expires no later than every entry it could displace
          }
          if (store_gossip_bp(idx.end(), peer)) {
-            if (earliest != idx.end())
-               idx.erase(earliest);
+            if (displaced != idx.end())
+               idx.erase(displaced);
             changed = true;
          }
       }
@@ -634,8 +662,8 @@ public:
 
    // thread-safe
    /// Evict the entries that have expired.
-   /// @return my bp accounts to sign for: those with an on-chain peer key and a configured endpoint whose entry is
-   ///         missing or will expire "soon"
+   /// @return my bp accounts to sign for: those with an on-chain peer key that were last signed for with another key,
+   ///         or have a configured endpoint whose entry is missing or will expire "soon"
    name_set_t expire_gossip_bp_peers() {
       if (!bp_gossip_enabled())
          return {};
@@ -647,13 +675,18 @@ public:
       const auto& idx = gossip_bps.index.get<by_producer>();
       const block_timestamp_type soon = head_block_time + my_bp_gossip_peer_expiration;
       name_set_t due_accounts;
-      for (const auto& [account, endpoints] : config.my_bp_gossip_accounts) {
-         for (const bp_gossip_endpoint_t& e : endpoints) {
-            const auto i = idx.find(gossip_bp_key_t(account, e.server_endpoint, e.outbound_ip_address));
-            if ((i == idx.end() || i->expiration() <= soon) && on_chain_peer_key(account)) {
-               due_accounts.insert(account);
-               break;
-            }
+      for (const auto& my_bp_account : config.my_bp_gossip_accounts) {
+         const account_name& account = my_bp_account.first;
+         const std::optional<public_key_type> key = on_chain_peer_key(account);
+         if (!key)
+            continue;
+         const auto last_signed = last_signed_keys.find(account);
+         if (last_signed == last_signed_keys.end() || last_signed->second != *key ||
+             std::ranges::any_of(my_bp_account.second, [&](const bp_gossip_endpoint_t& e) {
+                const auto i = idx.find(gossip_bp_key_t(account, e.server_endpoint, e.outbound_ip_address));
+                return i == idx.end() || i->expiration() <= soon;
+             })) {
+            due_accounts.insert(account);
          }
       }
       return due_accounts;
