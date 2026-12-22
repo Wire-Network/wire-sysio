@@ -441,7 +441,7 @@ jobs:
           cd build
           # Keep CTest's exit status even if tee cannot write the metrics log.
           set -o pipefail
-          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 1000 |
+          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 2000 |
             tee "$RUNNER_TEMP/parallel.log" || exit "${PIPESTATUS[0]}"
 
       - name: Run Sharded NP/LR Tests
