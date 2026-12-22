@@ -759,6 +759,50 @@ std::string certificate_hash_filename(const std::filesystem::path& certificate) 
 
 BOOST_AUTO_TEST_SUITE(http_transport_tests)
 
+/// A request failure keeps its fc type for its kind, and its typed detail through a copy and rethrow.
+BOOST_AUTO_TEST_CASE(request_failure_is_typed_and_survives_copies) {
+   const fc::http::request_failure unavailable{.kind = fc::http::failure_kind::http_status, .status = 503};
+   try {
+      fc::http::throw_request_failure(unavailable, "service unavailable");
+   } catch (const fc::exception& error) {
+      const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+      BOOST_REQUIRE(failure);
+      BOOST_CHECK(failure->kind == fc::http::failure_kind::http_status);
+      BOOST_CHECK_EQUAL(failure->status.value_or(0), 503u);
+      BOOST_CHECK_EQUAL(fc::http::to_string(*failure), "http_status:503");
+      BOOST_CHECK(error.top_message().find("service unavailable") != std::string::npos);
+
+      const std::shared_ptr<fc::exception> copy = error.dynamic_copy_exception();
+      BOOST_REQUIRE(fc::http::request_failure_of(*copy));
+      BOOST_CHECK_EQUAL(fc::http::request_failure_of(*copy)->status.value_or(0), 503u);
+      BOOST_CHECK_EXCEPTION(copy->rethrow(), fc::exception, [](const fc::exception& rethrown) {
+         return fc::http::request_failure_of(rethrown).has_value();
+      });
+   }
+
+   BOOST_CHECK_THROW(
+      fc::http::throw_request_failure({.kind = fc::http::failure_kind::cancelled}, "stopped"), fc::canceled_exception);
+   BOOST_CHECK_THROW(
+      fc::http::throw_request_failure({.kind = fc::http::failure_kind::timeout_idle}, "idle"), fc::timeout_exception);
+   BOOST_CHECK_EQUAL(fc::http::to_string({.kind = fc::http::failure_kind::timeout_total}), "timeout_total");
+   BOOST_CHECK(!fc::http::request_failure_of(fc::exception()));
+   BOOST_CHECK(!fc::http::request_failure_of(fc::timeout_exception()));
+}
+
+/// Only an http or https URL with a safe host and no fragment names a supported endpoint.
+BOOST_AUTO_TEST_CASE(supported_endpoint_urls) {
+   BOOST_CHECK(fc::http::is_supported_endpoint_url("http://127.0.0.1:8545"));
+   BOOST_CHECK(fc::http::is_supported_endpoint_url("https://rpc.example.com/v1/key?network=main"));
+   BOOST_CHECK(fc::http::is_supported_endpoint_url("http://[::1]:8545/"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url(""));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("rpc.example.com:8545"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("ws://rpc.example.com"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("ftp://rpc.example.com"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("https://rpc.example.com/#key"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("https://rpc example.com/"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("https:///path"));
+}
+
 /// A transport callback that re-enters its synchronous transport fails instead of deadlocking.
 BOOST_AUTO_TEST_CASE(synchronous_transport_reentry_fails_fast) {
    scripted_http_server server([](tcp::socket& socket, const std::atomic_bool&) {
@@ -1408,7 +1452,10 @@ BOOST_AUTO_TEST_CASE(tls_handshake_is_bounded) {
                             },
                             options),
                          fc::timeout_exception, [](const fc::exception& error) {
-                            return error.to_detail_string().find("timeout_connect") != std::string::npos;
+                            const std::optional<fc::http::request_failure> failure =
+                               fc::http::request_failure_of(error);
+                            return error.to_detail_string().find("timeout_connect") != std::string::npos && failure &&
+                                   failure->kind == fc::http::failure_kind::timeout_connect;
                          });
    const auto elapsed = std::chrono::steady_clock::now() - start;
    BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), max_test_elapsed_ms);
@@ -1435,7 +1482,10 @@ BOOST_AUTO_TEST_CASE(tls_handshake_is_cancellable) {
                             },
                             options),
                          fc::canceled_exception, [](const fc::exception& error) {
-                            return error.to_detail_string().find("cancelled") != std::string::npos;
+                            const std::optional<fc::http::request_failure> failure =
+                               fc::http::request_failure_of(error);
+                            return error.to_detail_string().find("cancelled") != std::string::npos && failure &&
+                                   failure->kind == fc::http::failure_kind::cancelled;
                          });
    const auto elapsed = std::chrono::steady_clock::now() - start;
    BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), max_test_elapsed_ms);

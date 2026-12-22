@@ -3,6 +3,7 @@
  * @brief Regression tests for deadline-bound JSON-RPC transport calls.
  */
 
+#include <fc/network/http/http_client.hpp>
 #include <fc/network/json_rpc/json_rpc_client.hpp>
 #include <fc/task/deadline.hpp>
 
@@ -732,7 +733,9 @@ BOOST_AUTO_TEST_CASE(call_rejects_a_non_ok_http_status) {
    fc::network::json_rpc::json_rpc_client client(fc::url("http://127.0.0.1:" + std::to_string(server.port())));
 
    BOOST_CHECK_EXCEPTION(client.call("wire_status_probe"), fc::exception, [](const fc::exception& error) {
-      return error.to_detail_string().find("JSON-RPC request failed with HTTP status 503") != std::string::npos;
+      const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+      return error.to_detail_string().find("JSON-RPC request failed with HTTP status 503") != std::string::npos &&
+             failure && failure->kind == fc::http::failure_kind::http_status && failure->status == 503u;
    });
 }
 
@@ -743,7 +746,9 @@ BOOST_AUTO_TEST_CASE(send_http_rejects_a_non_ok_http_status) {
 
    BOOST_CHECK_EXCEPTION(
       client.send_http(fc::network::json_rpc::http_verb::GET, "/"), fc::exception, [](const fc::exception& error) {
-         return error.to_detail_string().find("HTTP request failed with HTTP status 503") != std::string::npos;
+         const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+         return error.to_detail_string().find("HTTP request failed with HTTP status 503") != std::string::npos &&
+                failure && failure->kind == fc::http::failure_kind::http_status && failure->status == 503u;
       });
 }
 

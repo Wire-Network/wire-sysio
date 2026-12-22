@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace fc {
@@ -356,11 +357,11 @@ variant http_client::post_sync(const url& dest, const variant& payload, const ti
          remote->rethrow();
       FC_THROW("Request failed with 500 response, but response was not parseable");
    }
+   const http::request_failure status_failure{.kind = http::failure_kind::http_status, .status = response.status};
    if (response.status == http::not_found_status)
-      FC_THROW("URL not found");
-   if (boost::beast::http::to_status_class(response.status) != boost::beast::http::status_class::successful) {
-      FC_THROW("HTTP POST failed with status {}", response.status);
-   }
+      http::throw_request_failure(status_failure, "URL not found");
+   if (boost::beast::http::to_status_class(response.status) != boost::beast::http::status_class::successful)
+      http::throw_request_failure(status_failure, "HTTP POST failed with status " + std::to_string(response.status));
    return result;
 }
 
