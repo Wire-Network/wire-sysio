@@ -88,9 +88,6 @@ namespace sysio::chain {
 
    class transaction_context {
       private:
-         // construction/reset initialization
-         void initialize();
-         void reset();
          // common init called by init_for_* methods below
          void init();
 
@@ -106,7 +103,7 @@ namespace sysio::chain {
                               const fc::microseconds& max_transaction_time_subjective,
                               bool explicit_billed_cpu_time,
                               const accounts_billing_t& prev_accounts_billing,
-                              const cpu_usage_t& billed_cpu_us );
+                              const cpu_usage_t& billed_cpu );
          ~transaction_context();
 
          void init_for_implicit_trx();
