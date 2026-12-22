@@ -1195,8 +1195,7 @@ public:
    }
 
    /// Count attestation rows recorded for (`chain_code`, `epoch_index`); the observable effect
-   /// of an ACCEPTED inbound envelope (rows are emplaced before dispatch, even for types
-   /// dispatch drops as out of scope).
+   /// of an ACCEPTED inbound envelope (unsupported types leave no PROCESSED rows).
    uint32_t attestation_count(uint64_t chain_code, uint32_t epoch_index,
                               uint64_t scan_until = TABLE_SCAN_LIMIT) {
       uint32_t n = 0;
@@ -1260,15 +1259,15 @@ public:
       return out;
    }
 
-   /// Encode a deliverable envelope carrying one OPERATORS roster echo (dispatch drops
-   /// the attestation silently; acceptance is still fully observable via `outpcons` and the
+   /// Encode a deliverable envelope carrying one SYNDICATE_LIQ payload (the handler refuses
+   /// these fixture payloads; acceptance is still fully observable via `outpcons` and the
    /// stored attestation row).
    std::vector<char> encode_delivery(uint32_t epoch_index, const std::string& att_data,
                                      const std::string& prev = {},
                                      const std::string& prev_message_id = {},
                                      const std::string& env_hash = {}) {
       const std::vector<inbound_attestation> attestations{
-         {sysio::opp::types::ATTESTATION_TYPE_OPERATORS, att_data}};
+         {sysio::opp::types::ATTESTATION_TYPE_SYNDICATE_LIQ, att_data}};
       return encode_delivery(epoch_index, attestations, prev, prev_message_id, env_hash);
    }
 
@@ -2699,19 +2698,19 @@ BOOST_FIXTURE_TEST_CASE(buildenv_handles_unacknowledged_backlog, sysio_msgch_cha
 
 /// WIRE-415: `evalcons` stores every inbound attestation PROCESSED, and `buildenv` erases the
 /// destination outpost's PROCESSED rows through the `byqueue` range for that outpost. Each envelope
-/// carries one attestation per lane, so a range that misses a lane or reads another status leaves a
-/// row behind. Another outpost's rows, PROCESSED or READY, survive until its own `buildenv`.
+/// carries two supported inbound types. Another outpost's rows, PROCESSED or READY, survive until
+/// its own `buildenv`.
 BOOST_FIXTURE_TEST_CASE(buildenv_erases_only_its_outposts_processed_rows, sysio_msgch_chain_tester) { try {
    constexpr auto processed = opp::types::AttestationStatus::ATTESTATION_STATUS_PROCESSED;
    constexpr auto ready     = opp::types::AttestationStatus::ATTESTATION_STATUS_READY;
    bootstrap();
 
-   // Each outpost's first envelope reaches consensus on the single bootstrapped operator's delivery.
-   // OPERATORS is a schedule-lane type and OPERATOR_ACTION a general-lane one; dispatch drops both.
+   // Each outpost's first envelope reaches consensus. Both supported handlers refuse the
+   // malformed fixture payloads; their PROCESSED rows still need outpost-scoped cleanup.
    const uint32_t epoch = current_epoch();
    const std::vector<inbound_attestation> attestations{
-      {opp::types::ATTESTATION_TYPE_OPERATORS,       "schedule-lane"},
-      {opp::types::ATTESTATION_TYPE_OPERATOR_ACTION, "general-lane"}};
+      {opp::types::ATTESTATION_TYPE_SYNDICATE_LIQ, "intake"},
+      {opp::types::ATTESTATION_TYPE_LIQ_YIELD, "yield"}};
    for (const uint64_t outpost : {ETH_OUTPOST_ID, SOL_OUTPOST_ID}) {
       BOOST_REQUIRE_EQUAL(success(), deliver(outpost, encode_delivery(epoch, attestations)));
    }
@@ -7832,6 +7831,114 @@ BOOST_FIXTURE_TEST_CASE(an_evicted_member_cannot_report_from_its_remaining_seat,
    for (const name member : others) report_backlog(member, start);
    BOOST_REQUIRE(traffic_since() == start);
    BOOST_REQUIRE(due_at() == start + minimum_duration());
+} FC_LOG_AND_RETHROW() }
+
+/// Losing the quorum after selection cannot replace a blocked winner or erase its obligations.
+BOOST_FIXTURE_TEST_CASE(blocked_inbound_winner_survives_eligibility_changes, sysio_msgch_chain_tester) { try {
+   constexpr uint32_t group_size = 3;
+   bootstrap(group_size);
+   const uint32_t epoch = current_epoch();
+   const std::vector<inbound_attestation> unsupported{{opp::types::ATTESTATION_TYPE_NODE_OWNER_RESULT, {}}};
+   const auto blocked = encode_delivery(epoch, unsupported);
+   const auto replacement = encode_delivery(epoch, "replacement");
+   for (const name op : {BATCHOP, BATCHOP_B})
+      BOOST_REQUIRE_EQUAL(success(), deliver_as(op, ETH_OUTPOST_ID, blocked));
+   produce_blocks();
+   const auto pinned = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, ETH_OUTPOST_ID);
+   BOOST_REQUIRE(!pinned.empty());
+   BOOST_REQUIRE(get_outpcons(ETH_OUTPOST_ID).is_null());
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("delivery differs from pinned inbound envelope"),
+                       deliver_as(BATCHOP_C, ETH_OUTPOST_ID, replacement));
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(BATCHOP_C, ETH_OUTPOST_ID, blocked));
+   // A blocked chain does not hold another outpost's supported envelope back.
+   for (const name op : {BATCHOP, BATCHOP_C})
+      BOOST_REQUIRE_EQUAL(success(), deliver_as(op, SOL_OUTPOST_ID, replacement));
+   BOOST_REQUIRE(!get_outpcons(SOL_OUTPOST_ID).is_null());
+   produce_blocks();
+   slash_operator(BATCHOP);
+   slash_operator(BATCHOP_B);
+   const auto retry = check_consensus_trace(ETH_OUTPOST_ID, BATCHOP_C);
+   BOOST_REQUIRE(retry && !retry->except);
+   produce_blocks();
+   bool retried_dispatch = false;
+   for (const auto& action : retry->action_traces)
+      retried_dispatch |= action.console.find("dispatch stopped") != std::string::npos;
+   BOOST_CHECK(retried_dispatch);
+   BOOST_CHECK(pinned == get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, ETH_OUTPOST_ID));
+   BOOST_CHECK_EQUAL(epoch, current_epoch());
+   BOOST_CHECK(get_outpcons(ETH_OUTPOST_ID).is_null());
+   BOOST_CHECK(get_dispute(FIRST_DISPUTE_ID).is_null());
+   BOOST_REQUIRE(find_inbound_delivery(ETH_OUTPOST_ID, epoch, BATCHOP)["raw_data"].as<std::vector<char>>() == blocked);
+} FC_LOG_AND_RETHROW() }
+
+/// Restore a pending snapshot from an older handler set. Retry uses the exact pinned bytes and
+/// commits them once, even with no eligible original quorum left. No redelivery is needed.
+BOOST_FIXTURE_TEST_CASE(supported_pending_envelope_resumes_once, sysio_msgch_chain_tester) { try {
+   bootstrap();
+   const uint32_t epoch = current_epoch();
+   const auto raw = encode_delivery(epoch, "upgraded-handler");
+   const auto checksum = fc::sha256::hash(raw.data(), raw.size());
+   const auto pending = mvo()("chain_code", ETH_OUTPOST_ID)("epoch_index", epoch)
+      ("winning_checksum", checksum)("raw_data", raw);
+   sysio_system::test_support::write_kv_row(*this, MSGCH_ACCOUNT, "inpending"_n, ETH_OUTPOST_ID,
+      msgch_abi.variant_to_binary("pending_inbound_entry", pending, fixture_abi_yield_function()));
+   slash_operator(BATCHOP);
+   const auto retry = check_consensus_trace(ETH_OUTPOST_ID, BATCHOP);
+   BOOST_REQUIRE(retry && !retry->except);
+   produce_blocks();
+   BOOST_REQUIRE(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, ETH_OUTPOST_ID).empty());
+   BOOST_REQUIRE_EQUAL(checksum.str(), get_outpcons(ETH_OUTPOST_ID)["winning_checksum"].as_string());
+   BOOST_REQUIRE_EQUAL(1u, attestation_count(ETH_OUTPOST_ID, epoch));
+   BOOST_REQUIRE_EQUAL(success(), push(MSGCH_ACCOUNT, msgch_abi, MSGCH_ACCOUNT, "evalcons"_n,
+      mvo()("chain_code", ETH_OUTPOST_ID)("epoch_index", epoch)));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(1u, attestation_count(ETH_OUTPOST_ID, epoch));
+} FC_LOG_AND_RETHROW() }
+
+/// A real minority delivery recorded before an older handler's pending snapshot survives until
+/// successful recovery. Recovery slashes that deliverer once and leaves the other operators active.
+BOOST_FIXTURE_TEST_CASE(pending_recovery_slashes_recorded_minority_once, sysio_msgch_chain_tester) { try {
+   bootstrap(/*n_batch_ops=*/3);
+   const uint32_t epoch = current_epoch();
+   const auto minority = encode_delivery(epoch, "recorded-minority");
+   BOOST_REQUIRE_EQUAL(success(), deliver_as(BATCHOP_C, ETH_OUTPOST_ID, minority));
+   produce_blocks();
+   BOOST_REQUIRE(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, ETH_OUTPOST_ID).empty());
+   BOOST_REQUIRE(!find_inbound_delivery(ETH_OUTPOST_ID, epoch, BATCHOP_C).is_null());
+
+   // Restore the durable winner selected by an older handler set, as in the recovery test above.
+   const auto raw = encode_delivery(epoch, "upgraded-handler");
+   const auto checksum = fc::sha256::hash(raw.data(), raw.size());
+   const auto pending = mvo()("chain_code", ETH_OUTPOST_ID)("epoch_index", epoch)
+      ("winning_checksum", checksum)("raw_data", raw);
+   sysio_system::test_support::write_kv_row(*this, MSGCH_ACCOUNT, "inpending"_n, ETH_OUTPOST_ID,
+      msgch_abi.variant_to_binary("pending_inbound_entry", pending, fixture_abi_yield_function()));
+   BOOST_REQUIRE_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(BATCHOP_C));
+   BOOST_REQUIRE(get_outpcons(ETH_OUTPOST_ID).is_null());
+
+   const auto retry = check_consensus_trace(ETH_OUTPOST_ID, BATCHOP);
+   BOOST_REQUIRE(retry && !retry->except);
+   const auto slashed = slashops(retry);
+   BOOST_REQUIRE_EQUAL(1u, slashed.size());
+   BOOST_CHECK_EQUAL(BATCHOP_C, slashed.front().operator_account);
+   BOOST_CHECK_EQUAL(non_canonical_delivery_reason(ETH_CHAIN_CODE, epoch), slashed.front().reason);
+   BOOST_CHECK(slashed.front().authorized_by_msgch);
+   BOOST_CHECK_EQUAL(1u, action_count(retry, OPREG_ACCOUNT, opreg_actions::SLASH));
+   produce_blocks();
+   BOOST_REQUIRE(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, ETH_OUTPOST_ID).empty());
+   BOOST_CHECK_EQUAL(checksum.str(), get_outpcons(ETH_OUTPOST_ID)["winning_checksum"].as_string());
+   BOOST_CHECK_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_SLASHED, operator_status(BATCHOP_C));
+   for (const name member : {BATCHOP, BATCHOP_B})
+      BOOST_CHECK_EQUAL(opp::types::OperatorStatus::OPERATOR_STATUS_ACTIVE, operator_status(member));
+   BOOST_CHECK_EQUAL(1u, attestation_count(ETH_OUTPOST_ID, epoch));
+   BOOST_CHECK(get_dispute(FIRST_DISPUTE_ID).is_null());
+
+   const auto repeat = sysio_system::test_support::push_contract_action_trace(
+      *this, MSGCH_ACCOUNT, msgch_abi, MSGCH_ACCOUNT, "evalcons"_n,
+      mvo()("chain_code", ETH_OUTPOST_ID)("epoch_index", epoch));
+   BOOST_REQUIRE(repeat && !repeat->except);
+   BOOST_CHECK(slashops(repeat).empty());
+   BOOST_CHECK_EQUAL(1u, attestation_count(ETH_OUTPOST_ID, epoch));
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()

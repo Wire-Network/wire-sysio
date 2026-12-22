@@ -72,7 +72,8 @@ authority active_with_code_authors(name account, const std::vector<name>& code_a
 
 /// Encode a valid OPP Envelope wrapping a single benign attestation for `epoch_index`. Divergent
 /// envelopes (distinct checksums) are produced by varying `tag`.
-std::vector<char> encode_envelope(uint32_t epoch_index, const std::string& tag) {
+std::vector<char> encode_envelope(uint32_t epoch_index, const std::string& tag,
+                                  AttestationType type = AttestationType::ATTESTATION_TYPE_SYNDICATE_LIQ) {
    sysio::opp::Envelope env;
    env.set_epoch_index(epoch_index);
    env.set_epoch_envelope_index(1);
@@ -82,7 +83,7 @@ std::vector<char> encode_envelope(uint32_t epoch_index, const std::string& tag) 
    auto* payload = msg->mutable_payload();
    payload->set_version(1); // Dispute candidates must pass the inbound version gate.
    auto* att     = payload->add_attestations();
-   att->set_type(AttestationType::ATTESTATION_TYPE_UNSPECIFIED);  // benign: dispatch is a no-op
+   att->set_type(type);  // The default supported handler refuses fixture data.
    att->set_data(tag);
    att->set_data_size(static_cast<uint32_t>(tag.size()));
 
@@ -936,6 +937,32 @@ BOOST_FIXTURE_TEST_CASE(chkdispute_fast_path_resolves, sysio_dispute_tester) { t
    BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_RESOLVED", d["status"].as_string());
    BOOST_REQUIRE_EQUAL(cs_win.str(), d["winning_checksum"].as_string());
    BOOST_REQUIRE(!epoch_paused());
+} FC_LOG_AND_RETHROW() }
+
+/// An unsupported voted winner must keep the dispute open, paused and retryable with its votes.
+BOOST_FIXTURE_TEST_CASE(unsupported_dispute_winner_keeps_resolution_open, sysio_dispute_tester) { try {
+   register_node_owner("voter1"_n, 1);
+   register_node_owner("voter2"_n, 1);
+   const uint32_t epoch = current_epoch();
+   const auto raw = encode_envelope(epoch, "unsupported-winner", ATTESTATION_TYPE_NODE_OWNER_RESULT);
+   const auto checksum = fc::sha256::hash(raw.data(), raw.size());
+   const std::vector<fc::variant> candidates{
+      candidate(checksum, {BATCHOP}), candidate(fc::sha256::hash(std::string("other")), {"voter4"_n})};
+   BOOST_REQUIRE_EQUAL(success(), opendispute(eth_code(), epoch, candidates));
+   BOOST_REQUIRE_EQUAL(success(), deliver(eth_code(), raw));
+   BOOST_REQUIRE_EQUAL(success(), votedispute("voter1"_n, 1, checksum));
+   BOOST_REQUIRE_EQUAL(success(), votedispute("voter2"_n, 1, checksum));
+   const auto before = get_row_by_id(CHALG_ACCOUNT, CHALG_ACCOUNT, "disputes"_n, 1);
+   for (unsigned retry = 0; retry < 2; ++retry) {
+      BOOST_REQUIRE_EQUAL(wasm_assert_msg("resolvedisp: winning envelope failed depot validation; dispute left OPEN"),
+                          chkdispute(1));
+      BOOST_CHECK(before == get_row_by_id(CHALG_ACCOUNT, CHALG_ACCOUNT, "disputes"_n, 1));
+      BOOST_REQUIRE(epoch_paused());
+      BOOST_REQUIRE_EQUAL("DISPUTE_STATUS_OPEN", get_dispute(1)["status"].as_string());
+      BOOST_REQUIRE_EQUAL(-1, outpcons_epoch(eth_code()));
+      BOOST_REQUIRE(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, eth_code()).empty());
+      produce_blocks();
+   }
 } FC_LOG_AND_RETHROW() }
 
 // SEC-102 (huang): a dispute whose voted winner FAILS depot semantic validation must not

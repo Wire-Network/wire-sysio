@@ -539,7 +539,7 @@ public:
    static constexpr std::string_view DELIVERY_PAYLOAD = "withdrawal guard";
 
    /// An envelope for `chain`'s current epoch, chained from its inbound tip, carrying one attestation whose
-   /// type dispatch ignores and whose data is `attestation_data`.
+   /// supported handler refuses the fixture data `attestation_data`.
    std::vector<char> next_delivery(std::string_view chain, std::string_view attestation_data = DELIVERY_PAYLOAD) {
       const inbound_stream_tip& tip = inbound_tips[std::string{chain}];
       sysio::opp::Envelope      env;
@@ -551,7 +551,7 @@ public:
       payload->set_version(1);
       sysio::opp::AttestationEntry* attestation = payload->add_attestations();
       const std::string data{attestation_data};
-      attestation->set_type(AttestationType::ATTESTATION_TYPE_UNSPECIFIED);
+      attestation->set_type(AttestationType::ATTESTATION_TYPE_SYNDICATE_LIQ);
       attestation->set_data(data);
       attestation->set_data_size(static_cast<uint32_t>(data.size()));
       oracle::finalize_header(*env.mutable_messages(0), tip.message_id, DELIVERY_TIMESTAMP_MS);
