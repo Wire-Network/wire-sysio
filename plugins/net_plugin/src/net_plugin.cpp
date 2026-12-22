@@ -4551,8 +4551,9 @@ namespace sysio {
       uint32_t fork_db_root_num = get_fork_db_root_num();
       dispatcher.expire_blocks( fork_db_root_num );
       dispatcher.expire_txns();
-      if (expire_gossip_bp_peers()) {
-         update_bp_producer_peers();
+      const name_set_t due_accounts = expire_gossip_bp_peers();
+      // an account that cannot be signed for stays due, so send only a change
+      if (!due_accounts.empty() && update_bp_producer_peers(due_accounts)) {
          connection::send_gossip_bp_peers_message_to_bp_peers();
       }
       fc_dlog( p2p_log, "expire run time {}us", time_point::now() - now );
@@ -4593,12 +4594,9 @@ namespace sysio {
       chain::controller& cc = chain_plug->chain();
       if (cc.configured_peer_keys_updated()) {
          boost::asio::post(thread_pool.get_executor(), [this]() {
-            try {
-               update_bp_producer_peers();
+            if (update_bp_producer_peers(my_bp_gossip_accounts())) {
                my_impl->connect_to_active_bp_peers();
                connection::send_gossip_bp_peers_message_to_bp_peers();
-            } catch (fc::exception& e) {
-               fc_elog( p2p_log, "Unable to update bp producer peers, error: {}", e.to_detail_string());
             }
          });
       }
