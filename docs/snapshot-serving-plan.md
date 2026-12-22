@@ -45,13 +45,13 @@ A new binary snapshot format (`v1`) with **sequential writes** and **buffered in
 
 [Footer]  (44 bytes)
   num_sections: uint32_t
-  root_hash:    char[32]  (BLAKE3 of concatenated section hashes in canonical order)
+  root_hash:    char[32]  (BLAKE3 of each section's name, row count and hash, in name order)
   index_offset: uint64_t
 ```
 
 **Key implementation details:**
 
-- **Writer (`threaded_snapshot_writer`):** Sequential single-threaded writes through a custom `hashing_streambuf` (1 MB buffer) that computes per-section BLAKE3 hashes inline. Section index written at end of file, enabling single-pass writes. Root hash computed by hashing concatenated per-section hashes in sorted order.
+- **Writer (`threaded_snapshot_writer`):** Sequential single-threaded writes through a custom `hashing_streambuf` (1 MB buffer) that computes per-section BLAKE3 hashes inline. Section index written at end of file, enabling single-pass writes. Root hash computed over each section's name, row count and hash, in name order.
 - **Reader (`threaded_snapshot_reader`):** Memory-mapped file. Reads footer to locate section index, then uses indexed lookup for O(num_sections) section access. Supports concurrent reads from multiple threads via thread-local datastream state. `madvise(MADV_DONTNEED)` releases pages after reading each section.
 - **Integrity hash writer (`integrity_hash_snapshot_writer`):** Computes the same root hash as a full snapshot write but with no file I/O. Used for periodic verification.
 - **BLAKE3 via LLVM:** Uses `llvm-c/blake3.h` bundled with LLVM (already linked). No new dependency. Internal 64 KB buffer in `blake3_encoder` coalesces small writes.

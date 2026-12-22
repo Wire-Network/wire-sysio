@@ -38,7 +38,7 @@ namespace sysio { namespace chain {
     *     section 1 raw packed rows
     *     ...
     *
-    *   [Section Index] (num_sections entries, sorted by section name)
+    *   [Section Index] (num_sections entries, in strictly ascending name order)
     *     name:         null-terminated string
     *     data_offset:  uint64_t  (from start of file)
     *     data_size:    uint64_t
@@ -47,7 +47,8 @@ namespace sysio { namespace chain {
     *
     *   [Footer]  (44 bytes)
     *     num_sections: uint32_t
-    *     root_hash:    char[32]  (BLAKE3 of concatenated section hashes in canonical order)
+    *     root_hash:    char[32]  (BLAKE3 of each index entry's name, length-prefixed with a varuint32, row_count and
+    *                              hash, in name order)
     *     index_offset: uint64_t  (byte offset where section index starts)
     */
    static const uint32_t current_snapshot_version = 1;
@@ -210,7 +211,7 @@ namespace sysio { namespace chain {
 
    using snapshot_writer_ptr = std::shared_ptr<snapshot_writer>;
 
-   /// Section metadata shared by threaded_snapshot_writer and threaded_snapshot_reader.
+   /// Section metadata shared by threaded_snapshot_writer, threaded_snapshot_reader and integrity_hash_snapshot_writer.
    struct snapshot_section_entry {
       std::string        name;
       uint64_t           data_offset = 0;
@@ -557,6 +558,7 @@ namespace sysio { namespace chain {
          thread_local inline static uint64_t                    cur_row;
    };
 
+   /// Computes the root hash that threaded_snapshot_writer would store for the same sections, without writing a file.
    class integrity_hash_snapshot_writer : public snapshot_writer {
       public:
          integrity_hash_snapshot_writer() = default;
@@ -570,15 +572,10 @@ namespace sysio { namespace chain {
          fc::crypto::blake3 get_integrity_hash() const { return root_hash_; }
 
       private:
-         struct section_hash {
-            std::string        name;
-            fc::crypto::blake3 hash;
-         };
-
-         blake3_encoder                  current_encoder_;
-         std::string                     current_section_name_;
-         std::vector<section_hash>       section_hashes_;
-         fc::crypto::blake3              root_hash_;
+         blake3_encoder                      current_encoder_;
+         snapshot_section_entry              current_section_;  ///< data_offset and data_size stay 0
+         std::vector<snapshot_section_entry> sections_;
+         fc::crypto::blake3                  root_hash_;
    };
 
    struct snapshot_written_row_counter {

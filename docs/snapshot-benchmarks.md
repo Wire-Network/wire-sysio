@@ -188,7 +188,7 @@ underlying file streambuf.
 
 [Footer]  (44 bytes)
   num_sections: uint32_t
-  root_hash:    char[32]  (BLAKE3 of concatenated section hashes)
+  root_hash:    char[32]  (BLAKE3 of each section's name, row count and hash, in name order)
   index_offset: uint64_t  (byte offset where section index starts)
 ```
 
