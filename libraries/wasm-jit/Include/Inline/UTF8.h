@@ -28,8 +28,9 @@ namespace UTF8
 			}
 			else if(*nextChar == 0xed)
 			{
+				// U+D000 to U+D7FF; U+D800 and up are surrogates.
 				if(nextChar + 2 >= endChar
-				|| nextChar[1] < 0xa0 || nextChar[1] > 0x9f
+				|| nextChar[1] < 0x80 || nextChar[1] > 0x9f
 				|| nextChar[2] < 0x80 || nextChar[2] > 0xbf) { break; }
 				nextChar += 3;
 			}

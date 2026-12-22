@@ -62,6 +62,10 @@ namespace sysio { namespace chain {
 
          // return number of wasm execution interrupted by sys vm oc compile completing, used for testing
          uint64_t get_sys_vm_oc_compile_interrupt_count() const;
+
+         /// Whether tier-up has compiled code for `code_hash`, so that its next action runs on SYS VM OC. Used for
+         /// testing.
+         bool is_sys_vm_oc_tierup_compiled(const digest_type& code_hash) const;
 #endif
 
          //call before dtor to skip what can be minutes of dtor overhead with some runtimes; can cause leaks

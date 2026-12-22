@@ -8,6 +8,8 @@
 #include <signal.h>
 #include <sys/resource.h>
 
+#include <algorithm>
+
 #include "IR/Module.h"
 #include "IR/Validate.h"
 #include "WASM/WASM.h"
@@ -53,6 +55,8 @@ void run_compile(wrapped_fd&& response_sock, wrapped_fd&& wasm_code, uint64_t st
       if(exprt.name == "apply")
          result_message.apply_offset = function_to_offsets.at(exprt.index-module.functions.imports.size());
    }
+
+   result_message.max_frame_bytes = code.max_frame_bytes;
 
    result_message.starting_memory_pages = -1;
    if(module.memories.size())
@@ -120,8 +124,11 @@ void run_compile(wrapped_fd&& response_sock, wrapped_fd&& wasm_code, uint64_t st
 
    //this is somewhat copy pasta from wasm_interface_private, with the asserts removed
    std::vector<uint8_t> initial_mem;
+   result_message.data_end = 0;
    for(const DataSegment& data_segment : module.dataSegments) {
       const U32 base_offset = data_segment.baseOffset.i32;
+      result_message.data_end =
+         std::max<uint64_t>(result_message.data_end, uint64_t{base_offset} + data_segment.data.size());
 
       if(base_offset + data_segment.data.size() > initial_mem.size())
          initial_mem.resize(base_offset + data_segment.data.size(), 0x00);

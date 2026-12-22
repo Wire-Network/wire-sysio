@@ -42,6 +42,10 @@ class code_cache_base {
 
       void free_code(const digest_type& code_id, const uint8_t& vm_version);
 
+      /// Whether compiled code for `code_id` is in the cache. A completed compile enters it when an action next looks
+      /// the code up. Used for testing.
+      bool is_cached(const digest_type& code_id) const { return _cache_index.get<by_hash>().contains(code_id); }
+
       // mode for get_descriptor_for_code calls
       struct mode {
          bool whitelisted = false;

@@ -31,16 +31,18 @@ int32_t sys_vm_oc_grow_memory(int32_t grow, int32_t max) {
    int64_t max_segments = cb_ptr->execution_thread_memory_length / SYS_VM_OC_MEMORY_STRIDE - 1;
    int was_extended = previous_page_count > (uint64_t)max_segments;
    int will_be_extended = previous_page_count + grow_amount > (uint64_t)max_segments;
-   char* extended_memory_start = cb_ptr->full_linear_memory_start + max_segments * 64*1024;
+   char* extended_memory_start = cb_ptr->full_linear_memory_start + max_segments * SYS_VM_OC_WASM_PAGE_SIZE;
    int64_t gs_diff;
    if(will_be_extended && grow_amount > 0) {
       uint64_t skip = was_extended ? previous_page_count - max_segments : 0;
       gs_diff = was_extended ? 0 : max_segments - previous_page_count;
-      mprotect(extended_memory_start + skip * 64*1024, (grow_amount - gs_diff) * 64*1024, PROT_READ | PROT_WRITE);
+      mprotect(extended_memory_start + skip * SYS_VM_OC_WASM_PAGE_SIZE,
+               (grow_amount - gs_diff) * SYS_VM_OC_WASM_PAGE_SIZE, PROT_READ | PROT_WRITE);
    } else if (was_extended && grow_amount < 0) {
       uint64_t skip = will_be_extended ? previous_page_count + grow_amount - max_segments : 0;
       gs_diff = will_be_extended ? 0 : previous_page_count + grow_amount - max_segments;
-      mprotect(extended_memory_start + skip * 64*1024, (-grow_amount + gs_diff) * 64*1024, PROT_NONE);
+      mprotect(extended_memory_start + skip * SYS_VM_OC_WASM_PAGE_SIZE,
+               (-grow_amount + gs_diff) * SYS_VM_OC_WASM_PAGE_SIZE, PROT_NONE);
    } else {
       gs_diff = grow_amount;
    }
@@ -49,10 +51,12 @@ int32_t sys_vm_oc_grow_memory(int32_t grow, int32_t max) {
    current_gs += gs_diff * SYS_VM_OC_MEMORY_STRIDE;
    sys_vm_oc_setgs(current_gs);
    cb_ptr->current_linear_memory_pages += grow_amount;
-   cb_ptr->first_invalid_memory_address += grow_amount*64*1024;
+   // 64-bit, as grow_amount may be up to 65536 pages.
+   cb_ptr->first_invalid_memory_address += (int64_t)grow_amount * (int64_t)SYS_VM_OC_WASM_PAGE_SIZE;
 
    if(grow_amount > 0)
-      memset(cb_ptr->full_linear_memory_start + previous_page_count*64u*1024u, 0, grow_amount*64u*1024u);
+      memset(cb_ptr->full_linear_memory_start + previous_page_count * SYS_VM_OC_WASM_PAGE_SIZE, 0,
+             (size_t)grow_amount * SYS_VM_OC_WASM_PAGE_SIZE);
 
    return (int32_t)previous_page_count;
 }

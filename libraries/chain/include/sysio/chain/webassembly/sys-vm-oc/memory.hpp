@@ -56,6 +56,8 @@ class memory {
       // of compile warning about comparing integers of different signedness
       static_assert(SYS_VM_OC_CONTROL_BLOCK_OFFSET + cb_offset == 0, "SYS VM OC control block offset has slid out of place somehow");
       static_assert(stride == SYS_VM_OC_MEMORY_STRIDE, "SYS VM OC memory stride has slid out of place somehow");
+      static_assert(SYS_VM_OC_WASM_PAGE_SIZE == sysio::chain::wasm_constraints::wasm_page_size,
+                    "SYS VM OC wasm page size must match the chain's");
 
    private:
       uint8_t* mapbase;

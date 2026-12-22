@@ -1,4 +1,5 @@
 #include <sysio/chain/abi_serializer.hpp>
+#include <sysio/chain/account_object.hpp>
 #include <sysio/testing/tester.hpp>
 #include <sysio/chain/wast_to_wasm.hpp>
 
@@ -14,10 +15,18 @@
 #include <contracts.hpp>
 #include <test_contracts.hpp>
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <exception>
+#include <fstream>
+#include <limits>
+#include <thread>
 
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 using namespace sysio;
 using namespace sysio::chain;
@@ -29,6 +38,14 @@ namespace {
 template<typename T>
 struct wasm_config_tester : T {
    wasm_config_tester() {
+      set_wasm_config_bios();
+   }
+   /// Starts from `genesis`.
+   wasm_config_tester(controller::config cfg, const genesis_state& genesis) : T(std::move(cfg), genesis) {
+      T::execute_setup_policy(setup_policy::full);
+      set_wasm_config_bios();
+   }
+   void set_wasm_config_bios() {
       T::set_abi(config::system_account_name, test_contracts::wasm_config_bios_abi());
       T::set_code(config::system_account_name, test_contracts::wasm_config_bios_wasm());
       bios_abi_ser = *T::get_resolver()(config::system_account_name);
@@ -513,6 +530,58 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( max_func_local_bytes_mixed, T, wasm_config_tester
    BOOST_CHECK_THROW(chain.set_code("stackz"_n, code.c_str()), wasm_exception);
 }
 
+// Code after an instruction that never falls through is unreachable only up to the end of its block, however many
+// such instructions follow each other: the operand stack limit applies again after the block.
+BOOST_AUTO_TEST_CASE_TEMPLATE( max_func_local_bytes_after_repeated_unreachable, T, wasm_config_testers ) {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"stackz"_n});
+   chain.produce_block();
+
+   const std::vector<std::string> starters = { "(unreachable)", "(br 0)", "(return)" };
+   // Each construct holds the starters; the reachable code follows it.
+   const std::vector<std::pair<std::string, std::string>> constructs = {
+      { "(block ", ")" },
+      { "(loop ", ")" },
+      { "(if (i32.const 0) (then ", "))" },
+      { "(if (i32.const 0) (then) (else ", "))" }
+   };
+   // 2048 i32 values fill the default max_func_local_bytes of 8192 exactly.
+   auto make_code = [](const std::pair<std::string, std::string>& construct, const std::string& starter,
+                       int repeats, int n_i32) {
+      std::stringstream ss;
+      ss << "(module ";
+      ss << " (func (export \"apply\") (param i64 i64 i64))";
+      ss << " (func ";
+      ss << construct.first;
+      for(int i = 0; i < repeats; ++i)
+         ss << starter;
+      ss << construct.second;
+      for(int i = 0; i < n_i32; ++i)
+         ss << "(i32.const 0)";
+      for(int i = 0; i < n_i32; ++i)
+         ss << "(drop)";
+      ss << " )";
+      ss << ")";
+      return ss.str();
+   };
+
+   for(const std::string& starter : starters) {
+      for(const auto& construct : constructs) {
+         for(int repeats : {1, 2}) {
+            BOOST_TEST_CONTEXT(construct.first << starter << " x" << repeats) {
+               chain.set_code("stackz"_n, make_code(construct, starter, repeats, 2048).c_str());
+               chain.set_code("stackz"_n, std::vector<uint8_t>{});
+               BOOST_CHECK_THROW(chain.set_code("stackz"_n, make_code(construct, starter, repeats, 2049).c_str()),
+                                 wasm_exception);
+               chain.produce_block();
+            }
+         }
+      }
+   }
+}
+
 // Combines max_call_depth and max_func_local_bytes
 BOOST_AUTO_TEST_CASE_TEMPLATE( max_stack, T, wasm_config_testers ) {
    T chain;
@@ -588,7 +657,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
          << "     (then (unreachable)))"
          << "   (if (i64.eq (get_local 2) (i64.const " << name_const("fault"_n) << "))"
          << "     (then (drop (i32.load (i32.const -1))))))";
-      // Never called. A frame this large is what moves sys-vm-jit off the caller's stack at this call depth.
+      // Never called. A large frame for sys-vm-jit to size its stack from.
       ss << " (func ";
       for(int i = 0; i < 1000; ++i)
          ss << "(local i64)";
@@ -611,8 +680,9 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( early_exit_from_mapped_stack, T, wasm_config_test
       chain.set_code("exits"_n, code.c_str());
       chain.produce_block();
 
+      // Deep enough that sys-vm-oc, which sizes its stack from the module's small frames, maps one too.
       auto params = genesis_state::default_initial_wasm_configuration;
-      params.max_call_depth = 1024;
+      params.max_call_depth = 64 * 1024;
       chain.set_wasm_params(params);
       chain.produce_block();
 
@@ -1028,6 +1098,58 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( max_pages, T, wasm_config_testers ) try {
    }
 } FC_LOG_AND_RETHROW()
 
+// sysio_exit is a host function: calling it takes a call frame on every runtime.
+static const char depth_assert_exit[] = R"=====(
+(module
+ (import "env" "sysio_exit" (func $$sysio_exit (param i32)))
+ (export "apply" (func $$apply))
+ (func $$apply (param $$0 i64) (param $$1 i64) (param $$2 i64)
+  (if (i64.eq (get_global $$depth) (i64.const 1)) (then
+    (call $$sysio_exit (i32.const 0))
+  ))
+  (set_global $$depth
+   (i64.sub
+    (get_global $$depth)
+    (i64.const 1)
+   )
+  )
+  (call $$apply
+   (get_local $$0)
+   (get_local $$1)
+   (get_local $$2)
+  )
+ )
+ (global $$depth (mut i64) (i64.const ${MAX_DEPTH}))
+)
+)=====";
+
+// A memcpy of a constant size takes a call frame like any other host function call; sys-vm-oc inlines it.
+static const char depth_assert_const_memcpy[] = R"=====(
+(module
+ (import "env" "memcpy" (func $$memcpy (param i32 i32 i32) (result i32)))
+ (memory 1)
+ (export "apply" (func $$apply))
+ (func $$apply (param $$0 i64) (param $$1 i64) (param $$2 i64)
+  (if (i64.eq (get_global $$depth) (i64.const 1)) (then
+    (drop (call $$memcpy (i32.const 0) (i32.const 8) (i32.const 8)))
+    (return)
+  ))
+  (set_global $$depth
+   (i64.sub
+    (get_global $$depth)
+    (i64.const 1)
+   )
+  )
+  (call $$apply
+   (get_local $$0)
+   (get_local $$1)
+   (get_local $$2)
+  )
+ )
+ (global $$depth (mut i64) (i64.const ${MAX_DEPTH}))
+)
+)=====";
+
 BOOST_AUTO_TEST_CASE_TEMPLATE( call_depth, T, wasm_config_testers ) try {
    T chain;
 
@@ -1094,6 +1216,28 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( call_depth, T, wasm_config_testers ) try {
    string wasm_float_depth_one_over = fc::format_string(depth_assert_wasm_float, fc::mutable_variant_object()
                                               ("MAX_DEPTH", max_call_depth+1));
    chain.set_code("depth"_n, wasm_float_depth_one_over.c_str());
+   BOOST_CHECK_THROW(pushit(), wasm_execution_error);
+
+   //wasm recursion that ends in sysio_exit
+   string exit_depth_okay = fc::format_string(depth_assert_exit, fc::mutable_variant_object()
+                                              ("MAX_DEPTH", max_call_depth));
+   chain.set_code("depth"_n, exit_depth_okay.c_str());
+   pushit();
+
+   string exit_depth_one_over = fc::format_string(depth_assert_exit, fc::mutable_variant_object()
+                                              ("MAX_DEPTH", max_call_depth+1));
+   chain.set_code("depth"_n, exit_depth_one_over.c_str());
+   BOOST_CHECK_THROW(pushit(), wasm_execution_error);
+
+   //wasm recursion that ends in a memcpy of a constant size
+   string memcpy_depth_okay = fc::format_string(depth_assert_const_memcpy, fc::mutable_variant_object()
+                                              ("MAX_DEPTH", max_call_depth));
+   chain.set_code("depth"_n, memcpy_depth_okay.c_str());
+   pushit();
+
+   string memcpy_depth_one_over = fc::format_string(depth_assert_const_memcpy, fc::mutable_variant_object()
+                                              ("MAX_DEPTH", max_call_depth+1));
+   chain.set_code("depth"_n, memcpy_depth_one_over.c_str());
    BOOST_CHECK_THROW(pushit(), wasm_execution_error);
 
 } FC_LOG_AND_RETHROW()
@@ -1180,6 +1324,52 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( reset_chain_tests, T, wasm_config_testers ) {
    }
    chain.produce_block();
 }
+
+// A large max_call_depth. Every runtime reaches a limit of 2^19 calls and traps one call past it, and runs a shallow
+// recursion under a limit of 2^27; on Linux x86_64, sys-vm-jit and sys-vm-oc also under the largest limit, 2^32 - 1.
+BOOST_AUTO_TEST_CASE_TEMPLATE( large_max_call_depth, T, wasm_config_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"deep"_n});
+   chain.produce_block();
+
+   auto params = genesis_state::default_initial_wasm_configuration;
+   params.max_call_depth = 1u << 19;
+   chain.set_wasm_params(params);
+   chain.produce_block();
+
+   chain.set_code("deep"_n, fc::format_string(depth_assert_wasm, fc::mutable_variant_object()
+                                              ("MAX_DEPTH", params.max_call_depth - 1)).c_str());
+   chain.produce_block();
+   chain.push_action("deep"_n);
+   chain.produce_block();
+   chain.set_code("deep"_n, fc::format_string(depth_assert_wasm, fc::mutable_variant_object()
+                                              ("MAX_DEPTH", params.max_call_depth)).c_str());
+   chain.produce_block();
+   BOOST_CHECK_THROW(chain.push_action("deep"_n), wasm_execution_error);
+   chain.produce_block();
+
+   chain.set_code("deep"_n, fc::format_string(depth_assert_wasm, fc::mutable_variant_object()
+                                              ("MAX_DEPTH", 10)).c_str());
+   chain.produce_block();
+   std::vector<uint32_t> large_limits = { 1u << 27 };
+#if defined(__linux__) && defined(__x86_64__)
+   // Only for the runtimes and the platform that reserve address space, not memory, for the calls a limit allows.
+   const wasm_interface::vm_type runtime = chain.get_config().wasm_runtime;
+   if(runtime == wasm_interface::vm_type::sys_vm_jit || runtime == wasm_interface::vm_type::sys_vm_oc)
+      large_limits.push_back(std::numeric_limits<uint32_t>::max());
+#endif
+   for(uint32_t max_call_depth : large_limits) {
+      BOOST_TEST_CONTEXT("max_call_depth " << max_call_depth) {
+         params.max_call_depth = max_call_depth;
+         chain.set_wasm_params(params);
+         chain.produce_block();
+         chain.push_action("deep"_n);
+         chain.produce_block();
+      }
+   }
+} FC_LOG_AND_RETHROW()
 
 // Verifies the result of get_wasm_parameters_packed
 static const char check_get_wasm_parameters_wast[] = R"======(
@@ -1295,3 +1485,361 @@ BOOST_FIXTURE_TEST_CASE(large_custom_section, validating_tester)
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// Its own suite, and so its own ctest entry, for contracts with large native stack frames.
+BOOST_AUTO_TEST_SUITE(wasm_large_frame_tests)
+
+/// A module whose apply recurses `name` times through a function with `n_locals` i64 locals. Each local is loaded
+/// before the recursive call and stored after it, so it stays live across the call and takes native stack in every
+/// frame.
+static std::string make_large_frame_wasm(int n_locals) {
+   std::stringstream ss;
+   ss << "(module ";
+   ss << " (memory 1)";
+   ss << " (func (export \"apply\") (param i64 i64 i64)";
+   ss << "   (call $recurse (i32.wrap/i64 (get_local 2))))";
+   ss << " (func $recurse (param i32)";
+   for(int i = 0; i < n_locals; ++i)
+      ss << "(local i64)";
+   for(int i = 0; i < n_locals; ++i)
+      ss << "(set_local " << i + 1 << " (i64.load (i32.const " << i * 8 << ")))";
+   ss << "   (if (i32.gt_u (get_local 0) (i32.const 1))";
+   ss << "     (then (call $recurse (i32.sub (get_local 0) (i32.const 1)))))";
+   for(int i = 0; i < n_locals; ++i)
+      ss << "(i64.store (i32.const " << i * 8 << ") (get_local " << i + 1 << "))";
+   ss << " )";
+   ss << ")";
+   return ss.str();
+}
+
+// About 64 KiB of live locals per frame, at and one past the default call depth limit: every runtime gives the same
+// result.
+BOOST_AUTO_TEST_CASE_TEMPLATE( large_frames_to_max_call_depth, T, wasm_config_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"bigframes"_n});
+   chain.produce_block();
+
+   auto params = genesis_state::default_initial_wasm_configuration;
+   params.max_func_local_bytes = 64 * 1024;
+   chain.set_wasm_params(params);
+   chain.produce_block();
+
+   chain.set_code("bigframes"_n, make_large_frame_wasm(8000).c_str());
+   chain.produce_block();
+
+   auto push = [&](uint64_t recursions) {
+      signed_transaction trx;
+      trx.actions.push_back({{{"bigframes"_n, config::active_name}}, "bigframes"_n, name(recursions), {}});
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key("bigframes"_n, "active"), chain.get_chain_id());
+      chain.push_transaction(trx);
+   };
+   // apply takes one frame and each recursion another.
+   push(params.max_call_depth - 1);
+   chain.produce_block();
+   BOOST_CHECK_THROW(push(params.max_call_depth), wasm_execution_error);
+   chain.produce_block();
+} FC_LOG_AND_RETHROW()
+
+/// A module whose apply recurses `name` times through a function with `n_args` i64 parameters after the count. The
+/// deepest call traps unless the last argument is still the one apply passed.
+static std::string make_many_arguments_wasm(int n_args) {
+   std::stringstream ss;
+   ss << "(module ";
+   ss << " (func (export \"apply\") (param i64 i64 i64)";
+   ss << "   (call $recurse (i32.wrap/i64 (get_local 2))";
+   for(int i = 1; i <= n_args; ++i)
+      ss << "(i64.const " << i << ")";
+   ss << "   ))";
+   ss << " (func $recurse (param i32)";
+   for(int i = 0; i < n_args; ++i)
+      ss << "(param i64)";
+   ss << "   (if (i32.gt_u (get_local 0) (i32.const 1))";
+   ss << "     (then (call $recurse (i32.sub (get_local 0) (i32.const 1))";
+   for(int i = 1; i <= n_args; ++i)
+      ss << "(get_local " << i << ")";
+   ss << "     ))";
+   ss << "     (else (if (i64.ne (get_local " << n_args << ") (i64.const " << n_args << ")) (then (unreachable))))))";
+   ss << ")";
+   return ss.str();
+}
+
+// About 8 KiB of arguments per call, at and one past a call depth limit of 2048: every runtime gives the same result.
+BOOST_AUTO_TEST_CASE_TEMPLATE( many_arguments_to_max_call_depth, T, wasm_config_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"manyargs"_n});
+   chain.produce_block();
+
+   auto params = genesis_state::default_initial_wasm_configuration;
+   params.max_func_local_bytes = 64 * 1024;
+   params.max_call_depth = 2048;
+   chain.set_wasm_params(params);
+   chain.produce_block();
+
+   chain.set_code("manyargs"_n, make_many_arguments_wasm(1000).c_str());
+   chain.produce_block();
+
+   auto push = [&](uint64_t recursions) {
+      signed_transaction trx;
+      trx.actions.push_back({{{"manyargs"_n, config::active_name}}, "manyargs"_n, name(recursions), {}});
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key("manyargs"_n, "active"), chain.get_chain_id());
+      chain.push_transaction(trx);
+   };
+   // apply takes one frame and each recursion another.
+   push(params.max_call_depth - 1);
+   chain.produce_block();
+   BOOST_CHECK_THROW(push(params.max_call_depth), wasm_execution_error);
+   chain.produce_block();
+} FC_LOG_AND_RETHROW()
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// Its own suite, and so its own ctest entry: values pushed in unreachable code take no stack, whatever the call depth
+// limit.
+BOOST_AUTO_TEST_SUITE(wasm_dead_code_stack_tests)
+
+/// Appends `value` to `out` as an unsigned LEB128.
+static void append_leb128(std::vector<uint8_t>& out, uint32_t value) {
+   do {
+      uint8_t byte = value & 0x7f;
+      value >>= 7;
+      if(value)
+         byte |= 0x80;
+      out.push_back(byte);
+   } while(value);
+}
+
+/// A module whose apply is `unreachable` followed by `n_pushes` dead `i64.const 0` and as many `drop`.
+static std::vector<uint8_t> make_dead_push_wasm(uint32_t n_pushes) {
+   std::vector<uint8_t> body = { 0x00 /* no locals */, 0x00 /* unreachable */ };
+   for(uint32_t i = 0; i < n_pushes; ++i) {
+      body.push_back(0x42); // i64.const
+      body.push_back(0x00);
+   }
+   body.insert(body.end(), n_pushes, 0x1a); // drop
+   body.push_back(0x0b); // end
+
+   std::vector<uint8_t> code_section = { 0x01 /* one function */ };
+   append_leb128(code_section, body.size());
+   code_section.insert(code_section.end(), body.begin(), body.end());
+
+   std::vector<uint8_t> wasm = {
+      0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00,
+      0x01, 0x07, 0x01, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00,       // type: (i64, i64, i64) -> ()
+      0x03, 0x02, 0x01, 0x00,                                     // one function of type 0
+      0x07, 0x09, 0x01, 0x05, 'a', 'p', 'p', 'l', 'y', 0x00, 0x00 // export function 0 as "apply"
+   };
+   wasm.push_back(0x0a); // code section
+   append_leb128(wasm, code_section.size());
+   wasm.insert(wasm.end(), code_section.begin(), code_section.end());
+   return wasm;
+}
+
+BOOST_AUTO_TEST_CASE( dead_code_pushes_at_large_max_call_depth ) try {
+   fc::temp_directory tempdir;
+   auto [cfg, genesis] = base_tester::default_config(tempdir);
+   // Room for a module of the largest default code size in one transaction.
+   genesis.initial_configuration.max_transaction_net_usage = 6 * 1024 * 1024;
+   genesis.initial_configuration.max_block_net_usage = 8 * 1024 * 1024;
+   wasm_config_tester<tester> chain(cfg, genesis);
+
+   chain.produce_block();
+   chain.create_accounts({"deadpush"_n});
+   chain.produce_block();
+
+   auto params = genesis_state::default_initial_wasm_configuration;
+   params.max_call_depth = 16 * 1024;
+   chain.set_wasm_params(params);
+   chain.produce_block();
+
+   // Close to the largest default code size.
+   chain.set_code("deadpush"_n, make_dead_push_wasm(1300000));
+   chain.produce_block();
+   // The trap is the unreachable instruction, on every runtime.
+   auto is_unreachable_trap = [](const wasm_execution_error& e) {
+      std::string message = e.get_log().at(0).get_message();
+      std::transform(message.begin(), message.end(), message.begin(), [](unsigned char c) { return std::tolower(c); });
+      BOOST_TEST_MESSAGE("trap: " << message);
+      return message.find("unreachable") != std::string::npos;
+   };
+   BOOST_CHECK_EXCEPTION(chain.push_action("deadpush"_n), wasm_execution_error, is_unreachable_trap);
+   chain.produce_block();
+   BOOST_CHECK_EXCEPTION(chain.push_action("deadpush"_n), wasm_execution_error, is_unreachable_trap);
+} FC_LOG_AND_RETHROW()
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// Its own suite, run alone: it maps all the memory a 32-bit address reaches, 4 GiB, on every runtime.
+BOOST_AUTO_TEST_SUITE(wasm_max_pages_tests)
+
+// Grows a one page memory by 65536 pages, past what a 32-bit address reaches: fails.
+static const char grow_past_addressable_pages_wast[] = R"=====(
+(module
+  (memory 1)
+  (func (export "apply") (param i64 i64 i64)
+    (if (i32.ne (grow_memory (i32.const 65536)) (i32.const -1)) (then (unreachable)))
+  )
+)
+)=====";
+
+// Action 1 grows an empty memory by 32768 pages and writes 42 at the start of page 30000. Action 2 grows it by 65536
+// pages and reads that byte, which must be zero. Both then pass memory to a host function.
+static const char grow_memory_wast[] = R"=====(
+(module
+  (import "env" "sysio_assert_message" (func $sysio_assert_message (param i32 i32 i32)))
+  (memory 0)
+  (func (export "apply") (param i64 i64 i64)
+    (if (i64.eq (get_local 2) (i64.const 1))
+      (then
+        (if (i32.ne (grow_memory (i32.const 32768)) (i32.const 0)) (then (unreachable)))
+        (i32.store8 (i32.const 1966080000) (i32.const 42))))
+    (if (i64.eq (get_local 2) (i64.const 2))
+      (then
+        (if (i32.ne (grow_memory (i32.const 65536)) (i32.const 0)) (then (unreachable)))
+        (if (i32.load8_u (i32.const 1966080000)) (then (unreachable)))))
+    (call $sysio_assert_message (i32.const 1) (i32.const 0) (i32.const 1))
+  )
+)
+)=====";
+
+// Starts with ${PAGES} pages, reads the start of page 30000, which must be zero, and passes memory to a host function.
+static const char initial_memory_wast[] = R"=====(
+(module
+  (import "env" "sysio_assert_message" (func $$sysio_assert_message (param i32 i32 i32)))
+  (memory ${PAGES})
+  (func (export "apply") (param i64 i64 i64)
+    (if (i32.load8_u (i32.const 1966080000)) (then (unreachable)))
+    (call $$sysio_assert_message (i32.const 1) (i32.const 0) (i32.const 1))
+  )
+)
+)=====";
+
+// A max_pages above 65536 is clamped there on every runtime, and memory up to it works as any other.
+BOOST_AUTO_TEST_CASE_TEMPLATE( max_pages_above_addressable_pages, T, wasm_config_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"growpast"_n, "grow"_n, "halfmem"_n, "fullmem"_n});
+   chain.set_code("growpast"_n, grow_past_addressable_pages_wast);
+   chain.set_code("grow"_n, grow_memory_wast);
+   chain.produce_block();
+
+   auto push = [&](name account, uint64_t action) {
+      signed_transaction trx;
+      trx.actions.push_back({{{account, config::active_name}}, account, name(action), {}});
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key(account, "active"), chain.get_chain_id());
+      chain.push_transaction(trx);
+      chain.produce_block();
+   };
+
+   auto params = genesis_state::default_initial_wasm_configuration;
+   for(uint32_t max_pages : {wasm_constraints::max_addressable_pages + 1, std::numeric_limits<uint32_t>::max()}) {
+      BOOST_TEST_CONTEXT("max_pages " << max_pages) {
+         params.max_pages = max_pages;
+         chain.set_wasm_params(params);
+         chain.produce_block();
+         push("growpast"_n, 0);
+      }
+   }
+
+   // Every action starts with fresh memory, so a byte an earlier action wrote reads as zero.
+   push("grow"_n, 1);
+   push("grow"_n, 2);
+   push("grow"_n, 1);
+   chain.set_code("fullmem"_n, fc::format_string(initial_memory_wast, fc::mutable_variant_object()
+                                                 ("PAGES", wasm_constraints::max_addressable_pages)).c_str());
+   chain.produce_block();
+   push("fullmem"_n, 0);
+   push("grow"_n, 1);
+   chain.set_code("halfmem"_n, fc::format_string(initial_memory_wast, fc::mutable_variant_object()
+                                                 ("PAGES", wasm_constraints::max_addressable_pages / 2)).c_str());
+   chain.produce_block();
+   push("halfmem"_n, 0);
+} FC_LOG_AND_RETHROW()
+
+BOOST_AUTO_TEST_SUITE_END()
+
+#if defined(__linux__) && defined(SYSIO_SYS_VM_OC_RUNTIME_ENABLED)
+// Its own suite, run alone: it lowers the process's address space limit.
+BOOST_AUTO_TEST_SUITE(wasm_oc_stack_fallback_tests)
+
+// When sys-vm-oc cannot map the stack an action needs, tier-up runs the action on the base runtime; with sys-vm-oc as
+// the base runtime the action fails. The address space limit is set just above what the process uses, below the stack
+// sys-vm-oc needs under the call depth limit. The case runs on sys-vm and on sys-vm-oc: sys-vm-jit maps a stack of its
+// own for such a limit.
+BOOST_AUTO_TEST_CASE( oc_stack_beyond_address_space_limit ) try {
+   fc::temp_directory tempdir;
+   auto [cfg, genesis] = base_tester::default_config(tempdir);
+   if(cfg.wasm_runtime == wasm_interface::vm_type::sys_vm_jit)
+      return;
+   const bool oc_base = cfg.wasm_runtime == wasm_interface::vm_type::sys_vm_oc;
+   if(!oc_base)
+      cfg.sysvmoc_tierup = wasm_interface::vm_oc_enable::oc_all;
+   wasm_config_tester<tester> chain(cfg, genesis);
+
+   chain.produce_block();
+   chain.create_accounts({"fallback"_n, "warmup"_n});
+   chain.set_code("fallback"_n, fc::format_string(depth_assert_wasm, fc::mutable_variant_object()
+                                                  ("MAX_DEPTH", 10)).c_str());
+   chain.set_code("warmup"_n, fc::format_string(depth_assert_wasm, fc::mutable_variant_object()
+                                                ("MAX_DEPTH", 11)).c_str());
+   chain.produce_block();
+
+   // Under the default call depth limit sys-vm-oc runs on the caller's stack, and maps none.
+   auto push = [&](name account) {
+      signed_transaction trx;
+      trx.actions.push_back({{{account, config::active_name}}, account, name(), {}});
+      chain.set_transaction_headers(trx);
+      trx.sign(chain.get_private_key(account, "active"), chain.get_chain_id());
+      chain.push_transaction(trx);
+   };
+   if(!oc_base) {
+      const digest_type code_hash = chain.control->db().get<account_metadata_object, by_name>("fallback"_n).code_hash;
+      const fc::time_point deadline = fc::time_point::now() + fc::seconds(60);
+      push("fallback"_n);
+      while(!chain.control->get_wasm_interface().is_sys_vm_oc_tierup_compiled(code_hash)) {
+         BOOST_REQUIRE_MESSAGE(fc::time_point::now() < deadline, "sys-vm-oc did not compile the code");
+         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+         chain.produce_block();
+         push("fallback"_n);
+      }
+   } else {
+      push("fallback"_n);
+   }
+   chain.produce_block();
+
+   // 2^21 calls of at least 64 bytes each: sys-vm-oc needs more than 128 MiB of stack. No block is produced from here
+   // on, so no other action runs on sys-vm-oc under the new limit first.
+   auto params = genesis_state::default_initial_wasm_configuration;
+   params.max_call_depth = 1u << 21;
+   chain.set_wasm_params(params);
+   // The first run of new code is on the base runtime: it allocates the base runtime's call stack for the new limit.
+   if(!oc_base)
+      push("warmup"_n);
+
+   constexpr rlim_t margin_bytes = 48 * 1024 * 1024;
+   std::ifstream statm("/proc/self/statm");
+   rlim_t vm_pages = 0;
+   statm >> vm_pages;
+   BOOST_REQUIRE(statm);
+   rlimit original_limit{};
+   BOOST_REQUIRE_EQUAL(getrlimit(RLIMIT_AS, &original_limit), 0);
+   rlimit lowered_limit = original_limit;
+   lowered_limit.rlim_cur = vm_pages * static_cast<rlim_t>(sysconf(_SC_PAGESIZE)) + margin_bytes;
+   BOOST_REQUIRE_EQUAL(setrlimit(RLIMIT_AS, &lowered_limit), 0);
+   auto restore_limit = fc::make_scoped_exit([&]() { setrlimit(RLIMIT_AS, &original_limit); });
+
+   if(oc_base)
+      BOOST_CHECK_EXCEPTION(push("fallback"_n), wasm_execution_error, fc_exception_message_contains("wasm stack"));
+   else
+      push("fallback"_n);
+} FC_LOG_AND_RETHROW()
+
+BOOST_AUTO_TEST_SUITE_END()
+#endif

@@ -357,7 +357,8 @@ namespace sysio::chain {
 
       trace->action_traces.reserve(trx.actions.size());
 
-      for (int oc_retry = 0; oc_retry < 2; ++oc_retry) { // interrupt_oc_exception can only happen once
+      // interrupt_oc_exception can only happen once: has_restarted_for_oc() disables the interrupt for the retry
+      for (int oc_retry = 0; oc_retry < 2; ++oc_retry) {
          try {
             size_t idx = 0;
 
@@ -410,6 +411,7 @@ namespace sysio::chain {
          } catch(const fc::exception& e) {
             if (oc_retry == 0 && e.code() == interrupt_oc_exception::code_value) {
                reset();
+               restarted_for_oc = true;
                continue;
             }
             throw;

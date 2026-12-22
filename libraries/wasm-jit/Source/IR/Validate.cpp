@@ -553,7 +553,8 @@ namespace IR
 				VALIDATE_INDEX(exportIt.index,module.memories.size());
 				break;
 			case ObjectKind::global:
-				validateGlobalIndex(module,exportIt.index,false,true,false,"exported global index");
+				// sys-vm accepts an exported mutable global, so sys-vm-oc must too.
+				validateGlobalIndex(module,exportIt.index,false,false,false,"exported global index");
 				break;
 			default: throw ValidationException("unknown export kind");
 			};
@@ -571,7 +572,8 @@ namespace IR
 			
 		for(auto& dataSegment : module.dataSegments)
 		{
-			VALIDATE_INDEX(dataSegment.memoryIndex,module.memories.size());
+			// sys-vm ignores the memory index and initializes the one memory, so sys-vm-oc must too.
+			VALIDATE_UNLESS("data segment in module without memory: ",module.memories.size()==0);
 			validateInitializer(module,dataSegment.baseOffset,ValueType::i32,"data segment base initializer");
 		}
 
