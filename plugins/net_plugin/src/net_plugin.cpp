@@ -407,7 +407,9 @@ namespace sysio {
                             std::weak_ptr<connection> from_connection,
                             timer_type which);
 
-      void add(connection_ptr c);
+      /// Add c, unless it is outbound and the table already holds a connection to its peer address.
+      /// @return false when c was not added
+      bool add(connection_ptr c);
       /// Validate and retain an operator-supplied peer, then attempt to connect. Unparseable endpoints are
       /// rejected without being retained, so addresses the node refuses do not accumulate in the supplied-peer
       /// set that later reconnect and inbound-acceptance scans iterate.
@@ -434,6 +436,9 @@ namespace sysio {
 
       template <typename UnaryPredicate>
       bool any_of_block_connections(UnaryPredicate&& p) const;
+
+      /// @return true while c is in the connection table
+      bool contains(const connection_ptr& c) const;
 
    }; // connections_manager
 
@@ -5285,6 +5290,11 @@ namespace sysio {
       return connections.size();
    }
 
+   bool connections_manager::contains(const connection_ptr& c) const {
+      std::shared_lock g(connections_mtx);
+      return connections.get<by_connection>().contains(c);
+   }
+
    void connections_manager::add_supplied_peers(const vector<string>& peers ) {
       std::lock_guard g(connections_mtx);
       supplied_peers.insert( peers.begin(), peers.end() );
@@ -5328,11 +5338,14 @@ namespace sysio {
       }
    }
 
-   void connections_manager::add( connection_ptr c ) {
+   bool connections_manager::add( connection_ptr c ) {
       std::lock_guard g( connections_mtx );
+      if( !c->incoming() && find_connection_i( c->peer_address() ) )
+         return false;
       connections.insert( connection_detail{
          .host = c->incoming() ? std::nullopt : std::optional<std::string>{c->peer_address()},
          .c = std::move(c)} );
+      return true;
    }
 
    // called by API
@@ -5364,12 +5377,17 @@ namespace sysio {
       }
 
       connection_ptr c = std::make_shared<connection>( peer_address, listen_address );
+      // before the dial, which completes only for a connection in the table
+      if (!add(c)) {
+         return "already connected"; // added by another thread since the check above
+      }
       if (c->resolve_and_connect()) {
-         add(std::move(c));
          fc_dlog( p2p_conn_log, "Adding connection to {}", peer_address);
          return "added connection";
       }
 
+      std::lock_guard g( connections_mtx );
+      connections.get<by_connection>().erase( c );
       return "connection failed";
    }
 
@@ -5422,8 +5440,15 @@ namespace sysio {
       boost::asio::post(strand, [c, host, port]() {
          auto resolver = std::make_shared<tcp::resolver>( my_impl->thread_pool.get_executor() );
          resolver->async_resolve(host, port, boost::asio::bind_executor(c->strand,
-            [resolver, c, host, port]
+            [resolver, c, socket=c->socket, host, port]
             ( const boost::system::error_code& err, const tcp::resolver::results_type& results ) {
+               // a close during the resolve ends this dial, as it replaces the socket; a connection no longer in the
+               // table must not open a session, which nothing could find to close
+               if( socket != c->socket || !my_impl->connections.contains(c) ) {
+                  fc_dlog( p2p_conn_log, "Abandoning connect to {}:{}, connection - {} closed or removed",
+                           host, port, c->connection_id );
+                  return;
+               }
                if( !err ) {
                   c->connect( results );
                } else {
@@ -5533,12 +5558,6 @@ namespace sysio {
    void connections_manager::connection_monitor(const std::weak_ptr<connection>& from_connection) {
       size_t num_rm = 0;
       net_plugin::p2p_connection_counts counts;
-      // bp peer addresses whose producers have left scheduling proximity: outbound connections to
-      // them are pruned below (a supplied peer is never pruned). Always empty when auto bp
-      // peering is not enabled — a config check, no locks — so nodes not participating in bp
-      // gossip pay no per-connection cost (the empty() gate below short-circuits).
-      // Computed before acquiring connections_mtx (it takes the bp gossip mutexes).
-      const auto bp_addresses_to_drop = my_impl->gossip_bp_addresses_to_drop();
       auto cleanup = [&num_rm, this](vector<connection_ptr>&& reconnecting, vector<connection_ptr>&& removing) {
          for( auto& c : reconnecting ) {
             if (!c->resolve_and_connect()) {
@@ -5552,10 +5571,18 @@ namespace sysio {
             index.erase(c);
          }
       };
-      auto max_time = fc::time_point::now().safe_add(max_cleanup_time);
       std::vector<connection_ptr> reconnecting, removing;
       auto from = from_connection.lock();
       std::unique_lock g( connections_mtx );
+      // bp peer addresses whose producers have left scheduling proximity: outbound connections to
+      // them are pruned below (a supplied peer is never pruned). Always empty when auto bp
+      // peering is not enabled — a config check, no locks — so nodes not participating in bp
+      // gossip pay no per-connection cost (the empty() gate below short-circuits).
+      // Computed under the same hold of connections_mtx that prunes: a list computed before it could
+      // name a producer scheduled, and dialed, since.
+      const auto bp_addresses_to_drop = my_impl->gossip_bp_addresses_to_drop();
+      // from here, so that each pass gets to its first connection however long the list took
+      auto max_time = fc::time_point::now().safe_add(max_cleanup_time);
       auto& index = connections.get<by_connection>();
       auto it = (from ? index.find(from) : index.begin());
       if (it == index.end()) it = index.begin();
@@ -5581,8 +5608,7 @@ namespace sysio {
                         peer_addr, c->connection_id );
                c->close();
                ++num_rm;
-               removing.push_back(c);
-               ++it;
+               it = index.erase(it);
                continue;
             }
          }
