@@ -495,6 +495,22 @@ uint16_t unconnectable_loopback_port() {
 }
 
 /**
+ * Wait for the request @p thread sent to reach the server, which sets @p started. If it never does, join the thread and
+ * fail with its @p failure, when it stored one.
+ */
+void require_request_started(const std::atomic_bool& started, std::jthread& thread, const std::exception_ptr& failure) {
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(normal_timeout_ms);
+   while (!started.load() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+   if (started.load())
+      return;
+   thread.join();
+   if (failure)
+      std::rethrow_exception(failure);
+   BOOST_FAIL("the request did not reach the server");
+}
+
+/**
  * Wait until loopback @p port refuses connections; false if it is still not refusing after 1000 probes, about a second
  * on loopback. A listener that has just closed keeps accepting for a few milliseconds on the hosts described at
  * unconnectable_loopback_port.
@@ -857,8 +873,7 @@ BOOST_AUTO_TEST_CASE(synchronous_transport_lock_wait_is_deadline_bounded) {
          first_failure = std::current_exception();
       }
    });
-   while (!first_started.load())
-      std::this_thread::yield();
+   require_request_started(first_started, first, first_failure);
 
    const auto started = std::chrono::steady_clock::now();
    {
@@ -878,12 +893,15 @@ BOOST_AUTO_TEST_CASE(synchronous_transport_lock_wait_is_deadline_bounded) {
       std::rethrow_exception(first_failure);
 }
 
-/// A request cancelled while another holds the synchronous transport fails as cancelled.
+/// A request cancelled while another holds the synchronous transport fails as cancelled. It is cancelled on its second
+/// poll, after its first attempt at the lock has failed.
 BOOST_AUTO_TEST_CASE(synchronous_transport_lock_wait_is_cancellable) {
    std::atomic_bool first_started{false};
-   scripted_http_server server([&](tcp::socket& socket, const std::atomic_bool&) {
+   std::atomic_bool release_first{false};
+   scripted_http_server server([&](tcp::socket& socket, const std::atomic_bool& stop) {
       first_started = true;
-      std::this_thread::sleep_for(250ms);
+      while (!release_first.load() && !stop.load())
+         std::this_thread::sleep_for(1ms);
       (void)write_bytes(socket, "HTTP/1.1 200 OK\r\n"
                                 "Content-Length: 2\r\n"
                                 "Connection: close\r\n\r\n{}");
@@ -901,17 +919,19 @@ BOOST_AUTO_TEST_CASE(synchronous_transport_lock_wait_is_cancellable) {
          first_failure = std::current_exception();
       }
    });
-   while (!first_started.load())
-      std::this_thread::yield();
+   require_request_started(first_started, first, first_failure);
 
    fc::http::request_options cancelled = tls_request_options();
-   cancelled.cancel_check = [] { return true; };
+   uint32_t polls = 0;
+   cancelled.cancel_check = [&polls] { return ++polls > 1; };
    BOOST_CHECK_EXCEPTION(transport.perform(request, cancelled), fc::canceled_exception, [](const fc::exception& error) {
       const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
       return error.to_detail_string().find("cancelled while waiting for the synchronous transport") !=
                 std::string::npos &&
              failure && failure->kind == fc::http::failure_kind::cancelled;
    });
+   BOOST_CHECK_EQUAL(polls, 2u);
+   release_first = true;
    first.join();
    if (first_failure)
       std::rethrow_exception(first_failure);
