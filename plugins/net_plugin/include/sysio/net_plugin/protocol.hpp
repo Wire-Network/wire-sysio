@@ -30,6 +30,7 @@ namespace sysio {
       uint16_t              network_version = 0;    ///< network protocol version
       chain_id_type         chain_id;               ///< used to identify chain
       fc::sha256            node_id;                ///< used to identify peers and prevent self-connect
+      fc::sha256            auth_nonce;             ///< random for each session; a peer_auth_message to us covers it
       block_id_type         fork_db_root_id;        ///< irreversible block id
       block_id_type         fork_db_head_id;        ///< fork db head block id
       block_id_type         chain_head_id;          ///< controller's chain head
@@ -41,7 +42,7 @@ namespace sysio {
    /// see peer_auth.hpp
    struct peer_auth_message {
       chain::public_key_type  key;   ///< node's identity public key
-      chain::signature_type   sig;   ///< sign(sha256(remote_node_id || my_node_id || chain_id))
+      chain::signature_type   sig;   ///< sign(sha256(remote_node_id || my_node_id || chain_id || remote auth_nonce))
    };
 
 
@@ -223,7 +224,7 @@ namespace sysio {
 } // namespace sysio
 
 FC_REFLECT( sysio::handshake_message,
-            (network_version)(chain_id)(node_id)
+            (network_version)(chain_id)(node_id)(auth_nonce)
             (fork_db_root_id)(fork_db_head_id)(chain_head_id)
             (generation)(p2p_address)(agent) )
 FC_REFLECT( sysio::peer_auth_message, (key)(sig) )
