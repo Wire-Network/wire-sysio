@@ -658,6 +658,7 @@ public:
    // periodic monitor instead of a one-shot disconnect on the schedule-change edge means a
    // concurrent connect_to_active_bp_peers() working from a pre-change address snapshot can at
    // worst resurrect a connection until the next monitor pass, not permanently.
+   // Kept by schedule, not by active_bps, which connect_to_active_bp_peers() derives from it later.
    // Empty when auto bp peering is not enabled, so non-participating nodes pay no cost.
    address_set_t gossip_bp_addresses_to_drop() {
       if (!auto_bp_peering_enabled())
@@ -666,7 +667,7 @@ public:
       name_set_t keep_accounts;
       if (connect_bp_gossip_peers) {
          fc::lock_guard g(mtx);
-         keep_accounts = active_bps;
+         keep_accounts = active_schedule;
          keep_accounts.insert(pending_bps.begin(), pending_bps.end());
       } // else: dropped out of the bp gossip group, no bp peer connection is kept
 

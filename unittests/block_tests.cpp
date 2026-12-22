@@ -426,6 +426,125 @@ BOOST_FIXTURE_TEST_CASE( no_block_extensions_allowed_test, validating_tester ) {
                            });
 }
 
+namespace {
+
+/// A copy of `b` changed by `tamper` and re-signed by its producer.
+template <typename Tamper>
+signed_block_ptr resigned_copy(const signed_block_ptr& b, Tamper&& tamper) {
+   mutable_block_ptr copy_b = b->clone();
+   std::forward<Tamper>(tamper)(*copy_b);
+   const private_key_type key = base_tester::get_private_key(copy_b->producer, "active");
+   copy_b->producer_signatures = {key.sign(copy_b->calculate_id())};
+   return signed_block::create_signed_block(std::move(copy_b));
+}
+
+} // anonymous namespace
+
+// Header validation accepts a proposer policy diff only with its own block's timestamp and the version after that of
+// the last proposed schedule, whether that schedule is active, proposed or pending. The block as produced is accepted,
+// and its schedule becomes active on the validating node.
+BOOST_FIXTURE_TEST_CASE( proposer_policy_diff_header_validation_test, validating_tester ) try {
+   create_accounts( {"alice"_n, "bob"_n, "carol"_n} );
+   produce_block();
+
+   const auto head_state = [&]() -> block_state_ptr { return block_handle_accessor::get_bsp(head()); };
+
+   // Proposes `producers` in a block that is not pushed to the validating node, checks that header validation rejects
+   // the block re-signed with its diff version one lower or one higher, then pushes the block as produced.
+   const auto propose_and_check_version = [&](const std::vector<account_name>& producers) -> signed_block_ptr {
+      set_producers(producers);
+      const signed_block_ptr blk = produce_block_no_validation();
+      BOOST_TEST_REQUIRE( !!blk->new_proposer_policy_diff );
+      const uint32_t version = blk->new_proposer_policy_diff->version;
+      for (const uint32_t bad_version : {version - 1, version + 1}) {
+         BOOST_TEST_CONTEXT("version " << bad_version) {
+            const signed_block_ptr bad = resigned_copy(blk, [&](signed_block& sb) {
+               sb.new_proposer_policy_diff->version = bad_version;
+            });
+            BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad),
+                                   invalid_block_header_extension,
+                                   fc_exception_message_starts_with("new proposer policy version") );
+         }
+      }
+      validate_push_block(blk);
+      BOOST_TEST( validating_node->head().id() == blk->calculate_id() );
+      return blk;
+   };
+
+   // No schedule in flight: the version follows the active one.
+   const uint32_t active_version = control->active_producers().version;
+   const signed_block_ptr b = propose_and_check_version({"alice"_n});
+   const proposer_policy_diff& diff = *b->new_proposer_policy_diff;
+   BOOST_TEST( diff.version == active_version + 1 );
+   BOOST_TEST( diff.proposal_time == b->timestamp );
+   for (const uint32_t slot : {b->timestamp.slot - 1, b->timestamp.slot + 1}) {
+      BOOST_TEST_CONTEXT("proposal_time slot " << slot) {
+         const signed_block_ptr bad = resigned_copy(b, [&](signed_block& sb) {
+            sb.new_proposer_policy_diff->proposal_time = block_timestamp_type{slot};
+         });
+         BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad), invalid_block_header_extension,
+                                fc_exception_message_starts_with("new proposer policy proposal_time") );
+      }
+   }
+
+   // A schedule proposed in one round is active no later than the start of the round after next.
+   for (uint32_t i = 0; i < 3 * config::producer_repetitions; ++i) {
+      if (validating_node->active_producers().version == diff.version)
+         break;
+      produce_block();
+   }
+   BOOST_TEST( validating_node->active_producers().version == diff.version );
+   BOOST_TEST_REQUIRE( validating_node->active_producers().producers.size() == 1u );
+   BOOST_TEST( validating_node->active_producers().producers.front().producer_name == "alice"_n );
+   BOOST_TEST( head().producer() == "alice"_n );
+
+   // A schedule already proposed: the version follows the proposed one, not the active one.
+   set_producers( {"bob"_n} );
+   BOOST_TEST_REQUIRE( !!produce_block()->new_proposer_policy_diff );
+   BOOST_TEST_REQUIRE( !!head_state()->latest_proposed_proposer_policy );
+   const uint32_t proposed_version = head_state()->latest_proposed_proposer_policy->proposer_schedule.version;
+   BOOST_TEST( proposed_version == diff.version + 1 );
+   BOOST_TEST( propose_and_check_version({"alice"_n, "bob"_n})->new_proposer_policy_diff->version ==
+               proposed_version + 1 );
+
+   // Only a pending schedule: the version follows the pending one, not the active one.
+   for (uint32_t i = 0; i < 2 * config::producer_repetitions; ++i) {
+      if (head_state()->latest_pending_proposer_policy && !head_state()->latest_proposed_proposer_policy)
+         break;
+      produce_block();
+   }
+   BOOST_TEST_REQUIRE( !!head_state()->latest_pending_proposer_policy );
+   BOOST_TEST_REQUIRE( !head_state()->latest_proposed_proposer_policy );
+   const uint32_t pending_version = head_state()->latest_pending_proposer_policy->proposer_schedule.version;
+   BOOST_TEST( pending_version > validating_node->active_producers().version );
+   BOOST_TEST( propose_and_check_version({"carol"_n})->new_proposer_policy_diff->version == pending_version + 1 );
+} FC_LOG_AND_RETHROW()
+
+// Header validation accepts a finalizer policy diff only with the generation that follows its parent's.
+BOOST_FIXTURE_TEST_CASE( finalizer_policy_diff_generation_header_validation_test, validating_tester ) try {
+   create_accounts( {"alice"_n, "bob"_n} );
+   produce_block();
+
+   set_finalizers( {"alice"_n, "bob"_n} );
+   const signed_block_ptr b = produce_block_no_validation();
+   BOOST_TEST_REQUIRE( !!b->new_finalizer_policy_diff );
+   const uint32_t generation = b->new_finalizer_policy_diff->generation;
+
+   for (const uint32_t bad_generation : {generation - 1, generation + 1}) {
+      BOOST_TEST_CONTEXT("generation " << bad_generation) {
+         const signed_block_ptr bad = resigned_copy(b, [&](signed_block& sb) {
+            sb.new_finalizer_policy_diff->generation = bad_generation;
+         });
+         BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad), invalid_block_header_extension,
+                                fc_exception_message_starts_with("new finalizer policy generation") );
+      }
+   }
+
+   validate_push_block(b);
+   BOOST_TEST( validating_node->head().id() == b->calculate_id() );
+   produce_block();
+} FC_LOG_AND_RETHROW()
+
 BOOST_AUTO_TEST_CASE( transaction_receipt_digest_format_test )
 {
    // Golden-value test locking in the transaction_receipt digest format:

@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""Exercise the peer-authentication grace window, and sync after a redial, on raw sockets against nodeop.
+"""Exercise peer authentication, its grace window, and sync after a redial, on raw sockets against nodeop.
 
 Under ``allowed-connection specified`` a peer has one heartbeat timeout from the start of its
 session to send a valid peer_auth_message. An honest dialer can sign only after the acceptor's
-handshake reaches it, so a keepalive tick inside that round trip must not close it.
+handshake reaches it, so a keepalive tick inside that round trip must not close it. The dialer
+signs first; the acceptor signs only once the dialer has authenticated.
 
 * ``late_auth``: an incoming peer that authenticates after the node's first keepalive tick stays
-  connected.
+  connected, and the node signs for it only once it has authenticated.
 * ``auth_timeout``: an outgoing peer that never authenticates, whether silent or handshaking, is closed
   after the grace window with a retryable reason and redialed; a key rejected on receipt is never
-  redialed.
+  redialed. The node, dialing, signs once the acceptor's handshake arrives.
 * ``rejected_auth``: an unauthorized key, a mismatched key and an unrecoverable signature are each
   rejected as soon as they arrive.
 * ``redial_sync``: a node whose grace window closed its outgoing session redials, authenticates a
   producing peer, and syncs span after span from it.
 * ``redial_sync_any``: the same under the default ``allowed-connection any``, where no peer authenticates. The first
   session is refused because its peer opens it past generation 1.
+* ``replay``: a peer_auth_message from a closed session is rejected in a new session claiming the
+  same node id, which a signature over the new session's nonce authenticates.
+* ``missing_identity``: a node that requires peer authentication but has no peer-private-key to
+  authenticate with refuses to start.
 
 The peer signs with a stdlib-only secp256k1 implementation, since the CI image has no Python crypto
 package.
@@ -60,6 +65,8 @@ GRACE_EXPIRED_LOG = "Peer did not authenticate in time"
 UNAUTHORIZED_KEY_LOG = "Unauthorized peer key"
 KEY_MISMATCH_LOG = "Auth key mismatch"
 INVALID_SIGNATURE_LOG = "Invalid auth signature"
+SESSION_CLOSED_LOG = "closing"
+MISSING_IDENTITY_LOG = "At least one peer-private-key must accompany"
 SYNC_REQUEST_LOG = "requesting range"
 SYNC_PEER_DROPPED_LOG = "Unable to continue syncing at this time"
 
@@ -203,8 +210,21 @@ def launch_node(name, extra_args, genesis_path=None, identity=NODE_KEY_TEXT, tru
     return launch_nodeop(name, [*auth_args, *extra_args], genesis_path)
 
 
+def wait_for_session_log(node, peer, text):
+    """Wait for the node to log text for peer's session, which its log prefix names by peer's short node id."""
+    session = f' - {peer.short_node_id}" - '
+    deadline = time.monotonic() + RESPONSE_TIMEOUT_SECONDS
+    while not any(session in line and text in line for line in node_log(node).splitlines()):
+        assert time.monotonic() < deadline, \
+            f"Node did not log '{text}' for {peer.label}; see {node.data_dir / 'stderr.txt'}"
+        time.sleep(POLL_SECONDS)
+
+
 def run_late_auth(case_index, args):
-    """A dialer that authenticates after the acceptor's first keepalive tick must stay connected."""
+    """A dialer that authenticates after the acceptor's first keepalive tick must stay connected.
+
+    The acceptor signs for it only once it has authenticated.
+    """
     node, p2p_port = launch_node("late_auth", [])
     peer = None
     try:
@@ -220,9 +240,12 @@ def run_late_auth(case_index, args):
         assert peer.go_away is None and not peer.closed, (
             f"Node closed the dialer at its first keepalive tick, before it could authenticate "
             f"(go_away {peer.describe_go_away()})")
+        assert not peer.node_peer_auths, "Node signed for a dialer that had not authenticated"
 
         peer.send_peer_auth(TRUSTED_KEY.public_key, TRUSTED_KEY.sign(peer.auth_digest()))
         wait_for_log(node, AUTHENTICATED_LOG)
+        assert peer.run_until(lambda: peer.node_peer_auths, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
+            "Node did not sign once the dialer authenticated"
         peer.run_until(lambda: False, time.monotonic() + POST_AUTH_TICKS * KEEPALIVE_SECONDS)
         assert peer.go_away is None and not peer.closed, \
             f"Node closed the authenticated dialer (go_away {peer.describe_go_away()})"
@@ -265,6 +288,8 @@ def run_auth_timeout(case_index, args):
                 assert elapsed >= OUTGOING_HEARTBEAT_TIMEOUT_SECONDS - ACCEPT_ALLOWANCE_SECONDS, \
                     f"Node closed the {label} {elapsed:.2f}s into a {OUTGOING_HEARTBEAT_TIMEOUT_SECONDS}s grace window"
                 wait_for_log(node, GRACE_EXPIRED_LOG, closes)
+                if handshakes:
+                    assert peer.node_peer_auths, "Node, dialing, did not sign once the acceptor's handshake arrived"
                 redial_deadline = (peer.go_away_time + REDIAL_CLEANUP_PERIODS * CONNECTION_CLEANUP_PERIOD_SECONDS +
                                    SCHEDULING_ALLOWANCE_SECONDS)
                 connection = accept_connection(listener, node, redial_deadline)
@@ -411,12 +436,75 @@ def run_redial_sync_any(case_index, args):
     check_redial_sync("redial_sync_any", case_index, args, launch_nodeop, launch_nodeop, open_past_first_generation)
 
 
+def run_replay(case_index, args):
+    """A peer_auth_message from a closed session does not authenticate a new session claiming the same node id.
+
+    A signature over the new session's nonce does.
+    """
+    node, p2p_port = launch_node("replay", [])
+    try:
+        chain_id = wait_for_chain_id(node)
+        first = open_incoming(p2p_port, chain_id, "first session")
+        captured = RawPeer.peer_auth_body(TRUSTED_KEY.public_key, TRUSTED_KEY.sign(first.auth_digest()))
+        try:
+            first.send_peer_auth_body(captured)
+            wait_for_log(node, AUTHENTICATED_LOG)
+        finally:
+            first.close()
+        # Closing, the first session no longer counts as a duplicate of the next, which claims its node id.
+        wait_for_session_log(node, first, SESSION_CLOSED_LOG)
+
+        replayed = open_incoming(p2p_port, chain_id, "replayed session", node_id=first.node_id)
+        try:
+            replayed.send_peer_auth_body(captured)
+            assert replayed.run_until(lambda: replayed.go_away is not None,
+                                      time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
+                "Node did not reject a peer_auth_message replayed from a closed session"
+            assert replayed.go_away is GoAwayReason.authentication, \
+                f"Replayed peer_auth_message drew go_away {replayed.describe_go_away()}"
+            assert node_log(node).count(AUTHENTICATED_LOG) == 1, "Node authenticated a replayed peer_auth_message"
+            # The node admits one session per host, so the next one waits for this close.
+            assert replayed.run_until(lambda: replayed.closed, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
+                "Node did not close the replayed session"
+        finally:
+            replayed.close()
+
+        fresh = open_incoming(p2p_port, chain_id, "fresh session", node_id=first.node_id)
+        try:
+            fresh.send_peer_auth(TRUSTED_KEY.public_key, TRUSTED_KEY.sign(fresh.auth_digest()))
+            wait_for_log(node, AUTHENTICATED_LOG, 2)
+            assert fresh.run_until(lambda: fresh.node_peer_auths, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
+                f"Node did not sign for the freshly authenticated session (go_away {fresh.describe_go_away()})"
+        finally:
+            fresh.close()
+        Utils.Print("PASS: replay, a closed session's peer_auth_message is rejected and a fresh one accepted")
+    finally:
+        stop_node(node, args)
+
+
+def run_missing_identity(case_index, args):
+    """Requiring peer authentication without a peer-private-key fails startup, whichever policy requires it."""
+    policies = {"producers": [], "specified": ["--peer-key", json.dumps(TRUSTED_KEY_TEXT[0])]}
+    for policy, extra_args in policies.items():
+        node, _ = launch_nodeop(f"missing_identity/{policy}", ["--allowed-connection", policy, *extra_args])
+        try:
+            exit_code = node.popenProc.wait(timeout=STARTUP_TIMEOUT_SECONDS)
+            assert exit_code != 0, f"{policy}: node without a peer-private-key exited cleanly"
+            assert MISSING_IDENTITY_LOG in node_log(node), \
+                f"{policy}: node did not log the missing peer-private-key; see {node.data_dir / 'stderr.txt'}"
+        finally:
+            stop_node(node, args)
+    Utils.Print("PASS: missing_identity, a node without a peer-private-key refuses to require authentication")
+
+
 CASES = {
     "late_auth": run_late_auth,
     "auth_timeout": run_auth_timeout,
     "rejected_auth": run_rejected_auth,
     "redial_sync": run_redial_sync,
     "redial_sync_any": run_redial_sync_any,
+    "replay": run_replay,
+    "missing_identity": run_missing_identity,
 }
 
 

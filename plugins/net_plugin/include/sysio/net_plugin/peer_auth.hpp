@@ -13,18 +13,22 @@
 /// The authentication exchange works as follows:
 ///
 ///   1. Both peers exchange `handshake_message`, which contains each node's
-///      random `node_id` and the `chain_id`.
+///      random `node_id`, an `auth_nonce` drawn at random for the session,
+///      and the `chain_id`.
 ///
-///   2. If `needs_auth()` is true, each peer computes an authentication digest:
+///   2. If `needs_auth()` is true, each peer signs, for the other:
 ///
-///          digest = SHA-256(remote_node_id || my_node_id || chain_id)
+///          digest = SHA-256(verifier_node_id || signer_node_id || chain_id || verifier_auth_nonce)
 ///
-///      The argument order is asymmetric — each side places the *remote* node
-///      first.  This means A's digest differs from B's, preventing an attacker
-///      from replaying A's signed message back to A as if it came from B.
+///      The verifier's node id comes first, so the digest a peer signs differs
+///      from the one it verifies, and its own signature sent back to it fails.
+///      The verifier's nonce is new each session, so a signature from another
+///      session fails.
 ///
-///   3. Each peer signs the digest with its configured private key and sends
-///      `peer_auth_message{public_key, signature}` to the other side.
+///   3. The dialer signs once the responder's handshake arrives. The responder
+///      signs only after the dialer's signature verifies, so it signs nothing
+///      for a peer that has not authenticated. Each sends
+///      `peer_auth_message{public_key, signature}`.
 ///
 ///   4. The receiver recomputes the expected digest (from its own perspective),
 ///      recovers the signer from the signature, checks it matches the claimed
@@ -72,23 +76,28 @@ namespace sysio::peer_auth {
       Any = 1 << 2
    };
 
-   /// Compute the authentication digest for peer-to-peer authentication.
-   /// digest = SHA-256(remote_node_id || my_node_id || chain_id)
-   /// Note: argument order matters — each peer puts the remote node first,
-   /// producing asymmetric digests that prevent replay attacks.
-   inline fc::sha256 compute_auth_digest(const fc::sha256&    remote_node_id,
-                                         const fc::sha256&    my_node_id,
-                                         const chain_id_type& chain_id) {
+   /// Compute the digest a peer_auth_message signs, from the signer to the verifier.
+   /// digest = SHA-256(verifier_node_id || signer_node_id || chain_id || verifier_auth_nonce)
+   /// @param verifier_node_id    node id of the peer that verifies the signature
+   /// @param signer_node_id      node id of the peer that signs
+   /// @param chain_id            chain both peers are on
+   /// @param verifier_auth_nonce auth_nonce of the verifier's session, from its handshake
+   inline fc::sha256 compute_auth_digest(const fc::sha256&    verifier_node_id,
+                                         const fc::sha256&    signer_node_id,
+                                         const chain_id_type& chain_id,
+                                         const fc::sha256&    verifier_auth_nonce) {
       fc::sha256::encoder enc;
-      fc::raw::pack(enc, remote_node_id);
-      fc::raw::pack(enc, my_node_id);
+      fc::raw::pack(enc, verifier_node_id);
+      fc::raw::pack(enc, signer_node_id);
       fc::raw::pack(enc, chain_id);
+      fc::raw::pack(enc, verifier_auth_nonce);
       return enc.result();
    }
 
    /// Returns true once `grace` has passed since the session started; a peer that has not
-   /// authenticated by then is closed. An honest dialer can sign only after the acceptor's
-   /// handshake reaches it, about one round trip into the session, so `grace` must exceed a round trip.
+   /// authenticated by then is closed. An honest dialer signs once the acceptor's handshake reaches it,
+   /// about one round trip into the session, and the acceptor once the dialer's signature reaches it,
+   /// about two round trips into the dialer's session, so `grace` must exceed two round trips.
    /// @param session_start start of the session, or `time_point::min()` when no session is open
    /// @param now           time of the check; earlier than `session_start` if taken before a reconnect
    /// @param grace         time allowed to authenticate; net_plugin uses the heartbeat timeout
