@@ -447,7 +447,7 @@ function publishCargoCrate(dir: string): void {
  *
  * The registries are independent: the cargo crate publishes to CodeArtifact
  * over the OIDC-minted registry token, the npm packages publish to npmjs.org
- * with NPM_TOKEN. One registry's credential failing must not withhold the
+ * via npm trusted publishing (OIDC). One registry's credential failing must not withhold the
  * bundles the other registry would have accepted — every consumer of the
  * generated types is blocked until its OWN registry carries the new version,
  * and a re-run heals the registry that failed without re-publishing the one
