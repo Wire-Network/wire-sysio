@@ -865,12 +865,53 @@ BOOST_AUTO_TEST_CASE(synchronous_transport_lock_wait_is_deadline_bounded) {
       fc::task::deadline_scope deadline(fc::time_point::now() + fc::milliseconds(50));
       BOOST_CHECK_EXCEPTION(
          transport.perform(request, tls_request_options()), fc::timeout_exception, [](const fc::exception& error) {
-            return error.to_detail_string().find("waiting for the synchronous transport") != std::string::npos;
+            const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+            return error.to_detail_string().find("waiting for the synchronous transport") != std::string::npos &&
+                   failure && failure->kind == fc::http::failure_kind::timeout_total;
          });
    }
    BOOST_CHECK_LT(
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
       max_test_elapsed_ms);
+   first.join();
+   if (first_failure)
+      std::rethrow_exception(first_failure);
+}
+
+/// A request cancelled while another holds the synchronous transport fails as cancelled.
+BOOST_AUTO_TEST_CASE(synchronous_transport_lock_wait_is_cancellable) {
+   std::atomic_bool first_started{false};
+   scripted_http_server server([&](tcp::socket& socket, const std::atomic_bool&) {
+      first_started = true;
+      std::this_thread::sleep_for(250ms);
+      (void)write_bytes(socket, "HTTP/1.1 200 OK\r\n"
+                                "Content-Length: 2\r\n"
+                                "Connection: close\r\n\r\n{}");
+   });
+   fc::http::transport transport;
+   const fc::http::request request{
+      .method = fc::http::request_method::get,
+      .target = server_url(server),
+   };
+   std::exception_ptr first_failure;
+   std::jthread first([&] {
+      try {
+         (void)transport.perform(request, tls_request_options());
+      } catch (...) {
+         first_failure = std::current_exception();
+      }
+   });
+   while (!first_started.load())
+      std::this_thread::yield();
+
+   fc::http::request_options cancelled = tls_request_options();
+   cancelled.cancel_check = [] { return true; };
+   BOOST_CHECK_EXCEPTION(transport.perform(request, cancelled), fc::canceled_exception, [](const fc::exception& error) {
+      const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+      return error.to_detail_string().find("cancelled while waiting for the synchronous transport") !=
+                std::string::npos &&
+             failure && failure->kind == fc::http::failure_kind::cancelled;
+   });
    first.join();
    if (first_failure)
       std::rethrow_exception(first_failure);
@@ -2365,9 +2406,13 @@ BOOST_AUTO_TEST_CASE(post_sync_reports_an_unparseable_error_response) {
 
    BOOST_CHECK_EXCEPTION(client.post_sync(server_url(server), fc::variant(fc::mutable_variant_object())), fc::exception,
                          [](const fc::exception& error) {
+                            const std::optional<fc::http::request_failure> failure =
+                               fc::http::request_failure_of(error);
                             return error.to_detail_string().find(
                                       "Request failed with 500 response, but response was not parseable") !=
-                                   std::string::npos;
+                                      std::string::npos &&
+                                   failure && failure->kind == fc::http::failure_kind::http_status &&
+                                   failure->status == 500u;
                          });
 }
 
@@ -2380,7 +2425,11 @@ BOOST_AUTO_TEST_CASE(post_sync_reports_a_missing_url) {
 
    BOOST_CHECK_EXCEPTION(
       client.post_sync(server_url(server), fc::variant(fc::mutable_variant_object())), fc::exception,
-      [](const fc::exception& error) { return error.to_detail_string().find("URL not found") != std::string::npos; });
+      [](const fc::exception& error) {
+         const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+         return error.to_detail_string().find("URL not found") != std::string::npos && failure &&
+                failure->kind == fc::http::failure_kind::http_status && failure->status == 404u;
+      });
 }
 
 /// An unbounded download clears an expired metadata deadline before reusing the connection.

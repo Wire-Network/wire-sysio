@@ -86,16 +86,16 @@ public:
                   cancelled = true;
                }
                if (cancelled) {
-                  FC_THROW_EXCEPTION(fc::canceled_exception,
-                                     "Outbound HTTP request cancelled while waiting for the synchronous transport");
+                  throw_request_failure({.kind = failure_kind::cancelled},
+                                        "Outbound HTTP request cancelled while waiting for the synchronous transport");
                }
 
                auto wait_for = cancellation_poll_interval;
                if (deadline) {
                   const auto remaining = *deadline - time_point::now();
                   if (remaining.count() <= 0) {
-                     FC_THROW_EXCEPTION(
-                        fc::timeout_exception,
+                     throw_request_failure(
+                        {.kind = failure_kind::timeout_total},
                         "Outbound HTTP total request deadline expired while waiting for the synchronous transport");
                   }
                   wait_for = std::min(wait_for, std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -110,8 +110,8 @@ public:
          if (options.timeouts.total) {
             const auto elapsed = time_point::now() - started;
             if (elapsed >= *options.timeouts.total) {
-               FC_THROW_EXCEPTION(
-                  fc::timeout_exception,
+               throw_request_failure(
+                  {.kind = failure_kind::timeout_total},
                   "Outbound HTTP total request deadline expired while waiting for the synchronous transport");
             }
             options.timeouts.total = *options.timeouts.total - elapsed;
@@ -341,6 +341,7 @@ variant http_client::post_sync(const url& dest, const variant& payload, const ti
          result = json::from_string(response.body);
       } catch (...) {}
    }
+   const http::request_failure status_failure{.kind = http::failure_kind::http_status, .status = response.status};
    if (response.status == http::internal_server_error_status) {
       exception_ptr remote;
       try {
@@ -355,9 +356,8 @@ variant http_client::post_sync(const url& dest, const variant& payload, const ti
       } catch (...) {}
       if (remote)
          remote->rethrow();
-      FC_THROW("Request failed with 500 response, but response was not parseable");
+      http::throw_request_failure(status_failure, "Request failed with 500 response, but response was not parseable");
    }
-   const http::request_failure status_failure{.kind = http::failure_kind::http_status, .status = response.status};
    if (response.status == http::not_found_status)
       http::throw_request_failure(status_failure, "URL not found");
    if (boost::beast::http::to_status_class(response.status) != boost::beast::http::status_class::successful)
