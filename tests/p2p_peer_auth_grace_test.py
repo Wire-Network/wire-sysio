@@ -17,6 +17,8 @@ signs first; the acceptor signs only once the dialer has authenticated.
   producing peer, and syncs span after span from it.
 * ``replay``: a peer_auth_message from a closed session is rejected in a new session claiming the
   same node id, which a signature over the new session's nonce authenticates.
+* ``missing_identity``: a node that requires peer authentication but has no peer-private-key to
+  authenticate with refuses to start.
 
 The peer signs with a stdlib-only secp256k1 implementation, since the CI image has no Python crypto
 package.
@@ -61,6 +63,7 @@ UNAUTHORIZED_KEY_LOG = "Unauthorized peer key"
 KEY_MISMATCH_LOG = "Auth key mismatch"
 INVALID_SIGNATURE_LOG = "Invalid auth signature"
 SESSION_CLOSED_LOG = "closing"
+MISSING_IDENTITY_LOG = "At least one peer-private-key must accompany"
 SYNC_REQUEST_LOG = "requesting range"
 SYNC_PEER_DROPPED_LOG = "Unable to continue syncing at this time"
 
@@ -454,12 +457,28 @@ def run_replay(case_index, args):
         stop_node(node, args)
 
 
+def run_missing_identity(case_index, args):
+    """Requiring peer authentication without a peer-private-key fails startup, whichever policy requires it."""
+    policies = {"producers": [], "specified": ["--peer-key", json.dumps(TRUSTED_KEY_TEXT[0])]}
+    for policy, extra_args in policies.items():
+        node, _ = launch_nodeop(f"missing_identity/{policy}", ["--allowed-connection", policy, *extra_args])
+        try:
+            exit_code = node.popenProc.wait(timeout=STARTUP_TIMEOUT_SECONDS)
+            assert exit_code != 0, f"{policy}: node without a peer-private-key exited cleanly"
+            assert MISSING_IDENTITY_LOG in node_log(node), \
+                f"{policy}: node did not log the missing peer-private-key; see {node.data_dir / 'stderr.txt'}"
+        finally:
+            stop_node(node, args)
+    Utils.Print("PASS: missing_identity, a node without a peer-private-key refuses to require authentication")
+
+
 CASES = {
     "late_auth": run_late_auth,
     "auth_timeout": run_auth_timeout,
     "rejected_auth": run_rejected_auth,
     "redial_sync": run_redial_sync,
     "replay": run_replay,
+    "missing_identity": run_missing_identity,
 }
 
 

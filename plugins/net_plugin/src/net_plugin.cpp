@@ -4325,14 +4325,11 @@ namespace sysio {
 
    // called from connection strand
    void connection::send_peer_auth() {
+      // plugin_initialize requires a peer-private-key when peers must authenticate, so there is a key to sign with
       const chain::public_key_type auth_key = my_impl->get_authentication_key();
-      if( auth_key != chain::public_key_type() ) {
-         const fc::sha256 digest =
-            peer_auth::compute_auth_digest(conn_node_id, my_impl->node_id, my_impl->chain_id, peer_auth_nonce);
-         const chain::signature_type sig = my_impl->sign_compact(auth_key, digest);
-         if( sig != chain::signature_type() )
-            enqueue( net_message(peer_auth_message{.key = auth_key, .sig = sig}) );
-      }
+      const fc::sha256 digest =
+         peer_auth::compute_auth_digest(conn_node_id, my_impl->node_id, my_impl->chain_id, peer_auth_nonce);
+      enqueue( net_message(peer_auth_message{.key = auth_key, .sig = my_impl->sign_compact(auth_key, digest)}) );
       send_gossip_bp_peers_initial_message();
    }
 
@@ -4870,7 +4867,7 @@ namespace sysio {
            "   myprod,myhostname2.com:9876,[2001:0db8:85a3:0000:0000:8a2e:0370:7334]"
            )
          ( "agent-name", bpo::value<string>()->default_value("Wire Agent"), "The name supplied to identify this node amongst the peers.")
-         ( "allowed-connection", bpo::value<vector<string>>()->multitoken()->default_value({"any"}, "any"), "Can be 'any' or 'producers' or 'specified' or 'none'. If 'specified', peer-key must be specified at least once. If only 'producers', peer-key is not required. 'producers' and 'specified' may be combined.")
+         ( "allowed-connection", bpo::value<vector<string>>()->multitoken()->default_value({"any"}, "any"), "Can be 'any' or 'producers' or 'specified' or 'none'. If 'specified', peer-key must be specified at least once. If only 'producers', peer-key is not required. 'producers' and 'specified' may be combined, and both require a peer-private-key.")
          ( "peer-key", bpo::value<vector<string>>()->composing()->multitoken(), "Optional public key of peer allowed to connect.  May be used multiple times.")
          ( "peer-private-key", bpo::value<vector<string>>()->composing()->multitoken(),
            "Tuple of [PublicKey, WIF private key] (may specify multiple times)")
@@ -5055,6 +5052,12 @@ namespace sysio {
                auth_config.private_keys[key_id_to_wif_pair.first] = fc::crypto::private_key::from_string( key_id_to_wif_pair.second );
             }
          }
+
+         // Peers that authenticate to this node require it to authenticate to them.
+         SYS_ASSERT( !auth_config.needs_auth() || !auth_config.private_keys.empty(),
+                     plugin_config_exception,
+                     "At least one peer-private-key must accompany 'allowed-connection=producers' or "
+                     "'allowed-connection=specified'" );
 
          chain_id = chain_plug->get_chain_id();
          fc::rand_pseudo_bytes( node_id.data(), node_id.data_size());
