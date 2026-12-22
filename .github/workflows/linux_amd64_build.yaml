@@ -148,9 +148,14 @@ jobs:
     timeout-minutes: 360
     container:
       image: ${{fromJSON(needs.platform-cache.outputs.platforms)[matrix.platform].image}}
+      # The CI image lives in the org's ghcr.io/wire-network/builders package,
+      # which the platform-cache job above reads and pushes with this repo's
+      # own job token, so the workflow's ephemeral token with the top-level
+      # `packages: read` grant is enough to pull it; no long-lived PAT is
+      # needed (SEC-112).
       credentials:
-        username: dev-wire
-        password: ${{ secrets.GH_TOKEN_DEV }}
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
       # Fork PR code must not see the shared runner's host dumps; same-repository and non-PR runs retain debug access.
       # SEC-112 tracks enforcing the protected workflow revision at the runner-group boundary.
       options: >-
@@ -225,7 +230,7 @@ jobs:
       # resolved tag is recorded in build-metadata.json and, downstream, in the
       # release's wire-sysio-versions-<version>.json.
       #
-      # Wire-Network/wire-cdt is public, so no GH_TOKEN_DEV is required here; the
+      # Wire-Network/wire-cdt is public, so no credential is required here; the
       # workflow's own GITHUB_TOKEN is passed as GH_TOKEN purely to lift the
       # unauthenticated rate limit. The .cicd/platforms images bake the GitHub
       # CLI (see the gh block in each Dockerfile), so `gh release download` does
@@ -676,11 +681,14 @@ jobs:
       - name: Setup wire-cdt version
         id: versions
         env:
-          GH_TOKEN: ${{secrets.GH_TOKEN_DEV}}
+          # Wire-Network/wire-cdt is public: the workflow's own ephemeral token
+          # only lifts the unauthenticated rate limit, like the release-download
+          # step below (SEC-112 retired the GH_TOKEN_DEV PAT this used to hold).
+          GH_TOKEN: ${{ github.token }}
           # Untrusted workflow_dispatch overrides are passed as environment variables and are
           # NEVER interpolated into the script body. GitHub expands ${{ }} before bash parses the
           # script, so interpolating an override directly would let a value such as $(...) run as
-          # shell code in trusted CI that holds GH_TOKEN_DEV (WSA-094 / SEC-094). As env vars the
+          # shell code in trusted CI that holds a GitHub token (WSA-094 / SEC-094). As env vars the
           # values are inert data: bash does not re-evaluate command substitution found inside a
           # variable's value. github.ref is likewise read via env and quoted.
           WIRE_CDT_RELEASE: ${{ inputs.wire-cdt-release }}
