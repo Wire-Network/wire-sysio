@@ -1,5 +1,5 @@
 /// Cross-contract dispatch tests for accepted OPP envelopes: LIQ intake,
-/// node-owner registration, source binding, and inert retired payloads.
+/// node-owner registration, source binding, and blocked unsupported payloads.
 
 #include <boost/test/unit_test.hpp>
 #include <sysio/testing/tester.hpp>
@@ -191,18 +191,18 @@ name twelve_character_name(size_t index) {
 }
 
 /// Encode a decodable envelope whose serialised size is EXACTLY `target_bytes`, padded with a
-/// single OPERATORS attestation (an outbound-only roster echo that dispatch drops with no
+/// single malformed SYNDICATE_LIQ attestation (its handler refuses the payload without a
 /// value-bearing effect). Probe once with `target_bytes` of padding to measure the fixed protobuf
 /// overhead, then rebuild with the pad shrunk by that overhead: at sizes near the 32 KiB envelope cap every nested length
 /// prefix and the `data_size` varint sit in the same 3-byte width band (16 KiB .. 2 MiB), so the
 /// second pass lands exactly on target — the final REQUIRE pins it.
 std::vector<char> encode_envelope_padded_to(uint32_t epoch_index, size_t target_bytes) {
    auto probe = encode_envelope_with_one_attestation(
-      epoch_index, sysio::opp::types::ATTESTATION_TYPE_OPERATORS, std::string(target_bytes, 'x'));
+      epoch_index, sysio::opp::types::ATTESTATION_TYPE_SYNDICATE_LIQ, std::string(target_bytes, 'x'));
    BOOST_REQUIRE_GT(probe.size(), target_bytes);
    const size_t overhead = probe.size() - target_bytes;
    auto padded = encode_envelope_with_one_attestation(
-      epoch_index, sysio::opp::types::ATTESTATION_TYPE_OPERATORS,
+      epoch_index, sysio::opp::types::ATTESTATION_TYPE_SYNDICATE_LIQ,
       std::string(target_bytes - overhead, 'x'));
    BOOST_REQUIRE_EQUAL(target_bytes, padded.size());
    return padded;
@@ -220,34 +220,6 @@ std::vector<char> em_uncompressed_pubkey_bytes(const fc::crypto::public_key& pk)
    const auto& shim = pk.get<fc::em::public_key_shim>();
    auto uncompressed = shim.unwrapped().serialize_uncompressed();
    return std::vector<char>(uncompressed.begin(), uncompressed.end());
-}
-
-/// Encode an OperatorAction attestation payload (schema).
-/// `chain_code` and `amount.token_code` are slug_name-packed uint64 values.
-std::string encode_operator_action(
-   sysio::opp::attestations::OperatorAction_ActionType action_type,
-   sysio::opp::types::ChainKind op_address_chain,
-   const std::vector<char>& op_pubkey_bytes,
-   uint64_t chain_code_v,
-   uint64_t token_code_v,
-   int64_t amount)
-{
-   sysio::opp::attestations::OperatorAction oa;
-   oa.set_action_type(action_type);
-
-   auto* op_address = oa.mutable_op_address();
-   op_address->set_kind(op_address_chain);
-   op_address->set_address(op_pubkey_bytes.data(), op_pubkey_bytes.size());
-
-   oa.set_chain_code(chain_code_v);
-
-   auto* amt = oa.mutable_amount();
-   amt->set_token_code(token_code_v);
-   amt->set_amount(amount);
-
-   std::string out;
-   oa.SerializeToString(&out);
-   return out;
 }
 
 /// Extract the raw 33-byte compressed point from a K1 `public_key` (no variant-index prefix) --
@@ -338,28 +310,6 @@ std::string encode_liq_yield(uint64_t chain_code_v, uint64_t token_code_v, int64
 
    std::string out;
    report.SerializeToString(&out);
-   return out;
-}
-
-/// Encode a DesyndicateLIQ attestation payload — a depot -> outpost type; the tests echo one
-/// inbound to prove the depot drops it.
-std::string encode_desyndicate_liq(uint64_t chain_code_v,
-                                   sysio::opp::types::ChainKind user_kind,
-                                   const std::vector<char>& user_pubkey,
-                                   uint64_t token_code_v, int64_t amount, uint64_t request_id)
-{
-   sysio::opp::attestations::DesyndicateLIQ desynd;
-   desynd.set_chain_code(chain_code_v);
-   auto* user = desynd.mutable_user();
-   user->set_kind(user_kind);
-   user->set_address(user_pubkey.data(), user_pubkey.size());
-   auto* amt = desynd.mutable_amount();
-   amt->set_token_code(token_code_v);
-   amt->set_amount(amount);
-   desynd.set_request_id(request_id);
-
-   std::string out;
-   desynd.SerializeToString(&out);
    return out;
 }
 
@@ -945,6 +895,78 @@ public:
    std::vector<char> uwrit_op_eth_pubkey;
 };
 
+/// One source-authorized order for mixed-envelope and upgrade-retry dispatch regressions.
+class swap_order_dispatch_tester : public sysio_dispatch_tester {
+public:
+   static constexpr auto SWAP_ACCOUNT = "sysio.swap"_n;
+   static constexpr auto KEEPER = "orders.keep"_n;
+   static constexpr auto ORDER_TABLE = "swaporders"_n;
+   static constexpr uint64_t ORDER_ID = 1;
+   static constexpr uint64_t MIN_NATIVE = 10;
+   static constexpr uint64_t ORDER_LIFETIME_SEC = 3600;
+   abi_serializer order_abi;
+
+   /// Propose one real ETH-to-Solana order funded by the fixture's linked source wallet.
+   void setup_swap_order() {
+      bootstrap_for_dispatch();
+      setup_liq_for_dispatch();
+      create_accounts({SWAP_ACCOUNT, KEEPER});
+      produce_blocks();
+      deploy(SWAP_ACCOUNT, contracts::swap_wasm(), contracts::swap_abi(), order_abi);
+      BOOST_REQUIRE_EQUAL(success(), push(CHAINS_ACCOUNT, chains_abi, CHAINS_ACCOUNT, "regchain"_n,
+         mvo()("kind", CHAIN_KIND_SVM)("code", "SOLANA")("external_chain_id", 1)
+              ("name", "Solana")("description", std::string{})
+              ("outpost", sysio_system::test_support::no_outpost_mvo())));
+      BOOST_REQUIRE_EQUAL(success(), regtoken(TOKEN_KIND_LIQ, "LIQSOL", "SOLANA", CHAIN_KIND_SVM));
+      const auto sol = symbol::from_string("9,LIQSOL");
+      BOOST_REQUIRE_EQUAL(success(), push(LIQ_ACCOUNT, liq_abi, LIQ_ACCOUNT, "create"_n,
+         mvo()("sym", sol)("chain_code", codename_mvo("SOLANA"))("token_code", codename_mvo("LIQSOL"))));
+      BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, order_abi, UWRIT_OP, "allowswap"_n,
+         mvo()("holder", UWRIT_OP)("keeper", KEEPER)));
+      const uint64_t deadline = control->pending_block_time().sec_since_epoch() + ORDER_LIFETIME_SEC;
+      BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, order_abi, KEEPER, "proposeord"_n,
+         mvo()("holder", UWRIT_OP)("keeper", KEEPER)("id", ORDER_ID)("input", asset(LIQ_UNIT, LIQETH_SYM))
+              ("min_return", asset(LIQ_UNIT, sol))("max_fee", LIQ_UNIT)
+              ("destination", mvo()("linked_key", std::vector<char>(32, 'a'))
+                 ("token_account", std::vector<char>(32, 'b'))("pool", std::vector<char>(32, 'c'))
+                 ("terms_id", std::vector<char>(32)) ("min_native", MIN_NATIVE)("deadline", deadline))));
+      start_dispatch_chain();
+   }
+
+   /// Read the order as raw bytes so a blocked dispatch must preserve every field.
+   std::vector<char> raw_order() {
+      return get_row_by_id(SWAP_ACCOUNT, UWRIT_OP, ORDER_TABLE, ORDER_ID);
+   }
+
+   /// Decode the real order row for accepted approval and revision assertions.
+   fc::variant order() {
+      const auto raw = raw_order();
+      BOOST_REQUIRE(!raw.empty());
+      return order_abi.binary_to_variant("order_record", raw, fixture_abi_yield_function());
+   }
+
+   /// Lower the proposed minimum, then authorize the order using its original committed terms.
+   std::vector<typed_attestation> swap_messages() {
+      const auto terms = order()["destination"]["terms_id"].as<std::vector<char>>();
+      sysio::opp::attestations::SwapOrderUpdate update;
+      update.set_order_id(ORDER_ID);
+      update.set_terms_id(terms.data(), terms.size());
+      update.mutable_approver()->set_kind(CHAIN_KIND_EVM);
+      update.mutable_approver()->set_address(uwrit_op_eth_pubkey.data(), uwrit_op_eth_pubkey.size());
+      update.set_revision(1);
+      update.set_min_return(LIQ_UNIT / 2);
+      update.set_min_native(MIN_NATIVE);
+      sysio::opp::attestations::SwapOrderApproval approval;
+      approval.set_order_id(ORDER_ID);
+      approval.set_terms_id(terms.data(), terms.size());
+      *approval.mutable_approver() = update.approver();
+      approval.mutable_credit()->set_amount(LIQ_UNIT);
+      approval.mutable_credit()->set_token_code(fc::slug_name{"LIQETH"}.value);
+      return {{ATTESTATION_TYPE_SWAP_ORDER_UPDATE, update.SerializeAsString()},
+              {ATTESTATION_TYPE_SWAP_ORDER_APPROVAL, approval.SerializeAsString()}};
+   }
+};
+
 // ---- Tests ----
 
 BOOST_AUTO_TEST_SUITE(sysio_dispatch_tests)
@@ -1051,9 +1073,24 @@ BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio
       return typed_attestation{ATTESTATION_TYPE_SWAP_ORDER_UPDATE, message.SerializeAsString()};
    };
    const auto exact = approval(3, terms(3), origin_key, LIQ_UNIT, token_code);
+   auto wrong_family_approval = exact;
+   SwapOrderApproval wrong_approval;
+   BOOST_REQUIRE(wrong_approval.ParseFromString(wrong_family_approval.second));
+   wrong_approval.mutable_approver()->set_kind(CHAIN_KIND_SVM);
+   wrong_family_approval.second = wrong_approval.SerializeAsString();
+   auto wrong_family_update = update(1, LIQ_UNIT / 2);
+   SwapOrderUpdate wrong_update;
+   BOOST_REQUIRE(wrong_update.ParseFromString(wrong_family_update.second));
+   wrong_update.mutable_approver()->set_kind(CHAIN_KIND_SVM);
+   wrong_family_update.second = wrong_update.SerializeAsString();
+
    const auto unlinked_key = em_pubkey_bytes(fc::crypto::private_key::generate(
       fc::crypto::private_key::key_type::em).get_public_key());
    const auto trace = deliver_trace(dispatch_chain, encode_envelope_with_mixed_attestations(current_epoch(), {
+      {ATTESTATION_TYPE_SWAP_ORDER_APPROVAL, std::string(1, '\x0a')},
+      {ATTESTATION_TYPE_SWAP_ORDER_UPDATE, std::string(1, '\x0a')},
+      wrong_family_approval,
+      wrong_family_update,
       approval(1, terms(1), origin_key, LIQ_UNIT, token_code),
       approval(2, terms(2), origin_key, LIQ_UNIT, token_code),
       approval(3, terms(3), origin_key, LIQ_UNIT - 1, token_code),
@@ -1073,7 +1110,8 @@ BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio
    BOOST_REQUIRE(trace && !trace->except);
    std::string console;
    for (const auto& at : trace->action_traces) console += at.console;
-   for (const auto reason : {"keeper grant revoked", "order expired", "credit below order input",
+   for (const auto reason : {"invalid swap payload", "wrong source key family",
+                              "keeper grant revoked", "order expired", "credit below order input",
                               "wrong source chain or token", "unlinked source key", "no matching order",
                               "stale revision", "no matching proposed order", "revision does not lower an applicable minimum"}) {
       BOOST_CHECK_MESSAGE(console.find(reason) != std::string::npos, reason << " missing from " << console);
@@ -1114,7 +1152,7 @@ BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio
    BOOST_CHECK_EQUAL(liq_balance(holder), 0); // Approval authorizes the order and never mints.
 } FC_LOG_AND_RETHROW()
 
-BOOST_FIXTURE_TEST_CASE(dispatch_silently_drops_out_of_scope_types, sysio_dispatch_tester) { try {
+BOOST_FIXTURE_TEST_CASE(dispatch_blocks_out_of_scope_types, sysio_dispatch_tester) { try {
    bootstrap_for_dispatch();
 
    const auto eth_code = fc::slug_name{"ETH"}.value;
@@ -1124,12 +1162,17 @@ BOOST_FIXTURE_TEST_CASE(dispatch_silently_drops_out_of_scope_types, sysio_dispat
       sysio::opp::types::ATTESTATION_TYPE_OPERATORS,
       std::string{});
 
+   const auto attseq_before = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "attseq"_n, 0);
    BOOST_REQUIRE_EQUAL(success(), deliver(/*chain_code=*/eth_code, envelope));
 
    auto op = get_operator(UWRIT_OP);
    BOOST_REQUIRE(!op.is_null());
    const auto& balances = op["balances"].get_array();
    BOOST_REQUIRE_EQUAL(0u, balances.size());
+   BOOST_REQUIRE(!get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, eth_code).empty());
+   BOOST_REQUIRE(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outpcons"_n, eth_code).empty());
+   // The blocked envelope must leave the attestation ID allocator unchanged.
+   BOOST_REQUIRE(attseq_before == get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "attseq"_n, 0));
 } FC_LOG_AND_RETHROW() }
 
 // A second `deliver` from the SAME operator for the same outpost+epoch must REVERT, not land as a
@@ -1144,7 +1187,7 @@ BOOST_FIXTURE_TEST_CASE(deliver_duplicate_from_same_operator_reverts, sysio_disp
    start_dispatch_chain();
    auto envelope = encode_envelope_with_one_attestation(
       current_epoch(),
-      sysio::opp::types::ATTESTATION_TYPE_OPERATORS,
+      sysio::opp::types::ATTESTATION_TYPE_SYNDICATE_LIQ,
       std::string{});
 
    BOOST_REQUIRE_EQUAL(success(), deliver(/*chain_code=*/eth_code, envelope));
@@ -1530,7 +1573,7 @@ BOOST_FIXTURE_TEST_CASE(dispatch_existing_node_owner_name_rejects_without_blocki
 } FC_LOG_AND_RETHROW() }
 
 // Only ATTESTATION_TYPE_NODE_OWNER_REG reaches the node-owner handler. The outbound-only types
-// (OPERATORS, BATCH_OPERATOR_GROUPS) are dropped on receipt even when
+// (OPERATORS, BATCH_OPERATOR_GROUPS) block dispatch even when
 // the payload is a well-formed NodeOwnerRegistration from the node-owner source outpost: a payload
 // that would register CLAIM_ACCOUNT under the real type must leave no owner row and no audit row.
 BOOST_FIXTURE_TEST_CASE(outbound_only_types_never_reach_node_owner_dispatch, sysio_dispatch_tester) { try {
@@ -1557,6 +1600,8 @@ BOOST_FIXTURE_TEST_CASE(outbound_only_types_never_reach_node_owner_dispatch, sys
 
    BOOST_CHECK(get_nodeowner(CLAIM_ACCOUNT).is_null());
    BOOST_CHECK(get_nodeownerreg(CLAIM_ACCOUNT).is_null());
+   BOOST_REQUIRE(!get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, eth_code).empty());
+   BOOST_CHECK(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outpcons"_n, eth_code).empty());
 } FC_LOG_AND_RETHROW() }
 
 /// One slot and two fresh-name claims must commit the first, reject the second, and keep epochs moving.
@@ -1930,17 +1975,10 @@ BOOST_FIXTURE_TEST_CASE(chkcons_advances_without_a_treasury, sysio_dispatch_test
 
    // operators_per_epoch == 1, so a single delivery is a strict majority of the group; apply_consensus
    // records the outpcons row for ETH at epoch0.
-   auto operator_payload = encode_operator_action(
-      sysio::opp::attestations::OperatorAction::ACTION_TYPE_DEPOSIT_REQUEST,
-      sysio::opp::types::CHAIN_KIND_EVM,
-      uwrit_op_eth_pubkey,
-      /*chain_code_v=*/ eth_code,
-      /*token_code_v=*/ eth_code,
-      /*amount=*/ 1'000'000);
    auto envelope = encode_envelope_with_one_attestation(
       epoch0,
-      sysio::opp::types::ATTESTATION_TYPE_OPERATOR_ACTION,
-      operator_payload);
+      sysio::opp::types::ATTESTATION_TYPE_SYNDICATE_LIQ,
+      std::string(1, '\x0a'));
    BOOST_REQUIRE_EQUAL(success(), deliver(/*chain_code=*/eth_code, envelope));
    produce_blocks();   // land the deliver in its own block (this fixture's push does not)
 
@@ -2052,7 +2090,7 @@ BOOST_FIXTURE_TEST_CASE(deliveries_wait_for_the_chains_genesis, sysio_dispatch_t
    const auto eth_code = fc::slug_name{"ETH"}.value;
    const auto outpcons = [&] { return get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outpcons"_n, eth_code); };
    const auto envelope_for = [&](uint32_t epoch) {
-      return encode_envelope_with_one_attestation(epoch, sysio::opp::types::ATTESTATION_TYPE_OPERATORS,
+      return encode_envelope_with_one_attestation(epoch, sysio::opp::types::ATTESTATION_TYPE_SYNDICATE_LIQ,
                                                   std::string{});
    };
    BOOST_REQUIRE_EQUAL(0u, current_epoch());
@@ -2111,17 +2149,10 @@ BOOST_FIXTURE_TEST_CASE(forged_delivery_does_not_strand_chkcons, sysio_dispatch_
    start_dispatch_chain();
    const uint32_t epoch0 = current_epoch();
 
-   auto operator_payload = encode_operator_action(
-      sysio::opp::attestations::OperatorAction::ACTION_TYPE_DEPOSIT_REQUEST,
-      sysio::opp::types::CHAIN_KIND_EVM,
-      uwrit_op_eth_pubkey,
-      /*chain_code_v=*/ eth_code,
-      /*token_code_v=*/ eth_code,
-      /*amount=*/ 1'000'000);
    const auto valid = encode_envelope_with_one_attestation(
       epoch0,
-      sysio::opp::types::ATTESTATION_TYPE_OPERATOR_ACTION,
-      operator_payload);
+      sysio::opp::types::ATTESTATION_TYPE_SYNDICATE_LIQ,
+      std::string(1, '\x0a'));
 
    // A forged copy: corrupt payload_checksum so the semantic header no longer recomputes.
    std::vector<char> forged;
@@ -2164,8 +2195,8 @@ BOOST_FIXTURE_TEST_CASE(forged_delivery_does_not_strand_chkcons, sysio_dispatch_
 // AuthX-linked or not: sysio.synd holds every syndication as an item of the accepted envelope,
 // minted into its own sysio.liq row, and no account is credited at intake. The per-outpost sequence
 // is consumed only by a message that is held -- a replay is dropped, a gap is admitted. A malformed
-// payload and an echoed DESYNDICATE_LIQ are dropped too, nothing aborts the envelope, and after the
-// last attestation sysio.msgch closes the envelope with one `closeenv`.
+// payload is refused by its supported handler. After the last attestation sysio.msgch closes
+// the envelope with one `closeenv`.
 BOOST_FIXTURE_TEST_CASE(msgch_routes_syndicate_liq_to_synd,
                         sysio_dispatch_tester) { try {
    bootstrap_for_dispatch();
@@ -2187,8 +2218,6 @@ BOOST_FIXTURE_TEST_CASE(msgch_routes_syndicate_liq_to_synd,
       {ATTESTATION_TYPE_SYNDICATE_LIQ,   encode_syndicate_liq(eth, EVM, uwrit_op_eth_pubkey, liqeth, 4 * LIQ_UNIT, 2)},
       // not a SyndicateLIQ at all
       {ATTESTATION_TYPE_SYNDICATE_LIQ,   std::string(1, '\x0a')},
-      // a depot -> outpost type echoed back inbound
-      {ATTESTATION_TYPE_DESYNDICATE_LIQ, encode_desyndicate_liq(eth, EVM, uwrit_op_eth_pubkey, liqeth, 1 * LIQ_UNIT, 77)},
       // a gap after the last admitted sequence is fine
       {ATTESTATION_TYPE_SYNDICATE_LIQ,   encode_syndicate_liq(eth, EVM, uwrit_op_eth_pubkey, liqeth, 1 * LIQ_UNIT, 9)},
    });
@@ -2258,9 +2287,8 @@ BOOST_FIXTURE_TEST_CASE(msgch_routes_syndicate_liq_to_synd,
    BOOST_CHECK_EQUAL(9 * LIQ_UNIT, liq_balance(SYND_ACCOUNT));
 } FC_LOG_AND_RETHROW() }
 
-// Retired payloads must be inert and must not prevent current LIQ traffic in
-// the same envelope from reaching the syndication contract.
-BOOST_FIXTURE_TEST_CASE(retired_attestations_do_not_mutate_collateral_or_block_liq,
+// Retired payloads block the whole envelope, preserving current LIQ obligations for an upgrade.
+BOOST_FIXTURE_TEST_CASE(retired_attestations_block_liq_without_consuming_it,
                         sysio_dispatch_tester) { try {
    bootstrap_for_dispatch();
    setup_liq_for_dispatch();
@@ -2318,9 +2346,11 @@ BOOST_FIXTURE_TEST_CASE(retired_attestations_do_not_mutate_collateral_or_block_l
    BOOST_CHECK(get_wtdw(0).is_null());
    BOOST_CHECK(get_dclaim_row("unmapped"_n, "unmapped_token", 1).is_null());
    BOOST_CHECK(get_dclaim_row("pclaims"_n, "pending_claim", UWRIT_OP.to_uint64_t()).is_null());
-   BOOST_REQUIRE_EQUAL(1u, synd_items().size());
-   BOOST_CHECK_EQUAL(LIQ_UNIT, liq_supply());
-   BOOST_CHECK_EQUAL(LIQ_UNIT, liq_balance(SYND_ACCOUNT));
+   BOOST_REQUIRE(synd_items().empty());
+   BOOST_CHECK_EQUAL(0, liq_supply());
+   BOOST_CHECK_EQUAL(0, liq_balance(SYND_ACCOUNT));
+   BOOST_REQUIRE(!get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, eth).empty());
+   BOOST_REQUIRE(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outpcons"_n, eth).empty());
 } FC_LOG_AND_RETHROW() }
 
 // sysio.msgch forwards each message's outpost custody total verbatim as the last argument of
@@ -2507,8 +2537,8 @@ BOOST_FIXTURE_TEST_CASE(liq_yield_is_held_by_synd_and_refusals_are_dropped,
    BOOST_CHECK_NE(std::string::npos, console.find("sysio.synd::onyield: DROP -- replayed sequence"));
 } FC_LOG_AND_RETHROW() }
 
-// Review Focus 3: an envelope whose attestations carry no syndication value -- here an echoed
-// DESYNDICATE_LIQ and syndication messages msgch itself drops -- sends sysio.synd nothing, not even
+// An envelope of supported syndication messages refused by their payload-specific rules
+// sends sysio.synd nothing, not even
 // a `closeenv`, and leaves no row there.
 BOOST_FIXTURE_TEST_CASE(an_envelope_without_syndication_value_touches_synd_not_at_all,
                         sysio_dispatch_tester) { try {
@@ -2522,8 +2552,6 @@ BOOST_FIXTURE_TEST_CASE(an_envelope_without_syndication_value_touches_synd_not_a
    constexpr auto EVM = ChainKind::CHAIN_KIND_EVM;
    start_dispatch_chain();
    const auto env = encode_envelope_with_mixed_attestations(current_epoch(), {
-      {ATTESTATION_TYPE_DESYNDICATE_LIQ,
-       encode_desyndicate_liq(eth, EVM, uwrit_op_eth_pubkey, liqeth, 1 * LIQ_UNIT, 77)},
       {ATTESTATION_TYPE_SYNDICATE_LIQ,   encode_syndicate_liq(eth, EVM, uwrit_op_eth_pubkey, usdceth, 1 * LIQ_UNIT, 1)},
       {ATTESTATION_TYPE_LIQ_YIELD,       encode_liq_yield(solana, liqeth, 1 * LIQ_UNIT, 2, 1)},
    });
@@ -2761,11 +2789,8 @@ BOOST_FIXTURE_TEST_CASE(a_desyndication_return_expires_after_the_outposts_next_a
       }
       return rows;
    };
-   // An attestation the depot drops: the outpost's envelopes only have to reach consensus here.
-   const std::vector<typed_attestation> filler{
-      {ATTESTATION_TYPE_OPERATOR_ACTION,
-       encode_operator_action(sysio::opp::attestations::OperatorAction::ACTION_TYPE_DEPOSIT_REQUEST,
-                              ChainKind::CHAIN_KIND_EVM, uwrit_op_eth_pubkey, eth, eth, 1'000'000)}};
+   // A supported handler refuses malformed data; these envelopes only have to reach consensus.
+   const std::vector<typed_attestation> filler{{ATTESTATION_TYPE_SYNDICATE_LIQ, std::string(1, '\x0a')}};
 
    start_dispatch_chain();
    const uint32_t first_epoch = current_epoch();
@@ -3096,4 +3121,177 @@ BOOST_FIXTURE_TEST_CASE(funded_import_claims_link_and_settle, sysio_dispatch_tes
    BOOST_REQUIRE_EQUAL(Imported, balance(CLAIM_ACCOUNT));
    BOOST_REQUIRE_EQUAL(0, balance(DCLAIM_ACCOUNT));
 }
+/// A handler-capable upgrade resumes a pending LIQ snapshot atomically and cannot mint it twice.
+BOOST_FIXTURE_TEST_CASE(pending_liq_snapshot_dispatches_value_once, sysio_dispatch_tester) { try {
+   bootstrap_for_dispatch();
+   setup_liq_for_dispatch();
+   start_dispatch_chain();
+   const uint32_t epoch = current_epoch();
+   const auto eth = fc::slug_name{"ETH"}.value;
+   const auto liqeth = fc::slug_name{"LIQETH"}.value;
+   const auto raw = encode_envelope_with_one_attestation(epoch, ATTESTATION_TYPE_SYNDICATE_LIQ,
+      encode_syndicate_liq(eth, CHAIN_KIND_EVM, uwrit_op_eth_pubkey, liqeth, LIQ_UNIT, 1));
+   const auto checksum = fc::sha256::hash(raw.data(), raw.size());
+   // Model the durable pending state at the moment an upgrade supplies the missing handler.
+   const auto pending = mvo()("chain_code", eth)("epoch_index", epoch)
+      ("winning_checksum", checksum)("raw_data", raw);
+   sysio_system::test_support::write_kv_row(*this, MSGCH_ACCOUNT, "inpending"_n, eth,
+      msgch_abi.variant_to_binary("pending_inbound_entry", pending, fixture_abi_yield_function()));
+   BOOST_REQUIRE_EQUAL(success(), chkcons());
+   produce_blocks();
+   BOOST_REQUIRE(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, eth).empty());
+   BOOST_REQUIRE_EQUAL(1u, synd_items().size());
+   BOOST_REQUIRE_EQUAL(LIQ_UNIT, liq_supply());
+   BOOST_REQUIRE_EQUAL("WAITING", synd_envelope("ETH", "LIQETH", epoch)["state"].as_string());
+   const auto accepted = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outpcons"_n, eth);
+   BOOST_REQUIRE(!accepted.empty());
+   BOOST_REQUIRE_EQUAL(success(), push(MSGCH_ACCOUNT, msgch_abi, MSGCH_ACCOUNT, "evalcons"_n,
+      mvo()("chain_code", eth)("epoch_index", epoch)));
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(1u, synd_items().size());
+   BOOST_REQUIRE_EQUAL(LIQ_UNIT, liq_supply());
+   BOOST_CHECK(accepted == get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outpcons"_n, eth));
+} FC_LOG_AND_RETHROW() }
+
+/// An outbound-only conversion entry prevents both new inbound handlers from partially applying.
+BOOST_AUTO_TEST_CASE(unsupported_conversion_blocks_swap_approval_and_update) { try {
+   for (const bool approval_first : {false, true}) {
+      BOOST_TEST_CONTEXT("approval first " << approval_first) {
+         swap_order_dispatch_tester t;
+         t.setup_swap_order();
+         auto messages = t.swap_messages();
+         if (approval_first) std::reverse(messages.begin(), messages.end());
+         messages.insert(messages.begin() + 1, {ATTESTATION_TYPE_AUTO_CONVERT_LIQ, {}});
+         const auto raw = encode_envelope_with_mixed_attestations(t.current_epoch(), messages);
+         const auto order_before = t.raw_order();
+         const auto attseq_before = t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "attseq"_n, 0);
+         const auto delivery = t.deliver_trace(t.dispatch_chain, raw);
+         BOOST_REQUIRE(delivery && !delivery->except);
+         t.produce_blocks();
+         const auto pending = t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "inpending"_n, t.dispatch_chain);
+         BOOST_REQUIRE(!pending.empty());
+         for (unsigned retry = 0; retry < 2; ++retry) {
+            BOOST_REQUIRE_EQUAL(t.success(), t.chkcons());
+            t.produce_blocks();
+            BOOST_CHECK(order_before == t.raw_order());
+            BOOST_CHECK(pending == t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "inpending"_n, t.dispatch_chain));
+            BOOST_CHECK(attseq_before == t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "attseq"_n, 0));
+            BOOST_REQUIRE(t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "outpcons"_n, t.dispatch_chain).empty());
+            BOOST_REQUIRE_EQUAL(0, t.liq_supply());
+         }
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
+/// Even privileged account authorization cannot replace the conversion producer's inline sender.
+BOOST_FIXTURE_TEST_CASE(auto_conversion_queue_requires_swap_inline_sender, swap_order_dispatch_tester) { try {
+   setup_swap_order();
+   for (const name caller : {MSGCH_ACCOUNT, SWAP_ACCOUNT}) {
+      BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: invalid inline sender"),
+         push(MSGCH_ACCOUNT, msgch_abi, caller, "queueout"_n,
+            mvo()("chain_code", dispatch_chain)
+                 ("attest_type", magic_enum::enum_integer(ATTESTATION_TYPE_AUTO_CONVERT_LIQ))
+                 ("data", std::vector<char>{})));
+      produce_blocks();
+   }
+} FC_LOG_AND_RETHROW() }
+
+/// A handler-capable upgrade must dispatch the new swap types once from the pinned bytes.
+BOOST_FIXTURE_TEST_CASE(pending_swap_snapshot_dispatches_approval_and_update_once, swap_order_dispatch_tester) { try {
+   setup_swap_order();
+   const uint32_t epoch = current_epoch();
+   const auto raw = encode_envelope_with_mixed_attestations(epoch, swap_messages());
+   const auto pending = mvo()("chain_code", dispatch_chain)("epoch_index", epoch)
+      ("winning_checksum", fc::sha256::hash(raw.data(), raw.size()))("raw_data", raw);
+   sysio_system::test_support::write_kv_row(*this, MSGCH_ACCOUNT, "inpending"_n, dispatch_chain,
+      msgch_abi.variant_to_binary("pending_inbound_entry", pending, fixture_abi_yield_function()));
+   const auto retry = push_trace(MSGCH_ACCOUNT, msgch_abi, BATCHOP, "chkcons"_n,
+      mvo()("chain_code", dispatch_chain));
+   BOOST_REQUIRE(retry && !retry->except);
+   BOOST_CHECK(synd_actions(retry).empty());
+   produce_blocks();
+   const auto accepted = order();
+   BOOST_REQUIRE_EQUAL("pending", accepted["status"].as_string());
+   BOOST_REQUIRE_EQUAL(1u, accepted["revision"].as_uint64());
+   BOOST_REQUIRE_EQUAL(LIQ_UNIT / 2, accepted["min_return"].as<asset>().get_amount());
+   BOOST_REQUIRE_EQUAL(0, liq_supply());
+   BOOST_REQUIRE(get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "inpending"_n, dispatch_chain).empty());
+   const auto order_after = raw_order();
+   const auto attseq_after = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "attseq"_n, 0);
+   BOOST_REQUIRE_EQUAL(success(), push(MSGCH_ACCOUNT, msgch_abi, MSGCH_ACCOUNT, "evalcons"_n,
+      mvo()("chain_code", dispatch_chain)("epoch_index", epoch)));
+   produce_blocks();
+   BOOST_CHECK(order_after == raw_order());
+   BOOST_CHECK(attseq_after == get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "attseq"_n, 0));
+} FC_LOG_AND_RETHROW() }
+
+/// Every schema type without a depot handler, plus raw future and retired types, blocks all
+/// value-bearing effects. Indices span messages, and repeated permissionless retries retain bytes.
+BOOST_AUTO_TEST_CASE(unsupported_types_preserve_the_whole_envelope) { try {
+   constexpr int32_t future_type = 65000;
+   constexpr int32_t retired_type = 60950;
+   constexpr std::array<int32_t, 9> unsupported_types{
+      magic_enum::enum_integer(ATTESTATION_TYPE_UNSPECIFIED),
+      magic_enum::enum_integer(ATTESTATION_TYPE_OPERATOR_ACTION),
+      magic_enum::enum_integer(ATTESTATION_TYPE_OPERATORS),
+      magic_enum::enum_integer(ATTESTATION_TYPE_BATCH_OPERATOR_GROUPS),
+      magic_enum::enum_integer(ATTESTATION_TYPE_DESYNDICATE_LIQ),
+      magic_enum::enum_integer(ATTESTATION_TYPE_NODE_OWNER_RESULT),
+      magic_enum::enum_integer(ATTESTATION_TYPE_AUTO_CONVERT_LIQ), future_type, retired_type};
+   for (const int32_t raw_type : unsupported_types) {
+      BOOST_TEST_CONTEXT("raw type " << raw_type) {
+         sysio_dispatch_tester t;
+         t.bootstrap_for_dispatch();
+         t.setup_liq_for_dispatch();
+         t.start_dispatch_chain();
+         const auto eth = fc::slug_name{"ETH"}.value;
+         const auto liqeth = fc::slug_name{"LIQETH"}.value;
+         const uint32_t epoch = t.current_epoch();
+         const auto intake = encode_syndicate_liq(eth, CHAIN_KIND_EVM, t.uwrit_op_eth_pubkey, liqeth, t.LIQ_UNIT, 1);
+         const auto bytes = encode_envelope_with_mixed_attestations(epoch,
+            {{ATTESTATION_TYPE_SYNDICATE_LIQ, intake}}, {}, {}, {raw_type});
+         sysio::opp::Envelope env;
+         BOOST_REQUIRE(env.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+         // Message zero carries supported value. Message one starts with the unsupported entry.
+         const auto unsupported = env.messages(0).payload().attestations(0);
+         env.mutable_messages(0)->mutable_payload()->mutable_attestations()->DeleteSubrange(0, 1);
+         oracle::finalize_header(*env.mutable_messages(0), {}, ENVELOPE_TIMESTAMP_MS);
+         const auto previous = env.messages(0).header().message_id();
+         auto* second = env.add_messages();
+         second->mutable_payload()->set_version(MESSAGE_PAYLOAD_VERSION);
+         *second->mutable_payload()->add_attestations() = unsupported;
+         auto* suffix = second->mutable_payload()->add_attestations();
+         suffix->set_type(ATTESTATION_TYPE_SYNDICATE_LIQ);
+         suffix->set_data(encode_syndicate_liq(eth, CHAIN_KIND_EVM, t.uwrit_op_eth_pubkey, liqeth, t.LIQ_UNIT, 2));
+         suffix->set_data_size(static_cast<uint32_t>(suffix->data().size()));
+         oracle::finalize_header(*second, previous, ENVELOPE_TIMESTAMP_MS);
+         const auto raw = serialize_envelope(env);
+         const auto outbound_before = t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "outenvelopes"_n, eth);
+         const auto attseq_before = t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "attseq"_n, 0);
+         const auto delivery = t.deliver_trace(eth, raw);
+         BOOST_REQUIRE(delivery && !delivery->except);
+         BOOST_CHECK_NE(std::string::npos, t.all_console(delivery).find("index=1 decoded_type="));
+         t.produce_blocks();
+         const auto pending_before = t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "inpending"_n, eth);
+         BOOST_REQUIRE(!pending_before.empty());
+         const auto pinned = t.msgch_abi.binary_to_variant("pending_inbound_entry", pending_before,
+                                                          t.fixture_abi_yield_function());
+         BOOST_REQUIRE(pinned["raw_data"].as<std::vector<char>>() == raw);
+         BOOST_REQUIRE_EQUAL(fc::sha256::hash(raw.data(), raw.size()).str(), pinned["winning_checksum"].as_string());
+         for (unsigned retry = 0; retry < 2; ++retry) {
+            BOOST_REQUIRE_EQUAL(t.success(), t.chkcons());
+            t.produce_blocks();
+            BOOST_CHECK(pending_before == t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "inpending"_n, eth));
+            BOOST_REQUIRE_EQUAL(epoch, t.current_epoch());
+            BOOST_REQUIRE(t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "outpcons"_n, eth).empty());
+            BOOST_REQUIRE(attseq_before == t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "attseq"_n, 0));
+            BOOST_REQUIRE(t.synd_items().empty());
+            BOOST_REQUIRE_EQUAL(0, t.liq_supply());
+            BOOST_REQUIRE(t.get_envelope(1)["raw_data"].as<std::vector<char>>() == raw);
+            BOOST_REQUIRE(outbound_before == t.get_row_by_id(t.MSGCH_ACCOUNT, t.MSGCH_ACCOUNT, "outenvelopes"_n, eth));
+         }
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -479,3 +479,14 @@ of a `newnameduser` trace. The external `nodeownreg` payload is unchanged.
 Deploy the new-account-only Hub and Tools companions with this pair. Existing
 memberships and historical audit reason values remain readable; this update does
 not remediate previously bound links or release escrowed NFTs.
+
+## Strict depot inbound attestation dispatch
+
+`sysio.msgch` adds the independent `inpending` table; no existing row layout or action signature
+changes. Deploy its new WASM and ABI together. A blocked majority envelope keeps the source chain
+in its current epoch and retains its exact bytes and checksum, even if operator eligibility changes.
+After installing a handler-capable upgrade, retry `sysio.msgch::chkcons(chain_code)`. A blocked
+dispute keeps its existing vote/pause state and is retried through `sysio.chalg::chkdispute`.
+Do not roll back to a contract that ignores `inpending` while this table contains a winner: the old
+code could re-tally a different envelope or consume a type without handling it. Inspect `inpending`
+and the dispatch diagnostic before coordinating source/destination upgrades.

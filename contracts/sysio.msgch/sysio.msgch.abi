@@ -418,6 +418,28 @@
             ]
         },
         {
+            "name": "pending_inbound_entry",
+            "base": "",
+            "fields": [
+                {
+                    "name": "chain_code",
+                    "type": "uint64"
+                },
+                {
+                    "name": "epoch_index",
+                    "type": "uint32"
+                },
+                {
+                    "name": "winning_checksum",
+                    "type": "checksum256"
+                },
+                {
+                    "name": "raw_data",
+                    "type": "bytes"
+                }
+            ]
+        },
+        {
             "name": "queue_report_entry",
             "base": "",
             "fields": [
@@ -630,6 +652,14 @@
                     "table_id": 45782
                 }
             ]
+        },
+        {
+            "name": "inpending",
+            "type": "pending_inbound_entry",
+            "index_type": "i64",
+            "key_names": ["chain_code"],
+            "key_types": ["uint64"],
+            "table_id": 12836
         },
         {
             "name": "messages",

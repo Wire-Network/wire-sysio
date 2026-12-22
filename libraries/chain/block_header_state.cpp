@@ -350,9 +350,17 @@ void finish_next(const block_header_state& prev,
    evaluate_proposer_policies_for_promotion(prev, next_header_state);
 
    if (hdr.new_proposer_policy_diff) {
-      // called when assembling the block
+      // A proposed policy carries its own block's timestamp and the next schedule version, as assembly sets them.
+      const proposer_policy_diff& diff          = *hdr.new_proposer_policy_diff;
+      const proposer_policy&      last_proposed = prev.get_last_proposed_proposer_policy();
+      SYS_ASSERT(diff.proposal_time == hdr.timestamp, invalid_block_header_extension,
+                 "new proposer policy proposal_time {} does not match block timestamp {}",
+                 diff.proposal_time, hdr.timestamp);
+      const uint32_t next_version = last_proposed.proposer_schedule.version + 1;
+      SYS_ASSERT(diff.version == next_version, invalid_block_header_extension,
+                 "new proposer policy version {} is not the next version {}", diff.version, next_version);
       next_header_state.latest_proposed_proposer_policy =
-         std::make_shared<proposer_policy>(prev.get_last_proposed_proposer_policy().apply_diff(*hdr.new_proposer_policy_diff));
+         std::make_shared<proposer_policy>(last_proposed.apply_diff(diff));
    }
 
    // finality_core
@@ -382,14 +390,15 @@ void finish_next(const block_header_state& prev,
    finalizer_policy new_finalizer_policy;
 
    if (hdr.new_finalizer_policy_diff) {
-      new_finalizer_policy = prev.get_last_proposed_finalizer_policy().apply_diff(*hdr.new_finalizer_policy_diff);
+      const finalizer_policy_diff& diff = *hdr.new_finalizer_policy_diff;
+      SYS_ASSERT(diff.generation == prev.finalizer_policy_generation + 1, invalid_block_header_extension,
+                 "new finalizer policy generation {} is not the next generation after {}",
+                 diff.generation, prev.finalizer_policy_generation);
+      new_finalizer_policy = prev.get_last_proposed_finalizer_policy().apply_diff(diff);
 
       // a new `finalizer_policy` was proposed in this block, and is present in the header for this new block.
       // Add this new proposal to the `proposed_finalizer_policies` which tracks the in-flight proposals.
       // ------------------------------------------------------------------------------------------------
-      SYS_ASSERT(new_finalizer_policy.generation > prev.finalizer_policy_generation, invalid_block_header_extension,
-                 "new finalizer policy generation {} not greater than previous {}",
-                 new_finalizer_policy.generation, prev.finalizer_policy_generation);
       next_header_state.finalizer_policy_generation = new_finalizer_policy.generation;
       next_header_state.proposed_finalizer_policies.emplace_back(
          std::make_pair(next_header_state.block_num(), std::make_shared<finalizer_policy>(new_finalizer_policy)));
