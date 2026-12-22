@@ -48,7 +48,6 @@ constexpr auto self_inline_receipt_msg = "syndication receipts require a self in
 constexpr auto outpost_token_not_found_msg = "outpost token not found";
 constexpr auto custody_incident_not_found_msg = "custody incident not found";
 constexpr auto custody_still_below_outstanding_msg = "custody still below outstanding";
-constexpr auto outstanding_return_not_found_msg = "outstanding return not found";
 constexpr auto return_request_id_space_exhausted_msg = "return request id space exhausted";
 
 
@@ -1425,22 +1424,34 @@ void synd::reconcile(sysio::slug_name chain_code, sysio::slug_name token_code, u
    incidents.erase(key);
 }
 
-void synd::refundreturn(uint64_t request_id) {
+void synd::refundreturn(uint64_t request_id, name holder, sysio::slug_name token_code, uint64_t amount) {
    require_auth(SYSTEM_ACCOUNT);
-   returns_t pending(get_self());
    const return_key key{request_id};
-   const auto row = pending.try_get(key);
-   check(row.has_value(), outstanding_return_not_found_msg);
-   // Before the outpost consumes the envelope carrying the return, the depot cannot stop its payout: a queued
-   // DESYNDICATE_LIQ still ships, and a shipped one is paid or stored when the outpost processes it. A refund then
-   // would pay the holder twice.
-   check(row->sent_epoch >= first_sent_epoch, "return not yet sent to its outpost");
-   check(row->sent_epoch <= consumed_epoch(row->chain_code),
-         "outpost has not consumed the envelope carrying this return");
-   // The erase and mint share one transaction: any mint failure restores the outstanding obligation.
-   pending.erase(key);
-   action(active_of(get_self()), LIQ_ACCOUNT, mint_action,
-          std::make_tuple(row->holder, row->token_code, row->amount)).send();
+   refunds_t        refunds(get_self());
+   check(!refunds.contains(key), "return already refunded");
+
+   returns_t pending(get_self());
+   if (const auto row = pending.try_get(key)) {
+      check(row->holder == holder && row->token_code == token_code && row->amount == amount,
+            "refund does not match the outstanding return");
+      // Before the outpost consumes the envelope carrying the return, the depot cannot stop its payout: a queued
+      // DESYNDICATE_LIQ still ships, and a shipped one is paid or stored when the outpost processes it. A refund
+      // then would pay the holder twice.
+      check(row->sent_epoch >= first_sent_epoch, "return not yet sent to its outpost");
+      check(row->sent_epoch <= consumed_epoch(row->chain_code),
+            "outpost has not consumed the envelope carrying this return");
+      pending.erase(key);
+   } else {
+      // Only a refund or `expire_consumed_returns` erases a row, and a refund leaves a receipt, so the outpost has
+      // consumed the envelope of an issued id with neither.
+      const synd_counters counters = syndcounters_t(get_self()).get_or_default(synd_counters{});
+      check(request_id > 0 && request_id < counters.next_request_id, "return request id was never issued");
+   }
+
+   // The receipt, the erase and the mint share one transaction: a failed mint undoes all three.
+   refunds.set(ram_payer, key, refund_row{
+      .request_id = request_id, .holder = holder, .token_code = token_code, .amount = amount});
+   action(active_of(get_self()), LIQ_ACCOUNT, mint_action, std::make_tuple(holder, token_code, amount)).send();
 }
 
 // dropenv - the escape hatch for an envelope the queue can never request.
@@ -1764,7 +1775,7 @@ void synd::request_return(name holder, asset quantity, uint64_t max_fee, permiss
 
 void synd::emitdesynd(uint64_t request_id) {
    require_receipt_origin(get_self());
-   const auto row = returns_t(get_self()).get(return_key{request_id}, outstanding_return_not_found_msg);
+   const auto row = returns_t(get_self()).get(return_key{request_id}, "outstanding return not found");
    const auto st = liq::find_stat_by_token(LIQ_ACCOUNT, row.token_code);
    check(st.has_value(), no_shadow_reason.data());
    queue_desyndication(row, liq::outstanding_of(LIQ_ACCOUNT, *st));

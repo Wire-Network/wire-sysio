@@ -104,7 +104,7 @@
  * prints why when it does not, and the message is then held, minted and added to its envelope exactly as
  * without it. Andon must already be deployed for the inline pull to succeed. The check reads live balances
  * only. Each pair retains its latest unresolved incident, cleared only by explicit governance reconciliation.
- * No lifetime reporting totals or completed-return archive are retained.
+ * No lifetime reporting totals or archive of paid returns are retained; only a refund leaves a receipt.
  *
  * Emergency stop. While the `sysio.andon` cord is pulled nothing leaves this contract, and nothing it
  * holds is burned: the queue step still refreshes requests, records outcomes and issues requests, but
@@ -383,13 +383,18 @@ namespace sysio {
       /// This is a trusted governance statement, not an on-chain measurement of external custody.
       [[sysio::action]] void reconcile(sysio::slug_name chain_code, sysio::slug_name token_code, uint64_t reported);
 
-      /// Governance attests irreversible external rejection/cancellation: nothing was paid and no
-      /// payable external obligation remains. Restore exactly the net burned amount to the original
-      /// holder, atomically erase the outstanding row, and reject a duplicate. Auth=sysio. Refused until
-      /// the outpost has consumed the envelope that carried the return: before that the DESYNDICATE_LIQ
-      /// still ships or is still processed, so a refund would pay twice. No timeout or mere
-      /// pending/duplicate-request observation is sufficient evidence for this action.
-      [[sysio::action]] void refundreturn(uint64_t request_id);
+      /// Governance attests irreversible external rejection/cancellation of return `request_id`: nothing was
+      /// paid and no payable external obligation remains. Mints the net burned `amount` of `token_code` back to
+      /// the original `holder` and writes the request's `refunds` receipt in the same transaction, so a request
+      /// is refunded at most once.
+      ///
+      /// While the `returns` row exists the arguments must match it, and the outpost must have consumed the
+      /// envelope that carried it: before that the DESYNDICATE_LIQ still ships or is still processed, so a refund
+      /// would pay twice. Once the row has expired the arguments are governance's attestation, from the request's
+      /// desyndication trace and the outpost's drop event. Refused for an id never issued. No timeout or mere
+      /// pending/duplicate-request observation is sufficient evidence for this action. Auth=sysio.
+      [[sysio::action]] void refundreturn(uint64_t request_id, name holder, sysio::slug_name token_code,
+                                          uint64_t amount);
 
       /// Drop the envelope of outpost `chain_code`, token `token_code` and depot epoch `epoch_index`, OPEN or
       /// WAITING with no request issued: burn its SYNDICATION items out of this contract's `sysio.liq` row
@@ -455,8 +460,8 @@ namespace sysio {
       /// this burn (`liq::outstanding_of`: supply plus parked yield, net of the burned amount). The burn is
       /// final. Before writing its row the call erases up to `MAX_RETURNS_EXPIRED_PER_DESYNDICATE` rows of
       /// the outpost whose envelope the outpost has consumed. Governance repairs a release the outpost
-      /// dropped with `refundreturn` while its row exists and with `sysio.liq::recredit` after. Refused while
-      /// the `sysio.andon` cord is pulled. Auth=`holder@active`.
+      /// dropped with `refundreturn`, whether or not its row has expired. Refused while the `sysio.andon` cord
+      /// is pulled. Auth=`holder@active`.
       /// `max_fee` caps the fee in shadow base units before any bucket tick or movement.
       [[sysio::action]] void desyndicate(name holder, asset quantity, uint64_t max_fee);
       /// Return the actual output of an executing order from the same linked holder.
@@ -709,14 +714,14 @@ namespace sysio {
 
       using evm_payouts_t = kv::table<"evmpayouts"_n, payout_key, evm_payout>;
 
-      /// Stable identity of an outstanding external return. IDs are never reused.
+      /// Stable identity of an external return, outstanding or refunded. IDs are never reused.
       struct return_key {
          uint64_t request_id;
          SYSLIB_SERIALIZE(return_key, (request_id))
       };
 
-      /// A burned return, kept until a later `desyndicate` finds its envelope consumed. Holds what
-      /// `refundreturn` needs to restore the original holder once the outpost has consumed it.
+      /// A burned return, kept until a later `desyndicate` finds its envelope consumed. While it exists,
+      /// `refundreturn` accepts only a refund that matches it.
       struct [[sysio::table("returns")]] return_row {
          uint64_t request_id = 0; ///< DESYNDICATE_LIQ identity
          name holder; ///< original depot holder; later wallet linking cannot redirect a refund
@@ -740,6 +745,18 @@ namespace sysio {
       using returns_t = kv::table<
          "returns"_n, return_key, return_row,
          kv::index<"bysentepoch"_n, sysio::const_mem_fun<return_row, uint128_t, &return_row::by_outpost_sent>>>;
+
+      /// The receipt of a refunded return. Never erased, so no request id is refunded twice, whether its `returns`
+      /// row was refunded or had expired. Only governance refunds write one.
+      struct [[sysio::table("refunds")]] refund_row {
+         uint64_t         request_id = 0; ///< DESYNDICATE_LIQ identity
+         name             holder;         ///< who was refunded
+         sysio::slug_name token_code;     ///< refunded token
+         uint64_t         amount = 0;     ///< net amount minted back
+
+         SYSLIB_SERIALIZE(refund_row, (request_id)(holder)(token_code)(amount))
+      };
+      using refunds_t = kv::table<"refunds"_n, return_key, refund_row>;
 
       /// Contract-wide state.
       struct [[sysio::table("syndstate")]] synd_state {
