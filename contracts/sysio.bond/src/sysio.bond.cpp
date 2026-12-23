@@ -93,6 +93,9 @@ using bond_validation::window_msg;
 /// Message of the `check` `setconfig` raises for a hold percentage of zero or above one whole.
 constexpr std::string_view hold_bps_range_msg = "hold_bps must be positive and at most the basis-point denominator";
 
+/// Message of the `check` `setconfig` raises for a zero exemption minimum.
+constexpr std::string_view exempt_min_msg = "exempt_min_increments must be positive";
+
 /// Message of the `check` a zero amount raises where a positive one is required.
 constexpr std::string_view amount_positive_msg = "amount must be positive";
 
@@ -174,10 +177,10 @@ void reserve_wire_claim(name self, name account, name issuer) {
 }
 
 /// Add `underwriter` to the sysio list of accounts every node exempts from subjective CPU billing, unless it is
-/// listed. The entry outlasts the bond, so an underwriter is never refused the `accept` of its next one.
+/// listed or `sysio` removed it. The entry outlasts the bond, so a listed underwriter is never refused the `accept`
+/// of its next one.
 void exempt_from_subjective_billing(name self, name underwriter) {
-   const sysiosystem::subj_exempt_table list(bond::SYSTEM_ACCOUNT);
-   if (list.contains(sysiosystem::subjexempt_key{underwriter})) return;
+   if (!sysiosystem::subjective_exempt::bond_can_add(bond::SYSTEM_ACCOUNT, underwriter)) return;
    sysiosystem::subjective_exempt::addsubjex_action(bond::SYSTEM_ACCOUNT, permission_level{self, active_permission})
       .send(underwriter);
 }
@@ -400,13 +403,12 @@ struct pruned_bond {
 //  Configuration
 // ---------------------------------------------------------------------------
 
-void bond::setconfig(uint32_t hold_bps) {
+void bond::setconfig(uint32_t hold_bps, uint32_t exempt_min_increments) {
    require_auth(SYSTEM_ACCOUNT);
    check(hold_bps > 0 && hold_bps <= BPS_DENOMINATOR, hold_bps_range_msg);
-   bondconfig_t config(get_self());
-   bond_config  cfg = config.get_or_default(bond_config{});
-   cfg.hold_bps     = hold_bps;
-   config.set(cfg, ram_payer);
+   check(exempt_min_increments > 0, exempt_min_msg);
+   bondconfig_t(get_self()).set(
+      bond_config{.hold_bps = hold_bps, .exempt_min_increments = exempt_min_increments}, ram_payer);
 }
 
 // ---------------------------------------------------------------------------
@@ -552,8 +554,12 @@ void bond::accept(name underwriter, uint64_t request_id, uint64_t amount) {
    // permission pulls the bond; the bond lands in this contract's custody and nowhere else.
    pull_depot_native_linked(get_self(), underwriter, *custody, bonded_amount, accept_memo);
 
-   // Only a system contract's request exempts its underwriters: anyone may issue a request and bond it.
-   if (!existing && req->issuer.prefix() == SYSTEM_ACCOUNT) exempt_from_subjective_billing(get_self(), underwriter);
+   // Only a system contract's request exempts its underwriters: anyone may issue a request and bond it. The row's
+   // total counts, so top-ups reach the minimum as one bond does.
+   if (req->issuer.prefix() == SYSTEM_ACCOUNT) {
+      const uint32_t minimum = bondconfig_t(get_self()).get_or_default(bond_config{}).exempt_min_increments;
+      if (row.amount / *increment >= minimum) exempt_from_subjective_billing(get_self(), underwriter);
+   }
 }
 
 void bond::hold(uint64_t request_id, name beneficiary) {

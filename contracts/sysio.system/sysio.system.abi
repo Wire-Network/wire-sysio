@@ -2038,6 +2038,16 @@
             ]
         },
         {
+            "name": "subj_removed",
+            "base": "",
+            "fields": [
+                {
+                    "name": "account",
+                    "type": "name"
+                }
+            ]
+        },
+        {
             "name": "subjexempt_key",
             "base": "",
             "fields": [
@@ -2680,6 +2690,14 @@
             "key_names": ["account"],
             "key_types": ["name"],
             "table_id": 39843
+        },
+        {
+            "name": "subjremoved",
+            "type": "subj_removed",
+            "index_type": "i64",
+            "key_names": ["account"],
+            "key_types": ["name"],
+            "table_id": 32926
         },
         {
             "name": "trxpglobal",

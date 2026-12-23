@@ -62,6 +62,10 @@
                 {
                     "name": "hold_bps",
                     "type": "uint32"
+                },
+                {
+                    "name": "exempt_min_increments",
+                    "type": "uint32"
                 }
             ]
         },
@@ -451,6 +455,10 @@
             "fields": [
                 {
                     "name": "hold_bps",
+                    "type": "uint32"
+                },
+                {
+                    "name": "exempt_min_increments",
                     "type": "uint32"
                 }
             ]

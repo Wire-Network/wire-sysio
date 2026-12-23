@@ -614,18 +614,27 @@ producer-side retry.
 ### Accounts every node exempts
 
 A batch operator or an underwriter pushes `sysio.*`-paid actions all day and loses some of them to
-races, so it must never be throttled. Every node treats these accounts as
+races, so an established one must never be throttled. Every node treats these accounts as
 `disable-subjective-account-billing` would:
 
 - the `sysio.opreg` operators of type batch or underwriter whose status is active: bootstrapped, or
   holding the role's collateral minimum. Registering alone exempts nobody;
 - the accounts in the `sysio.system` table `subjexempt`. `sysio.bond::accept` adds an underwriter
-  there on its first bond of a request issued by a `sysio.*` contract, and the entry stays after
-  the bond settles. `sysio` adds or removes any account with `addsubjex` and `delsubjex`.
+  there once its bond on one request of a `sysio.*` contract, top-ups included, reaches
+  `bondconfig.exempt_min_increments`: one whole token unless `sysio` sets another minimum. The entry
+  stays after the bond settles. `sysio` adds or removes any account with `addsubjex` and
+  `delsubjex`.
 
-A node reads both from chain state on its first irreversible block and every 120 irreversible
-blocks after it, so a change takes effect about a minute later. A removed underwriter is listed
-again by its next bond.
+A removed account goes to the table `subjremoved`, and its bonds do not list it again; only `sysio`
+does. An active operator stays exempt through `sysio.opreg` whether or not it is listed.
+
+A node reads the operators and the list from chain state on its first irreversible block and every
+120 irreversible blocks after it, so a change takes effect about a minute later.
+
+An underwriter whose bonds all stay below the minimum keeps the ordinary budget of
+`subjective-account-cpu-allowed-us`, and a steady run of small requests can use that up. `sysio` can
+list it in advance, or a [ROA policy](#policies) can give it CPU and NET of its own, which add to
+its budget.
 
 ### Defaults
 

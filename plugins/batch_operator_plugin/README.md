@@ -350,16 +350,25 @@ those lines is left to log tooling:
 Use a separate account for each underwriter process: its exposure cap and pending
 submission reservations are local to that process.
 
-On the depot, the underwriter account needs only the shadow LIQ it bonds: no RAM,
-CPU or NET. Its bond rows and the rows that hold the WIRE they earn bill the request's
-issuer (the `sysio` RAM pool for `sysio.synd`'s requests), and its pushes name no
-payer, so their CPU and NET bill the contract they call, `sysio.bond` or `sysio.synd`,
-which have unlimited CPU and NET. With a dedicated permission, link it to exactly the
+On the depot, the underwriter account needs only the shadow LIQ it bonds: no RAM, and
+no CPU or NET unless it may see only small envelopes (below). Its bond rows and the rows
+that hold the WIRE they earn bill the request's issuer (the `sysio` RAM pool for
+`sysio.synd`'s requests), and its pushes name no payer, so their CPU and NET bill the
+contract they call, `sysio.bond` or `sysio.synd`, which have unlimited CPU and NET. With a dedicated permission, link it to exactly the
 actions it pushes, so the node's key can move the inventory nowhere else:
 `sysio.bond::accept`, `approve`, `claim`, `prune` and `sysio.synd::crank`,
 `pruneenv`. The WIRE its bonds earn is recorded per issuer and withdrawn with
 `sysio.bond::claimwire(account, issuer)` (`sysio.synd` for syndication requests),
 which stays unlinked.
+
+Every node limits how much `sysio.*`-paid CPU and NET one account uses a day, and
+exempts an underwriter once it bonds one whole token (the default) on one request,
+unless `sysio` took it off the exempt list
+([Accounts every node exempts](../../docs/roa-overview.md#accounts-every-node-exempts)).
+One small envelope per epoch on two pairs already takes this role past the default 300 ms
+of CPU, so if the account may see only smaller envelopes, have `sysio` list it with
+`sysio::addsubjex` before it starts, or give it CPU and NET with a ROA policy. An active
+`sysio.opreg` batch or underwriter operator is exempt already.
 
 The node needs an outpost RPC client for every active chain (each client spec names
 a signing key, though the underwriter only reads), the Ethereum OPP ABI files (which

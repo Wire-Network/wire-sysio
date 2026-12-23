@@ -94,7 +94,7 @@ BOOST_FIXTURE_TEST_CASE(list_actions, exempt_db_tester) { try {
    BOOST_TEST_REQUIRE(success() == add_exempt(config::system_account_name, "alice"_n));
    BOOST_TEST((chain_exempt() == account_set{"alice"_n}));
 
-   // sysio.bond may add, as it does for an underwriter's first bond, but not remove
+   // sysio.bond may add, as it does for an underwriter that bonds enough, but not remove
    BOOST_TEST_REQUIRE(success() == add_exempt(bond_account, "bob"_n));
    BOOST_TEST((chain_exempt() == account_set{"alice"_n, "bob"_n}));
    BOOST_TEST(error("missing authority of sysio") == remove_exempt(bond_account, "bob"_n));
@@ -107,6 +107,32 @@ BOOST_FIXTURE_TEST_CASE(list_actions, exempt_db_tester) { try {
    BOOST_TEST((chain_exempt() == account_set{"bob"_n}));
    BOOST_TEST(wasm_assert_msg("account is not on the subjective billing exempt list") ==
               remove_exempt(config::system_account_name, "alice"_n));
+} FC_LOG_AND_RETHROW() }
+
+// Once sysio removes an account, sysio.bond's add does nothing for it. sysio's own add lists it again and ends the
+// removal.
+BOOST_FIXTURE_TEST_CASE(removal_lasts, exempt_db_tester) { try {
+   create_accounts({"alice"_n, "bob"_n});
+   create_system_signer(bond_account);
+   produce_block();
+
+   BOOST_TEST_REQUIRE(success() == add_exempt(bond_account, "alice"_n));
+   BOOST_TEST_REQUIRE(success() == remove_exempt(config::system_account_name, "alice"_n));
+   produce_block();
+   BOOST_TEST(chain_exempt().empty());
+   BOOST_TEST_REQUIRE(success() == add_exempt(bond_account, "alice"_n));
+   BOOST_TEST_REQUIRE(success() == add_exempt(bond_account, "bob"_n));
+   BOOST_TEST((chain_exempt() == account_set{"bob"_n}));
+
+   BOOST_TEST_REQUIRE(success() == add_exempt(config::system_account_name, "alice"_n));
+   BOOST_TEST((chain_exempt() == account_set{"alice"_n, "bob"_n}));
+   produce_block();
+
+   // the account can be removed again, with the same effect
+   BOOST_TEST_REQUIRE(success() == remove_exempt(config::system_account_name, "alice"_n));
+   produce_block();
+   BOOST_TEST_REQUIRE(success() == add_exempt(bond_account, "alice"_n));
+   BOOST_TEST((chain_exempt() == account_set{"bob"_n}));
 } FC_LOG_AND_RETHROW() }
 
 // An active batch operator is exempt, as a bootstrapped one is from registration. One that only registered is not,
