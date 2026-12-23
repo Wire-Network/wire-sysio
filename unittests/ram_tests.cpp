@@ -260,7 +260,7 @@ BOOST_FIXTURE_TEST_CASE(webauthn_account_rpid_bounded_by_gift, sysio_system::sys
     produce_block();
     auto& resource_manager = control->get_mutable_resource_limits_manager();
 
-    fc::crypto::webauthn::public_key::public_key_data_type key_data{};
+    fc::crypto::r1::public_key_data key_data{};
     key_data[0] = 0x02; // compressed-point prefix; contents are irrelevant to size accounting
 
     auto webauthn_key = [&]( size_t rpid_len ) {

@@ -787,7 +787,7 @@ BOOST_AUTO_TEST_CASE( key_heap_size_covers_every_alternative ) { try {
    BOOST_TEST( heap_of( bls_pub ) == string_header + bls_serialized_size );
 
    // WebAuthn stores its packed form the same way: 33 key + 1 user_presence + 1 varint + rpid.
-   fc::crypto::webauthn::public_key::public_key_data_type kd{};
+   fc::crypto::r1::public_key_data kd{};
    kd[0] = 0x02;
    constexpr size_t rpid_len = 20; // one varint byte covers any length below 128
    const std::string rpid( rpid_len, 'a' );
@@ -1211,6 +1211,29 @@ BOOST_FIXTURE_TEST_CASE( authority_errors_limit_lists, validating_tester ) { try
          produce_block();
       }
    }
+} FC_LOG_AND_RETHROW() }
+
+// An authority takes WebAuthn keys in ascending order of their bytes.
+BOOST_FIXTURE_TEST_CASE( webauthn_keys_sort_by_byte_value, validating_tester ) { try {
+   create_account( "alice"_n );
+   produce_block();
+
+   const auto make_key = []( uint8_t byte ) {
+      fc::crypto::r1::public_key_data point{};
+      point[0] = 0x02;
+      point[1] = static_cast<char>(byte);
+      return public_key_type( public_key_type::storage_type( fc::crypto::webauthn::public_key(
+         point, fc::crypto::webauthn::public_key::user_presence_t::USER_PRESENCE_NONE, "wire.network" ) ) );
+   };
+   const key_weight low{ make_key( 0x7f ), 1 };
+   const key_weight high{ make_key( 0x80 ), 1 };
+
+   BOOST_CHECK_THROW( set_authority( "alice"_n, "session"_n, authority( 1, {high, low} ), config::active_name ),
+                      action_validate_exception );
+   set_authority( "alice"_n, "session"_n, authority( 1, {low, high} ), config::active_name );
+   produce_block();
+   const permission_object& stored = control->get_authorization_manager().get_permission( {"alice"_n, "session"_n} );
+   BOOST_CHECK( stored.auth.to_authority() == authority( 1, {low, high} ) );
 } FC_LOG_AND_RETHROW() }
 
 BOOST_AUTO_TEST_SUITE_END()
