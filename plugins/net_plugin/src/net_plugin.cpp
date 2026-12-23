@@ -270,7 +270,8 @@ namespace sysio {
       : strand( io_context ) {}
 
       void bcast_transaction(const packed_transaction_ptr& trx);
-      void bcast_transaction_notify(const packed_transaction_ptr& trx);
+      /// @param digest of trx
+      void bcast_transaction_notify(const packed_transaction_ptr& trx, const trx_digest_type& digest);
       void rejected_transaction(const packed_transaction_ptr& trx);
       void bcast_block( const signed_block_ptr& b, const block_id_type& id );
 
@@ -286,10 +287,10 @@ namespace sysio {
          uint32_t trx_entries_size = 0;
          bool have_trx = false; // true if we already have received the trx
       };
-      add_peer_txn_info add_peer_txn(const transaction_id_type& id, const time_point_sec& trx_expires, connection& c);
-      size_t add_peer_txn_notice(const transaction_id_type& id, connection& c);
-      bool have_peer_txn(const transaction_id_type& id, connection& c);
-      connection_id_vector peer_connections(const transaction_id_type& id) const;
+      add_peer_txn_info add_peer_txn(const trx_digest_type& digest, const time_point_sec& trx_expires, connection& c);
+      size_t add_peer_txn_notice(const trx_digest_type& digest, connection& c);
+      bool have_peer_txn(const trx_digest_type& digest, connection& c);
+      connection_id_vector peer_connections(const trx_digest_type& digest) const;
       void expire_txns();
 
       bool have_vote(const vote_id_type& id) const;
@@ -2897,14 +2898,14 @@ namespace sysio {
       }
    } // namespace
 
-   dispatch_manager::add_peer_txn_info dispatch_manager::add_peer_txn( const transaction_id_type& id, const time_point_sec& trx_expires, connection& c )
+   dispatch_manager::add_peer_txn_info dispatch_manager::add_peer_txn( const trx_digest_type& digest, const time_point_sec& trx_expires, connection& c )
    {
       fc::lock_guard g( local_txns_mtx );
 
       // expire at either transaction expiration or configured max expire time whichever is less
       time_point_sec expires{fc::time_point::now() + my_impl->p2p_dedup_cache_expire_time_us};
       expires = std::min( trx_expires, expires );
-      const auto result = local_txns.add_transaction(id, expires, c.connection_id);
+      const auto result = local_txns.add_transaction(digest, expires, c.connection_id);
       apply_trx_entry_delta(c, result.delta);
 
       if (c.trx_entries_size > def_max_trx_entries_per_conn_size) {
@@ -2917,12 +2918,12 @@ namespace sysio {
       return {c.trx_entries_size, result.already_have_trx};
    }
 
-   size_t dispatch_manager::add_peer_txn_notice( const transaction_id_type& id, connection& c )
+   size_t dispatch_manager::add_peer_txn_notice( const trx_digest_type& digest, connection& c )
    {
       fc::lock_guard g( local_txns_mtx );
 
       const time_point_sec notice_expires{fc::time_point::now() + local_txn_cache::notice_only_lifetime};
-      const auto           result = local_txns.add_transaction_notice(id, notice_expires, c.connection_id);
+      const auto           result = local_txns.add_transaction_notice(digest, notice_expires, c.connection_id);
       apply_trx_entry_delta(c, result.delta);
 
       if (c.trx_entries_size > def_max_trx_entries_per_conn_size) {
@@ -2935,9 +2936,9 @@ namespace sysio {
       return c.trx_entries_size;
    }
 
-   bool dispatch_manager::have_peer_txn(const transaction_id_type& id, connection& c) {
+   bool dispatch_manager::have_peer_txn(const trx_digest_type& digest, connection& c) {
       fc::lock_guard g( local_txns_mtx );
-      const auto result = local_txns.have_transaction(id, c.connection_id);
+      const auto result = local_txns.have_transaction(digest, c.connection_id);
       apply_trx_entry_delta(c, result.delta);
       if (result.recorded) {
          return true;
@@ -2946,9 +2947,9 @@ namespace sysio {
    }
 
    connection_id_vector
-   dispatch_manager::peer_connections(const transaction_id_type& id) const {
+   dispatch_manager::peer_connections(const trx_digest_type& digest) const {
       fc::lock_guard g( local_txns_mtx );
-      return local_txns.peer_connections(id);
+      return local_txns.peer_connections(digest);
    }
 
    void dispatch_manager::expire_txns() {
@@ -3049,7 +3050,8 @@ namespace sysio {
    // called from any thread
    void dispatch_manager::bcast_transaction(const packed_transaction_ptr& trx) {
       trx_buffer_factory buff_factory;
-      const auto trx_connections = peer_connections(trx->id());
+      const trx_digest_type digest{*trx};
+      const auto trx_connections = peer_connections(digest);
       my_impl->connections.for_each_connection( [&]( const connection_ptr& cp ) {
          if( !cp->is_transactions_connection() || !cp->current() ) {
             return;
@@ -3058,21 +3060,21 @@ namespace sysio {
             return;
          }
 
-         const send_buffer_type& sb = buff_factory.get_send_buffer( trx );
+         const send_buffer_type& sb = buff_factory.get_send_buffer( trx, digest );
          fc_dlog( p2p_trx_log, "sending trx: {}, to connection - {}, size {}", trx->id(), cp->connection_id, sb->size() );
          cp->queue_write_mt( msg_type_t::transaction_message, queued_buffer::queue_t::general, sb, go_away_reason::no_reason );
       } );
    }
 
    // called from any thread
-   void dispatch_manager::bcast_transaction_notify(const packed_transaction_ptr& trx) {
+   void dispatch_manager::bcast_transaction_notify(const packed_transaction_ptr& trx, const trx_digest_type& digest) {
       trx_buffer_factory buff_factory;
       my_impl->connections.for_each_connection( [&]( const connection_ptr& cp ) {
          if( !cp->is_transactions_connection() || !cp->current() ) {
             return;
          }
 
-         const send_buffer_type& sb = buff_factory.get_notice_send_buffer( trx );
+         const send_buffer_type& sb = buff_factory.get_notice_send_buffer( digest );
          fc_dlog( p2p_trx_log, "sending trx notice: {}, to connection - {}", trx->id(), cp->connection_id );
          cp->queue_write_mt( msg_type_t::transaction_notice_message, queued_buffer::queue_t::general, sb, go_away_reason::no_reason );
       } );
@@ -3505,18 +3507,18 @@ namespace sysio {
       }
 
       // Early dedup: check if we already have this transaction — zero heap allocations on the duplicate path.
-      // Consume which + trx_id from buffer
-      // Wire format: [which (varint)][transaction_id (32 bytes)][packed_transaction ...]
+      // Consume which + trx_digest from buffer
+      // Wire format: [which (varint)][trx_digest (32 bytes)][packed_transaction ...]
       // Bound the header and any body decoding to this frame. A read past the bound throws and
       // process_next_message closes the peer before any bytes of the next frame can be consumed.
       auto mb_ds = pending_message_buffer.create_datastream();
       fc::bounded_datastream ds( mb_ds, message_length );
       unsigned_int which{};
       fc::raw::unpack( ds, which );
-      transaction_id_type trx_id;
-      fc::raw::unpack( ds, trx_id );
-      if( my_impl->dispatcher.have_peer_txn( trx_id, *this ) ) {
-         peer_dlog( p2p_trx_log, this, "got a duplicate transaction - dropping {}", trx_id );
+      trx_digest_type trx_digest;
+      fc::raw::unpack( ds, trx_digest );
+      if( my_impl->dispatcher.have_peer_txn( trx_digest, *this ) ) {
+         peer_dlog( p2p_trx_log, this, "got a duplicate transaction - dropping, digest {}", trx_digest );
          ds.skip( ds.remaining() );
          return true;
       }
@@ -3543,8 +3545,9 @@ namespace sysio {
       auto ptr = std::make_shared<packed_transaction>();
       fc::raw::unpack( ds, *ptr );
       ds.skip( ds.remaining() );
-      if( ptr->id() != trx_id ) {
-         peer_wlog( p2p_trx_log, this, "transaction_message ID mismatch: wire={} actual={}", trx_id, ptr->id() );
+      if( const trx_digest_type actual{*ptr}; actual != trx_digest ) {
+         peer_wlog( p2p_trx_log, this, "transaction_message digest mismatch for transaction {}: wire={} actual={}",
+                    ptr->id(), trx_digest, actual );
          close();
          return true;
       }
@@ -3555,11 +3558,11 @@ namespace sysio {
       if (!net_utils::fits_trx_in_progress_budget(in_progress_size, trx_size)) {
          drop_trx(in_progress_size);
          // ABI resolution reads chain state and belongs on the application thread.
-         my_impl->producer_plug->log_failed_transaction(trx_id, {}, trx_in_progress_drop_reason.data());
+         my_impl->producer_plug->log_failed_transaction(ptr->id(), {}, trx_in_progress_drop_reason.data());
          return true;
       }
 
-      auto[trx_entries_sz, have_trx] = my_impl->dispatcher.add_peer_txn( ptr->id(), ptr->expiration(), *this );
+      auto[trx_entries_sz, have_trx] = my_impl->dispatcher.add_peer_txn( trx_digest, ptr->expiration(), *this );
       if (trx_entries_sz > def_max_trx_entries_per_conn_size) {
          peer_wlog(p2p_conn_log, this, "Max tracked trx reached {}, closing", trx_entries_sz);
          close();
@@ -3567,7 +3570,7 @@ namespace sysio {
       }
 
       if( have_trx ) {
-         peer_dlog( p2p_trx_log, this, "got a duplicate transaction - dropping" );
+         peer_dlog( p2p_trx_log, this, "got a duplicate transaction - dropping {}", ptr->id() );
          return true;
       }
 
@@ -3579,7 +3582,7 @@ namespace sysio {
          fc_dlog( p2p_trx_log, "trx notice not sent, trx size {}", message_length);
       } else {
          fc_dlog( p2p_trx_log, "send trx notice, trx size {}", message_length);
-         my_impl->dispatcher.bcast_transaction_notify(ptr);
+         my_impl->dispatcher.bcast_transaction_notify(ptr, trx_digest);
       }
 
       handle_message( ptr, static_cast<uint32_t>(trx_size) );
@@ -3599,7 +3602,7 @@ namespace sysio {
          return true;
       }
 
-      // Confine the notice parse to the declared frame so the tracked transaction id cannot be
+      // Confine the notice parse to the declared frame so the tracked transaction digest cannot be
       // sourced from a following pipelined frame, then advance to the frame boundary.
       const auto bytes_before = pending_message_buffer.bytes_to_read();
       auto mb_ds = pending_message_buffer.create_datastream();
@@ -3610,7 +3613,7 @@ namespace sysio {
       fc::raw::unpack( ds, msg );
       advance_to_frame_end( bytes_before, message_length );
 
-      size_t trx_entries_sz = my_impl->dispatcher.add_peer_txn_notice( msg.id, *this );
+      size_t trx_entries_sz = my_impl->dispatcher.add_peer_txn_notice( msg.digest, *this );
       if (trx_entries_sz > def_max_trx_entries_per_conn_size) {
          peer_wlog(p2p_conn_log, this, "Max tracked trx reached {}, closing", trx_entries_sz);
          close();
@@ -4282,7 +4285,7 @@ namespace sysio {
 
    // called from connection strand
    void connection::handle_message( const transaction_notice_message& msg ) {
-      peer_dlog( p2p_trx_log, this, "received transaction_notice_message {}", msg.id );
+      peer_dlog( p2p_trx_log, this, "received transaction_notice_message, digest {}", msg.digest );
    }
 
    digest_type gossip_bp_peers_message::bp_peer::digest(const chain_id_type& chain_id) const {
