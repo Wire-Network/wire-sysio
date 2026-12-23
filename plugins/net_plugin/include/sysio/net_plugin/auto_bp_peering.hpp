@@ -8,6 +8,7 @@
 #include <sysio/net_plugin/peer_scoring.hpp>
 #include <sysio/chain/controller.hpp>
 #include <sysio/chain/producer_schedule.hpp>
+#include <sysio.system/peer_keys_constants.hpp>
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <boost/algorithm/string.hpp>
@@ -26,6 +27,8 @@ class bp_connection_manager {
 #endif
 
    static constexpr size_t           max_bp_gossip_peers_per_producer = 8;
+   static constexpr size_t           max_bp_gossip_peers =
+      sysiosystem::peer_key_list::max_producers * max_bp_gossip_peers_per_producer;
    static constexpr fc::microseconds bp_gossip_peer_expiration = fc::hours(1);
    static constexpr fc::microseconds my_bp_gossip_peer_expiration = fc::minutes(30); // resend my bp_peer info every 30 minutes
    static constexpr fc::microseconds bp_gossip_peer_expiration_variance = bp_gossip_peer_expiration + fc::minutes(15);
@@ -462,11 +465,12 @@ public:
    /// gossip_bps holds it: an entry expiring at or before the head block time or no earlier than
    /// bp_gossip_peer_expiration_variance after it (except in an initial message, which has no expiration), or whose
    /// signature does not recover the on-chain peer key of its producer, is removed.
-   /// @return false when msg is invalid: an entry is malformed, the entries are not in strictly increasing
-   ///         gossip_bp_key() order, a producer has more than max_bp_gossip_peers_per_producer of them, or a signature
-   ///         is not a canonical K1 signature or recovers no key
+   /// @return false when msg is invalid: it has no entry or more than max_bp_gossip_peers, an entry is malformed, the
+   ///         entries are not in strictly increasing gossip_bp_key() order, a producer has more than
+   ///         max_bp_gossip_peers_per_producer of them, or a signature is not a canonical K1 signature or recovers no
+   ///         key
    bool validate_gossip_bp_peers_message( gossip_bp_peers_message& msg ) {
-      if (msg.peers.empty())
+      if (msg.peers.empty() || msg.peers.size() > max_bp_gossip_peers)
          return false;
       // initial case, no server_addresses to validate
       bool initial_msg = msg.peers.size() == 1 && msg.peers[0].bp_peer_info.empty();
@@ -540,21 +544,14 @@ public:
          return peer.expiration() > head_block_time && peer.expiration() < latest_acceptable_expiration_time;
       };
 
-      // the expiration first, as it recovers no key
-      for (auto i = msg.peers.begin(); i != msg.peers.end();) {
-         const auto& peer = *i;
-         if (!is_expiration_valid(peer) || !is_peer_key_valid(peer)) {
-            if (invalid_message)
-               return false;
-            // peer key may have changed or been removed on-chain, do not consider that a fatal error, just remove it
-            // may be expired, do not consider that fatal, just remove it
-            i = msg.peers.erase(i);
-         } else {
-            ++i;
-         }
-      }
+      // peer key may have changed or been removed on-chain, do not consider that a fatal error, just remove it
+      // may be expired, do not consider that fatal, just remove it
+      std::erase_if(msg.peers, [&](const gossip_bp_peers_message::signed_bp_peer& peer) {
+         // the expiration first, as it recovers no key; nothing more to check once the message is invalid
+         return !invalid_message && (!is_expiration_valid(peer) || !is_peer_key_valid(peer));
+      });
 
-      return true; // empty is checked by caller
+      return !invalid_message; // empty is checked by caller
    }
 
    // thread-safe

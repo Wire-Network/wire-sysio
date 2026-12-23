@@ -7,8 +7,8 @@ limit admits a new client only in place of a misbehaving one, a client whose pee
 threshold, and otherwise refuses it, leaving every other connection alone.
 
 * ``accept_limit``: without auto bp peering. Looking up a host through the net API finds an outbound connection but
-  never an inbound one, not even by an empty host. A new client takes the slot of a low-score client, and is refused
-  when every client is in good standing.
+  never an inbound one, not even by an empty host. A client that nacks every block, having them already, keeps its
+  score. A new client takes the slot of a low-score client, and is refused when every client is in good standing.
 * ``handshake_limit``: with auto bp peering, the same at the handshake. A block producer recognized by its source
   address, the host of a p2p-auto-bp-peer entry, is neither counted against the limit nor evicted, however low its
   score.
@@ -19,8 +19,8 @@ threshold, and otherwise refuses it, leaving every other connection alone.
   on another fork, is refused, and nothing it sent after the rejected handshake is processed. Newcomers rejected for a
   wrong chain id are never counted, so a valid newcomer handshaking with them still gets the free place.
 
-A raw peer lowers its own score by nacking blocks the node has made irreversible: each nack of the block after the
-one it last nacked costs it the peer_scoring::block_nack penalty.
+A raw peer lowers its own score by sending blocks the node cannot link: each costs it the peer_scoring::block_rejected
+penalty.
 
 Every port the test binds or configures, the source ports of its raw sessions included, comes from the test's
 bind-registry lease through Utils.getPort.
@@ -38,9 +38,10 @@ from pathlib import Path
 import TestHarness
 from TestHarness import TestHelper, Utils
 from TestHarness.TestHelper import AppArgs
-from TestHarness.raw_p2p import (BLOCK_ID_BYTES, KEEPALIVE_SECONDS, LOOPBACK, RESPONSE_TIMEOUT_SECONDS, GoAwayReason,
-                                 connect, launch_nodeop, node_log, producer_args, run_peers_until, stop_node,
-                                 wait_for_block, wait_for_chain_id, wait_for_log, write_genesis)
+from TestHarness.raw_p2p import (BLOCK_ID_BYTES, INITIAL_GENERATION, KEEPALIVE_SECONDS, LOOPBACK,
+                                 RESPONSE_TIMEOUT_SECONDS, GoAwayReason, connect, launch_nodeop, node_log,
+                                 producer_args, run_peers_until, stop_node, wait_for_block, wait_for_chain_id,
+                                 wait_for_log, write_genesis)
 
 
 MAX_CLIENTS = 2
@@ -51,12 +52,17 @@ BP_ADDRESS = "127.0.0.2"
 BP_ACCOUNT = "prodbp"
 # The bp's source port, from an alternate-P2P slot clear of the per-case ones.
 BP_SOURCE_PORT_INDEX = 40
-# peer_scoring::eviction_threshold.
+# peer_scoring::baseline and peer_scoring::eviction_threshold.
+BASELINE_SCORE = 100
 EVICTION_THRESHOLD = 50
-# Consecutive nacks, sent in one burst, take a baseline score of 100 to 40. A keepalive tick within 2 s of a nack gives
-# a point back, so a slow node working through the burst can return a few; after that a raw peer, which sends no blocks,
+# Blocks the node makes irreversible first, so that it takes a raw peer, which claims an empty chain, to be syncing from
+# it and sends it no new blocks. Each of those would let the next keepalive tick give a point of its score back.
+IRREVERSIBLE_BLOCKS = 10
+NACKED_BLOCKS = 50
+# Rejected blocks, sent in one burst, take a baseline score to 40, two fewer than close the session. A keepalive tick
+# within 2 s of one gives a point back, so a slow node working through the burst can return a few; after that the peer
 # gets none. Waiting for the margin below the threshold leaves the peer evictable for the rest of the test.
-NACKED_BLOCKS = 30
+REJECTED_BLOCKS = 12
 SCORE_MARGIN = 5
 LOWERED_SCORE_MAX = EVICTION_THRESHOLD - SCORE_MARGIN
 PRODUCTION_TIMEOUT_SECONDS = 60
@@ -78,8 +84,13 @@ COALESCED_SESSIONS = 32
 CHAIN_ID_BYTES = 32
 # A block id starts with its block number, big-endian; block 1 is the genesis block every node has.
 BLOCK_NUM_BYTES = 4
+# A packed signed_block without transactions, QC, policy changes, extensions or signatures is zeros around its previous
+# block id: the timestamp and producer before it, everything else after.
+BLOCK_BYTES_BEFORE_PREVIOUS = 4 + 8
+BLOCK_BYTES_AFTER_PREVIOUS = 2 * 32 + 5 + 3 + 4
 GENESIS_BLOCK_NUM = 1
-# A block the node has not made, which a turned-away session asks for after its rejected handshake.
+# A block the node has not made, which a turned-away session asks for after its rejected handshake, and which the blocks
+# it cannot link name as their previous one.
 UNKNOWN_BLOCK_NUM = 4_242_424
 # Blocks the node makes before the rejections, so that a session it went on to admit would have blocks to sync.
 PRODUCED_BLOCKS = 3
@@ -108,12 +119,12 @@ def launch_producer(name, extra_args):
                          genesis_path)
 
 
-def wait_for_nackable_blocks(node):
-    """Return the node's chain id once it has made NACKED_BLOCKS blocks irreversible."""
+def wait_for_irreversible(node, block_num):
+    """Return the node's chain id once it has made block_num irreversible."""
     chain_id = wait_for_chain_id(node)
-    assert wait_for_block(node, "last_irreversible_block_num", NACKED_BLOCKS,
+    assert wait_for_block(node, "last_irreversible_block_num", block_num,
                           time.monotonic() + PRODUCTION_TIMEOUT_SECONDS), \
-        f"Node did not make block {NACKED_BLOCKS} irreversible; see {node.data_dir / 'stderr.txt'}"
+        f"Node did not make block {block_num} irreversible; see {node.data_dir / 'stderr.txt'}"
     return chain_id
 
 
@@ -180,12 +191,36 @@ def block_id(node, block_num):
     return bytes.fromhex(block["id"])
 
 
-def lower_score(node, peer, peers):
-    """Nack the node's first NACKED_BLOCKS blocks from peer in one burst, then wait until the score is well below the
-    eviction threshold."""
+def random_block_id(block_num):
+    """Return an id of block block_num that no node has."""
+    return block_num.to_bytes(BLOCK_NUM_BYTES, "big") + secrets.token_bytes(BLOCK_ID_BYTES - BLOCK_NUM_BYTES)
+
+
+def assert_nacks_keep_score(node, peer, peers, chain_id):
+    """Nack the node's first NACKED_BLOCKS blocks from peer, then check that its score is still the baseline."""
     nacked_ids = [block_id(node, block_num) for block_num in range(1, NACKED_BLOCKS + 1)]
     for nacked_id in nacked_ids:
         peer.send_block_nack(nacked_id)
+    # The node handles a session's messages in order, so it has handled every nack once it reports this handshake.
+    generation = INITIAL_GENERATION + 1
+    peer.send_handshake(chain_id, generation=generation)
+
+    def handled():
+        record = connection_of(node, peer)
+        return record is not None and record["last_handshake"]["generation"] == generation
+
+    assert run_peers_until(peers, handled, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
+        f"{peer.label}: node did not handle the nacks: {connection_of(node, peer)}"
+    record = connection_of(node, peer)
+    assert record["peer_score"] == BASELINE_SCORE, f"{peer.label}: nacks changed the peer's score: {record}"
+
+
+def lower_score(node, peer, peers):
+    """Send REJECTED_BLOCKS blocks the node cannot link from peer in one burst, then wait until the score is well below
+    the eviction threshold."""
+    for _ in range(REJECTED_BLOCKS):
+        peer.send_block(bytes(BLOCK_BYTES_BEFORE_PREVIOUS) + random_block_id(UNKNOWN_BLOCK_NUM) +
+                        bytes(BLOCK_BYTES_AFTER_PREVIOUS))
 
     def lowered():
         record = connection_of(node, peer)
@@ -266,7 +301,7 @@ def run_accept_limit(case_index, args):
     peers = []
     try:
         node, p2p_port = launch_producer("accept_limit", [])
-        chain_id = wait_for_nackable_blocks(node)
+        chain_id = wait_for_irreversible(node, NACKED_BLOCKS)
         first = admit(p2p_port, chain_id, "first client", peers)
         second = admit(p2p_port, chain_id, "second client", peers)
 
@@ -281,6 +316,7 @@ def run_accept_limit(case_index, args):
         assert post_net(node, "disconnect", outbound) == DISCONNECTED, f"disconnect of {outbound} found nothing"
         assert_open(peers)
 
+        assert_nacks_keep_score(node, second, peers, chain_id)
         lower_score(node, first, peers)
         newcomer = dial(p2p_port, chain_id, "newcomer", peers)
         assert_admitted_for(newcomer, first, peers)
@@ -288,8 +324,8 @@ def run_accept_limit(case_index, args):
 
         assert_refused(dial(p2p_port, chain_id, "refused client", peers), peers)
         assert_open([second, newcomer])
-        Utils.Print("PASS: accept_limit, host lookups find no inbound connection and a client over max-clients takes "
-                    "only a low-score client's slot")
+        Utils.Print("PASS: accept_limit, host lookups find no inbound connection, nacks cost no score and a client "
+                    "over max-clients takes only a low-score client's slot")
     finally:
         stop_and_close(node, peers, args)
 
@@ -302,7 +338,7 @@ def run_handshake_limit(case_index, args):
     try:
         node, p2p_port = launch_producer("handshake_limit",
                                          ["--p2p-auto-bp-peer", f"{BP_ACCOUNT},{BP_ADDRESS}:{bp_port}"])
-        chain_id = wait_for_nackable_blocks(node)
+        chain_id = wait_for_irreversible(node, IRREVERSIBLE_BLOCKS)
         first = admit(p2p_port, chain_id, "first client", peers)
         second = admit(p2p_port, chain_id, "second client", peers)
 
@@ -350,7 +386,7 @@ def run_handshake_burst(case_index, args):
         node, p2p_port = launch_producer("handshake_burst",
                                          ["--p2p-auto-bp-peer", f"{BP_ACCOUNT},{BP_ADDRESS}:{bp_port}",
                                           "--net-threads", str(BURST_NET_THREADS)])
-        chain_id = wait_for_nackable_blocks(node)
+        chain_id = wait_for_irreversible(node, IRREVERSIBLE_BLOCKS)
         keeper = admit(p2p_port, chain_id, "keeper", peers)
         victim = admit(p2p_port, chain_id, "first victim", peers)
         for burst_round in range(BURST_ROUNDS):
@@ -406,11 +442,9 @@ def run_handshake_rejections(case_index, args):
                                time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
             f"Node logged no '{SYNC_NEGOTIATION_LOG}' for the keeper; see {node.data_dir / 'stderr.txt'}"
         genesis_id = block_id(node, GENESIS_BLOCK_NUM)
-        unknown_head = UNKNOWN_BLOCK_NUM.to_bytes(BLOCK_NUM_BYTES, "big") + secrets.token_bytes(
-            BLOCK_ID_BYTES - BLOCK_NUM_BYTES)
+        unknown_head = random_block_id(UNKNOWN_BLOCK_NUM)
         # The genesis block number with an id the node does not have: the node sees the peer on another fork.
-        forked_root = GENESIS_BLOCK_NUM.to_bytes(BLOCK_NUM_BYTES, "big") + secrets.token_bytes(
-            BLOCK_ID_BYTES - BLOCK_NUM_BYTES)
+        forked_root = random_block_id(GENESIS_BLOCK_NUM)
         skipper = connect(p2p_port, "generation skipper")
         peers.append(skipper)
         assert_turned_away(skipper, skipper.handshake_frame(chain_id, generation=SKIPPED_GENERATION),

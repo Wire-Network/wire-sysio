@@ -46,16 +46,15 @@ void peer_keys::delpeerkey(const name& proposer_finalizer_name, const public_key
 peer_keys::getpeerkeys_res_t peer_keys::getpeerkeys() {
    peer_keys_table  pkt(get_self());
    producers_table  producers(get_self());
-   constexpr size_t max_return = 50;
    constexpr uint32_t max_rank = 30;
 
    getpeerkeys_res_t resp;
-   resp.reserve(max_return);
+   resp.reserve(peer_key_list::max_producers);
 
    // Names already in the response, so a producer seeded from the schedule is not repeated by the
-   // rank walk. Bounded by max_return, so the linear scan is trivial.
+   // rank walk. Bounded by max_producers, so the linear scan is trivial.
    std::vector<name> added;
-   added.reserve(max_return);
+   added.reserve(peer_key_list::max_producers);
 
    auto already_added = [&](const name& owner) {
       return std::find(added.begin(), added.end(), owner) != added.end();
@@ -82,7 +81,7 @@ peer_keys::getpeerkeys_res_t peer_keys::getpeerkeys() {
    // block is what clears the demotion), yet it sorts into the tier this walk stops at. The
    // schedule is the authority on who is producing; rank only orders the candidates behind them.
    for (const auto& scheduled : sysio::get_active_producers()) {
-      if (resp.size() >= max_return) break;
+      if (resp.size() >= peer_key_list::max_producers) break;
       if (!already_added(scheduled)) add_peer(scheduled);
    }
 
@@ -112,7 +111,7 @@ peer_keys::getpeerkeys_res_t peer_keys::getpeerkeys() {
    // query.
    uint32_t position = 0;
    uint32_t examined = 0;
-   for (auto i = idx.cbegin(); i != idx.cend() && resp.size() < max_return; ++i) {
+   for (auto i = idx.cbegin(); i != idx.cend() && resp.size() < peer_key_list::max_producers; ++i) {
       if (producer_rank::tier_of(i->rank_score) == producer_tier::demoted)
          break;
       if (++examined > max_rank_walk_rows)
