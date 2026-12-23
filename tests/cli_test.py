@@ -14,7 +14,9 @@ import tempfile
 import threading
 import re
 import os
+import pty
 import time
+import tty
 import shlex
 import shutil
 import signal
@@ -757,19 +759,25 @@ class FakeNode:
     a chain whose blocks each hold `actions_per_block` actions. Scans are capped as the trace API caps them: at
     `max_block_range` blocks, at `last_recorded`, and at the block where the actions reach `max_actions_per_response`.
     `configure` sets the chain for each case. `get_raw_code_and_abi` and `get_raw_abi` return the bytes in `wasm` and
-    `abi` for any account."""
+    `abi` for any account. `replies` maps a path to the response it returns instead; `calls` lists every request as
+    (path, body)."""
 
     def __init__(self):
         self.configure(head=0, last_recorded=0, max_block_range=1)
         self.wasm = b''
         self.abi = b''
+        self.replies = {}
+        self.calls = []
         node = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
                 request = json.loads(body) if body else None
-                if self.path == '/v1/chain/get_info':
+                node.calls.append((self.path, request))
+                if self.path in node.replies:
+                    response = node.replies[self.path]
+                elif self.path == '/v1/chain/get_info':
                     response = {'head_block_num': node.head}
                 elif self.path == '/v1/trace_api/get_actions':
                     node.requests.append(request)
@@ -936,6 +944,211 @@ def clio_get_code_abi_save_test():
     finally:
         fake.close()
 
+def fakeChainInfo():
+    """A `get_info` reply with the fields clio needs to build a transaction"""
+    return {'chain_id': 'cf057bbfb72640471fd910bcb67639c22df9f92470936cddc1ade0e2f2e7dc4f',
+            'head_block_num': 10, 'head_block_time': '2030-01-01T00:00:00.000',
+            'last_irreversible_block_num': 9, 'last_irreversible_block_id': '00000009' + '0' * 56}
+
+
+def clio_multisig_review_fields_test():
+    """Test that `multisig review` prints the transaction id of the packed transaction and its own fields whatever else
+    the proposal row holds, and refuses a row whose bytes or stored hash do not match that id"""
+    msig_abi = os.path.abspath('contracts/sysio.msig/sysio.msig.abi')
+    packed = runClio(['convert', 'pack_transaction', json.dumps({
+        'expiration': '2030-01-02T00:00:00', 'ref_block_num': 0, 'ref_block_prefix': 0, 'max_net_usage_words': 0,
+        'max_cpu_usage_ms': 0, 'delay_sec': 0, 'context_free_actions': [], 'transaction_extensions': [],
+        # sysio.msig::invalidate, whose data is the account name alice
+        'actions': [{'account': 'sysio.msig', 'name': 'invalidate', 'data': '0000000000855c34',
+                     'authorization': [{'actor': 'alice', 'permission': 'active'}]}]})])
+    assert packed.returncode == 0, packed.stderr
+    packed_trx = json.loads(packed.stdout)['packed_trx']
+    trx_id = hashlib.sha256(bytes.fromhex(packed_trx)).hexdigest()
+    row = {'proposal_name': 'prop', 'packed_transaction': packed_trx, 'earliest_exec_time': None, 'chunk_count': 0,
+           'total_size': len(packed_trx) // 2, 'trx_hash': trx_id}
+
+    fake = FakeNode()
+    fake.replies['/v1/chain/get_info'] = fakeChainInfo()
+
+    def review(returned_row):
+        fake.replies['/v1/chain/send_read_only_transaction'] = {
+            'processed': {'action_traces': [{'return_value_data': returned_row}]}}
+        return runClio(['-u', fake.url, '--abi-file', f'sysio.msig:{msig_abi}', 'multisig', 'review', 'bob', 'prop'])
+
+    try:
+        completed = review(row)
+        assert completed.returncode == 0, completed.stderr
+        expected = completed.stdout
+        printed = json.loads(expected)
+        assert printed['proposer'] == 'bob' and printed['transaction_id'] == trx_id, printed
+        assert printed['transaction']['actions'][0]['data'] == {'account': 'alice'}, printed
+        assert {key: printed[key] for key in row} == row, printed
+        assert set(printed) == set(row) | {'proposer', 'transaction_id', 'transaction'}, printed
+
+        # Other fields of the row, before or after the known ones, change nothing.
+        extra = {'transaction_id': 'ab' * 32, 'proposer': 'carol', 'transaction': {'actions': []},
+                 'approvals': [{'level': {'actor': 'alice', 'permission': 'active'}, 'status': 'approved'}]}
+        for returned_row in ({**extra, **row}, {**row, **extra}):
+            completed = review(returned_row)
+            assert completed.returncode == 0, completed.stderr
+            assert completed.stdout == expected, completed.stdout
+
+        for case, changed in (('a byte after the transaction', {'packed_transaction': packed_trx + '00'}),
+                              ('another stored hash', {'trx_hash': 'ab' * 32})):
+            completed = review({**row, **changed})
+            assert completed.returncode != 0, case
+            assert completed.stdout == b'', (case, completed.stdout)
+            assert b'does not match its transaction id ' + trx_id.encode() in completed.stderr, (case, completed.stderr)
+    finally:
+        fake.close()
+
+
+def clio_code_permission_confirm_test():
+    """Test that `set account permission --add-code` and `--remove-code` print the resulting authority, ask before
+    signing when stdin and stderr are terminals, and do not ask otherwise or under --yes"""
+    system_abi = os.path.abspath('contracts/sysio.system/sysio.system.abi')
+    key = 'SYS6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5GDW5CV'
+    unpacked_key = 'PUB_K1_6MRyAjQq8ud7hVNYcfnVPJqcVpscN5So8BhtHuGYqET5BoDq63'
+    code_account = {'permission': {'actor': 'alice', 'permission': 'sysio.code'}, 'weight': 1}
+    bob_account = {'permission': {'actor': 'bob', 'permission': 'active'}, 'weight': 1}
+
+    def permission(name, parent, threshold, keys, accounts):
+        return {'perm_name': name, 'parent': parent,
+                'required_auth': {'threshold': threshold, 'keys': keys, 'accounts': accounts}}
+
+    fake = FakeNode()
+    fake.replies['/v1/chain/get_info'] = fakeChainInfo()
+    fake.replies['/v1/chain/get_account'] = {'account_name': 'alice', 'permissions': [
+        permission('active', 'owner', 2, [{'key': key, 'weight': 2}], [bob_account]),
+        permission('both', 'active', 1, [{'key': key, 'weight': 1}], [code_account]),
+        permission('low', 'active', 2, [{'key': key, 'weight': 2}], [code_account]),
+        permission('codeonly', 'active', 1, [], [code_account])]}
+    fake.replies['/v1/chain/send_transaction2'] = {
+        'transaction_id': 'ab' * 32,
+        'processed': {'id': 'ab' * 32, 'receipt': {'status': 'executed'}, 'net_usage': 0, 'total_cpu_usage_us': 0,
+                      'action_traces': []}}
+
+    def set_code(*args, answer=None, stderr_terminal=True):
+        """Run the command with `answer` typed on a terminal, or without a terminal when it is None. A command that
+        waits for an answer it never gets fails the test after the timeout."""
+        fake.calls.clear()
+        # The wallet URL is the fake node too, so a signing request would show in `calls`.
+        cmd = ['./programs/clio/clio', '--no-auto-kiod', '-u', fake.url, '--wallet-url', fake.url,
+               'set', 'account', 'permission', 'alice', *args]
+        if answer is None:
+            return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        keyboard, stdin = pty.openpty()
+        screen, stderr = pty.openpty()
+        tty.setraw(stderr)  # keeps newlines as written
+        try:
+            os.write(keyboard, answer.encode())
+            completed = subprocess.run(cmd, stdin=stdin, stdout=subprocess.PIPE,
+                                       stderr=stderr if stderr_terminal else subprocess.PIPE, text=True, timeout=60)
+        finally:
+            for fd in (keyboard, stdin, stderr):
+                os.close(fd)
+            shown = b''
+            try:
+                while chunk := os.read(screen, 4096):
+                    shown += chunk
+            except OSError:  # Linux reports the closed terminal as an error
+                pass
+            os.close(screen)
+        if stderr_terminal:
+            completed.stderr = shown.decode()
+        return completed
+
+    def sent_action():
+        """The name and decoded data of the only action sent"""
+        sent = [body for path, body in fake.calls if path == '/v1/chain/send_transaction2']
+        assert len(sent) == 1, fake.calls
+        unpacked = runClio(['--abi-file', f'sysio:{system_abi}', 'convert', 'unpack_transaction',
+                            '--unpack-action-data', json.dumps(sent[0]['transaction'])])
+        assert unpacked.returncode == 0, unpacked.stderr
+        action, = json.loads(unpacked.stdout)['actions']
+        return action['name'], action['data']
+
+    prompt = 'Continue? [y/N]'
+    # (case, arguments, printed authority, action sent, its authority)
+    cases = [
+        ('add to an authority', ['active', '--add-code'],
+         f"""the one returned by {fake.url}:
+   parent: owner
+   threshold: 2
+   keys:
+      2 {key}
+   accounts:
+    + 2 alice@sysio.code
+      1 bob@active
+""", 'updateauth', {'threshold': 2, 'keys': [{'key': unpacked_key, 'weight': 2}],
+                    'accounts': [{**code_account, 'weight': 2}, bob_account]}),
+        ('raise the weight', ['low', '--add-code'],
+         f"""the one returned by {fake.url}:
+   parent: active
+   threshold: 2
+   keys:
+      2 {key}
+   accounts:
+    - 1 alice@sysio.code
+    + 2 alice@sysio.code
+""", 'updateauth', {'threshold': 2, 'keys': [{'key': unpacked_key, 'weight': 2}],
+                    'accounts': [{**code_account, 'weight': 2}]}),
+        ('a permission the node does not list', ['fresh', '--add-code'],
+         f"""'alice@fresh', a permission not listed by {fake.url}:
+   parent: active
+   threshold: 1
+   keys:
+   accounts:
+    + 1 alice@sysio.code
+""", 'updateauth', {'threshold': 1, 'keys': [], 'accounts': [code_account]}),
+        ('remove from an authority', ['both', '--remove-code'],
+         f"""the one returned by {fake.url}:
+   parent: active
+   threshold: 1
+   keys:
+      1 {key}
+   accounts:
+    - 1 alice@sysio.code
+""", 'updateauth', {'threshold': 1, 'keys': [{'key': unpacked_key, 'weight': 1}],
+                    'accounts': []}),
+        ('remove the only entry', ['codeonly', '--remove-code'],
+         f"The authority of 'alice@codeonly' returned by {fake.url} holds only 'alice@sysio.code'. "
+         "The permission will be deleted.\n", 'deleteauth', None),
+    ]
+
+    def assert_sent(case, completed, shown, action, authority):
+        assert completed.returncode == 0, (case, completed.stderr)
+        assert shown in completed.stderr, (case, completed.stderr)
+        name, data = sent_action()
+        assert name == action, (case, name)
+        assert data['account'] == 'alice', (case, data)
+        assert data.get('auth') == authority, (case, data)
+
+    try:
+        for case, args, shown, action, authority in cases:
+            # Refused, or the end of input: nothing but the account was requested, from the node or the wallet.
+            for answer in ('n\n', '\n', 'yy\n', '\x04'):
+                completed = set_code(*args, answer=answer)
+                assert completed.returncode != 0, (case, answer, completed.stderr)
+                assert shown + prompt in completed.stderr, (case, answer, completed.stderr)
+                assert 'nothing was signed or sent' in completed.stderr, (case, answer, completed.stderr)
+                assert [path for path, _ in fake.calls] == ['/v1/chain/get_account'], (case, answer, fake.calls)
+
+            for answer in ('y\n', 'YES\n'):
+                completed = set_code(*args, '-s', answer=answer)
+                assert_sent(case, completed, shown + prompt, action, authority)
+
+            # Without a terminal, with stderr captured, and under --yes: printed, not asked. stdout holds only the
+            # JSON result.
+            for completed in (set_code(*args, '-s', '-j'),
+                              set_code(*args, '-s', '-j', answer='', stderr_terminal=False),
+                              set_code(*args, '-s', '-j', '--yes', answer='')):
+                assert_sent(case, completed, shown, action, authority)
+                assert prompt not in completed.stderr, (case, completed.stderr)
+                assert json.loads(completed.stdout) == fake.replies['/v1/chain/send_transaction2'], completed.stdout
+    finally:
+        fake.close()
+
 nodeop_help_test()
 
 clio_help_test(['--help'])
@@ -958,6 +1171,8 @@ clio_retired_system_commands_test()
 clio_query_argument_errors_test()
 clio_trace_scan_window_test()
 clio_get_code_abi_save_test()
+clio_multisig_review_fields_test()
+clio_code_permission_confirm_test()
 
 clio_abi_file_test()
 clio_protobuf_abi_test()
