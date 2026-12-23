@@ -790,8 +790,8 @@ void dispatch_swap_order(name self, const std::vector<char>& data, uint64_t chai
    } else {
       action(authority, swap_account, source_update_action,
              std::make_tuple(holder, id, chain_code, message.terms_id, message.approver.address,
-                uint64_t{message.revision}, uint64_t{message.min_return},
-                uint64_t{message.min_native}, message.cancelled)).send();
+                uint64_t{message.revision}, uint64_t{message.min_return_delta},
+                uint64_t{message.min_native_delta}, message.cancelled)).send();
    }
 }
 

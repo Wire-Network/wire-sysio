@@ -550,11 +550,11 @@
                     "type": "uint64"
                 },
                 {
-                    "name": "min_return",
+                    "name": "min_return_delta",
                     "type": "uint64"
                 },
                 {
-                    "name": "min_native",
+                    "name": "min_native_delta",
                     "type": "uint64"
                 },
                 {

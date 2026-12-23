@@ -62,10 +62,10 @@ namespace sysio {
          [[sysio::action]] void onsrcorder(name holder, uint64_t id, uint64_t chain_code,
                                           std::vector<char> terms_id, uint64_t credited, uint64_t token_code,
                                           std::vector<char> source_key);
-         /// Apply a monotonic revision authenticated by the original source adapter.
+         /// Apply authenticated, additive minimum reductions once in the committed source stream.
          [[sysio::action]] void onsrcupdate(name holder, uint64_t id, uint64_t chain_code,
                                            std::vector<char> terms_id, std::vector<char> source_key,
-                                           uint64_t revision, uint64_t min_return, uint64_t min_native,
+                                           uint64_t revision, uint64_t min_return_delta, uint64_t min_native_delta,
                                            bool cancelled);
          /// Queue the current conversion revision independently of the return.
          [[sysio::action]] void emitconv(name holder, uint64_t id);

@@ -251,16 +251,17 @@ message SwapOrderApproval {
   sysio.opp.types.TokenAmount   credit   = 4;
 }
 
-// Origin adapter -> depot. Full replacement of the mutable thresholds.
-// Revisions increase for one original commitment and cannot reopen a
-// cancelled order. Amounts use nine-decimal depot units.
+// Origin adapter -> depot. Additive reductions of the existing thresholds.
+// Deltas are unsigned magnitudes subtracted from the corresponding minimum,
+// in nine-decimal depot units. A non-cancel update reduces at least one floor.
+// Source revisions follow the committed OPP stream and prevent replay.
 message SwapOrderUpdate {
   uint64                       order_id    = 1;
   bytes                        terms_id    = 2;
   sysio.opp.types.ChainAddress approver    = 3;
   uint64                       revision    = 4;
-  uint64                       min_return  = 5;
-  uint64                       min_native  = 6;
+  uint64                       min_return_delta = 5;
+  uint64                       min_native_delta = 6;
   bool                         cancelled   = 7;
 }
 

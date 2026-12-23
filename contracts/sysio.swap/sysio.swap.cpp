@@ -310,8 +310,8 @@ void swap::onsrcorder(name holder, uint64_t id, uint64_t chain_code, std::vector
 }
 
 void swap::onsrcupdate(name holder, uint64_t id, uint64_t chain_code, std::vector<char> terms_id,
-                       std::vector<char> source_key, uint64_t revision, uint64_t min_return,
-                       uint64_t min_native, bool cancelled) {
+                       std::vector<char> source_key, uint64_t revision, uint64_t min_return_delta,
+                       uint64_t min_native_delta, bool cancelled) {
     using namespace opp::swap_order;
     require_sender(synd::MSGCH_ACCOUNT);
     orders book(get_self(), holder.value);
@@ -328,12 +328,10 @@ void swap::onsrcupdate(name holder, uint64_t id, uint64_t chain_code, std::vecto
     if (!input || input->chain_code.value != chain_code) return drop("wrong source chain");
 
     const bool executed = order->status == state::executed;
-    if (!cancelled && (min_return == 0 || min_native == 0 ||
-        min_return > static_cast<uint64_t>(order->min_return.amount) ||
-        min_native > order->destination.min_native))
-        return drop("threshold revision may only lower a minimum");
-    if (!cancelled && min_native == order->destination.min_native &&
-        (executed || min_return == static_cast<uint64_t>(order->min_return.amount)))
+    if (!cancelled && ((!executed && min_return_delta >= static_cast<uint64_t>(order->min_return.amount)) ||
+        min_native_delta >= order->destination.min_native))
+        return drop("threshold reduction would exhaust a minimum");
+    if (!cancelled && min_native_delta == 0 && (executed || min_return_delta == 0))
         return drop("revision does not lower an applicable minimum");
 
     // Updating depot state must not depend on outbound queue capacity. The keeper emits
@@ -345,8 +343,8 @@ void swap::onsrcupdate(name holder, uint64_t id, uint64_t chain_code, std::vecto
             if (executed) current.conversion_cancelled = true;
             else current.status = state::cancelled;
         } else {
-            if (!executed) current.min_return.amount = static_cast<int64_t>(min_return);
-            current.destination.min_native = min_native;
+            if (!executed) current.min_return.amount -= static_cast<int64_t>(min_return_delta);
+            current.destination.min_native -= min_native_delta;
         }
     });
 }
