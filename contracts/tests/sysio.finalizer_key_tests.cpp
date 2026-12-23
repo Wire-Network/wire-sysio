@@ -254,6 +254,35 @@ BOOST_FIXTURE_TEST_CASE(register_finalizer_key_by_same_finalizer_tests, finalize
 }
 FC_LOG_AND_RETHROW() // register_finalizer_key_by_same_finalizer_tests
 
+/// A key given with line breaks is stored in canonical form, and is still activated and deleted by either text.
+BOOST_FIXTURE_TEST_CASE(register_finalizer_key_stores_canonical_text, finalizer_key_tester) try {
+   BOOST_REQUIRE_EQUAL( success(), regproducer(alice) );
+
+   // Break the base64url text after the "PUB_BLS_" prefix and every 16 characters from there.
+   constexpr size_t prefix_length = 8;
+   constexpr size_t line_length   = 16;
+   std::string wrapped = finalizer_key_1.substr(0, prefix_length);
+   for( size_t pos = prefix_length; pos < finalizer_key_1.size(); pos += line_length )
+      wrapped += "\n" + finalizer_key_1.substr(pos, line_length);
+   wrapped += "\n";
+
+   BOOST_REQUIRE_EQUAL( success(), register_finalizer_key(alice, finalizer_key_2, pop_2) );
+   BOOST_REQUIRE_EQUAL( success(), register_finalizer_key(alice, wrapped, pop_1) );
+   const uint64_t wrapped_key_id = get_finalizer_info(alice)[finalizer_field::active_key_id].as_uint64() + 1;
+   const fc::variant stored = get_finalizer_key_info(wrapped_key_id);
+   BOOST_REQUIRE_EQUAL( finalizer_key_1, stored[finalizer_field::finalizer_key].as_string() );
+   BOOST_REQUIRE_EQUAL( finalizer_key_binary_1, stored["finalizer_key_binary"].as_string() );
+
+   BOOST_REQUIRE_EQUAL( wasm_assert_msg( "duplicate finalizer key: " + finalizer_key_1 ),
+                        register_finalizer_key(alice, finalizer_key_1, pop_1) );
+   BOOST_REQUIRE_EQUAL( success(), activate_finalizer_key(alice, wrapped) );
+   BOOST_REQUIRE_EQUAL( wrapped_key_id, get_finalizer_info(alice)[finalizer_field::active_key_id].as_uint64() );
+   BOOST_REQUIRE_EQUAL( success(), delete_finalizer_key(alice, finalizer_key_2) );
+   BOOST_REQUIRE_EQUAL( success(), delete_finalizer_key(alice, finalizer_key_1) );
+   BOOST_REQUIRE( get_finalizer_key_info(wrapped_key_id).is_null() );
+}
+FC_LOG_AND_RETHROW() // register_finalizer_key_stores_canonical_text
+
 BOOST_FIXTURE_TEST_CASE(register_finalizer_key_bills_system_ram, finalizer_key_tester) try {
    BOOST_REQUIRE_EQUAL( success(), regproducer(alice) );
 
