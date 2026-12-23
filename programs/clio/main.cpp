@@ -1922,45 +1922,62 @@ fc::sha256 parse_sha256_hex(std::string text) {
    return fc::sha256(text);
 }
 
-/// `sign em_digest`: sign a 32-byte sha256 digest with an EM key the way nodeop checks an EM transaction signature.
+/// Add the required `--purpose` option of the `sign` commands that work on a digest: `transaction` or `message`.
+void add_signing_purpose_option(CLI::App* cmd, fc::crypto::signing_purpose& purpose) {
+   using fc::crypto::signing_purpose;
+   const std::map<std::string, signing_purpose> purposes{
+      {std::string{magic_enum::enum_name(signing_purpose::transaction)}, signing_purpose::transaction},
+      {std::string{magic_enum::enum_name(signing_purpose::message)}, signing_purpose::message}};
+   cmd->add_option(
+         "--purpose", purpose,
+         localized("What the signature is for: 'transaction' for a transaction's signing digest, 'message' for "
+                   "any other digest, such as one a contract checks"))
+      ->required()
+      ->transform(CLI::CheckedTransformer(purposes));
+}
+
+/// `sign em_digest`: sign a 32-byte sha256 digest with an EM key as nodeop checks it for the given purpose.
 struct sign_em_digest_subcommand {
-   string digest_hex;
-   string private_key_text;
+   string                      digest_hex;
+   string                      private_key_text;
+   fc::crypto::signing_purpose purpose = fc::crypto::signing_purpose::message; ///< --purpose, a required option
 
    explicit sign_em_digest_subcommand(CLI::App* sign_cmd) {
       auto cmd = sign_cmd->add_subcommand(
          "em_digest",
          localized("Sign a 32-byte sha256 digest with an EM key (EIP-191 personal_sign), printing SIG_EM_"));
       cmd->add_option("digest", digest_hex, localized("32-byte sha256 digest, 64 hex chars (0x optional)"))->required();
+      add_signing_purpose_option(cmd, purpose);
       cmd->add_option("--private-key", private_key_text, localized(em_private_key_help.data()))->expected(0, 1);
       cmd->callback([this] {
          const auto digest = parse_sha256_hex(digest_hex);
          const auto key = parse_private_key(private_key_text_or_prompt(private_key_text),
                                             fc::crypto::private_key::key_type::em);
-         // private_key::sign dispatches to em::sign_sha256, which wraps the digest in the EIP-191 personal_sign
-         // envelope before secp256k1 -- identical to what MetaMask produces and to what nodeop recovers. Emit the
-         // prefixed SIG_EM_ form, which is what `clio push transaction --signature` and send_transaction2 expect.
-         std::cout << localized("Signature: ${sig}", ("sig", key.sign(digest).to_string({}, true))) << std::endl;
+         // The signature MetaMask makes for the digest's fc::crypto::signing_text. Emit the prefixed SIG_EM_ form,
+         // which is what `clio push transaction --signature` and send_transaction2 expect.
+         std::cout << localized("Signature: ${sig}", ("sig", key.sign(digest, purpose).to_string({}, true)))
+                   << std::endl;
       });
    }
 };
 
 /// `sign em_digest_recover`: the PUB_EM_ key that made an `em_digest` signature over a digest.
 struct sign_em_digest_recover_subcommand {
-   string signature_text;
-   string digest_hex;
+   string                      signature_text;
+   string                      digest_hex;
+   fc::crypto::signing_purpose purpose = fc::crypto::signing_purpose::message; ///< --purpose, a required option
 
    explicit sign_em_digest_recover_subcommand(CLI::App* sign_cmd) {
       auto cmd = sign_cmd->add_subcommand(
          "em_digest_recover", localized("Recover the PUB_EM_ from a SIG_EM_ over a 32-byte sha256 digest (EIP-191)"));
       cmd->add_option("signature", signature_text, localized("SIG_EM_... signature to recover from"))->required();
       cmd->add_option("digest", digest_hex, localized("32-byte sha256 digest, 64 hex chars (0x optional)"))->required();
+      add_signing_purpose_option(cmd, purpose);
       cmd->callback([this] {
          const auto sig = fc::crypto::signature::from_string(signature_text, fc::crypto::signature::sig_type::em);
          const auto digest = parse_sha256_hex(digest_hex);
-         // public_key::recover dispatches to em::recover, which applies the same EIP-191 envelope before recovery.
          // Emit the prefixed PUB_EM_ form so it compares directly against a key registered in an account's authority.
-         const auto pub = fc::crypto::public_key::recover(sig, digest);
+         const auto pub = fc::crypto::public_key::recover(sig, digest, purpose);
          std::cout << localized("Public key: ${key}", ("key", pub.to_string({}, true))) << std::endl;
       });
    }

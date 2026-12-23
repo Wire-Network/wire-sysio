@@ -9,6 +9,7 @@
 #include <sodium.h>                  // libsodium
 
 using namespace fc::crypto::ed;
+using fc::crypto::signing_purpose;
 
 BOOST_AUTO_TEST_SUITE(ed25519_tests)
 
@@ -88,10 +89,10 @@ BOOST_AUTO_TEST_CASE(hello_dynamic_key_signature_test) {
         BOOST_TEST_MESSAGE("SHA-256(\"hello\") = " << digest);
 
         // 5) Sign the digest
-        signature_shim sig = sk.sign_sha256(digest);
+        signature_shim sig = sk.sign_sha256(digest, signing_purpose::message);
 
         // 6) Verify the signature using our shim
-        bool ok = sig.verify(digest, pk);
+        bool ok = sig.verify(digest, pk, signing_purpose::message);
         BOOST_CHECK_MESSAGE(ok, "signature_shim.verify() returned false");
     } FC_LOG_AND_RETHROW()
 }
@@ -120,8 +121,8 @@ BOOST_AUTO_TEST_CASE(sign_verify_sha256_roundtrip) {
         auto digest = fc::sha256::hash(payload);
 
         // 5) Sign & 6) Verify
-        signature_shim sig = sk.sign_sha256(digest);
-        bool ok = sig.verify(digest, pk);
+        signature_shim sig = sk.sign_sha256(digest, signing_purpose::message);
+        bool ok = sig.verify(digest, pk, signing_purpose::message);
         BOOST_CHECK_MESSAGE(ok, "sign/verify round-trip failed; digest=" << digest);
     } FC_LOG_AND_RETHROW()
 }
@@ -178,10 +179,10 @@ BOOST_AUTO_TEST_CASE(signature_recover_works) {
         auto expected_pk = sk.get_public_key();
         auto digest = fc::sha256::hash(std::string("recover test"));
 
-        signature_shim sig = sk.sign_sha256(digest);
+        signature_shim sig = sk.sign_sha256(digest, signing_purpose::message);
 
         // recover() should verify and return the embedded pubkey
-        auto recovered = sig.recover(digest);
+        auto recovered = sig.recover(digest, signing_purpose::message);
         BOOST_CHECK_MESSAGE(
             recovered._data == expected_pk._data,
             "recover() returned wrong public key"
@@ -262,7 +263,7 @@ BOOST_AUTO_TEST_CASE(sign_embeds_pubkey) {
         auto expected_pk = sk.get_public_key();
         auto digest = fc::sha256::hash(std::string("embed test"));
 
-        signature_shim sig = sk.sign_sha256(digest);
+        signature_shim sig = sk.sign_sha256(digest, signing_purpose::message);
 
         // First 32 bytes should match the public key
         BOOST_CHECK_MESSAGE(

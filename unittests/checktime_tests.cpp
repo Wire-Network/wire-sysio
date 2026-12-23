@@ -34,6 +34,7 @@ using namespace sysio::chain::literals;
 using namespace sysio::testing;
 using namespace sysio::test_utils;
 using namespace fc;
+using fc::crypto::signing_purpose;
 
 namespace {
 
@@ -111,7 +112,8 @@ struct endless_trx_block_t {
          trx_digests.emplace_back( a.digest() );
       copy_b->transaction_mroot = calculate_merkle( std::move(trx_digests) );
       // Re-sign the block
-      copy_b->producer_signatures = {t.get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id())};
+      copy_b->producer_signatures = {t.get_private_key(config::system_account_name, "active")
+                                        .sign(copy_b->calculate_id(), signing_purpose::message)};
       b = signed_block::create_signed_block(std::move(copy_b));
    }
 };
@@ -585,7 +587,8 @@ BOOST_AUTO_TEST_CASE( failed_fork_switch_restores_head_despite_interrupt_or_dead
          mutable_block_ptr copy_b = split.c_branch.back()->clone();
          emplace_extension(copy_b->header_extensions, s_root_extension::extension_id(),
                            fc::raw::pack(s_root_extension()));
-         copy_b->producer_signatures = {C.get_private_key(copy_b->producer, "active").sign(copy_b->calculate_id())};
+         copy_b->producer_signatures = {
+            C.get_private_key(copy_b->producer, "active").sign(copy_b->calculate_id(), signing_purpose::message)};
          const signed_block_ptr bad = signed_block::create_signed_block(std::move(copy_b));
          split.c_branch.back() = bad;
 

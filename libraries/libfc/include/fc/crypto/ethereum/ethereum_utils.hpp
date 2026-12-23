@@ -2,6 +2,7 @@
 
 #include <fc/crypto/keccak256.hpp>
 #include <fc/crypto/elliptic_em.hpp>
+#include <fc/crypto/signing_text.hpp>
 
 #include <string>
 #include <vector>
@@ -112,6 +113,9 @@ fc::crypto::keccak256 hash_message(std::span<const uint8_t> payload);
  * @return The EIP-191 prefixed keccak256 hash
  */
 fc::crypto::keccak256 hash_user_message(std::span<const uint8_t> payload);
+
+/// The hash an Ethereum key signs for a WIRE digest: `hash_user_message` over the digest's `signing_text`.
+fc::crypto::keccak256 hash_signing_text(signing_purpose purpose, const fc::sha256& digest);
 
 /**
  * Parses a hexadecimal public key string into a public key object

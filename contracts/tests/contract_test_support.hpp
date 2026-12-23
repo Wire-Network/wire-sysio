@@ -338,21 +338,23 @@ inline std::string build_link_message(const fc::crypto::public_key& pub_key, con
    return sysio::opp::depot::authex_link::build_message(pub_key, account, chain_kind, nonce, wire_chain_id);
 }
 
-/// Sign the contract's curve-specific digest (EM: keccak256 under EIP-191; ED: SHA-256 mapped to printable ASCII)
-/// through the shared host helper.
+/// Sign the contract's curve-specific digest (EM: keccak256; ED: SHA-256 mapped to printable ASCII) through the shared
+/// host helper.
 inline fc::crypto::signature sign_createlink(const fc::crypto::private_key& priv, const std::string& account,
                                              sysio::opp::types::ChainKind chain_kind, uint64_t nonce, const fc::sha256& wire_chain_id) {
    return sysio::opp::depot::authex_link::sign(priv, account, chain_kind, nonce, wire_chain_id);
 }
 
-/// Sign the Ethereum role-proof reference message for a specific WIRE chain.
-inline fc::crypto::signature sign_evm_role(const fc::crypto::private_key& key, const chain_id_type& wire_chain_id,
-                                          name contract, name role, name account, std::string_view outpost,
-                                          const std::vector<char>& address, uint64_t nonce) {
+/// Sign the Ethereum role-proof reference message for a specific WIRE chain. The contracts accept it only for
+/// signing_purpose::message.
+inline fc::crypto::signature
+sign_evm_role(const fc::crypto::private_key& key, const chain_id_type& wire_chain_id, name contract, name role,
+              name account, std::string_view outpost, const std::vector<char>& address, uint64_t nonce,
+              fc::crypto::signing_purpose purpose = fc::crypto::signing_purpose::message) {
    const std::string message = "WIRE Ethereum wallet proof v2|" + wire_chain_id.str()
       + "|" + contract.to_string() + "|" + role.to_string() + "|" + account.to_string() + "|" + std::string(outpost)
       + "|" + fc::to_hex(address.data(), address.size()) + "|" + std::to_string(nonce);
-   return key.sign(sysio::opp::depot::authex_link::signing_digest(message, key.get_public_key()));
+   return key.sign(sysio::opp::depot::authex_link::signing_digest(message, key.get_public_key()), purpose);
 }
 
 // ---------------------------------------------------------------------------

@@ -27,7 +27,7 @@ inline sysio::chain::signed_transaction make_signed_trx(
     auto digest = trx.sig_digest(chain_id);
 
     for (auto& priv : privs) {
-        trx.signatures.emplace_back(priv.sign(digest));
+        trx.signatures.emplace_back(priv.sign(digest, fc::crypto::signing_purpose::transaction));
     }
 
     return trx;

@@ -92,7 +92,7 @@ BOOST_AUTO_TEST_CASE(create_provider_routes_ssm_spec_through_handler) {
    BOOST_CHECK(provider->private_key->get_public_key() == priv.get_public_key());
 
    const auto digest = fc::sha256::hash(std::string{"ssm routing wire"});
-   BOOST_CHECK(provider->sign(digest) == priv.sign(digest));
+   BOOST_CHECK(provider->sign(digest, signing_purpose::message) == priv.sign(digest, signing_purpose::message));
 }
 
 BOOST_AUTO_TEST_CASE(create_provider_routes_solana_ssm_spec) {

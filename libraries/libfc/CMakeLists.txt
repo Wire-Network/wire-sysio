@@ -56,6 +56,7 @@ set(fc_sources
         src/crypto/private_key.cpp
         src/crypto/signature.cpp
         src/crypto/signature_provider.cpp
+        src/crypto/signing_text.cpp
         src/crypto/bls_private_key.cpp
         src/crypto/bls_public_key.cpp
         src/crypto/bls_signature.cpp

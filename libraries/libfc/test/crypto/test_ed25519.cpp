@@ -49,21 +49,21 @@ BOOST_AUTO_TEST_CASE(invalid_buffer_lengths) {
    BOOST_CHECK(!fc::crypto::ed::verify_detached({}, {}, {}));
 }
 
-/// Reusing the raw verifier must preserve transaction/recover_key's existing ASCII-hex digest convention.
-BOOST_AUTO_TEST_CASE(digest_recovery_preserves_hex_encoding) {
-   constexpr auto message = "Ed25519 transaction digest compatibility";
-   const auto digest = fc::sha256::hash(message);
+/// Digest signatures cover the digest's signing_text, never its raw bytes.
+BOOST_AUTO_TEST_CASE(digest_recovery_uses_the_signing_text) {
+   constexpr auto purpose = fc::crypto::signing_purpose::message;
+   const auto digest = fc::sha256::hash("Ed25519 digest signature");
    const auto key = fc::crypto::ed::private_key_shim::generate();
    const auto pub = key.get_public_key();
-   const auto signature = key.sign_sha256(digest);
-   BOOST_CHECK(signature.verify(digest, pub));
-   BOOST_CHECK(signature.recover(digest) == pub);
-   const auto hex = fc::to_hex(digest.data(), digest.data_size());
-   BOOST_CHECK(signature.verify_solana(reinterpret_cast<const uint8_t*>(hex.data()), hex.size(), pub));
+   const auto signature = key.sign_sha256(digest, purpose);
+   BOOST_CHECK(signature.verify(digest, pub, purpose));
+   BOOST_CHECK(signature.recover(digest, purpose) == pub);
+   const auto text = fc::crypto::signing_text(purpose, digest);
+   BOOST_CHECK(signature.verify_solana(reinterpret_cast<const uint8_t*>(text.data()), text.size(), pub));
    BOOST_CHECK(!signature.verify_solana(reinterpret_cast<const uint8_t*>(digest.data()), digest.data_size(), pub));
    const auto raw = key.sign_raw(reinterpret_cast<const uint8_t*>(digest.data()), digest.data_size());
-   BOOST_CHECK(!raw.verify(digest, pub));
-   BOOST_CHECK_THROW(raw.recover(digest), fc::assert_exception);
+   BOOST_CHECK(!raw.verify(digest, pub, purpose));
+   BOOST_CHECK_THROW(raw.recover(digest, purpose), fc::assert_exception);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

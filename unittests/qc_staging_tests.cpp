@@ -103,6 +103,7 @@ const std::vector<size_t> strong_voters = {0, 1, 2};
 const std::vector<size_t> other_voters  = {1, 2, 3};
 
 using qc_check_t = qc_batch_verifier::qc_check_t;
+using fc::crypto::signing_purpose;
 
 /// A finality digest unlike any other the tests make.
 digest_type random_digest() {
@@ -374,7 +375,7 @@ signed_block_ptr with_producer_signatures(const signed_block_ptr& b, std::vector
 /// `b` with its producer signature replaced by one over its id from a new key, which no producer holds: a well-formed
 /// signature that recovers to the wrong key.
 signed_block_ptr forge_producer_signature(const signed_block_ptr& b) {
-   return with_producer_signatures(b, {private_key_type::generate().sign(b->calculate_id())});
+   return with_producer_signatures(b, {private_key_type::generate().sign(b->calculate_id(), signing_purpose::message)});
 }
 
 /// Index in `blocks` of the first block carrying no QC at or after `from`.
@@ -729,8 +730,9 @@ BOOST_AUTO_TEST_CASE(staged_producer_signatures_across_producer_rotation) try {
    node.chain->apply_blocks();
    BOOST_CHECK_EQUAL(node.control().head().id(), blocks.back()->calculate_id());
 
-   const signed_block_ptr resigned = with_producer_signatures(
-      blocks[bad], {source.producer.get_private_key(*first_new, "active").sign(blocks[bad]->calculate_id())});
+   const signed_block_ptr resigned =
+      with_producer_signatures(blocks[bad], {source.producer.get_private_key(*first_new, "active")
+                                                .sign(blocks[bad]->calculate_id(), signing_purpose::message)});
    syncing_node forged_node(batch_of(qc_batch_config::max_batch_size_limit));
    forged_node.stage(blocks, 0, bad);
    BOOST_REQUIRE(forged_node.stage(resigned) == fork_db_add_t::staged);
@@ -759,7 +761,7 @@ BOOST_AUTO_TEST_CASE(deferred_producer_signature_failures_keep_their_type) try {
    commit_with(with_producer_signatures(blocks[bad], {honest, honest}),
                [](controller& c) { BOOST_CHECK_THROW(c.commit_staged_blocks(), wrong_signing_key); });
    const private_key_type em_key = private_key_type::generate(private_key_type::key_type::em);
-   commit_with(with_producer_signatures(blocks[bad], {em_key.sign(id)}),
+   commit_with(with_producer_signatures(blocks[bad], {em_key.sign(id, signing_purpose::message)}),
                [](controller& c) { BOOST_CHECK_THROW(c.commit_staged_blocks(), unactivated_key_type); });
 } FC_LOG_AND_RETHROW()
 

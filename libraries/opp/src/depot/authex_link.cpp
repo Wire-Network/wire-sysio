@@ -90,7 +90,8 @@ fc::sha256 signing_digest(std::string_view message, const fc::crypto::public_key
 fc::crypto::signature sign(const fc::crypto::private_key& key, std::string_view account, types::ChainKind chain_kind,
                            uint64_t nonce, const fc::sha256& wire_chain_id) {
    const auto public_key = key.get_public_key();
-   return key.sign(signing_digest(build_message(public_key, account, chain_kind, nonce, wire_chain_id), public_key));
+   return key.sign(signing_digest(build_message(public_key, account, chain_kind, nonce, wire_chain_id), public_key),
+                   fc::crypto::signing_purpose::message);
 }
 
 fc::crypto::signature sign(const fc::crypto::private_key& key, std::string_view account, uint64_t nonce, const fc::sha256& wire_chain_id) {

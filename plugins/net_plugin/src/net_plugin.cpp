@@ -3986,7 +3986,7 @@ namespace sysio {
          peer_auth::compute_auth_digest(my_impl->node_id, conn_node_id, my_impl->chain_id, auth_nonce);
       chain::public_key_type recovered;
       try {
-         recovered = fc::crypto::public_key::recover(msg.sig, digest);
+         recovered = fc::crypto::public_key::recover(msg.sig, digest, fc::crypto::signing_purpose::message);
       } catch (...) {
          peer_wlog( p2p_conn_log, this, "Invalid auth signature" );
          no_retry = go_away_reason::authentication;

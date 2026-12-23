@@ -152,12 +152,12 @@ namespace sysio::peer_auth {
          return {};
       }
 
-      /// Sign a digest using the private key corresponding to `signer`.
+      /// Sign a digest using the private key corresponding to `signer`, as `fc::crypto::signing_purpose::message`.
       /// Returns a default (empty) signature if the key is not found.
       signature_type sign_compact(const public_key_type& signer, const fc::sha256& digest) const {
          auto it = private_keys.find(signer);
          if (it != private_keys.end())
-            return it->second.sign(digest);
+            return it->second.sign(digest, fc::crypto::signing_purpose::message);
          return {};
       }
    };

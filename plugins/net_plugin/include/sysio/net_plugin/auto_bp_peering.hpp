@@ -513,7 +513,8 @@ public:
          try {
             std::optional<peer_info_t> peer_info = self()->chain_plug->chain().get_peer_info(peer.producer_name);
             if (peer_info && peer_info->key) {
-               public_key_type pk = public_key_type::recover(peer.sig, peer.digest(self()->chain_id));
+               public_key_type pk = public_key_type::recover(peer.sig, peer.digest(self()->chain_id),
+                                                             fc::crypto::signing_purpose::message);
                if (pk != *peer_info->key) {
                   fc_dlog(p2p_msg_log, "Recovered peer key did not match on-chain {}, recovered: {} != expected: {}",
                           peer.producer_name, fc::json::to_log_string(pk), fc::json::to_log_string(*peer_info->key));

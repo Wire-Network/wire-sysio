@@ -18,6 +18,7 @@
 
 using namespace sysio::chain;
 using namespace sysio::testing;
+using fc::crypto::signing_purpose;
 
 #include <boost/random/mersenne_twister.hpp>
 #include <boost/random/uniform_int_distribution.hpp>
@@ -152,8 +153,9 @@ BOOST_AUTO_TEST_CASE(variant_format_string_limited)
             const std::string key_name_str = permission.actor.to_string() + permission.permission.to_string();
             auto sig_digest = digest_type::hash(std::make_pair("1234", "abcd"));
             const fc::crypto::signature sig = private_key_type::regenerate<fc::ecc::private_key_shim>(
-                  fc::sha256::hash(key_name_str + "active").to_uint64_array()).sign(sig_digest);
-            provided_keys.insert(public_key_type::recover(sig, fc::sha256{digest}));
+                                                 fc::sha256::hash(key_name_str + "active").to_uint64_array())
+                                                 .sign(sig_digest, signing_purpose::transaction);
+            provided_keys.insert(public_key_type::recover(sig, fc::sha256{digest}, signing_purpose::transaction));
          }
       };
       fill_keys(provided_permissions, provided_keys);

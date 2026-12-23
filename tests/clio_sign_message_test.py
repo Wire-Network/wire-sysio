@@ -172,10 +172,11 @@ def test_no_wallet_daemon():
     with tempfile.TemporaryDirectory() as data_dir:
         env = {**os.environ, WALLET_URL_ENV: "unix://" + str(pathlib.Path(data_dir) / "kiod.sock")}
         try:
-            res = run_clio("sign", "em_digest", digest, "--private-key", EM_PRIVATE, auto_kiod=True, env=env)
+            res = run_clio("sign", "em_digest", digest, "--purpose", "message", "--private-key", EM_PRIVATE,
+                           auto_kiod=True, env=env)
             assert res.returncode == 0, res.stderr
             signature = res.stdout.split("Signature: ", 1)[1].strip()
-            for args in (("sign", "em_digest_recover", signature, digest),
+            for args in (("sign", "em_digest_recover", signature, digest, "--purpose", "message"),
                          ("sign", EM_MESSAGE_COMMAND, "--message", MESSAGE, "--private-key", EM_PRIVATE),
                          ("sign", ED_MESSAGE_COMMAND, "--message", MESSAGE, "--private-key", ED_PRIVATE)):
                 res = run_clio(*args, auto_kiod=True, env=env)

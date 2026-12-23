@@ -8,8 +8,13 @@
 
 namespace fc::crypto {
 
-   public_key public_key::recover( const signature& c, const sha256& digest ) {
-      return public_key(std::visit([&](const auto& s) { return public_key::storage_type(s.recover(digest)); }, c._storage));
+   public_key public_key::recover( const signature& c, const sha256& digest, signing_purpose purpose ) {
+      return public_key(std::visit([&](const auto& s) {
+         if constexpr (requires { s.recover(digest, purpose); })
+            return public_key::storage_type(s.recover(digest, purpose));
+         else
+            return public_key::storage_type(s.recover(digest));
+      }, c._storage));
    }
 
    public_key public_key::from_string(const std::string& str, key_type type) {

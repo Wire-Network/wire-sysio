@@ -71,7 +71,8 @@ fc::microseconds transaction::get_signature_keys( const vector<signature_type>& 
                   SYS_THROW(fc::unsupported_exception, "BLS signatures can not be used to recover public keys.");
                } else {
                   static_assert( Shim::is_recoverable, "All non-BLS signature types must be recoverable" );
-                  auto [itr, ok] = recovered_pub_keys.emplace(fc::crypto::public_key::recover(sig, digest));
+                  auto [itr, ok] = recovered_pub_keys.emplace(
+                     fc::crypto::public_key::recover(sig, digest, fc::crypto::signing_purpose::transaction));
                   SYS_ASSERT( allow_duplicate_keys || ok, tx_duplicate_sig, "duplicate signature for key {}", to_pk_str(*itr) );
                }
             });
@@ -159,12 +160,12 @@ flat_multimap<uint16_t, transaction_extension> transaction::validate_and_extract
 }
 
 const signature_type& signed_transaction::sign(const private_key_type& key, const chain_id_type& chain_id) {
-   signatures.push_back(key.sign(sig_digest(chain_id, context_free_data)));
+   signatures.push_back(key.sign(sig_digest(chain_id, context_free_data), fc::crypto::signing_purpose::transaction));
    return signatures.back();
 }
 
 signature_type signed_transaction::sign(const private_key_type& key, const chain_id_type& chain_id)const {
-   return key.sign(sig_digest(chain_id, context_free_data));
+   return key.sign(sig_digest(chain_id, context_free_data), fc::crypto::signing_purpose::transaction);
 }
 
 fc::microseconds

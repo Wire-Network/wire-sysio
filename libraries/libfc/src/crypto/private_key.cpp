@@ -12,9 +12,12 @@ namespace fc { namespace crypto {
       }, _storage));
    }
 
-   signature private_key::sign( const sha256& digest ) const {
-      return signature(std::visit([&digest](const auto& key) {
-         return signature::storage_type(key.sign_sha256(digest));
+   signature private_key::sign( const sha256& digest, signing_purpose purpose ) const {
+      return signature(std::visit([&](const auto& key) {
+         if constexpr (requires { key.sign_sha256(digest, purpose); })
+            return signature::storage_type(key.sign_sha256(digest, purpose));
+         else
+            return signature::storage_type(key.sign_sha256(digest));
       }, _storage));
    }
 

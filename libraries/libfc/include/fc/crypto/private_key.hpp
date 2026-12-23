@@ -4,6 +4,7 @@
 #include <fc/crypto/elliptic_em.hpp>
 #include <fc/crypto/elliptic_ed.hpp>
 #include <fc/crypto/public_key.hpp>
+#include <fc/crypto/signing_text.hpp>
 #include <fc/crypto/bls_private_key.hpp>
 #include <fc/crypto/chain_types_reflect.hpp>
 #include <fc/static_variant.hpp>
@@ -59,7 +60,9 @@ namespace fc { namespace crypto {
 
          public_key     get_public_key() const;
 
-         signature sign(const sha256& digest) const;
+         /// Sign `digest`. An EM or ED key signs its `signing_text`, so `purpose` must match the one the signature is
+         /// checked with. Other key types sign the digest alone and ignore `purpose`.
+         signature sign(const sha256& digest, signing_purpose purpose) const;
 
          static private_key generate(key_type t = key_type::k1);
 

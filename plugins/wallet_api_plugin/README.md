@@ -91,7 +91,7 @@ requires an empty body and rejects a non-empty one. Endpoints that return nothin
 | `/v1/wallet/set_key_name_with_private_key` | `["<wallet-name>", "<password>", "<key-name>", "<private-key>"]` | 200 | Name the key identified by that private key. |
 | `/v1/wallet/set_key_name` | `["<wallet-name>", "<password>", "<new-key-name>", "<current-key-name>"]` | 200 | Rename an already-named key. |
 | `/v1/wallet/sign_transaction` | `[<transaction>, [<public-key>, ...], "<chain-id>"]` | 201 | Append one signature per listed public key and return the signed transaction. Fails if any key is not in an unlocked wallet. |
-| `/v1/wallet/sign_digest` | `["<digest>", "<public-key>"]` | 201 | Sign a bare 32-byte digest with one key from an unlocked wallet. This is the endpoint a `KIOD:` signature provider calls. |
+| `/v1/wallet/sign_digest` | `["<digest>", "<public-key>", "<purpose>"]` | 201 | Sign a bare 32-byte digest with one key from an unlocked wallet. The purpose is `transaction` for a transaction's signing digest and `message` for any other; an `EM` or `ED` key signs it as part of [its text](../../docs/key-formats.md#what-a-key-signs), other keys ignore it. This is the endpoint a `KIOD:` signature provider calls. |
 
 Every endpoint except `lock_all` and `set_timeout` runs the wallet manager's inactivity check first, so a call
 arriving after `unlock-timeout` has elapsed locks every wallet before it runs, and a call arriving sooner

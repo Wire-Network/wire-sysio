@@ -1225,7 +1225,8 @@ fc::crypto::signature_provider_ptr randomized_signer(const fc::crypto::signature
    auto       remote     = std::make_shared<fc::crypto::signature_provider_t>(*local);
    remote->private_key   = std::nullopt;
    remote->self_verified = std::make_shared<std::atomic<bool>>(false);
-   remote->sign = [secret, signings = std::make_shared<std::atomic<uint64_t>>(0)](const fc::sha256& digest) {
+   remote->sign_keccak = [secret, signings = std::make_shared<std::atomic<uint64_t>>(0)](
+                            const fc::crypto::keccak256& digest) {
       static const secp256k1_context* context = secp256k1_context_create(SECP256K1_CONTEXT_NONE);
       // Each signing's own entropy, so no two signatures of a digest are alike.
       std::array<unsigned char, secp256k1_nonce_entropy_bytes> entropy{};
@@ -1233,7 +1234,7 @@ fc::crypto::signature_provider_ptr randomized_signer(const fc::crypto::signature
       std::memcpy(entropy.data(), &signing, sizeof(signing));
       secp256k1_ecdsa_recoverable_signature signature;
       FC_ASSERT(secp256k1_ecdsa_sign_recoverable(context, &signature,
-                                                 reinterpret_cast<const unsigned char*>(digest.data()),
+                                                 digest.data(),
                                                  reinterpret_cast<const unsigned char*>(secret.data()),
                                                  secp256k1_nonce_function_rfc6979, entropy.data()) == 1);
       fc::em::compact_signature compact{};

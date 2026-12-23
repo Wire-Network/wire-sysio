@@ -49,6 +49,7 @@ using namespace sysio;
 using namespace sysio::chain;
 using namespace sysio::testing;
 using sysio::test_utils::to_wast_string;
+using fc::crypto::signing_purpose;
 
 // Every value a protocol feature might one day give a meaning has to abort until then, or contracts that pass it today
 // would change behavior when the feature lands. These contracts are hand-written wast so they can pass what a compiled
@@ -129,7 +130,7 @@ struct ecdsa_signature {
 /// A signature of each ECDSA type: K1, R1, WebAuthn and EM.
 std::vector<ecdsa_signature> ecdsa_signatures() {
    const auto signed_by = [](const auto& key) {
-      const fc::crypto::signature sig = key.sign(digest_type{});
+      const fc::crypto::signature sig = key.sign(digest_type{}, signing_purpose::message);
       return ecdsa_signature{sig.type(), fc::raw::pack(sig), fc::raw::pack(key.get_public_key())};
    };
    return {signed_by(base_tester::get_private_key(contract, "active")),
@@ -675,7 +676,7 @@ BOOST_FIXTURE_TEST_CASE(webauthn_keys_reject_unknown_user_presence, value_tester
    constexpr std::size_t compressed_key_size = 33;
 
    const auto key        = get_private_key(contract, "active");
-   const bytes signature = fc::raw::pack(key.sign(digest_type{}));
+   const bytes signature = fc::raw::pack(key.sign(digest_type{}, signing_purpose::message));
 
    const auto assert_recover = [&](uint8_t presence) {
       bytes data = signature;
@@ -704,9 +705,9 @@ BOOST_FIXTURE_TEST_CASE(webauthn_keys_reject_unknown_user_presence, value_tester
 
 BOOST_FIXTURE_TEST_CASE(signature_arguments_reject_trailing_bytes, value_tester) { try {
    const auto key         = get_private_key(contract, "active");
-   const bytes signature  = fc::raw::pack(key.sign(digest_type{}));
+   const bytes signature  = fc::raw::pack(key.sign(digest_type{}, signing_purpose::message));
    const bytes public_key = fc::raw::pack(key.get_public_key());
-   const bytes junk_signature  = pack_with_junk(key.sign(digest_type{}));
+   const bytes junk_signature  = pack_with_junk(key.sign(digest_type{}, signing_purpose::message));
    const bytes junk_public_key = pack_with_junk(key.get_public_key());
 
    const auto assert_recover = [&](const bytes& sig, const bytes& pub) {
@@ -751,8 +752,8 @@ BOOST_FIXTURE_TEST_CASE(recover_key_returns_failure_on_trailing_bytes, value_tes
    constexpr std::string_view not_recovered = "i32.ne"; // traps if recover_key succeeded
 
    const auto key = get_private_key(contract, "active");
-   run(recover(fc::raw::pack(key.sign(digest_type{})), recovered));
-   run(recover(pack_with_junk(key.sign(digest_type{})), not_recovered));
+   run(recover(fc::raw::pack(key.sign(digest_type{}, signing_purpose::message)), recovered));
+   run(recover(pack_with_junk(key.sign(digest_type{}, signing_purpose::message)), not_recovered));
 } FC_LOG_AND_RETHROW() }
 
 // recover_key and assert_recover_key take either s of an ECDSA signature: n - s with the other recovery id recovers the
@@ -974,7 +975,7 @@ BOOST_FIXTURE_TEST_CASE(public_keys_past_the_largest_packed_size_are_refused, va
    constexpr char rpid_char = 'a';
 
    const mock::webauthn_private_key key = webauthn_key();
-   const bytes sig        = fc::raw::pack(key.sign(digest_type{}));
+   const bytes sig        = fc::raw::pack(key.sign(digest_type{}, signing_purpose::message));
    const bytes packed_key = fc::raw::pack(key.get_public_key());
 
    // the variant index, then the point and user presence of the signing key, then the relying party ID

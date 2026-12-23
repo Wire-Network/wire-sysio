@@ -33,6 +33,7 @@
 using namespace sysio;
 using namespace sysio::chain;
 using namespace sysio::testing;
+using fc::crypto::signing_purpose;
 
 namespace {
 
@@ -119,7 +120,8 @@ struct intrinsic_probe_shared_tester : validating_tester {
    void build_recover_key_payload() {
       const auto priv = fc::crypto::private_key::from_string(probe_priv_wif);
       const auto digest = fc::sha256::hash(std::string{probe_msg_seed});
-      recover_key_payload = pack_sig_hash_key(digest, priv.sign(digest), priv.get_public_key());
+      recover_key_payload =
+         pack_sig_hash_key(digest, priv.sign(digest, signing_purpose::message), priv.get_public_key());
    }
 
    // ed25519 (digest, sig, pub) triples. There is no deterministic regenerate-from-seed path for
@@ -138,7 +140,7 @@ struct intrinsic_probe_shared_tester : validating_tester {
       const auto priv = private_key::generate(private_key::key_type::ed);
       const auto pub = priv.get_public_key();
       const auto digest = fc::sha256::hash(std::string{probe_msg_seed});
-      const auto sig = priv.sign(digest);
+      const auto sig = priv.sign(digest, signing_purpose::message);
 
       ed_recover_key_payload = pack_sig_hash_key(digest, sig, pub);
 

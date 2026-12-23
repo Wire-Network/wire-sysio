@@ -10,6 +10,7 @@
 #include <fc/crypto/elliptic_ed.hpp>
 #include <fc/crypto/bls_private_key.hpp>
 #include <fc/crypto/sha256.hpp>
+#include <fc/crypto/signing_text.hpp>
 #include <fc/reflect/reflect.hpp>
 #include <fc/static_variant.hpp>
 #include <fc/utility.hpp>
@@ -62,8 +63,9 @@ namespace fc::crypto {
          public_key( const public_key& ) = default;
          public_key& operator= (const public_key& ) = default;
 
-         /// Recover public key from Wire transaction signature
-         static public_key recover( const signature& c, const sha256& digest );
+         /// Recover the public key that signed `digest` for `purpose`. With another purpose than it was made for, an EM
+         /// signature gives a different key and an ED signature throws. Other signature types ignore `purpose`.
+         static public_key recover( const signature& c, const sha256& digest, signing_purpose purpose );
 
          explicit public_key( storage_type&& other_storage )
             :_storage(std::move(other_storage))

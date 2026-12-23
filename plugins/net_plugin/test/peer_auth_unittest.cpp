@@ -8,6 +8,7 @@
 using namespace sysio;
 using namespace sysio::chain;
 using namespace sysio::peer_auth;
+using fc::crypto::signing_purpose;
 
 namespace {
 
@@ -203,18 +204,21 @@ BOOST_AUTO_TEST_SUITE_END()
 BOOST_AUTO_TEST_SUITE(peer_auth_sign_verify)
 
 BOOST_AUTO_TEST_CASE(sign_recover_roundtrip) {
-   auto priv = fc::crypto::private_key::generate();
-   auto pub  = priv.get_public_key();
+   using key_type = fc::crypto::private_key::key_type;
+   for (const key_type type : {key_type::k1, key_type::em, key_type::ed}) {
+      auto priv = fc::crypto::private_key::generate(type);
+      auto pub  = priv.get_public_key();
 
-   peer_auth_config cfg;
-   cfg.private_keys[pub] = priv;
+      peer_auth_config cfg;
+      cfg.private_keys[pub] = priv;
 
-   auto digest = fc::sha256::hash("test_digest");
-   auto sig = cfg.sign_compact(pub, digest);
-   BOOST_CHECK(sig != signature_type());
+      auto digest = fc::sha256::hash("test_digest");
+      auto sig = cfg.sign_compact(pub, digest);
+      BOOST_CHECK(sig != signature_type());
 
-   auto recovered = fc::crypto::public_key::recover(sig, digest);
-   BOOST_CHECK_EQUAL(recovered, pub);
+      auto recovered = fc::crypto::public_key::recover(sig, digest, signing_purpose::message);
+      BOOST_CHECK_EQUAL(recovered, pub);
+   }
 }
 
 BOOST_AUTO_TEST_CASE(wrong_digest_no_match) {
@@ -228,7 +232,7 @@ BOOST_AUTO_TEST_CASE(wrong_digest_no_match) {
    auto digest2 = fc::sha256::hash("digest_two");
    auto sig = cfg.sign_compact(pub, digest1);
 
-   auto recovered = fc::crypto::public_key::recover(sig, digest2);
+   auto recovered = fc::crypto::public_key::recover(sig, digest2, signing_purpose::message);
    BOOST_CHECK_NE(recovered, pub);
 }
 
@@ -246,12 +250,16 @@ BOOST_AUTO_TEST_CASE(bidirectional_auth) {
    auto nonce_b = make_node_id(0x1B);
 
    // A signs for B, and B verifies it with its own node id first and its own nonce
-   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, nonce_b));
-   BOOST_CHECK_EQUAL(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_b, node_a, chain, nonce_b)), pub_a);
+   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, nonce_b), signing_purpose::message);
+   BOOST_CHECK_EQUAL(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_b, node_a, chain, nonce_b),
+                                                     signing_purpose::message),
+                     pub_a);
 
    // B signs for A, and A verifies it
-   auto sig_b = priv_b.sign(compute_auth_digest(node_a, node_b, chain, nonce_a));
-   BOOST_CHECK_EQUAL(fc::crypto::public_key::recover(sig_b, compute_auth_digest(node_a, node_b, chain, nonce_a)), pub_b);
+   auto sig_b = priv_b.sign(compute_auth_digest(node_a, node_b, chain, nonce_a), signing_purpose::message);
+   BOOST_CHECK_EQUAL(fc::crypto::public_key::recover(sig_b, compute_auth_digest(node_a, node_b, chain, nonce_a),
+                                                     signing_purpose::message),
+                     pub_b);
 }
 
 BOOST_AUTO_TEST_CASE(signature_from_another_session_fails) {
@@ -262,8 +270,9 @@ BOOST_AUTO_TEST_CASE(signature_from_another_session_fails) {
    auto node_b = make_node_id(0x0B);
    auto chain  = make_chain_id(0xCC);
 
-   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, make_node_id(0x1B)));
-   BOOST_CHECK_NE(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_b, node_a, chain, make_node_id(0x2B))),
+   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, make_node_id(0x1B)), signing_purpose::message);
+   BOOST_CHECK_NE(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_b, node_a, chain, make_node_id(0x2B)),
+                                                  signing_purpose::message),
                   pub_a);
 }
 
@@ -276,8 +285,10 @@ BOOST_AUTO_TEST_CASE(own_signature_sent_back_fails) {
    auto chain  = make_chain_id(0xCC);
    auto nonce  = make_node_id(0x1A);
 
-   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, nonce));
-   BOOST_CHECK_NE(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_a, node_b, chain, nonce)), pub_a);
+   auto sig_a = priv_a.sign(compute_auth_digest(node_b, node_a, chain, nonce), signing_purpose::message);
+   BOOST_CHECK_NE(fc::crypto::public_key::recover(sig_a, compute_auth_digest(node_a, node_b, chain, nonce),
+                                                  signing_purpose::message),
+                  pub_a);
 }
 
 BOOST_AUTO_TEST_CASE(get_auth_key_empty) {

@@ -49,42 +49,14 @@ namespace fc { namespace crypto { namespace ed {
       return pub;
    }
 
-   // Sign a 32‑byte digest (treat digest as the “message”)
-   signature_shim private_key_shim::sign_sha256(const sha256& digest) const {
-      // 1) Ensure libsodium is initialized
-      sodium_init_guard();
-
-      // 2) The message for a digest is its ASCII lower-case hex
-      const std::string hex = digest_signing_message(digest);
-
-      // 3) Detached‑sign that ASCII hex payload
-      unsigned char sigbuf[crypto_sign_BYTES];
-      unsigned long long siglen = 0;
-      if (crypto_sign_detached(
-            sigbuf, &siglen,
-            reinterpret_cast<const unsigned char*>(hex.data()),
-            hex.size(),
-            _data.data()
-         ) != 0
-         || siglen != crypto_sign_BYTES)
-      {
-         FC_THROW_EXCEPTION(exception, "Failed to create ED25519 signature");
-      }
-
-      // 4) Pack into signature_shim: 32-byte pubkey + 64-byte sig
-      signature_shim out;
-      memset(out._data.data(), 0, out.size);
-      auto pub = get_public_key();
-      memcpy(out._data.data(), pub._data.data(), crypto_sign_PUBLICKEYBYTES);
-      memcpy(out._data.data() + crypto_sign_PUBLICKEYBYTES, sigbuf, crypto_sign_BYTES);
-      return out;
+   signature_shim private_key_shim::sign_sha256(const sha256& digest, signing_purpose purpose) const {
+      const std::string text = signing_text(purpose, digest);
+      return sign_raw(reinterpret_cast<const uint8_t*>(text.data()), text.size());
    }
 
-   bool signature_shim::verify(const sha256& digest, const public_key_shim& pub) const {
-      const std::string hex = digest_signing_message(digest);
-
-      return verify_detached(std::as_bytes(std::span{_data}.subspan(crypto_sign_PUBLICKEYBYTES)),
-                             std::as_bytes(std::span{hex}), std::as_bytes(std::span{pub._data}));
+   bool signature_shim::verify(const sha256& digest, const public_key_shim& pub, signing_purpose purpose) const {
+      const std::string text = signing_text(purpose, digest);
+      return verify_solana(reinterpret_cast<const uint8_t*>(text.data()), text.size(), pub);
    }
 
    // Sign raw bytes directly (for Solana transaction signing)
@@ -114,13 +86,13 @@ namespace fc { namespace crypto { namespace ed {
    }
 
    // Recover public key from embedded bytes, verifying signature first
-   public_key_shim signature_shim::recover(const sha256& digest) const {
+   public_key_shim signature_shim::recover(const sha256& digest, signing_purpose purpose) const {
       // Extract the embedded public key from [0..31]
       public_key_shim pub;
       memcpy(pub._data.data(), _data.data(), crypto_sign_PUBLICKEYBYTES);
 
       // Verify the signature against the embedded key
-      FC_ASSERT( verify(digest, pub), "ED25519 signature verification failed during recovery" );
+      FC_ASSERT( verify(digest, pub, purpose), "ED25519 signature verification failed during recovery" );
 
       return pub;
    }
@@ -129,10 +101,6 @@ namespace fc { namespace crypto { namespace ed {
    bool signature_shim::verify_solana(const uint8_t* data, size_t len, const public_key_shim& pub) const {
       return verify_detached(std::as_bytes(std::span{_data}.subspan(crypto_sign_PUBLICKEYBYTES)),
                              std::as_bytes(std::span{data, len}), std::as_bytes(std::span{pub._data}));
-   }
-
-   std::string digest_signing_message(const sha256& digest) {
-      return fc::to_hex(digest.data(), digest.data_size());
    }
 
    bool is_zero(const public_key_shim& pk) {

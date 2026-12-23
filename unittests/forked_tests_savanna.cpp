@@ -124,7 +124,7 @@ BOOST_FIXTURE_TEST_CASE(fork_with_bad_block_savanna, savanna_cluster::cluster_t)
             }
 
             // re-sign the block
-            copy_b->producer_signatures = {pk.sign(copy_b->calculate_id())};
+            copy_b->producer_signatures = {pk.sign(copy_b->calculate_id(), fc::crypto::signing_purpose::message)};
 
             // add this new block to our corrupted block merkle
             fork.blocks.emplace_back(signed_block::create_signed_block(std::move(copy_b)));

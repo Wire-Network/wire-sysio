@@ -158,16 +158,16 @@ namespace sysio {
 
    // ——— Curve-specific signing & address derivation ———
    if (chain_kind == ChainKind::CHAIN_KIND_EVM) {
-      // EIP-191 domain separation is applied only by the EM recovery path.
+      // Only an EM signature is recovered over the wallet's message text; a K1 one is recovered over the digest.
       check(sig.index() == fc::crypto::key_type_em, "EM link requires an EM signature");
       // 1) keccak(msg) — use the pubkey string as the contract sees it
       //    (fc/CDT may normalize the compression prefix byte)
       auto eth_hash = sysio::keccak(msg.c_str(), msg.size());
 
       // 2) recover the public key from the signature + digest, then compare
-      //    the x-coordinate (bytes 1..32). The prefix byte (y-parity) may differ
-      //    due to EIP-191 double-hashing in the recovery path, but the
-      //    x-coordinate is sufficient to verify key ownership.
+      //    the x-coordinate (bytes 1..32). The prefix byte (y-parity) of the
+      //    supplied key may differ, but the x-coordinate is sufficient to
+      //    verify key ownership.
       //    The recovered key (with correct prefix from libsecp256k1) is stored
       //    in the link table so downstream consumers get the real y-parity.
       auto expected_raw = std::get<3>(pub_key);

@@ -48,9 +48,10 @@ so KMS signs the 32 bytes as-is rather than re-hashing them. The DER signature K
 a 64-byte `r || s` pair, normalised to low-S (EIP-2 / BIP-62 — KMS does not enforce it), and given a recovery
 byte derived locally by trying both parities and matching against the pinned public key, producing the 65-byte
 `r || s || (27 + recovery_id)` form the ethereum signing paths consume. For a WIRE K1 key the digest is the
-transaction's sha256 signing digest and the result is the K1 form `(31 + recovery_id) || r || s`. If neither
-parity recovers the expected key the call fails; once pinning has passed, that is a defence-in-depth check that
-should never fire.
+transaction's sha256 signing digest and the result is the K1 form `(31 + recovery_id) || r || s`. An Ethereum or
+Solana key that signs a WIRE digest signs [its text](../../docs/key-formats.md#what-a-key-signs), as a local key
+does. If neither parity recovers the expected key the call fails; once pinning has passed, that is a
+defence-in-depth check that should never fire.
 
 A Solana key signs whole messages, not digests: the provider's `sign_raw` sends the serialized transaction
 message (at most 4096 bytes, the KMS limit; a Solana transaction is at most 1232) with

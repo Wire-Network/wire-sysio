@@ -41,6 +41,7 @@ namespace {
 
 /// Raw ed25519 public-key bytes.
 using ed_key_bytes = fc::crypto::ed::public_key_shim::data_type;
+using fc::crypto::signing_purpose;
 
 /// Bytes in a canonical EVM address.
 constexpr size_t evm_address_size = 20;
@@ -271,10 +272,8 @@ public:
       // keccak(msg) → 32 bytes, same as what the contract computes
       auto msg_hash = fc::crypto::keccak256::hash(msg);
 
-      // sign(sha256(keccak_bytes)) — sign_sha256 wraps with EIP-191 internally,
-      // and assert_recover_key's recover also wraps with EIP-191, so they match.
-      // k1_recover_uncompressed also applies EIP-191 for EM signatures.
-      auto sig = priv.sign(fc::sha256(reinterpret_cast<const char*>(msg_hash.data()), 32));
+      // The contract recovers EM proofs with k1_recover_uncompressed, which builds the same signing_text.
+      auto sig = priv.sign(fc::sha256(reinterpret_cast<const char*>(msg_hash.data()), 32), signing_purpose::message);
       return { priv, pub, sig, nonce };
    }
 
@@ -334,7 +333,7 @@ BOOST_FIXTURE_TEST_CASE( createlink_invalid_chain, sysio_authex_tester ) try {
    uint64_t nonce = now_ms();
    auto msg = build_link_message(pub, "alice", ChainKind::CHAIN_KIND_WIRE, nonce, get_chain_id());
    auto msg_hash = fc::crypto::keccak256::hash(msg);
-   auto sig = priv.sign(fc::sha256(reinterpret_cast<const char*>(msg_hash.data()), 32));
+   auto sig = priv.sign(fc::sha256(reinterpret_cast<const char*>(msg_hash.data()), 32), signing_purpose::message);
 
    BOOST_REQUIRE_EQUAL(
       wasm_assert_msg("Invalid chain_kind. Supported: CHAIN_KIND_EVM(2), CHAIN_KIND_SVM(3)."),
@@ -380,6 +379,29 @@ BOOST_FIXTURE_TEST_CASE( createlink_rejects_evm_keys_that_cannot_sign, sysio_aut
    }
 } FC_LOG_AND_RETHROW()
 
+/// Both chain kinds accept a link proof only when it is signed as signing_purpose::message.
+BOOST_FIXTURE_TEST_CASE(createlink_refuses_proofs_signed_as_transactions, sysio_authex_tester) try {
+   namespace authex_link = sysio::opp::depot::authex_link;
+   deploy_dclaim();
+   const uint64_t nonce = now_ms();
+   for (const auto type : {fc::crypto::private_key::key_type::em, fc::crypto::private_key::key_type::ed}) {
+      const auto priv       = fc::crypto::private_key::generate(type);
+      const auto pub        = priv.get_public_key();
+      const auto chain_kind = authex_link::chain_kind_for(pub);
+      const auto digest =
+         authex_link::signing_digest(build_link_message(pub, "alice", chain_kind, nonce, get_chain_id()), pub);
+
+      const auto refused = createlink("alice"_n, chain_kind, "alice", priv.sign(digest, signing_purpose::transaction),
+                                      pub, nonce);
+      if (type == fc::crypto::private_key::key_type::em)
+         BOOST_CHECK_EQUAL(wasm_assert_msg("EM key recovery failed: x-coordinate mismatch"), refused);
+      else
+         BOOST_CHECK_NE(success(), refused);
+      BOOST_REQUIRE_EQUAL(success(), createlink("alice"_n, chain_kind, "alice",
+                                                priv.sign(digest, signing_purpose::message), pub, nonce));
+   }
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE( createlink_rejects_k1_signature_for_em_key, sysio_authex_tester ) try {
    auto link = make_eth_link("alice", now_ms());
    // Use the same secp256k1 secret to produce an otherwise-valid raw-digest K1 signature.
@@ -388,7 +410,8 @@ BOOST_FIXTURE_TEST_CASE( createlink_rejects_k1_signature_for_em_key, sysio_authe
       link.priv.get<fc::em::private_key_shim>().serialize());
    const auto msg = build_link_message(link.pub, "alice", ChainKind::CHAIN_KIND_EVM, link.nonce, get_chain_id());
    const auto hash = fc::crypto::keccak256::hash(msg);
-   const auto k1_sig = k1_priv.sign(fc::sha256(reinterpret_cast<const char*>(hash.data()), 32));
+   const auto k1_sig =
+      k1_priv.sign(fc::sha256(reinterpret_cast<const char*>(hash.data()), 32), signing_purpose::message);
    BOOST_REQUIRE_EQUAL(
       wasm_assert_msg("EM link requires an EM signature"),
       createlink("alice"_n, ChainKind::CHAIN_KIND_EVM, "alice", k1_sig, link.pub, link.nonce)
@@ -493,7 +516,8 @@ BOOST_FIXTURE_TEST_CASE( createlink_preserves_old_prelink_dclaim_rewards,
    link.nonce = now_ms();
    const auto message = build_link_message(link.pub, "alice", ChainKind::CHAIN_KIND_EVM, link.nonce, get_chain_id());
    const auto message_hash = fc::crypto::keccak256::hash(message);
-   link.sig = link.priv.sign(fc::sha256(reinterpret_cast<const char*>(message_hash.data()), 32));
+   link.sig =
+      link.priv.sign(fc::sha256(reinterpret_cast<const char*>(message_hash.data()), 32), signing_purpose::message);
 
    BOOST_REQUIRE_EQUAL(success(), createlink(
       "alice"_n, ChainKind::CHAIN_KIND_EVM, "alice", link.sig, link.pub, link.nonce));
@@ -795,7 +819,7 @@ BOOST_FIXTURE_TEST_CASE( createlink_duplicate_pubkey, sysio_authex_tester ) try 
    uint64_t nonce2 = now_ms();
    auto msg2 = build_link_message(link1.pub, "bob", ChainKind::CHAIN_KIND_EVM, nonce2, get_chain_id());
    auto hash2 = fc::crypto::keccak256::hash(msg2);
-   auto sig2 = link1.priv.sign(fc::sha256(reinterpret_cast<const char*>(hash2.data()), 32));
+   auto sig2 = link1.priv.sign(fc::sha256(reinterpret_cast<const char*>(hash2.data()), 32), signing_purpose::message);
 
    BOOST_REQUIRE_EQUAL(
       wasm_assert_msg("Public key already linked to a different account."),
@@ -818,7 +842,8 @@ BOOST_FIXTURE_TEST_CASE( createlink_opposite_parity_cannot_duplicate_verified_ke
    const uint64_t nonce = now_ms();
    const auto msg = build_link_message(opposite_pub, "bob", ChainKind::CHAIN_KIND_EVM, nonce, get_chain_id());
    const auto hash = fc::crypto::keccak256::hash(msg);
-   const auto sig = link.priv.sign(fc::sha256(reinterpret_cast<const char*>(hash.data()), 32));
+   const auto sig =
+      link.priv.sign(fc::sha256(reinterpret_cast<const char*>(hash.data()), 32), signing_purpose::message);
 
    BOOST_REQUIRE_EQUAL(
       wasm_assert_msg("Public key already linked to a different account."),

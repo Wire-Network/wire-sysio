@@ -9,6 +9,7 @@
 using namespace fc::crypto;
 using namespace fc;
 using namespace std::literals;
+using fc::crypto::signing_purpose;
 
 namespace sysio::benchmark {
 
@@ -19,7 +20,7 @@ void k1_sign_benchmarking() {
    auto key = private_key::from_string(private_key_string);
 
    auto sign_f = [&]() {
-      key.sign(digest);
+      key.sign(digest, signing_purpose::message);
    };
    benchmarking("k1_sign", sign_f);
 }
@@ -45,13 +46,13 @@ void r1_benchmarking() {
    auto key = private_key::generate(private_key::key_type::r1);
 
    auto sign_f = [&]() {
-      key.sign(digest);
+      key.sign(digest, signing_purpose::message);
    };
    benchmarking("r1_sign", sign_f);
 
-   auto sig = key.sign(digest);
+   auto sig = key.sign(digest, signing_purpose::message);
    auto recover_f = [&]() {
-      public_key::recover(sig, digest);
+      public_key::recover(sig, digest, signing_purpose::message);
    };
    benchmarking("r1_recover", recover_f);
 }

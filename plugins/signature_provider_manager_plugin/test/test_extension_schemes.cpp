@@ -44,7 +44,7 @@ sysio::spec_handler make_stub_handler(std::string* seen = nullptr) {
                  std::string_view spec_data) -> sysio::provider_spec_result {
       if (seen)
          *seen = std::string{spec_data};
-      return {.signer      = [](const fc::sha256&) { return fc::crypto::signature{}; },
+      return {.signer      = [](const fc::sha256&, fc::crypto::signing_purpose) { return fc::crypto::signature{}; },
               .private_key = std::nullopt};
    };
 }
@@ -79,20 +79,26 @@ BOOST_AUTO_TEST_CASE(host_registered_scheme_creates_eagerly) {
    BOOST_CHECK_EQUAL(seen, "hostdata");
 }
 
-BOOST_AUTO_TEST_CASE(handler_raw_signer_becomes_provider_sign_raw) {
-   // A remote Ed25519 scheme hands back a raw signer; the created provider must carry it as `sign_raw`.
+BOOST_AUTO_TEST_CASE(handler_raw_and_keccak_signers_reach_the_provider) {
+   // A remote Ed25519 scheme hands back a raw signer and a remote Ethereum one a keccak signer; the created provider
+   // must carry them as `sign_raw` and `sign_keccak`.
    auto clean_app = gsl_lite::finally([] { appbase::application::reset_app_singleton(); });
 
    const keygen_result fixture = fc::test::load_keygen_fixture("solana", 1);
 
    auto  tester = std::make_unique<sig_provider_tester>();
    auto& mgr    = tester->app->_register_plugin<signature_provider_manager_plugin>();
-   int   raw_calls = 0;
-   mgr.register_spec_handler("RAWX", [&raw_calls](fc::crypto::chain_key_type_t, const fc::crypto::public_key&,
-                                                  std::string_view) -> sysio::provider_spec_result {
-      return {.signer     = [](const fc::sha256&) { return fc::crypto::signature{}; },
+   int   raw_calls    = 0;
+   int   keccak_calls = 0;
+   mgr.register_spec_handler("RAWX", [&](fc::crypto::chain_key_type_t, const fc::crypto::public_key&,
+                                         std::string_view) -> sysio::provider_spec_result {
+      return {.signer     = [](const fc::sha256&, fc::crypto::signing_purpose) { return fc::crypto::signature{}; },
               .raw_signer = [&raw_calls](std::span<const uint8_t>) {
                  ++raw_calls;
+                 return fc::crypto::signature{};
+              },
+              .keccak_signer = [&keccak_calls](const fc::crypto::keccak256&) {
+                 ++keccak_calls;
                  return fc::crypto::signature{};
               }};
    });
@@ -106,6 +112,9 @@ BOOST_AUTO_TEST_CASE(handler_raw_signer_becomes_provider_sign_raw) {
    BOOST_REQUIRE(static_cast<bool>(provider->sign_raw));
    provider->sign_raw(std::span<const uint8_t>{});
    BOOST_CHECK_EQUAL(raw_calls, 1);
+   BOOST_REQUIRE(static_cast<bool>(provider->sign_keccak));
+   provider->sign_keccak(fc::crypto::keccak256{});
+   BOOST_CHECK_EQUAL(keccak_calls, 1);
    BOOST_CHECK(!provider->private_key.has_value());
 }
 

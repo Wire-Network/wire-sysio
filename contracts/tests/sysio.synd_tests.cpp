@@ -2250,13 +2250,16 @@ BOOST_FIXTURE_TEST_CASE(evm_payout_rotation_pins_accepted_destination_and_refuse
       const auto native = fc::crypto::ethereum::address_to_bytes(pub);
       const std::vector<char> address(native.begin(), native.end());
       const uint64_t nonce = control->head().block_time().time_since_epoch().count() / 1000;
-      const auto submit = [&](const chain_id_type& wire_chain_id) {
+      using fc::crypto::signing_purpose;
+      const auto submit = [&](const chain_id_type& wire_chain_id, signing_purpose purpose = signing_purpose::message) {
          const auto proof = sysio_system::test_support::sign_evm_role(
-            key, wire_chain_id, SYND_ACCOUNT, "setevmpayout"_n, holder, ETH, address, nonce);
+            key, wire_chain_id, SYND_ACCOUNT, "setevmpayout"_n, holder, ETH, address, nonce, purpose);
          return push(SYND_ACCOUNT, synd_abi_ser, holder, "setevmpayout"_n, mvo()
             ("holder", holder)("chain_code", codename_mvo(ETH))("address", address)("proof", proof)("nonce", nonce));
       };
       BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum wallet proof does not match the address"), submit(other_chain_id));
+      BOOST_REQUIRE_EQUAL(wasm_assert_msg("Ethereum wallet proof does not match the address"),
+                          submit(get_chain_id(), signing_purpose::transaction));
       BOOST_REQUIRE_EQUAL(success(), submit(get_chain_id()));
       return address;
    };
