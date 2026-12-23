@@ -220,6 +220,7 @@ BOOST_AUTO_TEST_CASE( oc_interrupt_preserves_payer_net_usage ) { try {
 
    const transaction_trace_ptr trace = push_interrupted_trx( t, use_net_then_wait );
 
+   BOOST_REQUIRE_GE( undecayed_net, 0 ); // -1 is unlimited NET
    // The transaction needed NET that only the decay gave back.
    BOOST_TEST( undecayed_net < static_cast<int64_t>( trace->net_usage ) );
    BOOST_REQUIRE_EQUAL( t.validate(), true );
