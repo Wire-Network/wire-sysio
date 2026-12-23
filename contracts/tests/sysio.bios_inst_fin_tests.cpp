@@ -97,9 +97,10 @@ BOOST_FIXTURE_TEST_CASE( set_2_finalizers, sysio_bios_if_tester ) try {
 
 // finalizer cannot be empty
 BOOST_FIXTURE_TEST_CASE( empty_finalizers, sysio_bios_if_tester ) try {
-   BOOST_REQUIRE_THROW(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
+   BOOST_REQUIRE_EXCEPTION(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
       ("finalizer_policy", mvo()("threshold", 2)
-         ("finalizers", std::vector<mvo>{}))), sysio_assert_message_exception);
+         ("finalizers", std::vector<mvo>{}))), wasm_execution_error,
+      fc_exception_message_contains("finalizers must not be empty"));
 } FC_LOG_AND_RETHROW()
 
 // public_key must start with PUB_BLS
@@ -140,7 +141,7 @@ BOOST_FIXTURE_TEST_CASE( pop_failed, sysio_bios_if_tester ) try {
 
 // Verifies threshold must be greater than half the sum of the weights
 BOOST_FIXTURE_TEST_CASE( threshold_equal_to_half_weights, sysio_bios_if_tester ) try {
-   BOOST_REQUIRE_THROW(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
+   BOOST_REQUIRE_EXCEPTION(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
       ("finalizer_policy", mvo()
          ("threshold", 5)
          ("finalizers", std::vector<mvo>{
@@ -154,12 +155,13 @@ BOOST_FIXTURE_TEST_CASE( threshold_equal_to_half_weights, sysio_bios_if_tester )
                ("weight", 5)
                ("public_key", "PUB_BLS_lkixuIBmY1Xuc0GFnek0iDXitKAAQt87CL7Q1jZsjLid-9cruKfj_KjJk2P4GxsL7HnArD6F0lNAoxsLHISpsBBHqi-ET5JAYfKkS5lgG4To1vP48x6TtOPOslsr5D0YqKbtng")
                ("pop", "SIG_BLS_ubO3gsBLRuXg1UWLvNg54B4Xr2c1wKmwIVUzAxKOCAVKmOHabYdm222v3Go8bPkU7R9sRq2qYkhJQGh3wLbtcIhc2D6CPMpRIUB6mIcX18X2l-3ceXWdWfQBFWs1sUoXfp2UpmeMIPVcDKqgKWnJGyYyei-ekE86XnWaA8bBMzxAcJpEml4E--PRe48m27gVKqaTb6oY27oZHiHbjocZi1TU0RsDNGJAjaIapZkBKRUStQymTE6mmgdgLRHlR4EFjsiRUA")
-            }))), sysio_assert_message_exception);
+            }))), wasm_execution_error,
+      fc_exception_message_contains("threshold (5) must be"));
 } FC_LOG_AND_RETHROW()
 
 // Verifies threshold exceeding sum of weights is rejected
 BOOST_FIXTURE_TEST_CASE( threshold_exceeds_weight_sum, sysio_bios_if_tester ) try {
-   BOOST_REQUIRE_THROW(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
+   BOOST_REQUIRE_EXCEPTION(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
       ("finalizer_policy", mvo()
          ("threshold", 11) // weight_sum is 10, threshold exceeds it
          ("finalizers", std::vector<mvo>{
@@ -173,7 +175,8 @@ BOOST_FIXTURE_TEST_CASE( threshold_exceeds_weight_sum, sysio_bios_if_tester ) tr
                ("weight", 5)
                ("public_key", "PUB_BLS_lkixuIBmY1Xuc0GFnek0iDXitKAAQt87CL7Q1jZsjLid-9cruKfj_KjJk2P4GxsL7HnArD6F0lNAoxsLHISpsBBHqi-ET5JAYfKkS5lgG4To1vP48x6TtOPOslsr5D0YqKbtng")
                ("pop", "SIG_BLS_ubO3gsBLRuXg1UWLvNg54B4Xr2c1wKmwIVUzAxKOCAVKmOHabYdm222v3Go8bPkU7R9sRq2qYkhJQGh3wLbtcIhc2D6CPMpRIUB6mIcX18X2l-3ceXWdWfQBFWs1sUoXfp2UpmeMIPVcDKqgKWnJGyYyei-ekE86XnWaA8bBMzxAcJpEml4E--PRe48m27gVKqaTb6oY27oZHiHbjocZi1TU0RsDNGJAjaIapZkBKRUStQymTE6mmgdgLRHlR4EFjsiRUA")
-            }))), sysio_assert_message_exception);
+            }))), wasm_execution_error,
+      fc_exception_message_contains("threshold (11) must be"));
 } FC_LOG_AND_RETHROW()
 
 // Verifies threshold equal to sum of weights is accepted
@@ -216,7 +219,7 @@ BOOST_FIXTURE_TEST_CASE( threshold_greater_than_by_one_half_weights, sysio_bios_
 
 // Verifies no duplicate keys are allowed
 BOOST_FIXTURE_TEST_CASE( duplicate_pub_keys, sysio_bios_if_tester ) try {
-   BOOST_REQUIRE_THROW(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
+   BOOST_REQUIRE_EXCEPTION(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
       ("finalizer_policy", mvo()
          ("threshold", 10)
          ("finalizers", std::vector<mvo>{
@@ -230,18 +233,20 @@ BOOST_FIXTURE_TEST_CASE( duplicate_pub_keys, sysio_bios_if_tester ) try {
                ("weight", 5)
                ("public_key", "PUB_BLS_lkixuIBmY1Xuc0GFnek0iDXitKAAQt87CL7Q1jZsjLid-9cruKfj_KjJk2P4GxsL7HnArD6F0lNAoxsLHISpsBBHqi-ET5JAYfKkS5lgG4To1vP48x6TtOPOslsr5D0YqKbtng")
                ("pop", "SIG_BLS_ubO3gsBLRuXg1UWLvNg54B4Xr2c1wKmwIVUzAxKOCAVKmOHabYdm222v3Go8bPkU7R9sRq2qYkhJQGh3wLbtcIhc2D6CPMpRIUB6mIcX18X2l-3ceXWdWfQBFWs1sUoXfp2UpmeMIPVcDKqgKWnJGyYyei-ekE86XnWaA8bBMzxAcJpEml4E--PRe48m27gVKqaTb6oY27oZHiHbjocZi1TU0RsDNGJAjaIapZkBKRUStQymTE6mmgdgLRHlR4EFjsiRUA")
-            }))), sysio_assert_message_exception);
+            }))), wasm_execution_error,
+      fc_exception_message_contains("duplicate public_key"));
 } FC_LOG_AND_RETHROW()
 
 // Verifies description cannot exceed maximum allowed size (256 chars)
 BOOST_FIXTURE_TEST_CASE( long_description, sysio_bios_if_tester ) try {
-   BOOST_REQUIRE_THROW(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
+   BOOST_REQUIRE_EXCEPTION(push_action("iftester"_n, "setfinalizer"_n, "iftester"_n, mvo()
       ("finalizer_policy", mvo()("threshold", 2)
          ("finalizers", std::vector<mvo>{mvo()
             ("description", std::string(257, 'a'))
             ("weight", 2)
             ("public_key", "PUB_BLS_lkixuIBmY1Xuc0GFnek0iDXitKAAQt87CL7Q1jZsjLid-9cruKfj_KjJk2P4GxsL7HnArD6F0lNAoxsLHISpsBBHqi-ET5JAYfKkS5lgG4To1vP48x6TtOPOslsr5D0YqKbtng")
-            ("pop", "SIG_BLS_ubO3gsBLRuXg1UWLvNg54B4Xr2c1wKmwIVUzAxKOCAVKmOHabYdm222v3Go8bPkU7R9sRq2qYkhJQGh3wLbtcIhc2D6CPMpRIUB6mIcX18X2l-3ceXWdWfQBFWs1sUoXfp2UpmeMIPVcDKqgKWnJGyYyei-ekE86XnWaA8bBMzxAcJpEml4E--PRe48m27gVKqaTb6oY27oZHiHbjocZi1TU0RsDNGJAjaIapZkBKRUStQymTE6mmgdgLRHlR4EFjsiRUA")}))), sysio_assert_message_exception);
+            ("pop", "SIG_BLS_ubO3gsBLRuXg1UWLvNg54B4Xr2c1wKmwIVUzAxKOCAVKmOHabYdm222v3Go8bPkU7R9sRq2qYkhJQGh3wLbtcIhc2D6CPMpRIUB6mIcX18X2l-3ceXWdWfQBFWs1sUoXfp2UpmeMIPVcDKqgKWnJGyYyei-ekE86XnWaA8bBMzxAcJpEml4E--PRe48m27gVKqaTb6oY27oZHiHbjocZi1TU0RsDNGJAjaIapZkBKRUStQymTE6mmgdgLRHlR4EFjsiRUA")}))), wasm_execution_error,
+      fc_exception_message_contains("description size (257) exceeds max (256)"));
 } FC_LOG_AND_RETHROW()
 
 // Verifies description equal to maximum allowed size (256 chars)

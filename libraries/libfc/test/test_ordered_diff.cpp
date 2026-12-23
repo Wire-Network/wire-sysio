@@ -1,12 +1,24 @@
 #include <boost/test/unit_test.hpp>
 
+#include <fc/container/flat.hpp>
 #include <fc/container/ordered_diff.hpp>
 #include <fc/exception/exception.hpp>
+#include <fc/io/raw.hpp>
 
 #include <algorithm>
 #include <random>
 
 using namespace fc;
+
+using deque_diff_result = fc::ordered_diff<char, uint16_t, std::deque>::diff_result;
+FC_REFLECT(deque_diff_result, (remove_indexes)(insert_indexes))
+
+using boost_vector_diff_result = fc::ordered_diff<char, uint16_t, boost::container::vector>::diff_result;
+FC_REFLECT(boost_vector_diff_result, (remove_indexes)(insert_indexes))
+
+/// Holds at most two elements, so its diff unpacks at most two removals and two insertions.
+using bounded_deque_diff_result = fc::ordered_diff<char, uint16_t, std::deque, 2>::diff_result;
+FC_REFLECT(bounded_deque_diff_result, (remove_indexes)(insert_indexes))
 
 template <typename T, typename SizeType = size_t, template <typename Y, typename...> typename Container = std::vector>
 struct checker {
@@ -357,6 +369,22 @@ BOOST_AUTO_TEST_CASE(ordered_diff_test) try {
       source = ordered_diff<uint8_t, uint16_t>::apply_diff(std::move(source), result);
       BOOST_TEST(source == target);
    }
+} FC_LOG_AND_RETHROW();
+
+/// Diffs of deques and Boost vectors pack and unpack, and a maximum size bounds them as it does a diff of vectors.
+BOOST_AUTO_TEST_CASE(ordered_diff_pack_test) try {
+   const deque_diff_result deque_diff = fc::ordered_diff<char, uint16_t, std::deque>::diff({'a', 'b'}, {'b', 'c'});
+   BOOST_CHECK(raw::unpack<deque_diff_result>(raw::pack(deque_diff)) == deque_diff);
+
+   const boost_vector_diff_result vector_diff =
+      fc::ordered_diff<char, uint16_t, boost::container::vector>::diff({'a', 'b'}, {'c', 'd'});
+   BOOST_TEST(vector_diff.remove_indexes.size() == 2u);
+   BOOST_CHECK(raw::unpack<boost_vector_diff_result>(raw::pack(vector_diff)) == vector_diff);
+
+   bounded_deque_diff_result bounded{{0, 1}, {{0, 'a'}, {1, 'b'}}};
+   BOOST_CHECK(raw::unpack<bounded_deque_diff_result>(raw::pack(bounded)) == bounded);
+   bounded.insert_indexes.emplace_back(2, 'c');
+   BOOST_CHECK_THROW(raw::unpack<bounded_deque_diff_result>(raw::pack(bounded)), fc::exception);
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(ordered_diff_string_test) try {

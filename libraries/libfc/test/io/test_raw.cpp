@@ -32,6 +32,14 @@ struct raw_counted_element {
 };
 FC_REFLECT(raw_counted_element, (value))
 
+/// Vector members limited to max_sequence_size elements when unpacked.
+struct raw_bounded_vectors {
+   static constexpr uint32_t max_sequence_size = 3;
+   std::vector<uint16_t>            first;
+   std::vector<raw_counted_element> second;
+};
+FC_REFLECT(raw_bounded_vectors, (first)(second))
+
 /// Only value is serialized; decoding into existing sequence elements must retain the other member.
 struct raw_reused_element {
    uint32_t value = 0;
@@ -78,6 +86,43 @@ BOOST_AUTO_TEST_CASE(sequence_allocation_follows_decoding) {
    check.template operator()<std::deque<raw_counted_element>>();
    check.template operator()<boost::container::vector<raw_counted_element>>();
    check.template operator()<boost::container::deque<raw_counted_element>>();
+}
+
+/// A class that declares max_sequence_size unpacks vectors of up to that size; a longer one is rejected before any of
+/// its elements is constructed.
+BOOST_AUTO_TEST_CASE(max_sequence_size_bounds_members) {
+   constexpr uint32_t limit = raw_bounded_vectors::max_sequence_size;
+   const auto too_long = [](const fc::exception& e) {
+      return e.to_detail_string().find("sequence size 4 exceeds the maximum 3") != std::string::npos;
+   };
+
+   raw_bounded_vectors value{std::vector<uint16_t>(limit), std::vector<raw_counted_element>(limit)};
+   const auto at_limit = raw::unpack<raw_bounded_vectors>(raw::pack(value));
+   BOOST_CHECK_EQUAL(at_limit.first.size(), limit);
+   BOOST_CHECK_EQUAL(at_limit.second.size(), limit);
+
+   value.second.emplace_back();
+   const auto packed_second = raw::pack(value);
+   raw_counted_element::constructions = 0;
+   BOOST_CHECK_EXCEPTION(raw::unpack<raw_bounded_vectors>(packed_second), fc::exception, too_long);
+   BOOST_CHECK_EQUAL(raw_counted_element::constructions, 0u);
+
+   value.first.emplace_back();
+   BOOST_CHECK_EXCEPTION(raw::unpack<raw_bounded_vectors>(raw::pack(value)), fc::exception, too_long);
+}
+
+/// A Boost vector packs as a std::vector does, whatever the size of its elements.
+BOOST_AUTO_TEST_CASE(boost_vector_packs_as_std_vector) {
+   const auto check = []<typename T>(std::initializer_list<T> elements) {
+      const boost::container::vector<T> value(elements);
+      const std::vector<char> packed = raw::pack(value);
+      BOOST_CHECK(packed == raw::pack(std::vector<T>(elements)));
+      BOOST_CHECK(raw::unpack<boost::container::vector<T>>(packed) == value);
+   };
+   check.template operator()<uint8_t>({1, 2, 255});
+   check.template operator()<uint16_t>({1, 2, 300});
+   check.template operator()<uint64_t>({1, uint64_t{1} << 40});
+   check.template operator()<std::string>({"one", "two"});
 }
 
 /// A forged byte count on both bounded and unknown-length streams allocates at most one chunk before failing.

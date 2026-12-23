@@ -184,10 +184,7 @@ namespace sysio::chain::config {
   static constexpr size_t maximum_tracked_dpos_confirmations = 1024;     ///<
   static_assert(maximum_tracked_dpos_confirmations >= ((max_producers * 2 / 3) + 1) * producer_repetitions, "Settings never allow for DPOS irreversibility" );
 
-  /**
-   * Maximum number of finalizers in the finalizer set
-   */
-  static constexpr size_t max_finalizers = 64*1024; // largest allowed finalizer policy diff
+  static constexpr uint32_t max_finalizers = 256; ///< most finalizers a policy may hold
   static constexpr size_t max_finalizer_description_size = 256;
 
   /**

@@ -14,6 +14,8 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include "fork_test_utilities.hpp"
+
 using namespace sysio::testing;
 using namespace sysio::chain;
 
@@ -160,24 +162,28 @@ BOOST_FIXTURE_TEST_CASE(empty_finalizers_test, set_finalizers_fixture) try {
       fc_exception_message_contains("finalizers must not be empty"));
 } FC_LOG_AND_RETHROW()
 
-// finalizers.size() > config::max_finalizers rejected by validate().
-// Tested directly against finalizer_policy::validate() rather than through the
-// WAST forwarder: max_finalizers = 65536 produces a ~7MB packed payload, which
-// exceeds the default max_transaction_net_usage (512KB). The intrinsic wiring
-// is already exercised by the other tests in this suite; this test verifies the
-// specific branch in validate().
-BOOST_AUTO_TEST_CASE(validate_rejects_too_many_finalizers) try {
-   finalizer_policy pol;
-   const size_t n = config::max_finalizers + 1;
-   pol.generation = 1;
-   pol.threshold = n; // satisfy BFT invariant so only the count check can fire
-   pol.finalizers.reserve(n);
-   auto [_priv, pub, _pop, _sig] = get_bls_key("shared"_n);
-   for (size_t i = 0; i < n; ++i) {
-      pol.finalizers.push_back({.description = "f", .weight = 1, .public_key = pub});
-   }
-   BOOST_CHECK_EXCEPTION(pol.validate(), invalid_finalizer_policy_exception,
+// A policy of config::max_finalizers finalizers is accepted, and so is the block that proposes it; one more finalizer is
+// rejected by validate().
+BOOST_FIXTURE_TEST_CASE(max_finalizers_test, set_finalizers_fixture) try {
+   set_code_and_produce(set_finalizers_forward_wast);
+
+   abi_finalizer_policy pol;
+   for (uint32_t i = 0; i <= config::max_finalizers; ++i)
+      pol.finalizers.push_back({.description = "f", .weight = 1, .public_key = pk_for(sysio::chain::name{i + 1u})});
+   pol.threshold = pol.finalizers.size(); // satisfy BFT invariant so only the count check can fire
+   BOOST_CHECK_EXCEPTION(push_payload(fc::raw::pack(pol)), wasm_execution_error,
       fc_exception_message_contains("exceeds max"));
+
+   pol.finalizers.pop_back();
+   pol.threshold = pol.finalizers.size();
+   push_payload(fc::raw::pack(pol));
+   const signed_block_ptr b = chain.produce_block();
+   BOOST_TEST_REQUIRE(!!b->new_finalizer_policy_diff);
+   BOOST_TEST(b->new_finalizer_policy_diff->finalizers_diff.insert_indexes.size() == config::max_finalizers);
+
+   tester other(setup_policy::none);
+   push_blocks(chain, other);
+   BOOST_TEST(other.head().id() == b->calculate_id());
 } FC_LOG_AND_RETHROW()
 
 // The default-constructed (all-zero) key is the BLS identity / point at
