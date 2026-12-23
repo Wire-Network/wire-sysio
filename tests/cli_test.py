@@ -994,7 +994,8 @@ def clio_multisig_review_fields_test():
             assert completed.stdout == expected, completed.stdout
 
         for case, changed in (('a byte after the transaction', {'packed_transaction': packed_trx + '00'}),
-                              ('another stored hash', {'trx_hash': 'ab' * 32})):
+                              ('another stored hash', {'trx_hash': 'ab' * 32}),
+                              ('a stored hash with a byte after it', {'trx_hash': trx_id + '00'})):
             completed = review({**row, **changed})
             assert completed.returncode != 0, case
             assert completed.stdout == b'', (case, completed.stdout)
@@ -1140,9 +1141,10 @@ def clio_code_permission_confirm_test():
 
             # Without a terminal, with stderr captured, and under --yes: printed, not asked. stdout holds only the
             # JSON result.
-            for completed in (set_code(*args, '-s', '-j'),
-                              set_code(*args, '-s', '-j', answer='', stderr_terminal=False),
-                              set_code(*args, '-s', '-j', '--yes', answer='')):
+            for options, terminal in (([], {}),
+                                      ([], {'answer': '', 'stderr_terminal': False}),
+                                      (['--yes'], {'answer': ''})):
+                completed = set_code(*args, '-s', '-j', *options, **terminal)
                 assert_sent(case, completed, shown, action, authority)
                 assert prompt not in completed.stderr, (case, completed.stderr)
                 assert json.loads(completed.stdout) == fake.replies['/v1/chain/send_transaction2'], completed.stdout

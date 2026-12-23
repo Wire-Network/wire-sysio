@@ -4504,7 +4504,7 @@ int main( int argc, char** argv ) {
       // `approve` compares its proposal_hash with the sha256 of the stored bytes: computed from an inline proposal,
       // stored as `trx_hash` for a chunked one.
       SYSC_ASSERT( digest_type::hash(trx_blob.data(), trx_blob.size()) == trx_id &&
-                      proposal_object["trx_hash"].as<digest_type>() == trx_id,
+                      proposal_object["trx_hash"].get_string() == trx_id.str(),
                    "ERROR: The packed transaction of proposal ${proposal} does not match its transaction id ${id}",
                    ("proposal", proposal_name)("id", trx_id) );
 
