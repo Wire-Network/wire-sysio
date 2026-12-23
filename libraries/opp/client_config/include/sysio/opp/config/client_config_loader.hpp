@@ -38,6 +38,7 @@ enum class client_config_reason {
    policy_fee_relationship_invalid,
    chain_id_duplicate,
    read_confirmation_invalid,
+   chain_id_registry_mismatch,
 };
 
 /** Return the stable log spelling of a client-configuration reason. */

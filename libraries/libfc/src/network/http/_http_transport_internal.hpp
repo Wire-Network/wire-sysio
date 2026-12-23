@@ -84,16 +84,20 @@ inline constexpr std::string_view scheme_unix = "unix";
 /** Internal typed failure retained across retry and public exception conversion. */
 class transport_failure : public std::runtime_error {
 public:
-   transport_failure(failure_kind failure, std::string message, bool retryable_failure = false)
+   transport_failure(failure_kind failure, std::string message, bool retryable_failure = false,
+                     std::optional<uint32_t> response_status = std::nullopt)
       : std::runtime_error(std::move(message))
       , kind(failure)
-      , retryable(retryable_failure) {}
+      , retryable(retryable_failure)
+      , status(response_status) {}
 
    /** Out-of-line to pin one vtable and typeinfo so a cross-translation-unit catch matches. */
    ~transport_failure() override;
 
    failure_kind kind;
    bool retryable;
+   /// Status of the response that failed the request, for failure_kind::http_status.
+   std::optional<uint32_t> status;
 };
 
 /**
@@ -467,7 +471,8 @@ read_final_header(const std::shared_ptr<connection_state>& connection, Stream& s
       co_await read_header(connection, stream, buffer, *parser, policy, deadline, control);
       if (parser->get().result() == beast_http::status::switching_protocols) {
          throw transport_failure(failure_kind::http_status,
-                                 "peer switched protocols on a request that offered no upgrade");
+                                 "peer switched protocols on a request that offered no upgrade", false,
+                                 parser->get().result_int());
       }
       // Classified from the raw code, not result(): Beast maps an unrecognised status to
       // status::unknown, which would take an unusual 1xx out of the informational class.
