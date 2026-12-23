@@ -750,6 +750,12 @@ namespace sysio {
 
       fc::sha256              conn_node_id;
       string                  short_conn_node_id;
+      /// Drawn at random for each session and sent in its handshakes; the peer's peer_auth_message signs over it.
+      /// Strand only.
+      fc::sha256              auth_nonce;
+      /// The peer's auth_nonce from its first handshake of the session, which our peer_auth_message signs over.
+      /// Strand only.
+      fc::sha256              peer_auth_nonce;
       string                  listen_address; // address sent to peer in handshake
       string                  log_p2p_address;
       string                  log_remote_endpoint_ip;
@@ -888,6 +894,9 @@ namespace sysio {
 
       void send_gossip_bp_peers_initial_message();
       void send_gossip_bp_peers_message();
+      /// Sends our peer_auth_message, signed over the peer's auth_nonce, then the initial bp gossip, which the peer's
+      /// session gate accepts once our peer_auth_message has authenticated us.
+      void send_peer_auth();
    public:
       static void send_gossip_bp_peers_message_to_bp_peers();
 
@@ -970,6 +979,9 @@ namespace sysio {
 
       /// Reset the pre-session and peer-auth ordinary-frame gates.
       void reset_peer_authentication_state();
+      /// Clear an earlier session's benign_other, which only governs redialing, once this session is accepted; left
+      /// set, should_sync_from() would keep this peer out of sync after one span. Called from connection strand.
+      void clear_benign_no_retry();
 
       void queue_write(msg_type_t net_msg,
                        std::optional<block_num_type> block_num,
@@ -1390,6 +1402,11 @@ namespace sysio {
       peer_session_established.store(false, std::memory_order_relaxed);
    }
 
+   void connection::clear_benign_no_retry() {
+      if( no_retry == go_away_reason::benign_other )
+         no_retry = go_away_reason::no_reason;
+   }
+
    connection_status connection::get_status()const {
       connection_status stat;
       stat.connection_id = connection_id;
@@ -1428,6 +1445,7 @@ namespace sysio {
          socket_open = true;
          connection_start_time = get_time();
          session_start_time = std::chrono::steady_clock::now();
+         fc::rand_bytes( auth_nonce.data(), auth_nonce.data_size() );
          reset_peer_authentication_state();
          start_read_message();
          return true;
@@ -1447,7 +1465,7 @@ namespace sysio {
 
    // thread safe, all atomics
    bool connection::current() const {
-      return (connected() && !peer_syncing_from_us);
+      return (connected() && !peer_syncing_from_us && peer_authenticated);
    }
 
    // thread safe
@@ -1508,6 +1526,8 @@ namespace sysio {
          conn_node_id = fc::sha256();
          last_block_nack_request_message_id = block_id_type{};
       }
+      auth_nonce = fc::sha256();
+      peer_auth_nonce = fc::sha256();
       reset_peer_authentication_state();
       peer_fork_db_root_num.store( 0, std::memory_order_relaxed );
       peer_ping_time_ns = std::numeric_limits<decltype(peer_ping_time_ns)::value_type>::max();
@@ -1634,6 +1654,10 @@ namespace sysio {
       if (closed())
          return;
       boost::asio::post(strand, [c = shared_from_this(), mode]() {
+         // the connection can close after the check above; a handshake counted now would make the next session's
+         // first handshake generation 2
+         if (c->closed())
+            return;
          fc::unique_lock g_conn( c->conn_mtx );
          handshake_message hello;
          if( !c->populate_handshake( hello ) )
@@ -3787,9 +3811,10 @@ namespace sysio {
       // a session that skips it.
       const bool first_handshake = !peer_session_established.load(std::memory_order_relaxed);
       if( first_handshake && msg.generation != 1 ) {
+         // benign_other so the peer redials; a peer that lost its first handshake to a close sends generation 2
          peer_wlog( p2p_msg_log, this, "first handshake has generation {}, not 1", msg.generation );
-         no_retry = go_away_reason::fatal_other;
-         enqueue( go_away_message{ go_away_reason::fatal_other } );
+         no_retry = go_away_reason::benign_other;
+         enqueue( go_away_message{ go_away_reason::benign_other } );
          return;
       }
 
@@ -3885,6 +3910,7 @@ namespace sysio {
 
          conn_node_id = msg.node_id;
          short_conn_node_id = conn_node_id.short_id();
+         peer_auth_nonce = msg.auth_nonce;
 
          uint32_t fork_db_root_num = my_impl->get_fork_db_root_num();
 
@@ -3918,38 +3944,28 @@ namespace sysio {
             send_handshake( handshake_send::always );
          }
 
-         // Send peer_auth_message AFTER our handshake so the peer has our node_id
-         // (via conn_node_id) before it needs to verify our auth signature.
-         // Must post to strand because send_handshake() above also posts, and we
-         // need the handshake to be enqueued first on the wire.
-         // Mark peer as unauthenticated until we receive their peer_auth_message.
-         if( my_impl->needs_auth() ) {
-            peer_authenticated.store(false, std::memory_order_relaxed);
-            auto auth_key = my_impl->get_authentication_key();
-            if( auth_key != chain::public_key_type() ) {
-               auto digest = peer_auth::compute_auth_digest(conn_node_id, my_impl->node_id, my_impl->chain_id);
-               auto sig = my_impl->sign_compact(auth_key, digest);
-               if( sig != chain::signature_type() ) {
-                  peer_auth_message auth_msg;
-                  auth_msg.key = auth_key;
-                  auth_msg.sig = sig;
-                  boost::asio::post(strand, [c = shared_from_this(), auth_msg]() {
-                     if( !c->closed() )
-                        c->enqueue( net_message(auth_msg) );
-                  });
-               }
-            }
-         }
-
          // The session gate opens after the initial generation-1 handshake passes
          // validation; later heartbeat handshakes keep the session state current.
          peer_session_established.store(true, std::memory_order_relaxed);
-         // Queue initial gossip behind any handshake/auth frames posted above so
-         // the peer's own session gate can accept it.
-         boost::asio::post(strand, [c = shared_from_this()]() {
-            if( !c->closed() )
-               c->send_gossip_bp_peers_initial_message();
-         });
+         if( my_impl->needs_auth() ) {
+            // Unauthenticated until its peer_auth_message verifies. The dialer signs now. The responder signs once
+            // the dialer's signature verifies, in handle_message(peer_auth_message), so it signs nothing for a peer
+            // that has not authenticated.
+            peer_authenticated.store(false, std::memory_order_relaxed);
+            if( !incoming() ) {
+               boost::asio::post(strand, [c = shared_from_this()]() {
+                  if( !c->closed() )
+                     c->send_peer_auth();
+               });
+            }
+         } else {
+            clear_benign_no_retry(); // with authentication, handle_message(peer_auth_message) clears it
+            // Queue initial gossip behind the handshake posted above so the peer's session gate can accept it.
+            boost::asio::post(strand, [c = shared_from_this()]() {
+               if( !c->closed() )
+                  c->send_gossip_bp_peers_initial_message();
+            });
+         }
       }
 
       // Defer sync negotiation until peer is authenticated. The auth exchange
@@ -3969,7 +3985,8 @@ namespace sysio {
          peer_dlog( p2p_msg_log, this, "Ignoring peer_auth_message, allowed-connection=any" );
          return;
       }
-      auto digest = peer_auth::compute_auth_digest(my_impl->node_id, conn_node_id, my_impl->chain_id);
+      const fc::sha256 digest =
+         peer_auth::compute_auth_digest(my_impl->node_id, conn_node_id, my_impl->chain_id, auth_nonce);
       chain::public_key_type recovered;
       try {
          recovered = fc::crypto::public_key::recover(msg.sig, digest);
@@ -3992,11 +4009,12 @@ namespace sysio {
          return;
       }
       peer_ilog( p2p_conn_log, this, "Peer authenticated successfully" );
+      // The responder signs now that the dialer has authenticated. It queues its peer_auth_message before marking
+      // the dialer authenticated, which lets broadcasts reach the dialer, so the dialer gets it first.
+      if( incoming() )
+         send_peer_auth();
       peer_authenticated.store(true, std::memory_order_relaxed);
-      // An earlier session's benign_other (an expired grace window, say) only governs redialing. This session has
-      // authenticated, so clear it; left set, should_sync_from() would keep this peer out of sync after one span.
-      if( no_retry == go_away_reason::benign_other )
-         no_retry = go_away_reason::no_reason;
+      clear_benign_no_retry();
       // Re-process peer's handshake now that auth is complete; initial
       // handshake handling deferred sync negotiation while the peer was gated.
       {
@@ -4322,6 +4340,16 @@ namespace sysio {
             send_gossip_bp_peers_message_to_bp_peers();
          }
       }
+   }
+
+   // called from connection strand
+   void connection::send_peer_auth() {
+      // plugin_initialize requires a peer-private-key when peers must authenticate, so there is a key to sign with
+      const chain::public_key_type auth_key = my_impl->get_authentication_key();
+      const fc::sha256 digest =
+         peer_auth::compute_auth_digest(conn_node_id, my_impl->node_id, my_impl->chain_id, peer_auth_nonce);
+      enqueue( net_message(peer_auth_message{.key = auth_key, .sig = my_impl->sign_compact(auth_key, digest)}) );
+      send_gossip_bp_peers_initial_message();
    }
 
    // called from connection strand
@@ -4774,6 +4802,7 @@ namespace sysio {
       hello.network_version = static_cast<uint16_t>(net_version);
       hello.chain_id = my_impl->chain_id;
       hello.node_id = my_impl->node_id;
+      hello.auth_nonce = auth_nonce;
       hello.fork_db_root_id = chain_info.fork_db_root_id;
       hello.fork_db_head_id = chain_info.fork_db_head_id;
       hello.chain_head_id = chain_info.head_id;
@@ -4857,7 +4886,7 @@ namespace sysio {
            "   myprod,myhostname2.com:9876,[2001:0db8:85a3:0000:0000:8a2e:0370:7334]"
            )
          ( "agent-name", bpo::value<string>()->default_value("Wire Agent"), "The name supplied to identify this node amongst the peers.")
-         ( "allowed-connection", bpo::value<vector<string>>()->multitoken()->default_value({"any"}, "any"), "Can be 'any' or 'producers' or 'specified' or 'none'. If 'specified', peer-key must be specified at least once. If only 'producers', peer-key is not required. 'producers' and 'specified' may be combined.")
+         ( "allowed-connection", bpo::value<vector<string>>()->multitoken()->default_value({"any"}, "any"), "Can be 'any' or 'producers' or 'specified' or 'none'. If 'specified', peer-key must be specified at least once. If only 'producers', peer-key is not required. 'producers' and 'specified' may be combined, and both require a peer-private-key.")
          ( "peer-key", bpo::value<vector<string>>()->composing()->multitoken(), "Optional public key of peer allowed to connect.  May be used multiple times.")
          ( "peer-private-key", bpo::value<vector<string>>()->composing()->multitoken(),
            "Tuple of [PublicKey, WIF private key] (may specify multiple times)")
@@ -5042,6 +5071,12 @@ namespace sysio {
                auth_config.private_keys[key_id_to_wif_pair.first] = fc::crypto::private_key::from_string( key_id_to_wif_pair.second );
             }
          }
+
+         // Peers that authenticate to this node require it to authenticate to them.
+         SYS_ASSERT( !auth_config.needs_auth() || !auth_config.private_keys.empty(),
+                     plugin_config_exception,
+                     "At least one peer-private-key must accompany 'allowed-connection=producers' or "
+                     "'allowed-connection=specified'" );
 
          chain_id = chain_plug->get_chain_id();
          fc::rand_pseudo_bytes( node_id.data(), node_id.data_size());

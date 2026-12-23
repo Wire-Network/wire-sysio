@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string>
 #include <string_view>
 
 namespace fc::network::json_rpc {
@@ -87,8 +88,10 @@ fc::url with_path(const fc::url& base, const std::string& path) {
 /** Require HTTP 200 while retaining a sanitized response diagnostic. */
 void require_ok(const fc::http::response& response, std::string_view operation) {
    if (response.status != ok_status) {
-      FC_THROW("{} failed with HTTP status {}{}{}", std::string(operation), response.status,
-               response.reason.empty() ? "" : " ", response.reason);
+      fc::http::throw_request_failure(
+         fc::http::request_failure{.kind = fc::http::failure_kind::http_status, .status = response.status},
+         std::string(operation) + " failed with HTTP status " + std::to_string(response.status) +
+            (response.reason.empty() ? "" : " ") + response.reason);
    }
 }
 

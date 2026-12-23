@@ -9,6 +9,7 @@
 
 #include <sysio.system/snapshot_attest_constants.hpp>
 
+#include <optional>
 #include <vector>
 
 namespace sysiosystem {
@@ -143,9 +144,11 @@ struct [[sysio::contract("sysio.system")]] snapshot_attest : public sysio::contr
     *
     * Every vote, including a no-op vote on a final tuple, requires that position, read live. Votes
     * accepted earlier keep counting.
+    *
+    * @return the record written by the vote that finalizes a tuple; every other accepted vote returns no value.
     */
    [[sysio::action]]
-   void votesnaphash(name producer, checksum256 block_id, checksum256 snapshot_hash);
+   std::optional<snap_record> votesnaphash(name producer, checksum256 block_id, checksum256 snapshot_hash);
 
    /**
     * Update snapshot attestation configuration. Requires contract authority.

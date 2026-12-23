@@ -108,19 +108,20 @@ void purge_stale_snapshot_votes(snap_votes_table& votes, uint64_t pending_floor)
    }
 }
 
-/// Writes one final attestation and removes the pending tuples from the window floor through its height.
+/// Writes one final attestation, removes the pending tuples from the window floor through its height, and returns
+/// the record written.
 ///
 /// Starts at the floor so the work stays bounded by the window; anything below it is the stale purge's.
-void finalize_snapshot_vote(name self, uint32_t block_num, const checksum256& block_id,
-                            const checksum256& snapshot_hash, uint64_t pending_floor) {
+snap_record finalize_snapshot_vote(name self, uint32_t block_num, const checksum256& block_id,
+                                   const checksum256& snapshot_hash, uint64_t pending_floor) {
    snap_records_table records(self);
-   const uint32_t     current_block = static_cast<uint32_t>(sysio::current_block_number());
-   records.emplace(self, snap_record_key_t{static_cast<uint64_t>(block_num)}, [&](auto& row) {
-      row.block_num         = block_num;
-      row.block_id          = block_id;
-      row.snapshot_hash     = snapshot_hash;
-      row.attested_at_block = current_block;
-   });
+   const snap_record  record{
+      .block_num         = block_num,
+      .block_id          = block_id,
+      .snapshot_hash     = snapshot_hash,
+      .attested_at_block = static_cast<uint32_t>(sysio::current_block_number()),
+   };
+   records.emplace(self, snap_record_key_t{static_cast<uint64_t>(block_num)}, [&](auto& row) { row = record; });
 
    snap_votes_table votes(self);
    auto             by_block_num = votes.get_index<snapshot_index::by_block_num>();
@@ -128,12 +129,14 @@ void finalize_snapshot_vote(name self, uint32_t block_num, const checksum256& bl
    while (purge_itr != by_block_num.end() && purge_itr->block_num <= block_num) {
       purge_itr = by_block_num.erase(std::move(purge_itr));
    }
+   return record;
 }
 
 } // namespace
 
 // -------------------------------------------------------------------------------------------------
-void snapshot_attest::votesnaphash(name producer, checksum256 block_id, checksum256 snapshot_hash) {
+std::optional<snap_record> snapshot_attest::votesnaphash(name producer, checksum256 block_id,
+                                                         checksum256 snapshot_hash) {
    require_auth(producer);
 
    const uint32_t block_num = block_info::block_height_from_id(block_id);
@@ -156,7 +159,7 @@ void snapshot_attest::votesnaphash(name producer, checksum256 block_id, checksum
    // Checked before the already-final return, so only a top-ranked producer's late vote succeeds.
    check(is_ranked_snapshot_producer(get_self(), producer), producer_rank_too_high_error);
    if (already_final) {
-      return;
+      return std::nullopt;
    }
    if (records.cbegin() != records.cend()) {
       const auto latest_record = --records.cend();
@@ -189,11 +192,11 @@ void snapshot_attest::votesnaphash(name producer, checksum256 block_id, checksum
    }
 
    if (exact_retry) {
-      if (voter_count >= config.min_providers) {
-         credit_snapshot_attestations(get_self(), quorum_voters);
-         finalize_snapshot_vote(get_self(), block_num, block_id, snapshot_hash, pending_floor);
+      if (voter_count < config.min_providers) {
+         return std::nullopt;
       }
-      return;
+      credit_snapshot_attestations(get_self(), quorum_voters);
+      return finalize_snapshot_vote(get_self(), block_num, block_id, snapshot_hash, pending_floor);
    }
 
    voter_count = 1;
@@ -217,10 +220,11 @@ void snapshot_attest::votesnaphash(name producer, checksum256 block_id, checksum
       });
    }
 
-   if (voter_count >= config.min_providers) {
-      credit_snapshot_attestations(get_self(), quorum_voters);
-      finalize_snapshot_vote(get_self(), block_num, block_id, snapshot_hash, pending_floor);
+   if (voter_count < config.min_providers) {
+      return std::nullopt;
    }
+   credit_snapshot_attestations(get_self(), quorum_voters);
+   return finalize_snapshot_vote(get_self(), block_num, block_id, snapshot_hash, pending_floor);
 }
 
 // -------------------------------------------------------------------------------------------------

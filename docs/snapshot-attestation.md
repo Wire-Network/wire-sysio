@@ -11,8 +11,9 @@ Wire answers this with *on-chain snapshot attestation*. Snapshot provider nodes 
 top-ranked producers independently generate a snapshot at the same block height, compute a
 deterministic hash of it, and record their agreement on-chain. Once a quorum of producers
 vote for the same hash at a given block, that hash becomes an attested record in
-system-contract state. Any node that auto-fetches a snapshot can then verify its block ID and
-hash against the attested record after it has synced past the snapshot's block.
+system-contract state, and the vote that finalizes it returns the attested tuple. Any node that
+auto-fetches a snapshot can then verify its block ID and hash against that returned tuple after it
+has synced past the snapshot's block.
 
 This document covers the design and its moving parts:
 
@@ -46,14 +47,14 @@ provider over HTTP) builds on this foundation and is documented separately with 
                                                                             |
                                               quorum reached  ------------> snaprecords (attested)
                                                                             ^
-  joining node:  load snapshot -> sync to head -> read snaprecords -> compare hash
+  joining node:  load snapshot -> sync -> finalizing vote's return value, once irreversible -> compare
                                                                             |
                                                   match: continue   mismatch: fatal, halt
 ```
 
 Providers and the joining node never talk to each other directly. The chain itself is the
-coordination point: providers write their votes as transactions, and the joining node reads
-the attested record from state.
+coordination point: providers write their votes as transactions, and the joining node takes the
+attested tuple from the trace of the vote that finalized it.
 
 ## 1. Deterministic snapshot format
 
@@ -116,7 +117,7 @@ Files:
 
 | Action | Authority | Description |
 |--------|-----------|-------------|
-| `votesnaphash(producer, block_id, snapshot_hash)` | `producer`, normally its `snapshot` permission | Submit a hash vote for the block named by `block_id`. |
+| `votesnaphash(producer, block_id, snapshot_hash)` | `producer`, normally its `snapshot` permission | Submit a hash vote for the block named by `block_id`. Returns the `snap_record` it writes when it finalizes the tuple, and no value otherwise. |
 | `setsnpcfg(min_providers, block_spacing)` | `sysio` | Set quorum K and the positive block-height cadence. |
 | `getsnaphash(block_num)` | read-only | Return the attested record for a block, if any. |
 
@@ -239,9 +240,10 @@ pending rows. Scheduling remains based on block number, never elapsed time or bl
 - Votes accumulate monotonically per `(block_num, block_id, snapshot_hash)` at scheduled heights.
   A vote at a later height does not supersede or retract an earlier vote. Because snapshots are
   taken at finalized (irreversible) blocks, honest providers converge on one block ID and hash.
-- When a tuple reaches quorum, the contract writes a `snap_record` to `snaprecords` and
-  purges pending votes through that block height. Only compact attested records are retained,
-  keeping RAM use negligible over time.
+- When a tuple reaches quorum, the contract writes a `snap_record` to `snaprecords`, returns the
+  same record from the finalizing vote (ABI result type `snap_record?`), and purges pending votes
+  through that block height. Every other accepted vote returns no value. Only compact attested
+  records are retained, keeping RAM use negligible over time.
 - Vote and record rows are billed to `sysio`. Only the last `max_pending_vote_heights` (2)
   scheduled heights at or below the current block take votes, so the vote table stays bounded when
   quorum never forms: an older height is rejected ("snapshot block is older than the pending vote
@@ -298,11 +300,16 @@ manual snapshot at an arbitrary height.
 ## 4. Snapshot verification on load
 
 When a node starts with `--snapshot-endpoint`, `chain_plugin` records the loaded snapshot's block
-number, block ID, and BLAKE3 root hash. Verification is not a single check at a fixed point: starting
-with the first irreversible block past the snapshot height, the node attempts verification on every
-finalized block until it reaches a terminal outcome. The `snaprecords` row for a height is created by
-the providers' `votesnaphash` transactions, which land on-chain some blocks *after* that height, so
-the record can legitimately be absent on early attempts and appear on a later one.
+number, block ID, and BLAKE3 root hash, and compares them with the tuple the finalizing `votesnaphash`
+returned. A return value is part of its action receipt digest; the `snaprecords` row in loaded state
+is not read. From the snapshot load on, replayed and synced blocks alike, the node takes that return
+value from the traces of the blocks it applies, decoded with the fixed `optional<snap_record>` layout.
+It counts once its block is irreversible and an irreversible block's QC claim reaches that block:
+applying a block checks its `finality_mroot`, which commits to the action receipts up to its QC claim.
+
+Starting with the first irreversible block past the snapshot height, the node attempts verification on
+every finalized block until a terminal outcome. The providers' votes land some blocks *after* that
+height, so early attempts can legitimately find no tuple.
 
 Manual `--snapshot` is an explicit operator-trusted escape hatch. It does not require the
 attestation ABI or enabled attestation and never enters the post-sync verification path. Like
@@ -314,42 +321,43 @@ directly from the loaded snapshot and its height is checked against that cadence
 is rejected with guidance to delete the loaded chain state. After replay, the resulting configuration
 is read once as the startup value for the running node.
 
-Each attempt reads the on-chain `snaprecords` table (through the standard table-read path,
-which performs ABI decoding) and resolves as follows:
+Each attempt resolves as follows:
 
 | Condition | Result |
 |-----------|--------|
-| Irreversible record found; block ID and hash match the loaded snapshot tuple | Success; logged, verification complete. |
-| Irreversible record found; block ID or hash differs from the loaded snapshot tuple | Fatal error; node halts. |
-| No irreversible record; node still syncing | Pending; retry on the next finalized block. |
-| No irreversible record; caught up; within the grace window | Pending; retry on the next finalized block. |
-| Table read fails; syncing or within the grace window | Pending; retry on the next finalized block. |
-| No irreversible record/read failure; caught up; grace exhausted | Fatal error; node halts. |
+| Tuple counts; block ID and hash match the loaded snapshot tuple | Success; logged, verification complete. |
+| Tuple counts; block ID or hash differs from the loaded snapshot tuple | Fatal error; node halts. |
+| Tuple irreversible; no irreversible QC claim reaches its block yet | Pending, even past the grace window. |
+| No irreversible tuple; node still syncing | Pending; retry on the next finalized block. |
+| No irreversible tuple; caught up; within the grace window | Pending; retry on the next finalized block. |
+| No irreversible tuple; caught up; grace exhausted | Fatal error; node halts. |
 | Unexpected error during verification | Fatal error; node halts. |
 
 "Caught up" means the latest finalized block's timestamp is within 30 seconds of wall-clock
 time. The grace window is `floor(min(block_spacing, 25000) / 2)` finalized blocks past the snapshot height and exists
 because a node bootstrapping from a fresh snapshot can reach the live tip before the providers'
-votes for that height have landed. A missing record only becomes the terminal "never attested"
+votes for that height have landed. A missing tuple only becomes the terminal "never attested"
 failure once the node is caught up *and* the finalized head has reached the end of that configured grace.
-A record whose `attested_at_block` is above the latest finalized height follows the same policy;
-even an unreachable claimed attestation height cannot extend the grace window.
+A final record carried in the loaded state attests nothing and cannot extend the grace window.
 
 Two implementation details worth knowing as an operator:
 
 - Before replay begins, an auto-fetched snapshot's system ABI must declare compatible `snaprecords`
-  and `snapconfig` table identifiers, keys and value schemas. A direct binary KV read before replay
-  requires nonzero `min_providers`, positive `block_spacing`, and a loaded height at an exact multiple
-  of that spacing. After replay, a second read captures the running node's startup value. No queued read,
-  timeout or retry is involved. Any deferred irreversible attestation verification is caught up before
-  dependent plugins can start serving. A rejection tells the operator to delete loaded chain state
-  before restarting without `--snapshot-endpoint`.
-- Verification cannot happen before the snapshot is loaded -- there is no chain state to
-  query until then. The node loads the snapshot optimistically and verifies from synced
-  on-chain state as it catches up.
+  and `snapconfig` table identifiers, keys and value schemas, and the `votesnaphash` result type
+  `snap_record?`. A direct binary KV read before replay requires nonzero `min_providers`, positive
+  `block_spacing`, and a loaded height at an exact multiple of that spacing. After replay, a second read
+  captures the running node's startup value. No queued read, timeout or retry is involved. Any deferred
+  irreversible attestation verification is caught up before dependent plugins can start serving. A
+  rejection tells the operator to delete loaded chain state before restarting without
+  `--snapshot-endpoint`.
+- The node loads the snapshot optimistically and verifies from the blocks it executes as it catches up.
+  A retained block log is replayed; retained reversible blocks (`reversible/fork_db.dat`) are refused
+  at startup, as this node would not execute them again.
+- Until verification succeeds, the state directory holds `snapshot-attestation-pending.json`. A restart
+  on that state, including after a rejection, is refused with guidance to delete chain state.
 
 The HTTP bootstrap path (`plugins/snapshot_api_plugin/README.md`) is strict because an auto-fetched
-snapshot comes from an untrusted peer and must be backed by an attested record. A mismatch or an
+snapshot comes from an untrusted peer and must be backed by an attested tuple. A mismatch or an
 unattested auto-fetched snapshot stops the node; recovery is to delete the derived chain state and
 acquire a fresh snapshot from a trusted source before restarting.
 
@@ -400,7 +408,11 @@ clio push action sysio votesnaphash \
   canonical section ordering remove that ambiguity.
 - A divergent snapshot is caught from both directions: a provider whose snapshot disagrees
   with an attested record is rejected on vote (error 9001) and self-halts; a joining node
-  whose loaded snapshot disagrees with the attested record halts on verification.
+  whose loaded snapshot disagrees with the attested tuple halts on verification.
+- A joining node accepts a snapshot only on consensus data (see section 4). State loaded from the
+  snapshot under verification, its rows, ABI and cadence included, can delay or reject verification
+  but never satisfies it. Blocks replayed from the node's own retained block log carry that block
+  log's trust; retained reversible blocks are refused.
 - The attestation only certifies a hash. Confidentiality and availability of the snapshot
   files themselves are the distribution layer's concern (rate limiting, TLS, access control
   at a reverse proxy), described with the `snapshot_api_plugin`.
@@ -413,15 +425,18 @@ clio push action sysio votesnaphash \
   cases included), fixed-K configuration, positive mutable cadence, adjacent-height rejection, per-vote
   rank and raised-collateral-minimum rejection, the band moving past a producer a raised minimum
   leaves short before the rescore sweep runs, monotonic votes across churn and heights,
-  equivocation/disagreement rejection, finalization purging, and the `getsnaphash` query.
+  equivocation/disagreement rejection, finalization purging, the record returned only by the
+  finalizing vote, and the `getsnaphash` query.
 - Unit tests (`unittests/snapshot_attest_tests.cpp`) cover snapshot round-trip hash
-  stability, a full chain whose snapshot hash matches its on-chain record, mismatch
-  detection, the no-attestation case, and survival of attestation state across a snapshot
-  load. The shared real-contract fixture also drives a chain-plugin auto-fetch test through
-  download, early schema validation, retained-block replay, post-replay configuration validation,
-  and terminal tuple verification. Chain-plugin tests additionally cover direct startup KV reads,
-  replayed governance changes, deliberate replay termination, disabled configuration, endpoint-to-file
-  block identity, and the trusted manual-snapshot bypass.
+  stability, a full chain whose snapshot hash matches its on-chain record, the attesting vote's
+  returned tuple, mismatch detection, the no-attestation case, and survival of attestation state
+  across a snapshot load. The shared real-contract fixture also drives a chain-plugin auto-fetch test
+  through download, early schema validation, retained-block replay, post-replay configuration
+  validation, and terminal tuple verification, from replayed and from synced blocks. Chain-plugin tests
+  additionally cover a snapshot whose state differs from the attested one, a loaded final record,
+  direct startup KV reads, replayed governance changes, deliberate replay termination, disabled
+  configuration, endpoint-to-file block identity, and the trusted manual-snapshot bypass.
+  `snapshot_attestation_tracker` tests cover forks, QC-claim coverage and ignored traces.
 - The wall-clock integration test (`tests/snapshot_attest_test.py`) covers a ranked producer
   attesting a local snapshot, a provider node voting a scheduled snapshot with only the producer's
   linked `snapshot` key until it reaches `snaprecords`, startup cadence, provider restart/reuse and manual-request preservation, and proves an

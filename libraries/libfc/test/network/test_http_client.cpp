@@ -495,6 +495,22 @@ uint16_t unconnectable_loopback_port() {
 }
 
 /**
+ * Wait for the request @p thread sent to reach the server, which sets @p started. If it never does, join the thread and
+ * fail with its @p failure, when it stored one.
+ */
+void require_request_started(const std::atomic_bool& started, std::jthread& thread, const std::exception_ptr& failure) {
+   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(normal_timeout_ms);
+   while (!started.load() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(1ms);
+   if (started.load())
+      return;
+   thread.join();
+   if (failure)
+      std::rethrow_exception(failure);
+   BOOST_FAIL("the request did not reach the server");
+}
+
+/**
  * Wait until loopback @p port refuses connections; false if it is still not refusing after 1000 probes, about a second
  * on loopback. A listener that has just closed keeps accepting for a few milliseconds on the hosts described at
  * unconnectable_loopback_port.
@@ -759,6 +775,50 @@ std::string certificate_hash_filename(const std::filesystem::path& certificate) 
 
 BOOST_AUTO_TEST_SUITE(http_transport_tests)
 
+/// A request failure keeps its fc type for its kind, and its typed detail through a copy and rethrow.
+BOOST_AUTO_TEST_CASE(request_failure_is_typed_and_survives_copies) {
+   const fc::http::request_failure unavailable{.kind = fc::http::failure_kind::http_status, .status = 503};
+   try {
+      fc::http::throw_request_failure(unavailable, "service unavailable");
+   } catch (const fc::exception& error) {
+      const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+      BOOST_REQUIRE(failure);
+      BOOST_CHECK(failure->kind == fc::http::failure_kind::http_status);
+      BOOST_CHECK_EQUAL(failure->status.value_or(0), 503u);
+      BOOST_CHECK_EQUAL(fc::http::to_string(*failure), "http_status:503");
+      BOOST_CHECK(error.top_message().find("service unavailable") != std::string::npos);
+
+      const std::shared_ptr<fc::exception> copy = error.dynamic_copy_exception();
+      BOOST_REQUIRE(fc::http::request_failure_of(*copy));
+      BOOST_CHECK_EQUAL(fc::http::request_failure_of(*copy)->status.value_or(0), 503u);
+      BOOST_CHECK_EXCEPTION(copy->rethrow(), fc::exception, [](const fc::exception& rethrown) {
+         return fc::http::request_failure_of(rethrown).has_value();
+      });
+   }
+
+   BOOST_CHECK_THROW(
+      fc::http::throw_request_failure({.kind = fc::http::failure_kind::cancelled}, "stopped"), fc::canceled_exception);
+   BOOST_CHECK_THROW(
+      fc::http::throw_request_failure({.kind = fc::http::failure_kind::timeout_idle}, "idle"), fc::timeout_exception);
+   BOOST_CHECK_EQUAL(fc::http::to_string({.kind = fc::http::failure_kind::timeout_total}), "timeout_total");
+   BOOST_CHECK(!fc::http::request_failure_of(fc::exception()));
+   BOOST_CHECK(!fc::http::request_failure_of(fc::timeout_exception()));
+}
+
+/// Only an http or https URL with a safe host and no fragment names a supported endpoint.
+BOOST_AUTO_TEST_CASE(supported_endpoint_urls) {
+   BOOST_CHECK(fc::http::is_supported_endpoint_url("http://127.0.0.1:8545"));
+   BOOST_CHECK(fc::http::is_supported_endpoint_url("https://rpc.example.com/v1/key?network=main"));
+   BOOST_CHECK(fc::http::is_supported_endpoint_url("http://[::1]:8545/"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url(""));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("rpc.example.com:8545"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("ws://rpc.example.com"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("ftp://rpc.example.com"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("https://rpc.example.com/#key"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("https://rpc example.com/"));
+   BOOST_CHECK(!fc::http::is_supported_endpoint_url("https:///path"));
+}
+
 /// A transport callback that re-enters its synchronous transport fails instead of deadlocking.
 BOOST_AUTO_TEST_CASE(synchronous_transport_reentry_fails_fast) {
    scripted_http_server server([](tcp::socket& socket, const std::atomic_bool&) {
@@ -813,20 +873,65 @@ BOOST_AUTO_TEST_CASE(synchronous_transport_lock_wait_is_deadline_bounded) {
          first_failure = std::current_exception();
       }
    });
-   while (!first_started.load())
-      std::this_thread::yield();
+   require_request_started(first_started, first, first_failure);
 
    const auto started = std::chrono::steady_clock::now();
    {
       fc::task::deadline_scope deadline(fc::time_point::now() + fc::milliseconds(50));
       BOOST_CHECK_EXCEPTION(
          transport.perform(request, tls_request_options()), fc::timeout_exception, [](const fc::exception& error) {
-            return error.to_detail_string().find("waiting for the synchronous transport") != std::string::npos;
+            const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+            return error.to_detail_string().find("waiting for the synchronous transport") != std::string::npos &&
+                   failure && failure->kind == fc::http::failure_kind::timeout_total;
          });
    }
    BOOST_CHECK_LT(
       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count(),
       max_test_elapsed_ms);
+   first.join();
+   if (first_failure)
+      std::rethrow_exception(first_failure);
+}
+
+/// A request cancelled while another holds the synchronous transport fails as cancelled. It is cancelled on its second
+/// poll, after its first attempt at the lock has failed.
+BOOST_AUTO_TEST_CASE(synchronous_transport_lock_wait_is_cancellable) {
+   std::atomic_bool first_started{false};
+   std::atomic_bool release_first{false};
+   scripted_http_server server([&](tcp::socket& socket, const std::atomic_bool& stop) {
+      first_started = true;
+      while (!release_first.load() && !stop.load())
+         std::this_thread::sleep_for(1ms);
+      (void)write_bytes(socket, "HTTP/1.1 200 OK\r\n"
+                                "Content-Length: 2\r\n"
+                                "Connection: close\r\n\r\n{}");
+   });
+   fc::http::transport transport;
+   const fc::http::request request{
+      .method = fc::http::request_method::get,
+      .target = server_url(server),
+   };
+   std::exception_ptr first_failure;
+   std::jthread first([&] {
+      try {
+         (void)transport.perform(request, tls_request_options());
+      } catch (...) {
+         first_failure = std::current_exception();
+      }
+   });
+   require_request_started(first_started, first, first_failure);
+
+   fc::http::request_options cancelled = tls_request_options();
+   uint32_t polls = 0;
+   cancelled.cancel_check = [&polls] { return ++polls > 1; };
+   BOOST_CHECK_EXCEPTION(transport.perform(request, cancelled), fc::canceled_exception, [](const fc::exception& error) {
+      const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+      return error.to_detail_string().find("cancelled while waiting for the synchronous transport") !=
+                std::string::npos &&
+             failure && failure->kind == fc::http::failure_kind::cancelled;
+   });
+   BOOST_CHECK_EQUAL(polls, 2u);
+   release_first = true;
    first.join();
    if (first_failure)
       std::rethrow_exception(first_failure);
@@ -1408,7 +1513,10 @@ BOOST_AUTO_TEST_CASE(tls_handshake_is_bounded) {
                             },
                             options),
                          fc::timeout_exception, [](const fc::exception& error) {
-                            return error.to_detail_string().find("timeout_connect") != std::string::npos;
+                            const std::optional<fc::http::request_failure> failure =
+                               fc::http::request_failure_of(error);
+                            return error.to_detail_string().find("timeout_connect") != std::string::npos && failure &&
+                                   failure->kind == fc::http::failure_kind::timeout_connect;
                          });
    const auto elapsed = std::chrono::steady_clock::now() - start;
    BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), max_test_elapsed_ms);
@@ -1435,7 +1543,10 @@ BOOST_AUTO_TEST_CASE(tls_handshake_is_cancellable) {
                             },
                             options),
                          fc::canceled_exception, [](const fc::exception& error) {
-                            return error.to_detail_string().find("cancelled") != std::string::npos;
+                            const std::optional<fc::http::request_failure> failure =
+                               fc::http::request_failure_of(error);
+                            return error.to_detail_string().find("cancelled") != std::string::npos && failure &&
+                                   failure->kind == fc::http::failure_kind::cancelled;
                          });
    const auto elapsed = std::chrono::steady_clock::now() - start;
    BOOST_CHECK_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), max_test_elapsed_ms);
@@ -2315,9 +2426,13 @@ BOOST_AUTO_TEST_CASE(post_sync_reports_an_unparseable_error_response) {
 
    BOOST_CHECK_EXCEPTION(client.post_sync(server_url(server), fc::variant(fc::mutable_variant_object())), fc::exception,
                          [](const fc::exception& error) {
+                            const std::optional<fc::http::request_failure> failure =
+                               fc::http::request_failure_of(error);
                             return error.to_detail_string().find(
                                       "Request failed with 500 response, but response was not parseable") !=
-                                   std::string::npos;
+                                      std::string::npos &&
+                                   failure && failure->kind == fc::http::failure_kind::http_status &&
+                                   failure->status == 500u;
                          });
 }
 
@@ -2330,7 +2445,11 @@ BOOST_AUTO_TEST_CASE(post_sync_reports_a_missing_url) {
 
    BOOST_CHECK_EXCEPTION(
       client.post_sync(server_url(server), fc::variant(fc::mutable_variant_object())), fc::exception,
-      [](const fc::exception& error) { return error.to_detail_string().find("URL not found") != std::string::npos; });
+      [](const fc::exception& error) {
+         const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+         return error.to_detail_string().find("URL not found") != std::string::npos && failure &&
+                failure->kind == fc::http::failure_kind::http_status && failure->status == 404u;
+      });
 }
 
 /// An unbounded download clears an expired metadata deadline before reusing the connection.

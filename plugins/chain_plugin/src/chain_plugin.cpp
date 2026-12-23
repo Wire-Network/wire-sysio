@@ -1,5 +1,6 @@
 #include <sysio/chain_plugin/table_read.hpp>
 #include <sysio/chain_plugin/chain_plugin.hpp>
+#include <sysio/chain_plugin/snapshot_attestation_tracker.hpp>
 #include <sysio/chain/genesis_timestamp.hpp>
 #include <sysio/chain_plugin/mebibytes.hpp>
 #include <sysio/chain_plugin/trx_retry_db.hpp>
@@ -75,12 +76,6 @@ namespace snapshot_attest = sysiosystem::snapshot_attestation;
 /// several channels; medium is process_incoming_block's, so deliveries run between block-apply batches.
 constexpr int block_channel_priority = appbase::priority::medium;
 
-/// Fatal diagnostic when an auto-fetched snapshot remains unverifiable after the grace window.
-constexpr auto snapshot_attestation_table_read_failure_log =
-   "FATAL: Could not read the on-chain snapshot attestation for block #{} after syncing {} blocks "
-   "past it. Auto-fetched snapshots require on-chain attestation for security. The node has been "
-   "stopped rather than continuing with an unverified snapshot.";
-
 /// Startup diagnostic when an auto-fetched snapshot omits the required system account.
 constexpr auto snapshot_attestation_missing_system_account_message =
    "An auto-fetched snapshot must contain the '{}' system account to support snapshot attestation";
@@ -91,7 +86,8 @@ constexpr auto snapshot_attestation_invalid_system_abi_message =
 
 /// Startup diagnostic when an auto-fetched snapshot lacks a required attestation schema.
 constexpr auto snapshot_attestation_incompatible_table_message =
-   "The '{}' system account in an auto-fetched snapshot must declare compatible '{}' and '{}' table schemas";
+   "The '{}' system account in an auto-fetched snapshot must declare compatible '{}' and '{}' table schemas "
+   "and a '{}' result of '{}'";
 
 /// Shared recovery diagnostic after a loaded snapshot fails its configuration preflight.
 constexpr auto snapshot_attestation_config_failure_message =
@@ -105,6 +101,16 @@ constexpr auto snapshot_attestation_config_unset_reason =
 /// Startup diagnostics for the fixed binary snapconfig representation.
 constexpr auto snapshot_attestation_config_size_error = "snapconfig must contain two uint32 values";
 constexpr auto snapshot_attestation_config_spacing_error = "snapconfig block_spacing must be greater than 0";
+/// Startup diagnostic for existing state whose auto-fetched snapshot was never verified.
+constexpr auto snapshot_attestation_pending_state_message =
+   "The chain state in '{}' was loaded from an auto-fetched snapshot whose attestation was not verified. "
+   "Delete chain state before restarting: rerun with --delete-all-blocks --snapshot-endpoint URL, or "
+   "start from a trusted --snapshot";
+
+/// Startup diagnostic when the pending-attestation marker cannot be written.
+constexpr auto snapshot_attestation_pending_write_message =
+   "Unable to write the pending snapshot attestation marker {}";
+
 /// Startup must not expose a snapshot already rejected by replayed irreversible state.
 constexpr auto snapshot_attestation_startup_verification_error =
    "Auto-fetched snapshot attestation verification failed during startup";
@@ -125,9 +131,6 @@ constexpr auto snapshot_endpoint_requested_block_mismatch_message =
 constexpr auto snapshot_endpoint_invalid_block_request_message =
    "Snapshot endpoint block path '{}' must be a decimal uint32 block number";
 
-/// Log label for post-sync attestation record reads.
-constexpr auto snapshot_attestation_record_log_prefix = "snapshot_attest";
-
 /// Startup log for an auto-fetched snapshot entering strict post-sync verification.
 constexpr auto snapshot_auto_fetched_loaded_log =
    "Auto-fetched snapshot loaded at block #{} with root hash {} on a {}-block cadence; "
@@ -137,16 +140,16 @@ constexpr auto snapshot_auto_fetched_loaded_log =
 constexpr auto snapshot_manual_loaded_log =
    "Trusted manual snapshot loaded at block #{}; on-chain attestation verification is disabled";
 
-/// Fatal diagnostic when an auto-fetched snapshot never receives an attestation record.
+/// Fatal diagnostic when an auto-fetched snapshot is never attested.
 constexpr auto snapshot_attestation_missing_record_log =
-   "FATAL: No attested snapshot record found for block #{} after syncing {} blocks past it. "
+   "FATAL: No irreversible snapshot attestation found for block #{} after syncing {} blocks past it. "
    "Auto-fetched snapshots require on-chain attestation for security. The node has been stopped. "
    "It is highly recommended that you delete this chain state and acquire a snapshot from a trusted "
    "source before restarting.";
 
-/// Fatal diagnostic when an auto-fetched snapshot disagrees with its attestation record.
+/// Fatal diagnostic when an auto-fetched snapshot disagrees with its attested tuple.
 constexpr auto snapshot_attestation_mismatch_log =
-   "FATAL: Snapshot attestation mismatch for block #{}! On-chain block id/hash: {}/{}, loaded "
+   "FATAL: Snapshot attestation mismatch for block #{}! Attested block id/hash: {}/{}, loaded "
    "block id/hash: {}/{}. This snapshot does NOT match the on-chain attestation and MUST NOT be "
    "trusted - it may be corrupted or tampered with. The node has been stopped. It is highly "
    "recommended that you delete this chain state and acquire a new snapshot from a trusted source "
@@ -155,7 +158,7 @@ constexpr auto snapshot_attestation_mismatch_log =
 /// Informational diagnostic after strict auto-fetched snapshot verification succeeds.
 constexpr auto snapshot_attestation_verified_log =
    "Snapshot attestation verified successfully for block #{}: block id {} and hash {} "
-   "match the on-chain record";
+   "match the tuple attested in irreversible block #{}";
 
 /// Fatal diagnostic when strict auto-fetched snapshot verification throws unexpectedly.
 constexpr auto snapshot_attestation_verification_error_log =
@@ -419,6 +422,15 @@ bool has_required_snapshot_attestation_schema(const abi_def& abi) {
       return false;
    }
 
+   // Verification decodes the vote's return value with a fixed layout: the record fields above, as an optional.
+   const std::vector<action_result_def>& action_results = abi.action_results.value;
+   const auto vote_result = std::ranges::find(action_results, action_name{snapshot_attest::action_votesnaphash},
+                                              &action_result_def::name);
+   if (vote_result == action_results.end()
+       || vote_result->result_type != snapshot_attest::result_type_votesnaphash) {
+      return false;
+   }
+
    const auto config = std::ranges::find(abi.structs, snapshot_attest::type_snap_config,
                                          &struct_def::name);
    const std::vector<field_def> expected_config_fields = {
@@ -540,6 +552,10 @@ public:
    std::optional<snapshot_attestation_config> snapshot_attestation_startup_config;
    /// Whether the configured snapshot path was populated by --snapshot-endpoint.
    bool                       snapshot_auto_fetched = false;
+   /// Attested tuple for an auto-fetched snapshot, taken from applied blocks while verification is pending.
+   std::optional<snapshot_attestation_tracker> snapshot_attestation_trace;
+   /// Marker written beside the state an auto-fetched snapshot loaded, removed once its attestation verifies.
+   std::filesystem::path      snapshot_attestation_pending_path;
 
    // --native-contract mappings: account -> path to .so
    std::vector<std::pair<chain::name, std::filesystem::path>> native_contracts;
@@ -583,11 +599,15 @@ public:
    void require_snapshot_attestation_schema() const;
    /// Read and validate auto-fetched snapshot configuration, with loaded-state recovery guidance.
    snapshot_attestation_config require_snapshot_attestation_configuration() const;
-   /// Verify the loaded snapshot against its on-chain attestation. Invoked from the
+   /// Verify the loaded snapshot against the tuple its attesting vote returned. Invoked from the
    /// irreversible-block handler with the just-finalized block; retries on later finalized
-   /// blocks until the attestation record appears or the node catches up to the chain tip.
+   /// blocks until the attested tuple is irreversible and covered, or the node catches up to the chain tip.
    /// Return false only when verification rejects the snapshot, not on an unrelated shutdown request.
    bool verify_snapshot_attestation(const signed_block_ptr& lib_block);
+   /// End verification of the loaded snapshot, whatever its outcome.
+   void finish_snapshot_attestation();
+   /// Remove the pending-attestation marker after the loaded snapshot verifies.
+   void clear_snapshot_attestation_pending() const;
    /// Download and hash-check a bounded snapshot from a remote provider, leaving snapshot_path
    /// pointing at the downloaded file for the normal snapshot-load path to consume.
    void fetch_snapshot_from_endpoint(
@@ -1262,6 +1282,8 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
                     plugin_config_exception,
                     "Snapshot can only be used to initialize an empty database, remove directory: {}",
                     chain_config->state_dir.generic_string());
+         // A marker left without the state it described is stale; an auto-fetch writes its own once loaded.
+         std::filesystem::remove(chain_config->state_dir / snapshot_attestation_pending_filename);
 
          auto block_log_chain_id = block_log::extract_chain_id(blocks_dir, retained_dir);
 
@@ -1275,6 +1297,13 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
          }
 
       } else {
+         const std::filesystem::path pending_path = chain_config->state_dir / snapshot_attestation_pending_filename;
+         if (std::filesystem::is_regular_file(chain_config->state_dir / "shared_memory.bin")) {
+            SYS_ASSERT(!std::filesystem::exists(pending_path), plugin_config_exception,
+                       snapshot_attestation_pending_state_message, chain_config->state_dir.generic_string());
+         } else {
+            std::filesystem::remove(pending_path);
+         }
 
          chain_id = controller::extract_chain_id_from_db( chain_config->state_dir );
 
@@ -1542,6 +1571,10 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
 
       accepted_block_connection = chain->accepted_block().connect( [this]( const block_signal_params& t ) {
          const auto& [ block, id ] = t;
+         if (snapshot_attestation_trace) {
+            snapshot_attestation_trace->on_accepted_block(*block, id);
+         }
+
          if (_account_query_db) {
             _account_query_db->commit_block(block);
          }
@@ -1580,8 +1613,12 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
             _get_info_db->on_irreversible_block(block, id);
          }
 
+         if (snapshot_attestation_trace) {
+            snapshot_attestation_trace->on_irreversible_block(*block, id);
+         }
+
          // Snapshot attestation verification after syncing past the snapshot block. May retry on
-         // subsequent finalized blocks until the on-chain record syncs into state (see below).
+         // subsequent finalized blocks until the attested tuple is irreversible (see below).
          if (snapshot_loaded_block_num && block->block_num() > *snapshot_loaded_block_num) {
             verify_snapshot_attestation(block);
          }
@@ -1592,6 +1629,10 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
       applied_transaction_connection = chain->applied_transaction().connect(
             [this]( std::tuple<const transaction_trace_ptr&, const packed_transaction_ptr&> t ) {
                const auto& [ trace, ptrx ] = t;
+               if (snapshot_attestation_trace) {
+                  snapshot_attestation_trace->on_applied_transaction(*trace);
+               }
+
                if (_account_query_db) {
                   _account_query_db->cache_transaction_trace(trace);
                }
@@ -1607,9 +1648,12 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
                applied_transaction_channel.publish( priority::low, trace );
             } );
 
-      if (_trx_finality_status_processing || _trx_retry_db) {
+      if (_trx_finality_status_processing || _trx_retry_db || snapshot_auto_fetched) {
          block_start_connection = chain->block_start().connect(
             [this]( uint32_t block_num ) {
+               if (snapshot_attestation_trace) {
+                  snapshot_attestation_trace->on_block_start(block_num);
+               }
                if (_trx_retry_db) {
                   _trx_retry_db->on_block_start(block_num);
                }
@@ -1651,7 +1695,8 @@ void chain_plugin_impl::require_snapshot_attestation_schema() const {
    SYS_ASSERT(has_required_snapshot_attestation_schema(system_abi), plugin_config_exception,
               snapshot_attestation_incompatible_table_message,
               config::system_account_name, snapshot_attest::table_snaprecords,
-              snapshot_attest::table_snapconfig);
+              snapshot_attest::table_snapconfig, snapshot_attest::action_votesnaphash,
+              snapshot_attest::result_type_votesnaphash);
 }
 
 snapshot_attestation_config
@@ -1704,6 +1749,16 @@ void chain_plugin_impl::plugin_startup()
                snapshot_loaded_block_num = loaded_block_num;
                snapshot_loaded_block_id = chain->head().id();
                snapshot_loaded_root_hash = snapshot_reader->get_root_hash();
+               // Replay of retained blocks follows, so tracking starts before any block past the snapshot applies.
+               snapshot_attestation_trace.emplace(loaded_block_num);
+               snapshot_attestation_pending_path = chain_config->state_dir / snapshot_attestation_pending_filename;
+               SYS_ASSERT(fc::json::save_to_file(
+                             fc::mutable_variant_object()(snapshot_attest::field::block_num, loaded_block_num)
+                                (snapshot_attest::field::block_id, snapshot_loaded_block_id)
+                                (snapshot_attest::field::snapshot_hash, snapshot_loaded_root_hash.str()),
+                             snapshot_attestation_pending_path),
+                          plugin_config_exception, snapshot_attestation_pending_write_message,
+                          snapshot_attestation_pending_path.generic_string());
                ilog(snapshot_auto_fetched_loaded_log, loaded_block_num, snapshot_loaded_root_hash.str(),
                     attestation_config.block_spacing);
             } else {
@@ -2001,6 +2056,14 @@ void chain_plugin_impl::fetch_snapshot_from_endpoint(
               "Rerun with --delete-all-blocks --snapshot-endpoint URL to remove "
               "existing blocks and state before bootstrapping.",
               chain_config->state_dir.generic_string());
+   // Verification relies on this node executing every block past the snapshot, which restored reversible blocks skip.
+   const std::filesystem::path fork_db_path =
+      chain_config->blocks_dir / config::reversible_blocks_dir_name / config::fork_db_filename;
+   SYS_ASSERT(!std::filesystem::is_regular_file(fork_db_path),
+              plugin_config_exception,
+              "Cannot bootstrap from snapshot endpoint with retained reversible blocks in {}. "
+              "Rerun with --delete-all-blocks --snapshot-endpoint URL, or remove that file, before bootstrapping.",
+              fork_db_path.generic_string());
 
    // Parse block number from URL if present (trailing path component)
    std::optional<uint32_t> request_block_num;
@@ -2092,125 +2155,85 @@ void chain_plugin_impl::fetch_snapshot_from_endpoint(
    snapshot_loaded_root_hash = snap_root_hash;
 }
 
+void chain_plugin_impl::finish_snapshot_attestation() {
+   snapshot_loaded_block_num.reset();
+   snapshot_attestation_trace.reset();
+}
+
+void chain_plugin_impl::clear_snapshot_attestation_pending() const {
+   std::error_code error;
+   std::filesystem::remove(snapshot_attestation_pending_path, error);
+   if (error) {
+      elog("Unable to remove {}: {}; remove it before restarting",
+           snapshot_attestation_pending_path.generic_string(), error.message());
+   }
+}
+
 bool chain_plugin_impl::verify_snapshot_attestation(const signed_block_ptr& lib_block) {
-   if (!snapshot_loaded_block_num || !snapshot_attestation_startup_config) return true;
+   if (!snapshot_loaded_block_num || !snapshot_attestation_startup_config || !snapshot_attestation_trace) return true;
 
    const auto snap_block_num = *snapshot_loaded_block_num;
-   const auto caught_up_tolerance = fc::seconds(30);
-   const bool caught_up =
-      fc::time_point::now() - lib_block->timestamp.to_time_point() < caught_up_tolerance;
-   const bool within_grace = snapshot_attestation_within_grace(
-      snap_block_num, lib_block->block_num(), snapshot_attestation_startup_config->block_spacing);
-
    try {
-      bool        have_record       = false;
-      bool        table_read_failed = false;
-      fc::variant record_row;
-      // Read the attested record from the system contract's `snaprecords` table through the
-      // supported read path, which performs ABI decoding and abstracts the table store. The
-      // contract creates the table as records(get_self(), get_self().value), so both the
-      // code and the scope are the system account.
-      // Bounds on the unified table read are JSON key *objects* keyed by the table's ABI
-      // key_names -- be_key_codec::encode_key rejects bare scalars -- so the bound must be
-      // {"block_num": N}, not "N". A bare scalar throws inside the scan, which the checked
-      // read reports as failure rather than confirmed absence.
-      auto p = make_snapshot_attestation_record_query(snap_block_num);
+      // Compare the tuple the finalizing vote returned, which its action receipt covers, never a loaded state row.
+      if (const std::optional<snapshot_attestation_record> attested = snapshot_attestation_trace->attested()) {
+         finish_snapshot_attestation();
 
-      // verify_snapshot_attestation() runs on the main thread from the irreversible-block
-      // handler during sync, so read_table_rows takes its inline main-thread fast path and
-      // never consults the shutdown flag.
-      static const std::atomic<bool> not_shutting_down{false};
-      const auto table_read_timeout =
-         snapshot_attestation_table_read_timeout(abi_serializer_max_time_us);
-      const auto read_result = app().get_plugin<chain_plugin>().read_table_rows_checked(
-         std::move(p), table_read_timeout, table_read_timeout,
-         snapshot_attestation_record_log_prefix, not_shutting_down);
-      switch (classify_snapshot_attestation_table_read(
-         read_result ? snapshot_attestation_table_read_status::success
-                     : snapshot_attestation_table_read_status::failure,
-         caught_up, within_grace)) {
-         case snapshot_attestation_table_read_action::retry:
-            return true;
-         case snapshot_attestation_table_read_action::apply_missing_record_policy:
-            table_read_failed = true;
-            break;
-         case snapshot_attestation_table_read_action::inspect_result:
-            break;
-      }
-
-      if (read_result) {
-         const auto& rows = read_result->rows;
-         if (!rows.empty() && rows[0].is_object()
-             && rows[0].get_object()[snapshot_attest::field::block_num].as_uint64() == snap_block_num
-             && rows[0].get_object()[snapshot_attest::field::attested_at_block].as_uint64()
-                   <= lib_block->block_num()) {
-            have_record = true;
-            record_row  = rows[0];
+         // Both tuple components are immutable. Matching only the height and root hash would accept
+         // a tuple attested for a competing same-height block id.
+         const std::string attested_snapshot_hash = attested->snapshot_hash.str();
+         if (!snapshot_attestation_record_matches(
+                snapshot_loaded_block_id, snapshot_loaded_root_hash,
+                attested->block_id, attested_snapshot_hash)) {
+            elog(snapshot_attestation_mismatch_log,
+                 snap_block_num, attested->block_id, attested_snapshot_hash,
+                 snapshot_loaded_block_id, snapshot_loaded_root_hash.str());
+            app().quit();
+            return false;
          }
+
+         clear_snapshot_attestation_pending();
+         ilog(snapshot_attestation_verified_log,
+              snap_block_num, snapshot_loaded_block_id, snapshot_loaded_root_hash.str(), attested->attested_at_block);
+         return true;
       }
 
-      if (!have_record) {
-         // The snaprecords row is created by votesnaphash transactions that only land a few blocks
-         // after the snapshot height, so on a fresh bootstrap it may not have synced into state by
-         // the time the first finalized block past the snapshot height arrives. A record above LIB
-         // is likewise unusable and must share this bounded wait: an untrusted snapshot can forge
-         // an attested_at_block that never becomes irreversible. Leave snapshot_loaded_block_num
-         // set while retrying on later finalized blocks.
-         // This is local, non-consensus bookkeeping, so comparing the finalized block time against
-         // wall-clock to detect "caught up" is appropriate.
-         if (!caught_up)
-            return true; // retry on the next finalized block while still catching up
+      // An irreversible tuple waits for an irreversible block whose QC claim reaches it, whatever the grace window.
+      if (snapshot_attestation_trace->awaiting_coverage())
+         return true;
 
-         // Even at the live tip a missing record is not yet conclusive -- the providers'
-         // votesnaphash transactions (which must be generated, voted on, and reach quorum) may
-         // still be in flight. Keep verification pending
-         // for a deterministic window of finalized blocks past the snapshot height before
-         // concluding the height was never attested.
-         if (within_grace)
-            return true; // retry on the next finalized block while the attestation can still arrive
+      // The finalizing vote lands a few blocks after the snapshot height, so on a fresh bootstrap it may
+      // not be irreversible when the first finalized block past the snapshot height arrives. Leave
+      // snapshot_loaded_block_num set while retrying on later finalized blocks.
+      // This is local, non-consensus bookkeeping, so comparing the finalized block time against
+      // wall-clock to detect "caught up" is appropriate.
+      const auto caught_up_tolerance = fc::seconds(30);
+      const bool caught_up =
+         fc::time_point::now() - lib_block->timestamp.to_time_point() < caught_up_tolerance;
+      if (!caught_up)
+         return true; // retry on the next finalized block while still catching up
 
-         snapshot_loaded_block_num.reset();
-         if (table_read_failed) {
-            elog(snapshot_attestation_table_read_failure_log,
-                 snap_block_num, lib_block->block_num() - snap_block_num);
-         } else {
-            elog(snapshot_attestation_missing_record_log,
-                 snap_block_num, lib_block->block_num() - snap_block_num);
-         }
-         app().quit();
-         return false;
-      }
+      // Even at the live tip a missing attestation is not yet conclusive -- the providers'
+      // votesnaphash transactions (which must be generated, voted on, and reach quorum) may
+      // still be in flight. Keep verification pending
+      // for a deterministic window of finalized blocks past the snapshot height before
+      // concluding the height was never attested.
+      if (snapshot_attestation_within_grace(
+             snap_block_num, lib_block->block_num(), snapshot_attestation_startup_config->block_spacing))
+         return true; // retry on the next finalized block while the attestation can still arrive
 
-      // The record is present -- this attempt is terminal regardless of the outcome below.
-      snapshot_loaded_block_num.reset();
-
-      // Both tuple components are immutable. Matching only the height and root hash would accept
-      // a record attested for a competing same-height block id.
-      const auto& record = record_row.get_object();
-      const auto attested_block_id = record[snapshot_attest::field::block_id].as<block_id_type>();
-      const auto attested_snapshot_hash =
-         record[snapshot_attest::field::snapshot_hash].as_string();
-      if (!snapshot_attestation_record_matches(
-             snapshot_loaded_block_id, snapshot_loaded_root_hash,
-             attested_block_id, attested_snapshot_hash)) {
-         elog(snapshot_attestation_mismatch_log,
-              snap_block_num, attested_block_id, attested_snapshot_hash,
-              snapshot_loaded_block_id, snapshot_loaded_root_hash.str());
-         app().quit();
-         return false;
-      }
-
-      ilog(snapshot_attestation_verified_log,
-           snap_block_num, snapshot_loaded_block_id, snapshot_loaded_root_hash.str());
-      return true;
+      finish_snapshot_attestation();
+      elog(snapshot_attestation_missing_record_log,
+           snap_block_num, lib_block->block_num() - snap_block_num);
+      app().quit();
+      return false;
 
    } catch (const fc::exception& e) {
-      snapshot_loaded_block_num.reset();
+      finish_snapshot_attestation();
       elog(snapshot_attestation_verification_error_log,
            snap_block_num, e.to_detail_string());
       app().quit();
    } catch (const std::exception& e) {
-      snapshot_loaded_block_num.reset();
+      finish_snapshot_attestation();
       elog(snapshot_attestation_verification_error_log,
            snap_block_num, e.what());
       app().quit();

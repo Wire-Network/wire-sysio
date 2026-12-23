@@ -1132,7 +1132,7 @@ BOOST_AUTO_TEST_CASE(outpost_factory_reports_client_configuration_chain_mismatch
             BOOST_FAIL("expected client/outpost chain mismatch rejection");
          } catch (const sysio::chain::plugin_config_exception& rejection) {
             const auto detail = rejection.to_detail_string();
-            BOOST_CHECK(detail.find("reason_code=configuration_chain_id_mismatch") != std::string::npos);
+            BOOST_CHECK(detail.find("reason_code=chain_id_registry_mismatch") != std::string::npos);
             BOOST_CHECK(detail.find("chain=ETH") != std::string::npos);
             BOOST_CHECK(detail.find("client_id=client-a") != std::string::npos);
             BOOST_CHECK(detail.find("registry_chain_id=1") != std::string::npos);

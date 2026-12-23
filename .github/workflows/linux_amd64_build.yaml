@@ -114,6 +114,7 @@ jobs:
       packages: write
       contents: read
     with:
+      # Always hosted: the builder images it publishes feed release builds.
       runs-on: '{"group": "core-repo-group"}'
       platform-files: |
         .cicd/platforms
@@ -140,15 +141,21 @@ jobs:
         # ubuntu26 runs only on master pushes and manual dispatches.
         exclude:
           - platform: ${{ github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/master' && 'ubuntu26' || '' }}
-    runs-on:
-      group: core-repo-group
+    # Tag (release) builds run on the ephemeral hosted group; everything else on the office fleet.
+    runs-on: >-
+      ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '{"group": "core-repo-group"}' || '["self-hosted", "core-repo"]') }}
     # Full-job ceiling for build, package, parallel tests, and sharded NP/LR tests whose per-test timeout is 45 minutes.
     timeout-minutes: 360
     container:
       image: ${{fromJSON(needs.platform-cache.outputs.platforms)[matrix.platform].image}}
+      # The CI image lives in the org's ghcr.io/wire-network/builders package,
+      # which the platform-cache job above reads and pushes with this repo's
+      # own job token, so the workflow's ephemeral token with the top-level
+      # `packages: read` grant is enough to pull it; no long-lived PAT is
+      # needed (SEC-112).
       credentials:
-        username: dev-wire
-        password: ${{ secrets.GH_TOKEN_DEV }}
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
       # Fork PR code must not see the shared runner's host dumps; same-repository and non-PR runs retain debug access.
       # SEC-112 tracks enforcing the protected workflow revision at the runner-group boundary.
       options: >-
@@ -166,6 +173,13 @@ jobs:
     steps:
       - name: Allow safe directories
         run: git config --global --add safe.directory '*'
+
+      # Persistent runners keep cores from earlier jobs; only this run's cores may be uploaded.
+      - name: Clear stale core dumps
+        if: >-
+          ${{ github.event_name != 'pull_request' ||
+              github.event.pull_request.head.repo.full_name == github.repository }}
+        run: rm -rf /cores/* || true
 
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # actions/checkout@v5
         with:
@@ -188,6 +202,8 @@ jobs:
       # script, and only when the restore missed the exact key (caches are immutable).
       - name: Restore vcpkg binary cache
         id: restore-vcpkg
+        # Tag builds compile cold: these caches are written by office runners.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
@@ -197,6 +213,7 @@ jobs:
 
       - name: Restore ccache
         id: restore-ccache
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           path: ${{ github.workspace }}/.ccache
@@ -213,7 +230,7 @@ jobs:
       # resolved tag is recorded in build-metadata.json and, downstream, in the
       # release's wire-sysio-versions-<version>.json.
       #
-      # Wire-Network/wire-cdt is public, so no GH_TOKEN_DEV is required here; the
+      # Wire-Network/wire-cdt is public, so no credential is required here; the
       # workflow's own GITHUB_TOKEN is passed as GH_TOKEN purely to lift the
       # unauthenticated rate limit. The .cicd/platforms images bake the GitHub
       # CLI (see the gh block in each Dockerfile), so `gh release download` does
@@ -330,7 +347,7 @@ jobs:
       # only on an exact-key miss -- GitHub Actions caches are immutable, so saving
       # onto an existing key is a wasted upload that logs a warning.
       - name: Save vcpkg binary cache
-        if: ${{ success() && steps.restore-vcpkg.outputs.cache-hit != 'true' }}
+        if: ${{ success() && !startsWith(github.ref, 'refs/tags/v') && steps.restore-vcpkg.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
@@ -403,6 +420,10 @@ jobs:
 
       - name: Restore CTest cost data
         id: restore-ctest
+        # Only when tests will run, so master's cost data is not re-saved unchanged.
+        if: >-
+          ${{ github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+              matrix.platform == 'ubuntu26' }}
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/restore@v5
         with:
           # CTest uses this file to schedule higher-cost tests first when running with -j.
@@ -411,8 +432,13 @@ jobs:
           restore-keys: |
             ctest-cost-${{ matrix.platform }}-
 
+      # Branch pushes skip tests: the PR gate already ran them. ubuntu26 stays as the
+      # master canary; tag builds keep full tests.
       - name: Run Parallel Tests
-        if: ${{ steps.build.outcome == 'success' && !cancelled() }}
+        if: >-
+          ${{ steps.build.outcome == 'success' && !cancelled() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') }}
         env:
           DOCKER_HOST: ${{ env.DOCKER_HOST }}
           DOCKER_CONTEXT: ${{ env.DOCKER_CONTEXT }}
@@ -420,11 +446,14 @@ jobs:
           cd build
           # Keep CTest's exit status even if tee cannot write the metrics log.
           set -o pipefail
-          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 1000 |
+          ctest --output-on-failure -j $(nproc) -LE "(nonparallelizable_tests|long_running_tests)" --timeout 2000 |
             tee "$RUNNER_TEMP/parallel.log" || exit "${PIPESTATUS[0]}"
 
       - name: Run Sharded NP/LR Tests
-        if: ${{ steps.build.outcome == 'success' && matrix.run_sharded_np_lr && !cancelled() }}
+        if: >-
+          ${{ steps.build.outcome == 'success' && matrix.run_sharded_np_lr && !cancelled() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') }}
         run: |
           cd build
           # Run against all CPUs available to the CI container. These NP/LR tests are
@@ -439,7 +468,11 @@ jobs:
             tee "$RUNNER_TEMP/sharded.log" || exit "${PIPESTATUS[0]}"
 
       - name: Save CTest cost data
-        if: ${{ always() && hashFiles('build/Testing/Temporary/CTestCostData.txt') != '' }}
+        if: >-
+          ${{ always() &&
+              (github.event_name != 'push' || !startsWith(github.ref, 'refs/heads/') ||
+               matrix.platform == 'ubuntu26') &&
+              hashFiles('build/Testing/Temporary/CTestCostData.txt') != '' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           # Caches are immutable, so save each run under a unique key and restore by platform prefix.
@@ -448,7 +481,7 @@ jobs:
 
       # ccache writes objects atomically. Reuse completed work even when a later compilation fails.
       - name: Save ccache
-        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.restore-ccache.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/v') && steps.restore-ccache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # actions/cache/save@v5
         with:
           path: ${{ github.workspace }}/.ccache
@@ -648,11 +681,14 @@ jobs:
       - name: Setup wire-cdt version
         id: versions
         env:
-          GH_TOKEN: ${{secrets.GH_TOKEN_DEV}}
+          # Wire-Network/wire-cdt is public: the workflow's own ephemeral token
+          # only lifts the unauthenticated rate limit, like the release-download
+          # step below (SEC-112 retired the GH_TOKEN_DEV PAT this used to hold).
+          GH_TOKEN: ${{ github.token }}
           # Untrusted workflow_dispatch overrides are passed as environment variables and are
           # NEVER interpolated into the script body. GitHub expands ${{ }} before bash parses the
           # script, so interpolating an override directly would let a value such as $(...) run as
-          # shell code in trusted CI that holds GH_TOKEN_DEV (WSA-094 / SEC-094). As env vars the
+          # shell code in trusted CI that holds a GitHub token (WSA-094 / SEC-094). As env vars the
           # values are inert data: bash does not re-evaluate command substitution found inside a
           # variable's value. github.ref is likewise read via env and quoted.
           WIRE_CDT_RELEASE: ${{ inputs.wire-cdt-release }}

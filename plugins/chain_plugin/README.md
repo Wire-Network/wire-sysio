@@ -39,6 +39,7 @@ runtime
      controller signal            side-database work                 published channel (priority)
      accepted_block_header   ->                                   -> accepted_block_header (medium)
      accepted_block          ->  account_query_db::commit_block    -> accepted_block        (high)
+                                 snapshot_attestation_tracker::on_accepted_block
                                  trx_retry_db::on_accepted_block
                                  trx_finality_status::signal_accepted_block
                                  tracked_votes::on_accepted_block
@@ -46,11 +47,14 @@ runtime
      irreversible_block      ->  trx_retry_db::on_irreversible_block-> irreversible_block   (low)
                                  trx_finality_status::signal_irreversible_block
                                  get_info_db::on_irreversible_block
+                                 snapshot_attestation_tracker::on_irreversible_block
                                  snapshot attestation verification
-     applied_transaction     ->  account_query_db::cache_transaction_trace -> applied_transaction (low)
+     applied_transaction     ->  snapshot_attestation_tracker::on_applied_transaction
+                                 account_query_db::cache_transaction_trace -> applied_transaction (low)
                                  trx_retry_db::on_applied_transaction
                                  trx_finality_status::signal_applied_transaction
-     block_start             ->  trx_retry_db::on_block_start
+     block_start             ->  snapshot_attestation_tracker::on_block_start
+                                 trx_retry_db::on_block_start
                                  trx_finality_status::signal_block_start
 ```
 
@@ -83,14 +87,17 @@ The CLI options select where the node comes up from:
   multiple of `S`. Rejections tell the operator to delete the loaded state. Endpoint metadata is not trusted
   to establish cadence. After replay the resulting configuration becomes the running node's startup value.
   After the node syncs past the snapshot's height,
-  the loaded block id and root hash are checked against the on-chain attestation record on each finalized
-  block: a record that does not match the loaded snapshot stops the node immediately, with no grace, while a
-  record that has not appeared yet keeps verification pending. Verification only concludes once the node has
-  caught up to the live tip: until then every finalized block simply retries, with no limit. Past that point a
-  missing record is tolerated for `floor(min(block_spacing, 25000) / 2)` finalized blocks beyond the snapshot height,
-  using the post-replay startup spacing rather than the pre-replay classification value `S`,
-  before the node is stopped. The option requires an empty database; use `--delete-all-blocks` to clear
-  existing data.
+  the loaded block id and root hash are checked on each finalized block against the tuple the finalizing
+  `votesnaphash` returned, taken from the blocks this node executes once that block is irreversible and an
+  irreversible QC claim reaches it (see [snapshot attestation](../../docs/snapshot-attestation.md), section 4).
+  A match completes verification, even if the node is still catching up. A mismatch stops the node.
+  An irreversible vote awaiting QC coverage stays pending. If no irreversible tuple has arrived, the node
+  stops only once it has caught up to the live tip and reached `floor(min(block_spacing, 25000) / 2)`
+  finalized blocks past the snapshot height, using the post-replay startup spacing.
+  The option requires an empty database and no retained reversible blocks. Until verification succeeds,
+  `snapshot-attestation-pending.json` marks the chain state as unverified. A restart on that state is
+  refused. To bootstrap again, clear the chain state and blocks with `--delete-all-blocks --snapshot-endpoint URL`,
+  or with `--delete-all-blocks` and a trusted `--snapshot`.
 
 Cadence is read once after startup replay directly from the two-uint32 `snapconfig` KV row, with a 25,000-block
 fallback if no row exists. Restart nodes after governance changes the interval; small values are for testing,
@@ -312,8 +319,8 @@ queue is the main thread.
   applied.
 - [`account_watch_plugin`](../account_watch_plugin/README.md).
 - Transaction trace logging at debug level in `producer_plugin`.
-- `read_table_rows_checked` for internal callers: `batch_operator_plugin` with the setting, `snapshot_api_plugin`
-  with its default, and snapshot attestation with the larger of the two.
+- `read_table_rows_checked` for internal callers: `batch_operator_plugin` with the setting and `snapshot_api_plugin`
+  with its default. Snapshot attestation verification reads no table and decodes with no ABI.
 
 ## Diagnostics
 
@@ -331,12 +338,12 @@ Lines an operator should recognize:
   `genesis timestamp is <t>` appended when the node started from genesis.
 - Snapshot load: one line naming the loaded block number, and for `--snapshot-endpoint` its root hash.
 - Snapshot attestation, on success: `Snapshot attestation verified successfully for block #<n>`. The same
-  check has four ways to stop the node instead, each logged at FATAL: `Could not read the on-chain snapshot
-  attestation for block #<n> after syncing <k> blocks past it.`, `No attested snapshot record found for
-  block #<n> after syncing <k> blocks past it.`, `Snapshot attestation mismatch for block #<n>!`, and `Error
-  verifying snapshot attestation for block #<n>`. Each says the node has been stopped rather than continue
+  check has three ways to stop the node instead, each logged at FATAL: `No irreversible snapshot attestation
+  found for block #<n> after syncing <k> blocks past it.`, `Snapshot attestation mismatch for block #<n>!`, and
+  `Error verifying snapshot attestation for block #<n>`. Each says the node has been stopped rather than continue
   with an unverified snapshot. A configuration-check failure instead tells the operator to delete chain state
-  before restarting without `--snapshot-endpoint`.
+  before restarting without `--snapshot-endpoint`, as does a restart on state `loaded from an auto-fetched
+  snapshot whose attestation was not verified`.
 - `Setting vote-threads to 4 on producing node`, when `producer-name` is set and `vote-threads` is unset or 0.
 - `Unable to enable account queries` — logged and dropped; the node starts with the feature off.
 - Native contract debugging, when configured: `Native debug: <account> (code_hash=...) -> <path>` per contract
@@ -365,7 +372,7 @@ the host-wide WIRE bind-registry protocol. For direct filtered runs, invoke that
 and Boost arguments.
 
 It covers the snapshot attestation policies (configuration preflight, required schemas, record tuple, block
-identity, table-read failure, timeout, and retry), snapshot-endpoint option registration and validation,
+identity, the attestation tracker, restart refusal), snapshot-endpoint option registration and validation,
 outbound HTTP global option registration, the `get_info` consumer policy, the default option set and the SYS
 VM OC whitelist on builds that have it, and the three side databases: `account_query_db`,
 `trx_finality_status_processing`, and `trx_retry_db`.
