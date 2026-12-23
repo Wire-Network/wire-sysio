@@ -896,8 +896,9 @@ namespace sysio {
       void send_peer_auth();
    public:
       /// Send this node's bp gossip: its entries to bp_gossip connections, its initial message to the other bp
-      /// connections, and with every_peer to every other established session too, as when bp gossip has just been
-      /// initialized: those sessions handshook while the node had no initial message to send.
+      /// connections, and with every_peer to every other established session too, less the dialers that must still
+      /// authenticate, as when bp gossip has just been initialized: those sessions handshook while the node had no
+      /// initial message to send.
       static void send_gossip_bp_peers_message_to_bp_peers(bool every_peer = false);
 
       bool populate_handshake( handshake_message& hello ) const;
@@ -4367,8 +4368,10 @@ namespace sysio {
                });
             } else if (every_peer) {
                boost::asio::post(c->strand, [c]() {
-                  // a session not yet established is sent the initial message after its handshake
-                  if (!c->closed() && c->peer_session_established.load(std::memory_order_relaxed))
+                  // A session not yet established is sent it after its handshake, and a dialer that has yet to
+                  // authenticate, where peers must, once it has (send_peer_auth).
+                  if (!c->closed() && c->peer_session_established.load(std::memory_order_relaxed) &&
+                      (!c->incoming() || c->peer_authenticated.load(std::memory_order_relaxed)))
                      c->send_gossip_bp_peers_initial_message();
                });
             }
