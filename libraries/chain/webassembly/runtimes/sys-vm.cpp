@@ -16,9 +16,6 @@
 #include <boost/hana/string.hpp>
 #include <boost/hana/equal.hpp>
 
-#include <fstream>
-#include <mutex>
-
 /// Consensus execution requires deterministic software floating-point operations in the actual chain build.
 static_assert(sysio::vm::use_softfloat, "Sysio requires VM software floating-point operations");
 /// Preserve the VM memory-alignment behavior independently of caller cache or toolchain settings.
@@ -158,62 +155,32 @@ class sys_vm_instantiated_module : public wasm_instantiated_module_interface {
 };
 
 #if defined(SYSIO_SYS_VM_JIT_RUNTIME_ENABLED) && defined(__x86_64__)
-using profile_backend_t = sys_vm_backend_t<sysio::vm::jit_profile>;
-using profile_context_t = sysio::vm::jit_profile::context<sys_vm_host_functions_t>;
-
-namespace {
-
-// Per thread, as sys_vm_runtime keeps its backend and context: a cached module runs on the calling thread's.
-thread_local profile_backend_t profile_bkend;
-thread_local profile_context_t profile_exec_ctx;
-
-/// What profile_data reads from a backend: the module's instruction map, and the context a profiled run uses.
-struct profile_source {
-   const vm::profile_instr_map& instr_map;
-   const profile_context_t&     context;
-   const vm::profile_instr_map& get_debug() const { return instr_map; }
-   const profile_context_t&     get_context() const { return context; }
-};
-
-} // namespace
-
 class sys_vm_profiling_module : public wasm_instantiated_module_interface {
+      using backend_t = sysio::vm::backend<sys_vm_host_functions_t, sysio::vm::jit_profile, webassembly::sys_vm_runtime::apply_options, vm::profile_instr_map>;
    public:
-      sys_vm_profiling_module(std::unique_ptr<profile_backend_t> mod, const char * code, std::size_t code_size) :
+      sys_vm_profiling_module(std::unique_ptr<backend_t> mod, const char * code, std::size_t code_size) :
          _instantiated_module(std::move(mod)),
          _original_code(code, code + code_size) {}
 
 
       void apply(apply_context& context) override {
-         profile_bkend.share(*_instantiated_module);
-         profile_exec_ctx.set_module(&(_instantiated_module->get_module()));
-         profile_bkend.set_context(&profile_exec_ctx);
-         profile_bkend.reset_max_call_depth();
-         profile_bkend.reset_max_pages();
-         profile_bkend.set_wasm_allocator(&context.control.get_wasm_allocator());
+         _instantiated_module->set_wasm_allocator(&context.control.get_wasm_allocator());
          const wasm_config& config = context.control.get_global_properties().wasm_configuration;
          apply_options opts = {config.max_pages, config.max_call_depth};
          auto fn = [&]() {
             sysio::chain::webassembly::interface iface(context);
-            profile_bkend.initialize(&iface, opts);
-            profile_bkend.call(
+            _instantiated_module->initialize(&iface, opts);
+            _instantiated_module->call(
                 iface, "env", "apply",
                 context.get_receiver().to_uint64_t(),
                 context.get_action().account.to_uint64_t(),
                 context.get_action().name.to_uint64_t());
          };
-         // A profile records one run at a time.
-         std::unique_lock<std::mutex> profile_lock;
-         profile_data* prof = nullptr;
-         if(context.control.is_profiling(context.get_receiver())) {
-            profile_lock = std::unique_lock<std::mutex>(_prof_mutex);
-            prof = &profile_for(context);
-            prof->init_backtrace(profile_exec_ctx);
-         }
+         profile_data* prof = start(context);
          try {
             scoped_profile profile_runner(prof);
             checktime_watchdog wd(context.trx_context.transaction_timer);
-            profile_bkend.timed_run(std::move(wd), std::move(fn));
+            _instantiated_module->timed_run(std::move(wd), std::move(fn));
          } catch(sysio::vm::timeout_exception&) {
             // timeout_exception is thrown when any of the threads timeout. It is possible for one of the thread timers
             // to fire and cause another thread to arrive here before its timer has expired. Explicitly set expired
@@ -227,27 +194,28 @@ class sys_vm_profiling_module : public wasm_instantiated_module_interface {
          }
       }
 
-      /// The profile of the receiver's code, created on its first run. Requires _prof_mutex.
-      profile_data& profile_for(apply_context& context) {
+      profile_data* start(apply_context& context) {
          name account = context.get_receiver();
-         if(auto it = _prof.find(account); it != _prof.end())
-            return *it->second;
-         const auto* account_metadata = context.control.db().find<account_metadata_object, by_name>(account);
-         auto code_sequence = account_metadata != nullptr ? account_metadata->code_sequence : 0;
-         std::string basename = account.to_string() + "." + std::to_string(code_sequence);
-         profile_source source{_instantiated_module->get_debug(), profile_exec_ctx};
-         auto [pos,_] = _prof.insert(
-            std::pair{ account, std::make_unique<profile_data>(basename + ".profile", source)});
-         std::ofstream outfile(basename + ".wasm");
-         outfile.write(_original_code.data(), _original_code.size());
-         return *pos->second;
+         if(!context.control.is_profiling(account)) return nullptr;
+         if(auto it = _prof.find(account); it != _prof.end()) {
+            return it->second.get();
+         } else {
+            const auto* account_metadata = context.control.db().find<account_metadata_object, by_name>(account);
+            auto code_sequence = account_metadata != nullptr ? account_metadata->code_sequence : 0;
+            std::string basename = account.to_string() + "." + std::to_string(code_sequence);
+            auto prof = std::make_unique<profile_data>(basename + ".profile", *_instantiated_module);
+            auto [pos,_] = _prof.insert(std::pair{ account, std::move(prof)});
+            std::ofstream outfile(basename + ".wasm");
+            outfile.write(_original_code.data(), _original_code.size());
+            return pos->second.get();
+         }
+         return nullptr;
       }
 
    private:
 
-      std::unique_ptr<profile_backend_t> _instantiated_module;
-      std::mutex _prof_mutex;
-      boost::container::flat_map<name, std::unique_ptr<profile_data>> _prof; ///< guarded by _prof_mutex
+      std::unique_ptr<backend_t> _instantiated_module;
+      boost::container::flat_map<name, std::unique_ptr<profile_data>> _prof;
       std::vector<char> _original_code;
 };
 #endif
@@ -289,13 +257,12 @@ sys_vm_profile_runtime::sys_vm_profile_runtime() {}
 std::unique_ptr<wasm_instantiated_module_interface> sys_vm_profile_runtime::instantiate_module(const char* code_bytes, size_t code_size,
                                                                                                const digest_type&, const uint8_t&, const uint8_t&) {
 
+   using backend_t = sysio::vm::backend<sys_vm_host_functions_t, sysio::vm::jit_profile, webassembly::sys_vm_runtime::apply_options, vm::profile_instr_map>;
    try {
       wasm_code_ptr code((uint8_t*)code_bytes, code_size);
       apply_options options = { .max_pages = wasm_constraints::max_addressable_pages,
                                 .max_call_depth = 0 };
-      // single parsing; the backend does not own an execution context, as each thread runs it on its own
-      std::unique_ptr<profile_backend_t> bkend =
-         std::make_unique<profile_backend_t>(code, code_size, nullptr, options, true, false);
+      std::unique_ptr<backend_t> bkend = std::make_unique<backend_t>(code, code_size, nullptr, options, true, false); // true, false <--> single parsing, backend does not own execution context (execution context is reused per thread)
       sys_vm_host_functions_t::resolve(bkend->get_module());
       return std::make_unique<sys_vm_profiling_module>(std::move(bkend), code_bytes, code_size);
    } catch(sysio::vm::exception& e) {
