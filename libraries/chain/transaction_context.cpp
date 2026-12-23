@@ -112,6 +112,7 @@ namespace sysio::chain {
       validate_ram_usage.clear();
       frames.clear();
       receiver_entries.clear();
+      inline_bytes = 0;
    }
 
    void transaction_context::initialize() {
@@ -1183,6 +1184,7 @@ namespace sysio::chain {
                                                   uint32_t creator_action_ordinal,
                                                   uint32_t closest_unnotified_ancestor_action_ordinal )
    {
+      add_inline_bytes( act );
       uint32_t new_action_ordinal = trace->action_traces.size() + 1;
 
       trace->action_traces.emplace_back( *trace, std::move(act), receiver,
@@ -1201,6 +1203,7 @@ namespace sysio::chain {
       trace->action_traces.reserve( std::bit_ceil(new_action_ordinal) ); // bit_ceil to avoid vector copy on every reserve call.
 
       const action& provided_action = get_action_trace( action_ordinal ).act;
+      add_inline_bytes( provided_action );
 
       // The reserve above is required so that the emplace_back below does not invalidate the provided_action reference,
       // which references an action within the `trace->action_traces` vector we are appending to.
@@ -1210,6 +1213,14 @@ namespace sysio::chain {
                                          closest_unnotified_ancestor_action_ordinal );
 
       return new_action_ordinal;
+   }
+
+   void transaction_context::add_inline_bytes( const action& act ) {
+      const uint32_t limit = control.get_global_properties().configuration.max_transaction_inline_bytes;
+      inline_bytes += fc::raw::pack_size( act );
+      SYS_ASSERT( inline_bytes <= limit, inline_action_too_big,
+                  "inline actions and notifications of the transaction carry {} bytes, the limit is {}",
+                  inline_bytes, limit );
    }
 
    void transaction_context::execute_action( uint32_t action_ordinal, uint32_t recurse_depth ) {
