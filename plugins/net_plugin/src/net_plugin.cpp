@@ -212,6 +212,12 @@ namespace sysio {
       static void send_block_nack_resets();
       bool syncing_from_peer() const { return sync_state == lib_catchup; }
       bool is_lib_catchup() const { return sync_state == lib_catchup; }
+      /// Whether this node is catching up to LIB and a block timestamped `block_time` is too old for finalizers to vote
+      /// on. Such a block is not sent on, and with a fork database head that old, neither are others' votes, nor are
+      /// transactions accepted from peers. thread safe
+      bool is_behind( fc::time_point block_time ) const {
+         return is_lib_catchup() && block_time <= fc::time_point::now() - block_state::recent_block_max_age;
+      }
       /// Whether more blocks of the requested sync ranges are due after block `blk_num`: catching up to LIB, below the
       /// end of the last range requested. thread safe
       bool more_sync_blocks_due( block_num_type blk_num );
@@ -506,6 +512,7 @@ namespace sysio {
 
       alignas(hardware_destructive_interference_sz)
       std::atomic<fc::time_point>           head_block_time;
+      std::atomic<fc::time_point>           fork_db_head_time;
 
       alignas(hardware_destructive_interference_sz)
       std::atomic<fc::time_point>           last_block_received_time{};
@@ -513,6 +520,7 @@ namespace sysio {
       struct chain_info_t {
          block_id_type fork_db_root_id;
          uint32_t      fork_db_root_num = 0;
+         time_point    fork_db_root_time;
          block_id_type head_id;
          uint32_t      head_num = 0;
          block_id_type fork_db_head_id;
@@ -537,7 +545,7 @@ namespace sysio {
 
    public:
       void update_chain_info();
-      void update_chain_info(const block_id_type& fork_db_root_id);
+      void update_chain_info(const block_id_type& fork_db_root_id, fc::time_point fork_db_root_time);
       chain_info_t get_chain_info() const;
       uint32_t get_fork_db_root_num() const;
       uint32_t get_chain_head_num() const;
@@ -995,6 +1003,9 @@ namespace sysio {
       void log_send_buffer_stats() const;
 
       bool is_valid( const handshake_message& msg ) const;
+      /// Whether the chain can have reached `head_num`, the fork database head a peer claims
+      /// (net_utils::highest_reachable_block_num); if not, sends it a benign_other go-away, so it may reconnect.
+      bool accept_claimed_head( uint32_t head_num );
 
       void handle_message( const handshake_message& msg );
       void handle_message( const go_away_message& msg );
@@ -2367,7 +2378,10 @@ namespace sysio {
 
       uint32_t fork_db_head_num = my_impl->get_fork_db_head_num();
       uint32_t fork_db_root_num = my_impl->get_fork_db_root_num();
-      if( !is_sync_required( fork_db_head_num ) || target <= fork_db_root_num ) {
+      // A peer sends a lib_sync notice only when its root is above our head, so start for no other. A sync under way may
+      // need its next range requested for any root above ours.
+      const uint32_t reached_num = sync_state == lib_catchup ? fork_db_root_num : fork_db_head_num;
+      if( !is_sync_required( fork_db_head_num ) || target <= reached_num ) {
          peer_dlog( p2p_blk_log, c, "We are already caught up, my irr = {}, fhead = {}, target = {}",
                   fork_db_root_num, fork_db_head_num, target );
          c->send_handshake(); // let peer know it is not syncing from us
@@ -2993,7 +3007,7 @@ namespace sysio {
    void dispatch_manager::bcast_block(const signed_block_ptr& b, const block_id_type& id) {
       fc_dlog( p2p_blk_log, "bcast block {}:{}", b->block_num(), id.short_id() );
 
-      if(my_impl->sync_master->syncing_from_peer() ) return;
+      if( my_impl->sync_master->is_behind( b->timestamp ) ) return;
 
       block_buffer_factory buff_factory;
       buffer_factory block_notice_buff_factory;
@@ -3498,7 +3512,7 @@ namespace sysio {
          pending_message_buffer.advance_read_ptr( message_length );
          return true;
       }
-      if (my_impl->sync_master->syncing_from_peer()) {
+      if (my_impl->sync_master->is_behind(my_impl->fork_db_head_time)) {
          peer_dlog(p2p_trx_log, this, "syncing, dropping trx");
          pending_message_buffer.advance_read_ptr( message_length );
          return true;
@@ -3593,7 +3607,7 @@ namespace sysio {
          pending_message_buffer.advance_read_ptr( message_length );
          return true;
       }
-      if (my_impl->sync_master->syncing_from_peer()) {
+      if (my_impl->sync_master->is_behind(my_impl->fork_db_head_time)) {
          peer_dlog(p2p_trx_log, this, "syncing, dropping trx notice");
          pending_message_buffer.advance_read_ptr( message_length );
          return true;
@@ -3690,39 +3704,25 @@ namespace sysio {
 
    // call only from main application thread
    void net_plugin_impl::update_chain_info() {
-      controller& cc = chain_plug->chain();
-      uint32_t fork_db_root_num = 0, head_num = 0, fork_db_head_num = 0;
-      auto head = cc.head();
-      {
-         fc::lock_guard g( chain_info_mtx );
-         chain_info.fork_db_root_id = cc.fork_db_root().id();
-         chain_info.fork_db_root_num = fork_db_root_num = block_header::num_from_id(chain_info.fork_db_root_id);
-         chain_info.head_id = head.id();
-         chain_info.head_num = head_num = block_header::num_from_id(chain_info.head_id);
-         chain_info.fork_db_head_id = cc.fork_db_head().id();
-         chain_info.fork_db_head_num = fork_db_head_num = block_header::num_from_id(chain_info.fork_db_head_id);
-      }
-      // Update atomic scalars for lock-free reads on hot paths
-      chain_fork_db_root_num.store(fork_db_root_num, std::memory_order_release);
-      chain_head_num.store(head_num, std::memory_order_release);
-      chain_fork_db_head_num.store(fork_db_head_num, std::memory_order_release);
-      head_block_time = head.block_time();
-      fc_dlog( p2p_log, "updating chain info froot {} head {} fhead {}", fork_db_root_num, head_num, fork_db_head_num);
+      const block_handle root = chain_plug->chain().fork_db_root();
+      update_chain_info( root.id(), root.block_time() );
    }
 
    // call only from main application thread
    // called from irreversible block signal
-   void net_plugin_impl::update_chain_info(const block_id_type& fork_db_root_id) {
+   void net_plugin_impl::update_chain_info(const block_id_type& fork_db_root_id, fc::time_point fork_db_root_time) {
       controller& cc = chain_plug->chain();
       uint32_t fork_db_root_num = 0, head_num = 0, fork_db_head_num = 0;
       auto head = cc.head();
+      const block_handle fork_db_head = cc.fork_db_head();
       {
          fc::lock_guard g( chain_info_mtx );
          chain_info.fork_db_root_id = fork_db_root_id;
          chain_info.fork_db_root_num = fork_db_root_num = block_header::num_from_id(fork_db_root_id);
+         chain_info.fork_db_root_time = fork_db_root_time;
          chain_info.head_id = head.id();
          chain_info.head_num = head_num = block_header::num_from_id(chain_info.head_id);
-         chain_info.fork_db_head_id = cc.fork_db_head().id();
+         chain_info.fork_db_head_id = fork_db_head.id();
          chain_info.fork_db_head_num = fork_db_head_num = block_header::num_from_id(chain_info.fork_db_head_id);
       }
       // Update atomic scalars for lock-free reads on hot paths
@@ -3730,6 +3730,7 @@ namespace sysio {
       chain_head_num.store(head_num, std::memory_order_release);
       chain_fork_db_head_num.store(fork_db_head_num, std::memory_order_release);
       head_block_time = head.block_time();
+      fork_db_head_time = fork_db_head.block_time();
       fc_dlog( p2p_log, "updating chain info froot {} head {} fhead {}", fork_db_root_num, head_num, fork_db_head_num);
    }
 
@@ -3796,6 +3797,22 @@ namespace sysio {
    }
 
    // called from connection strand
+   bool connection::accept_claimed_head( uint32_t head_num ) {
+      const net_plugin_impl::chain_info_t chain_info = my_impl->get_chain_info();
+      const uint64_t highest = net_utils::highest_reachable_block_num( chain_info.fork_db_root_num,
+                                                                       chain_info.fork_db_root_time,
+                                                                       fc::time_point::now() );
+      if( head_num <= highest )
+         return true;
+      peer_wlog( p2p_conn_log, this, "peer claims block {}, above {}, the highest the chain can have reached; closing. "
+                                     "If this happens with every peer, check this node's clock", head_num, highest );
+      adjust_peer_score(peer_scoring::benign_close);
+      no_retry = go_away_reason::benign_other;
+      enqueue( go_away_message{ go_away_reason::benign_other } );
+      return false;
+   }
+
+   // called from connection strand
    void connection::handle_message( const handshake_message& msg ) {
       if( !is_valid( msg ) ) {
          peer_wlog( p2p_msg_log, this, "bad handshake message");
@@ -3814,12 +3831,20 @@ namespace sysio {
          enqueue( go_away_message{ go_away_reason::benign_other } );
          return;
       }
+      if( msg.chain_id != my_impl->chain_id ) {
+         peer_ilog( p2p_conn_log, this, "Peer on a different chain. Closing connection" );
+         no_retry = go_away_reason::wrong_chain;
+         enqueue( go_away_message(go_away_reason::wrong_chain) );
+         return;
+      }
 
       const uint32_t peer_froot = block_header::num_from_id(msg.fork_db_root_id);
       const uint32_t peer_fhead = block_header::num_from_id(msg.fork_db_head_id);
 
       peer_dlog( p2p_msg_log, this, "received handshake gen {}, froot {}, fhead {}",
                  msg.generation, peer_froot, peer_fhead );
+      if( !accept_claimed_head( peer_fhead ) )
+         return;
 
       peer_fork_db_root_num.store( peer_froot, std::memory_order_relaxed );
       peer_fork_db_head_block_num = peer_fhead;
@@ -3829,13 +3854,6 @@ namespace sysio {
 
       set_state(connection_state::connected);
       if (first_handshake) {
-         if( msg.chain_id != my_impl->chain_id ) {
-            peer_ilog( p2p_conn_log, this, "Peer on a different chain. Closing connection" );
-            no_retry = go_away_reason::wrong_chain;
-            enqueue( go_away_message(go_away_reason::wrong_chain) );
-            return;
-         }
-
          if( msg.node_id == my_impl->node_id) {
             peer_ilog( p2p_conn_log, this, "Self connection detected node_id {}. Closing connection", msg.node_id);
             no_retry = go_away_reason::self;
@@ -4128,7 +4146,21 @@ namespace sysio {
 
    void connection::handle_message( const peer_status_notice& msg ) {
       set_state(connection_state::connected);
-      uint32_t head_num = block_header::num_from_id(msg.fork_db_head_id);
+      if( !is_blocks_connection() ) {
+         peer_dlog( p2p_blk_log, this, "ignoring peer_status_notice on transaction only connection" );
+         return;
+      }
+      const uint32_t root_num = block_header::num_from_id(msg.fork_db_root_id);
+      const uint32_t head_num = block_header::num_from_id(msg.fork_db_head_id);
+      if( root_num > head_num ) {
+         peer_wlog( p2p_msg_log, this, "bad peer_status_notice, root {} is greater than head {}", root_num, head_num );
+         adjust_peer_score(peer_scoring::fatal_violation);
+         no_retry = go_away_reason::fatal_other;
+         enqueue( go_away_message{ go_away_reason::fatal_other } );
+         return;
+      }
+      if( !accept_claimed_head( head_num ) )
+         return;
       if (head_num > 0) {
          peer_start_block_num = msg.earliest_available_block_num;
          peer_fork_db_head_block_num = head_num;
@@ -4498,8 +4530,14 @@ namespace sysio {
                fc_dlog(p2p_blk_log, "unlinkable_block {} : {}, previous {} : {}",
                        ptr->block_num(), id, block_header::num_from_id(ptr->previous), ptr->previous);
             }
-            boost::asio::post(c->strand, [c, id, blk_num=ptr->block_num(), close_mode]() {
+            boost::asio::post(c->strand, [c, id, blk_num=ptr->block_num(), close_mode, unlinkable]() {
                peer_dlog( p2p_blk_log, c, "rejected block {} {}", blk_num, id );
+               // while catching up, a block past the range asked of the peer is one we have not reached: tell the peer
+               // where we are, without a penalty
+               if( unlinkable && my_impl->sync_master->is_lib_catchup() && blk_num > c->sync_last_requested_block ) {
+                  c->send_handshake();
+                  return;
+               }
                my_impl->sync_master->rejected_block( c, blk_num, close_mode );
             });
             return;
@@ -4679,7 +4717,7 @@ namespace sysio {
    // called from application thread
    void net_plugin_impl::on_irreversible_block( const signed_block_ptr& block, const block_id_type& id ) {
       fc_dlog( p2p_blk_log, "on_irreversible_block, blk num = {}, id = {}", block->block_num(), id);
-      update_chain_info(id);
+      update_chain_info(id, block->timestamp);
 
       chain::controller& cc = chain_plug->chain();
       if (cc.get_read_mode() == db_read_mode::IRREVERSIBLE) {
@@ -4733,7 +4771,8 @@ namespace sysio {
    }
 
    void net_plugin_impl::bcast_vote_message( uint32_t exclude_peer, const chain::vote_message_ptr& msg ) {
-      if (sync_master->syncing_from_peer())
+      // exclude_peer is 0 for our own vote, which is always sent
+      if (exclude_peer != 0 && sync_master->is_behind(fork_db_head_time))
          return;
 
       fc_dlog(vote_logger, "bcast {} vote: block #{} {}.., {}, key {}..",

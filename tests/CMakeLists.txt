@@ -109,6 +109,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_no_blocks_test.py ${CMAKE_CURRENT
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_no_blocks_test_shape.json ${CMAKE_CURRENT_BINARY_DIR}/p2p_no_blocks_test_shape.json COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_peer_auth_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_peer_auth_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_peer_auth_grace_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_peer_auth_grace_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_sync_claims_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_sync_claims_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_peer_scoring_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_peer_scoring_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_max_clients_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_max_clients_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/compute_transaction_test.py ${CMAKE_CURRENT_BINARY_DIR}/compute_transaction_test.py COPYONLY)
@@ -279,6 +280,7 @@ add_lr_test(NAME p2p_sync_throttle_test COMMAND tests/p2p_sync_throttle_test.py 
 add_np_test(NAME p2p_no_blocks_if_test COMMAND tests/p2p_no_blocks_test.py -v -d 2)
 add_np_test(NAME p2p_peer_auth_test COMMAND tests/p2p_peer_auth_test.py -v)
 add_np_test(NAME p2p_peer_auth_grace_test COMMAND tests/p2p_peer_auth_grace_test.py -v)
+add_np_test(NAME p2p_sync_claims_test COMMAND tests/p2p_sync_claims_test.py -v)
 add_np_test(NAME p2p_peer_scoring_test COMMAND tests/p2p_peer_scoring_test.py -v)
 add_np_test(NAME p2p_max_clients_test COMMAND tests/p2p_max_clients_test.py -v)
 
