@@ -93,6 +93,9 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
       static constexpr uint32_t MAX_STATEMENT_BYTES     = 1024;
       /// Hold bond, in basis points of the covered amount, until `setconfig` sets another.
       static constexpr uint32_t DEFAULT_HOLD_BPS        = 1000;
+      /// Bond that exempts its underwriter from subjective billing, in increments of 0.01 token, until
+      /// `setconfig` sets another: one whole token.
+      static constexpr uint32_t DEFAULT_EXEMPT_MIN_INCREMENTS = bond_increment::per_token;
       /// Minimum retention for ordinary requests. Durable requests additionally require issuer acknowledgement.
       static constexpr uint32_t PRUNE_RETENTION_SEC     = 7 * 24 * 60 * 60;
       /// Most requests one `prune` examines, prunable or not: the bound on the work of a call.
@@ -159,9 +162,13 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
       //  Configuration
       // -----------------------------------------------------------------------
 
-      /// Set the hold bond, in basis points of the covered amount, for holds from now on. Above 0 and
-      /// at most BPS_DENOMINATOR. Auth=sysio.
-      [[sysio::action]] void setconfig(uint32_t hold_bps);
+      /// Set the configuration. Auth=sysio.
+      ///   - `hold_bps`: the hold bond, in basis points of the covered amount, for holds from now on.
+      ///     Above 0 and at most BPS_DENOMINATOR.
+      ///   - `exempt_min_increments`: the bond on one request of a `sysio.*` contract that exempts its
+      ///     underwriter from subjective billing, in increments of 0.01 token, for accepts from now on.
+      ///     Above 0.
+      [[sysio::action]] void setconfig(uint32_t hold_bps, uint32_t exempt_min_increments);
 
       // -----------------------------------------------------------------------
       //  Requests
@@ -196,7 +203,10 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
       /// multiple. The request becomes BONDED when bonded reaches covered. The `bonds` row bills the
       /// request's issuer, or the `sysio` RAM pool for a privileged issuer, never the underwriter; so
       /// does the underwriter's `wireclaims` row for this issuer, reserved at its first bond on a
-      /// shadow-token request. Auth=underwriter, any permission, including one it linked to `accept`.
+      /// shadow-token request. Once the underwriter's total on a request of a `sysio.*` contract reaches
+      /// `bond_config::exempt_min_increments`, it is added to `sysio.system`'s `subjexempt` list, unless
+      /// `sysio` removed it from there. Auth=underwriter, any permission, including one it linked to
+      /// `accept`.
       [[sysio::action]] void accept(name underwriter, uint64_t request_id, uint64_t amount);
 
       /// Hold request `request_id`, OPEN or BONDED, naming `beneficiary`, an existing account other
@@ -476,7 +486,10 @@ inline constexpr std::string_view amount_range_msg = "amount exceeds the asset r
       /// Governance-set configuration.
       struct [[sysio::table("bondconfig")]] bond_config {
          uint32_t hold_bps = DEFAULT_HOLD_BPS;   ///< hold bond, in basis points of the covered amount
-         SYSLIB_SERIALIZE(bond_config, (hold_bps))
+         /// Bond on one request of a `sysio.*` contract that exempts its underwriter from subjective
+         /// billing, in increments of 0.01 token
+         uint32_t exempt_min_increments = DEFAULT_EXEMPT_MIN_INCREMENTS;
+         SYSLIB_SERIALIZE(bond_config, (hold_bps)(exempt_min_increments))
       };
 
       /// The configuration singleton.

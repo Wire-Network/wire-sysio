@@ -16,8 +16,15 @@ void subjective_exempt::addsubjex(name account) {
       require_auth(get_self());
    sysio::check(sysio::is_account(account), account_missing_msg);
 
-   subj_exempt_table    list(get_self());
    const subjexempt_key key{account};
+   subj_removed_table   removed(get_self());
+   if (removed.contains(key)) {
+      // A no-op, not a failure: sysio.bond sends this inline from an underwriter's accept.
+      if (!sysio::has_auth(get_self()))
+         return;
+      removed.erase(key);
+   }
+   subj_exempt_table list(get_self());
    if (!list.contains(key))
       list.emplace(get_self(), key, subj_exempt{.account = account});
 }
@@ -29,6 +36,7 @@ void subjective_exempt::delsubjex(name account) {
    const subjexempt_key key{account};
    sysio::check(list.contains(key), not_listed_msg);
    list.erase(key);
+   subj_removed_table(get_self()).emplace(get_self(), key, subj_removed{.account = account});
 }
 
 } // namespace sysiosystem

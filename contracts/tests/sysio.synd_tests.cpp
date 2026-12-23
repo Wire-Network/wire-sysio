@@ -4755,6 +4755,22 @@ BOOST_FIXTURE_TEST_CASE(challenge_charges_bond_plus_extra_and_holds, sysio_synd_
    BOOST_REQUIRE_EQUAL(10 * UNIT, item_row(1)["remaining"].as_uint64());
 } FC_LOG_AND_RETHROW()
 
+// A challenge charges the hold bond sysio.bond's configuration row sets, which sysio.synd reads itself.
+BOOST_FIXTURE_TEST_CASE(challenge_charges_the_configured_hold_bond, sysio_synd_tester) try {
+   constexpr uint32_t hold_bps = 2500;
+   BOOST_REQUIRE_EQUAL(success(), push(BOND_ACCOUNT, bond_abi_ser, SYSIO_ACCOUNT, "setconfig"_n,
+                                       mvo()("hold_bps", hold_bps)("exempt_min_increments", 300)));
+   syndicate_and_close(1, 1, ed_bytes(ed_key()), LIQSOL, 10 * UNIT);
+   const uint64_t id = envelope_row(SOLANA, LIQSOL, 1)["request_id"].as_uint64();
+   underwrite_envelope(SOLANA, LIQSOL, 1);
+   BOOST_REQUIRE_EQUAL(success(), liq_mint("carol"_n, LIQSOL, 5 * UNIT));
+
+   BOOST_REQUIRE_EQUAL(success(), challenge("carol"_n, SOLANA, LIQSOL, 1));
+   const uint64_t hold_bond = 10 * UNIT * hold_bps / BPS_DENOMINATOR;
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(5 * UNIT - hold_bond), liq_balance("carol"_n));
+   BOOST_REQUIRE_EQUAL(hold_bond, bond_request(id)["hold_bond"].as_uint64());
+} FC_LOG_AND_RETHROW()
+
 // The challenge charge moves the challenger's shadow under `challenger@active`, and the hold carries that
 // authority on: a permission the challenger linked beneath `active` cannot challenge, nor can `owner`.
 BOOST_FIXTURE_TEST_CASE(challenge_charges_only_under_active, sysio_synd_tester) try {

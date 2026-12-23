@@ -67,6 +67,16 @@ An underwriter's first bond on a request must be at least `covered / 64` (`MAX_B
 take the whole remainder; its later bonds on that request add any multiple of the increment. A request
 therefore never holds more than 64 bond rows, which bounds the work of `claim` and `prune`.
 
+## Exemption from subjective billing
+
+On a request of a `sysio.*` contract, an underwriter whose bond, top-ups included, reaches
+`bondconfig.exempt_min_increments` increments is added to the list of accounts every node exempts from
+subjective billing, unless `sysio` removed it from the list before. The default is 100, one whole token at
+any precision, and `sysio` sets another with `setconfig` for accepts from then on. A smaller bond is
+accepted all the same. A request of any other issuer exempts nobody. The list, and how `sysio` adds and
+removes accounts, is described in
+[Accounts every node exempts](roa-overview.md#accounts-every-node-exempts).
+
 ## Following a request
 
 `sysio.bond` notifies no one and sends nothing when a request changes state: approval and the

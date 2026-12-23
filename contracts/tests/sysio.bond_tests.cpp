@@ -49,6 +49,7 @@ constexpr std::string_view statement_len_msg     = "statement exceeds the maximu
 constexpr std::string_view duplicate_msg         = "a request for this statement already exists";
 constexpr std::string_view window_msg            = "window must be positive";
 constexpr std::string_view hold_bps_range_msg    = "hold_bps must be positive and at most the basis-point denominator";
+constexpr std::string_view exempt_min_msg        = "exempt_min_increments must be positive";
 constexpr std::string_view amount_positive_msg   = "amount must be positive";
 constexpr std::string_view request_missing_msg   = "request not found";
 constexpr std::string_view fully_bonded_msg      = "request is fully bonded";
@@ -85,6 +86,10 @@ constexpr size_t MAX_STATEMENT_BYTES = 1024;
 constexpr uint32_t PRUNE_RETENTION_SEC = 604'800;
 /// Mirrors the contract's MAX_BONDS_PER_REQUEST.
 constexpr uint64_t MAX_BONDS_PER_REQUEST = 64;
+/// Mirrors the contract's DEFAULT_HOLD_BPS.
+constexpr uint32_t DEFAULT_HOLD_BPS = 1000;
+/// Mirrors the contract's DEFAULT_EXEMPT_MIN_INCREMENTS: one whole token.
+constexpr uint32_t DEFAULT_EXEMPT_MIN_INCREMENTS = 100;
 
 /// Mirrors the contract's MAX_PRUNE_LIMIT.
 constexpr uint32_t MAX_PRUNE_LIMIT = 64;
@@ -318,8 +323,10 @@ public:
    action_result addbounty(name signer, uint64_t request_id, uint64_t amount) {
       return push_bond(signer, "addbounty"_n, mvo()("request_id", request_id)("amount", amount));
    }
-   action_result setconfig(name signer, uint32_t hold_bps) {
-      return push_bond(signer, "setconfig"_n, mvo()("hold_bps", hold_bps));
+   action_result setconfig(name signer, uint32_t hold_bps,
+                           uint32_t exempt_min_increments = DEFAULT_EXEMPT_MIN_INCREMENTS) {
+      return push_bond(signer, "setconfig"_n, mvo()("hold_bps", hold_bps)
+         ("exempt_min_increments", exempt_min_increments));
    }
    action_result accept(name underwriter, uint64_t request_id, uint64_t amount) {
       return push_bond(underwriter, "accept"_n, mvo()("underwriter", underwriter)("request_id", request_id)
@@ -788,6 +795,15 @@ public:
       }
       return accounts;
    }
+   /// sysio's own `addsubjex` or `delsubjex` of `account`, in its own block. Needs deploy_system_contract.
+   void push_exempt_list_action(name action_name, name account) {
+      push_action(SYSIO_ACCOUNT, action_name, SYSIO_ACCOUNT, mvo()("account", account));
+      produce_block();
+   }
+   /// True iff `account` is on sysio.system's subjective billing exempt list.
+   bool is_exempt(name account) const {
+      return !get_row_by_id(SYSIO_ACCOUNT, SYSIO_ACCOUNT, "subjexempt"_n, account.to_uint64_t()).empty();
+   }
 
    abi_serializer bond_abi_ser, liq_abi_ser, token_abi_ser, tokens_abi_ser, chains_abi_ser;
    transaction_trace_ptr last_trace;   ///< trace of the last successful push; null after a failure
@@ -799,18 +815,21 @@ BOOST_AUTO_TEST_SUITE(sysio_bond_tests)
 // Configuration
 // ---------------------------------------------------------------------------
 
-BOOST_FIXTURE_TEST_CASE(config_defaults_to_ten_percent_and_sysio_sets_it, sysio_bond_tester) try {
-   BOOST_REQUIRE(config_row().is_null());   // no row: `hold` reads DEFAULT_HOLD_BPS
+BOOST_FIXTURE_TEST_CASE(config_has_defaults_and_sysio_sets_it, sysio_bond_tester) try {
+   BOOST_REQUIRE(config_row().is_null());   // no row: `hold` and `accept` read the defaults
 
    BOOST_REQUIRE_EQUAL(error("missing authority of sysio"), setconfig("alice"_n, 500));
    BOOST_REQUIRE_EQUAL(wasm_assert_msg(std::string(hold_bps_range_msg)), setconfig(SYSIO_ACCOUNT, 10001));
    BOOST_REQUIRE_EQUAL(wasm_assert_msg(std::string(hold_bps_range_msg)), setconfig(SYSIO_ACCOUNT, 0));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg(std::string(exempt_min_msg)), setconfig(SYSIO_ACCOUNT, 500, 0));
    BOOST_REQUIRE(config_row().is_null());
 
-   BOOST_REQUIRE_EQUAL(success(), setconfig(SYSIO_ACCOUNT, 500));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SYSIO_ACCOUNT, 500, 250));
    BOOST_REQUIRE_EQUAL(500u, config_row()["hold_bps"].as_uint64());
-   BOOST_REQUIRE_EQUAL(success(), setconfig(SYSIO_ACCOUNT, 10000));
+   BOOST_REQUIRE_EQUAL(250u, config_row()["exempt_min_increments"].as_uint64());
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SYSIO_ACCOUNT, 10000, 1));
    BOOST_REQUIRE_EQUAL(10000u, config_row()["hold_bps"].as_uint64());
+   BOOST_REQUIRE_EQUAL(1u, config_row()["exempt_min_increments"].as_uint64());
 } FC_LOG_AND_RETHROW()
 
 // ---------------------------------------------------------------------------
@@ -1042,18 +1061,137 @@ BOOST_FIXTURE_TEST_CASE(accept_pulls_the_bond_and_records_it, sysio_bond_tester)
    BOOST_REQUIRE_EQUAL(false, rows.front()["paid"].as_bool());
 } FC_LOG_AND_RETHROW()
 
-// A new bond on a system contract's request asks sysio to exempt its underwriter from subjective billing; adding
-// to a bond does not.
-BOOST_FIXTURE_TEST_CASE(accept_asks_sysio_to_exempt_a_new_underwriter, sysio_bond_tester) try {
+// A bond of one whole token on a system contract's request exempts its underwriter from subjective billing; a
+// smaller one is taken but exempts nobody.
+BOOST_FIXTURE_TEST_CASE(accept_exempts_an_underwriter_from_the_minimum_bond_up, sysio_bond_tester) try {
+   constexpr uint64_t increment = UNIT / 100;
    deploy_system_contract();
    BOOST_REQUIRE_EQUAL(success(), request(SYND_ACCOUNT, "oppenvelope"_n, bytes(32, 'a'), LIQSOL, 10 * UNIT, 0));
 
-   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, 4 * UNIT));
-   BOOST_REQUIRE(exemption_requests() == std::vector<name>{"alice"_n});
-   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, 2 * UNIT));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, UNIT - increment));
    BOOST_REQUIRE(exemption_requests().empty());
-   BOOST_REQUIRE_EQUAL(success(), accept("bob"_n, 1, 4 * UNIT));
+   BOOST_REQUIRE(!is_exempt("alice"_n));
+   BOOST_REQUIRE_EQUAL(UNIT - increment, bond_amount_of(1, "alice"_n));
+
+   BOOST_REQUIRE_EQUAL(success(), accept("bob"_n, 1, UNIT));
    BOOST_REQUIRE(exemption_requests() == std::vector<name>{"bob"_n});
+   BOOST_REQUIRE(is_exempt("bob"_n));
+} FC_LOG_AND_RETHROW()
+
+// The minimum is the same for a bond in WIRE, which has no shadow position.
+BOOST_FIXTURE_TEST_CASE(the_exemption_minimum_applies_to_wire_bonds, sysio_bond_tester) try {
+   constexpr uint64_t increment = UNIT / 100;
+   deploy_system_contract();
+   BOOST_REQUIRE_EQUAL(success(), request(SYND_ACCOUNT, "oppenvelope"_n, bytes(32, 'a'), WIRE, 10 * UNIT, 0));
+
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, UNIT - increment));
+   BOOST_REQUIRE(!is_exempt("alice"_n));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, increment));
+   BOOST_REQUIRE(is_exempt("alice"_n));
+} FC_LOG_AND_RETHROW()
+
+// An accept reduced to the remainder counts as what it bonds, not as what it asked for.
+BOOST_FIXTURE_TEST_CASE(the_exemption_minimum_reads_the_reduced_bond, sysio_bond_tester) try {
+   constexpr uint64_t increment = UNIT / 100;
+   deploy_system_contract();
+   BOOST_REQUIRE_EQUAL(success(), request(SYND_ACCOUNT, "oppenvelope"_n, bytes(32, 'a'), LIQSOL, increment, 0));
+
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, 10 * UNIT));
+   BOOST_REQUIRE_EQUAL(STATE_BONDED, request_state_of(1));
+   BOOST_REQUIRE_EQUAL(increment, bond_amount_of(1, "alice"_n));
+   BOOST_REQUIRE(exemption_requests().empty());
+   BOOST_REQUIRE(!is_exempt("alice"_n));
+} FC_LOG_AND_RETHROW()
+
+// An underwriter's bonds on one request add up to the minimum; its bonds on different requests do not.
+BOOST_FIXTURE_TEST_CASE(top_ups_of_one_request_reach_the_exemption_minimum, sysio_bond_tester) try {
+   constexpr uint64_t increment = UNIT / 100;
+   deploy_system_contract();
+   BOOST_REQUIRE_EQUAL(success(), request(SYND_ACCOUNT, "oppenvelope"_n, bytes(32, 'a'), LIQSOL, 10 * UNIT, 0));
+   BOOST_REQUIRE_EQUAL(success(), request(SYND_ACCOUNT, "oppenvelope"_n, bytes(32, 'b'), LIQSOL, 10 * UNIT, 0));
+
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, 60 * increment));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 2, 60 * increment));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, 39 * increment));
+   BOOST_REQUIRE(exemption_requests().empty());
+   BOOST_REQUIRE(!is_exempt("alice"_n));
+
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, increment));
+   BOOST_REQUIRE(exemption_requests() == std::vector<name>{"alice"_n});
+   BOOST_REQUIRE(is_exempt("alice"_n));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, increment));
+   BOOST_REQUIRE(exemption_requests().empty());
+} FC_LOG_AND_RETHROW()
+
+// The minimum is one whole token whatever the token's precision. Two decimals is the lowest sysio.bond takes.
+BOOST_FIXTURE_TEST_CASE(the_exemption_minimum_is_one_token_at_every_precision, sysio_bond_tester) try {
+   deploy_system_contract();
+   struct precision_case { std::string_view code; uint8_t precision; uint64_t whole; };
+   uint64_t id = 0;
+   for (const auto& [code, precision, whole] : {precision_case{"LIQTWO", 2, 100},
+                                                precision_case{"LIQSIX", 6, 1'000'000}}) {
+      BOOST_REQUIRE_EQUAL(success(), regtoken(TokenKind::TOKEN_KIND_LIQ, code, precision));
+      BOOST_REQUIRE_EQUAL(success(), create_shadow(symbol(precision, code), code));
+      const std::vector<name> underwriters{name("below" + std::to_string(precision / 2)),
+                                           name("whole" + std::to_string(precision / 2))};
+      create_accounts(underwriters);
+      for (const name underwriter : underwriters)
+         BOOST_REQUIRE_EQUAL(success(), mint(underwriter, 10 * whole, code));
+
+      BOOST_REQUIRE_EQUAL(success(), request(SYND_ACCOUNT, "oppenvelope"_n, bytes(32, char(precision)), code,
+                                             10 * whole, 0));
+      ++id;
+      BOOST_REQUIRE_EQUAL(success(), accept(underwriters[0], id, whole - whole / 100));
+      BOOST_REQUIRE(!is_exempt(underwriters[0]));
+      BOOST_REQUIRE_EQUAL(success(), accept(underwriters[1], id, whole));
+      BOOST_REQUIRE(is_exempt(underwriters[1]));
+   }
+} FC_LOG_AND_RETHROW()
+
+// A new minimum applies to the accepts after it, top-ups of earlier bonds included. It lists nobody by itself, and
+// it removes nobody.
+BOOST_FIXTURE_TEST_CASE(a_changed_exemption_minimum_applies_to_later_accepts, sysio_bond_tester) try {
+   constexpr uint64_t increment = UNIT / 100;
+   deploy_system_contract();
+   BOOST_REQUIRE_EQUAL(success(), request(SYND_ACCOUNT, "oppenvelope"_n, bytes(32, 'a'), LIQSOL, 10 * UNIT, 0));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, UNIT));
+   BOOST_REQUIRE(is_exempt("alice"_n));
+
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SYSIO_ACCOUNT, DEFAULT_HOLD_BPS, 300));
+   BOOST_REQUIRE_EQUAL(success(), accept("bob"_n, 1, 2 * UNIT));
+   BOOST_REQUIRE(!is_exempt("bob"_n));
+   BOOST_REQUIRE(is_exempt("alice"_n));
+
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SYSIO_ACCOUNT, DEFAULT_HOLD_BPS, 200));
+   BOOST_REQUIRE(!is_exempt("bob"_n));
+   BOOST_REQUIRE_EQUAL(success(), accept("bob"_n, 1, increment));
+   BOOST_REQUIRE(is_exempt("bob"_n));
+} FC_LOG_AND_RETHROW()
+
+// An account sysio takes off the list stays off it whatever it bonds, until sysio adds it again.
+BOOST_FIXTURE_TEST_CASE(a_bond_does_not_list_a_removed_underwriter_again, sysio_bond_tester) try {
+   deploy_system_contract();
+   for (const char seed : {'a', 'b', 'c'})
+      BOOST_REQUIRE_EQUAL(success(), request(SYND_ACCOUNT, "oppenvelope"_n, bytes(32, seed), LIQSOL, 10 * UNIT, 0));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, 4 * UNIT));
+   BOOST_REQUIRE(is_exempt("alice"_n));
+
+   push_exempt_list_action("delsubjex"_n, "alice"_n);
+   BOOST_REQUIRE(!is_exempt("alice"_n));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 1, 2 * UNIT));   // a top-up
+   BOOST_REQUIRE(exemption_requests().empty());
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 2, 4 * UNIT));   // a new bond
+   BOOST_REQUIRE(exemption_requests().empty());
+   BOOST_REQUIRE(!is_exempt("alice"_n));
+   // The removal is alice's alone.
+   BOOST_REQUIRE_EQUAL(success(), accept("bob"_n, 2, 4 * UNIT));
+   BOOST_REQUIRE(is_exempt("bob"_n));
+
+   push_exempt_list_action("addsubjex"_n, "alice"_n);
+   BOOST_REQUIRE(is_exempt("alice"_n));
+   BOOST_REQUIRE_EQUAL(success(), accept("alice"_n, 3, 4 * UNIT));
+   BOOST_REQUIRE(exemption_requests().empty());
+   BOOST_REQUIRE(is_exempt("alice"_n));
 } FC_LOG_AND_RETHROW()
 
 // Anyone may issue a request and bond it, so a request of an ordinary account exempts nobody.
@@ -1961,7 +2099,8 @@ BOOST_FIXTURE_TEST_CASE(linked_permissions_delegate_each_ruling_to_the_judge_and
 
    // The delegation covers the rulings and nothing else: `setconfig` stays `sysio`'s.
    require_refusal(sysio_system::test_support::push_contract_action_and_produce_block(
-                      *this, BOND_ACCOUNT, bond_abi_ser, JUDGE_ACCOUNT, "setconfig"_n, mvo()("hold_bps", 500),
+                      *this, BOND_ACCOUNT, bond_abi_ser, JUDGE_ACCOUNT, "setconfig"_n,
+                      mvo()("hold_bps", 500)("exempt_min_increments", DEFAULT_EXEMPT_MIN_INCREMENTS),
                       last_trace, {{BOND_ACCOUNT, RSLVVALID}}),
                    irrelevant_authority_msg);
    BOOST_REQUIRE_EQUAL(error("missing authority of sysio"), setconfig(JUDGE_ACCOUNT, 500));
