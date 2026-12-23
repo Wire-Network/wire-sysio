@@ -109,6 +109,11 @@ configured, so on a non-producing node `producers` admits nothing by itself. Aut
 require a `peer-private-key`, which the node signs with, and `specified` additionally requires at least one
 `peer-key`, or startup fails.
 
+When two nodes dial each other, one session is enough: the node with the higher node id keeps the one it dialed and
+turns the other away with go-away `duplicate`. A node id is only stated in the handshake, so nothing else is decided by
+it: sessions that peers dialed never exclude one another, whatever ids they state, and neither do those this node
+dialed. A session's node id cannot change; a later handshake that states another one closes the connection.
+
 `p2p-max-nodes-per-host` caps how many client nodes may connect from a single /24 (IPv4) or /48 (IPv6) subnet,
 and a connection over that cap is closed outright; it is checked on accept, before a BP peer can be recognized, so
 it applies to BP peers too. `max-clients` caps accepted inbound connections overall,
