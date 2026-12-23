@@ -49,6 +49,8 @@ constexpr uint32_t F32_NEG_INF  =  0xFF800000u;
 constexpr uint32_t F32_QNAN     =  0x7FC00000u;
 // The NaN an invalid operation returns on every architecture: the x86 default NaN, with the sign bit set.
 constexpr uint32_t F32_DEFAULT_NAN = 0xFFC00000u;
+// A negative quiet NaN with a payload.
+constexpr uint32_t F32_NEG_PAYLOAD_NAN = 0xFFC00005u;
 
 // --- float64 ---
 constexpr uint64_t F64_POS_ZERO =  0x0000000000000000ULL;
@@ -70,6 +72,8 @@ constexpr uint64_t F64_NEG_INF  =  0xFFF0000000000000ULL;
 constexpr uint64_t F64_QNAN     =  0x7FF8000000000000ULL;
 // The NaN an invalid operation returns on every architecture: the x86 default NaN, with the sign bit set.
 constexpr uint64_t F64_DEFAULT_NAN = 0xFFF8000000000000ULL;
+// F32_NEG_PAYLOAD_NAN as a float64.
+constexpr uint64_t F64_NEG_PAYLOAD_NAN = 0xFFF80000A0000000ULL;
 
 // ============================================================================
 // Helpers - type-pun float/double to/from bit patterns
@@ -534,6 +538,7 @@ BOOST_AUTO_TEST_CASE(f32_promote_golden) {
    BOOST_CHECK_EQUAL(promo(bf(F32_TWO)), F64_TWO);
    BOOST_CHECK_EQUAL(promo(bf(F32_POS_INF)), F64_POS_INF);
    BOOST_CHECK_EQUAL(promo(bf(F32_QNAN)), F64_QNAN);
+   BOOST_CHECK_EQUAL(promo(bf(F32_NEG_PAYLOAD_NAN)), F64_NEG_PAYLOAD_NAN);
 }
 
 BOOST_AUTO_TEST_CASE(f64_demote_golden) {
@@ -546,6 +551,7 @@ BOOST_AUTO_TEST_CASE(f64_demote_golden) {
    BOOST_CHECK_EQUAL(demo(bd(F64_TWO)), F32_TWO);
    BOOST_CHECK_EQUAL(demo(bd(F64_POS_INF)), F32_POS_INF);
    BOOST_CHECK_EQUAL(demo(bd(F64_QNAN)), F32_QNAN);
+   BOOST_CHECK_EQUAL(demo(bd(F64_NEG_PAYLOAD_NAN)), F32_NEG_PAYLOAD_NAN);
 }
 
 // Round-trip: f32 → f64 → f32 preserves all f32 values exactly
