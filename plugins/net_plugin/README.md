@@ -100,7 +100,8 @@ Two mechanisms add peers beyond the static `p2p-peer-address` list:
   not passed on. Each connection may send 64 gossip messages at once and one more every 5 seconds; the node drops
   the messages over that and lowers the sender's peer score. A node sends its initial gossip message to each peer
   after the handshake, and once more to every connected peer when its own gossip is first set up, as its peer key
-  is found on chain; it drops the gossip it receives before then. It answers an initial message with its entries only
+  is found on chain; it drops the gossip it receives before then, except the initial message of a peer it dialed,
+  which it handles once its own gossip is set up. It answers an initial message with its entries only
   on a BP gossip connection: an outbound one, or an inbound one it recognizes as a BP's by its source address.
 
 Which peers may connect is a separate question, answered by the connection allow-list: `allowed-connection`

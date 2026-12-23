@@ -800,6 +800,9 @@ namespace sysio {
       /// bounds the bp gossip messages this session handles; only accessed from the connection strand
       message_rate_limiter    bp_gossip_rate_limiter{net_plugin_impl::bp_gossip_msg_burst,
                                                      net_plugin_impl::bp_gossip_msg_refill_interval};
+      /// The initial bp gossip message of a peer this node dialed, received before this node's bp gossip was
+      /// initialized. Strand only.
+      std::optional<gossip_bp_peers_message> deferred_initial_gossip;
       std::atomic<time_point> last_vote_received;
       /// True once this peer may send ordinary frames to normal handlers.
       std::atomic<bool>       peer_authenticated{false};
@@ -891,14 +894,15 @@ namespace sysio {
 
       void send_gossip_bp_peers_initial_message();
       void send_gossip_bp_peers_message();
+      /// Sends the initial bp gossip to a session ready for it, then handles deferred_initial_gossip.
+      void start_bp_gossip();
       /// Sends our peer_auth_message, signed over the peer's auth_nonce, then the initial bp gossip, which the peer's
       /// session gate accepts once our peer_auth_message has authenticated us.
       void send_peer_auth();
    public:
       /// Send this node's bp gossip: its entries to bp_gossip connections, its initial message to the other bp
-      /// connections, and with every_peer to every other established session too, less the dialers that must still
-      /// authenticate, as when bp gossip has just been initialized: those sessions handshook while the node had no
-      /// initial message to send.
+      /// connections ready for it, and with every_peer to every other ready session too, as when bp gossip has just
+      /// been initialized: those sessions handshook while the node had no initial message to send.
       static void send_gossip_bp_peers_message_to_bp_peers(bool every_peer = false);
 
       bool populate_handshake( handshake_message& hello ) const;
@@ -1509,6 +1513,7 @@ namespace sysio {
       peer_syncing_from_us = false;
       block_status_monitor_.reset();
       bp_gossip_rate_limiter.reset();
+      deferred_initial_gossip.reset();
       ++consecutive_immediate_connection_close;
       {
          fc::lock_guard g_conn( conn_mtx );
@@ -4303,6 +4308,10 @@ namespace sysio {
       case net_plugin_impl::gossip_bp_reply::dropped:
          peer_dlog(p2p_msg_log, this, "received gossip_bp_peers_message before bp gossip initialized, dropped");
          break;
+      case net_plugin_impl::gossip_bp_reply::deferred:
+         peer_dlog(p2p_msg_log, this, "received gossip_bp_peers_message before bp gossip initialized, deferred");
+         deferred_initial_gossip = std::move(msg);
+         break;
       case net_plugin_impl::gossip_bp_reply::close:
          peer_wlog( p2p_msg_log, this, "bad gossip_bp_peers_message, closing");
          adjust_peer_score(peer_scoring::fatal_violation);
@@ -4343,6 +4352,15 @@ namespace sysio {
    }
 
    // called from connection strand
+   void connection::start_bp_gossip() {
+      if (!my_impl->ready_for_initial_gossip(*this))
+         return;
+      send_gossip_bp_peers_initial_message();
+      if (std::optional<gossip_bp_peers_message> msg = std::exchange(deferred_initial_gossip, std::nullopt))
+         handle_message(*msg);
+   }
+
+   // called from connection strand
    void connection::send_gossip_bp_peers_message() {
       assert(my_impl->bp_gossip_enabled());
       gossip_buffer_factory factory;
@@ -4362,17 +4380,9 @@ namespace sysio {
                   peer_dlog(p2p_msg_log, c, "sending gossip_bp_peers_message");
                   c->enqueue_buffer(msg_type_t::gossip_bp_peers_message, {}, queued_buffer::queue_t::general, sb, go_away_reason::no_reason);
                });
-            } else if (c->bp_connection != bp_connection_type::non_bp) {
+            } else if (every_peer || c->bp_connection != bp_connection_type::non_bp) {
                boost::asio::post(c->strand, [c]() {
-                  c->send_gossip_bp_peers_initial_message();
-               });
-            } else if (every_peer) {
-               boost::asio::post(c->strand, [c]() {
-                  // A session not yet established is sent it after its handshake, and a dialer that has yet to
-                  // authenticate, where peers must, once it has (send_peer_auth).
-                  if (!c->closed() && c->peer_session_established.load(std::memory_order_relaxed) &&
-                      (!c->incoming() || c->peer_authenticated.load(std::memory_order_relaxed)))
-                     c->send_gossip_bp_peers_initial_message();
+                  c->start_bp_gossip();
                });
             }
          }

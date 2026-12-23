@@ -62,6 +62,8 @@ class bp_connection_manager {
 
    fc::mutex                     mtx;
    gossip_buffer_initial_factory initial_gossip_msg_factory GUARDED_BY(mtx);
+   /// update_bp_producer_peers() has returned true
+   bool                          initial_gossip_msg_announced GUARDED_BY(mtx) = false;
    name_set_t                    pending_bps GUARDED_BY(mtx); // written on main thread, read by gossip_bp_addresses_to_drop() on net threads
    name_set_t                    active_bps GUARDED_BY(mtx);
    name_set_t                    active_schedule GUARDED_BY(mtx);
@@ -233,12 +235,13 @@ public:
 
    /// Thread safe. Called when a configured bp peer key changes, and before this node's own entries expire.
    /// Sign this node's initial message and its entries anew with the on-chain peer keys of its producers.
-   /// @return true when this call initialized bp gossip: this node had no initial message before it
+   /// @return true for the first call that completes with an initial message, which is then to be sent to every
+   ///         established session. A call that throws, as when one of several producers cannot be signed for, may leave
+   ///         an initial message in use without that.
    bool update_bp_producer_peers() {
       assert(!config.my_bp_gossip_accounts.empty());
       fc::lock_guard gm(mtx);
       fc::lock_guard g(gossip_bps.mtx);
-      const bool was_initialized = !!initial_gossip_msg_factory.get_initial_send_buffer();
       bool initial_updated = false;
       // normally only one bp peer account except in testing scenarios or test chains
       const auto& cc = self()->chain_plug->chain(); // the controller, or a test double of it
@@ -271,7 +274,7 @@ public:
             fc_wlog(p2p_log, "On-chain K1 peer-key not found for configured BP {}", bp_account);
          }
       }
-      return !was_initialized && initial_updated;
+      return initial_updated && !std::exchange(initial_gossip_msg_announced, true);
    }
 
    /// Sign peer with key, the on-chain peer key of its producer.
@@ -487,20 +490,28 @@ public:
    enum class gossip_bp_reply {
       none,      ///< nothing more
       dropped,   ///< nothing more: this node's bp gossip is not initialized
+      deferred,  ///< not initialized, and an initial message of a peer this node dialed: handle it once initialized
       close,     ///< the message is invalid: turn the connection away
       send_all,  ///< an initial message on a bp_gossip connection: send the sender this node's entries
       broadcast  ///< the entries held changed: connect to the active bps and send the change to the bp peers
    };
 
+   /// Only called from connection strand.
+   /// @return true when conn can be sent this node's initial message: its session is established and, where peers must
+   ///         authenticate, a dialer has. A session that is not ready is sent it as it becomes so.
+   static bool ready_for_initial_gossip(const Connection& conn) {
+      return !conn.closed() && conn.peer_session_established && (!conn.incoming() || conn.peer_authenticated);
+   }
+
    /// Only called from connection strand, for a bp gossip message conn sent within its rate limit, on a node with bp
-   /// gossip of its own. Before that gossip is initialized msg is dropped: once initialized, the node sends every
-   /// established session its initial message. Otherwise validate msg, merge its entries unless it is an initial
-   /// message, then mark_gossip_bp_connection(). An initial message is answered with this node's entries only on a
-   /// bp_gossip connection.
+   /// gossip of its own. Before that gossip is initialized msg is dropped, except the initial message of a peer this
+   /// node dialed: the peer may recognize this node only by the entries sent in answer to it. Otherwise validate msg,
+   /// merge its entries unless it is an initial message, then mark_gossip_bp_connection(). An initial message is
+   /// answered with this node's entries only on a bp_gossip connection.
    gossip_bp_reply on_gossip_bp_peers_message(Connection* conn, gossip_bp_peers_message& msg) {
-      if (!bp_gossip_initialized())
-         return gossip_bp_reply::dropped;
       const bool initial_msg = msg.peers.size() == 1 && msg.peers[0].bp_peer_info.empty();
+      if (!bp_gossip_initialized())
+         return initial_msg && !conn->incoming() ? gossip_bp_reply::deferred : gossip_bp_reply::dropped;
       if (!validate_gossip_bp_peers_message(msg))
          return gossip_bp_reply::close;
       if (msg.peers.empty())

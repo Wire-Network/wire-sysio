@@ -25,6 +25,8 @@ struct mock_connection {
    static inline uint32_t last_connection_id = 0;
    uint32_t connection_id  = ++last_connection_id;
    bool go_away_queued     = false;
+   bool peer_session_established = false;
+   bool peer_authenticated       = false;
    boost::asio::ip::address_v6 address;
    std::string peer_addr;       ///< as connection::peer_addr, the address an outbound connection dials; empty inbound
    std::string log_p2p_address; ///< as connection::log_p2p_address, the p2p_address of the handshake, peer chosen
@@ -93,16 +95,18 @@ struct mock_net_plugin : sysio::auto_bp_peering::bp_connection_manager<mock_net_
    std::atomic<fc::time_point>  head_block_time{};
    sysio::chain_id_type         chain_id = sysio::chain_id_type::empty_chain_id();
    std::vector<std::string>     p2p_addresses{"0.0.0.0:9876"};
-   std::optional<fc::crypto::private_key> signing_key; ///< the private key of the one signature provider
+   std::vector<fc::crypto::private_key> signing_keys; ///< the private key of each signature provider
    const std::string&           get_first_p2p_address() const { return *p2p_addresses.begin(); }
 
-   /// @return digest signed by signing_key when signer is its public key, else an empty signature, as
+   /// @return digest signed by the one of signing_keys whose public key is signer, else an empty signature, as
    ///         net_plugin_impl::sign_compact returns when no signature provider holds signer
    sysio::chain::signature_type sign_compact(const sysio::chain::public_key_type& signer,
                                              const fc::sha256& digest) const {
-      if (!signing_key || signing_key->get_public_key() != signer)
-         return {};
-      return signing_key->sign(digest);
+      for (const fc::crypto::private_key& key : signing_keys) {
+         if (key.get_public_key() == signer)
+            return key.sign(digest);
+      }
+      return {};
    }
 
    bool is_lib_catchup() { return lib_catchup; }
@@ -942,7 +946,7 @@ struct gossip_fixture {
    /// Sign as prodt with its peer key, then initialize the plugin's bp gossip
    /// @return what update_bp_producer_peers() returns
    bool initialize() {
-      plugin.signing_key = peer_key("prodt"_n);
+      plugin.signing_keys = { peer_key("prodt"_n) };
       return plugin.update_bp_producer_peers();
    }
 
@@ -1261,8 +1265,9 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_marked_once_its_address_is_learned) {
    BOOST_CHECK(on_message(f.plugin, *from_prodb, { f.initial_entry("prodb"_n) }) == gossip_reply::send_all);
 }
 
-/// Before this node's bp gossip is initialized a message is dropped, unvalidated, and marks no connection. The call
-/// that initializes it says so, once, so the node then sends its initial message to every established session.
+/// Before this node's bp gossip is initialized a message is dropped, unvalidated, and marks no connection; the initial
+/// message of a peer this node dialed is instead handled once it is. The call that initializes it says so, once, so the
+/// node then sends its initial message to every established session.
 BOOST_AUTO_TEST_CASE(test_gossip_bp_before_initialization) {
    using bp_type = mock_connection::bp_connection_type;
    gossip_fixture f;
@@ -1274,6 +1279,11 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_before_initialization) {
    BOOST_CHECK(on_message(f.plugin, *client, { unsigned_initial }) == gossip_reply::dropped);
    BOOST_CHECK(client->bp_connection == bp_type::non_bp);
    BOOST_CHECK_EQUAL(num_clients(f.plugin), 1u);
+   const auto outbound = outbound_to("p2p.proda.example.com:" + f.port);
+   const signed_bp_peer proda = f.entry("proda"_n, "p2p.proda.example.com", "198.51.100.1", f.after(fc::hours(1)));
+   BOOST_CHECK(on_message(f.plugin, *outbound, { proda }) == gossip_reply::dropped);
+   BOOST_CHECK(on_message(f.plugin, *outbound, { f.initial_entry("proda"_n) }) == gossip_reply::deferred);
+   BOOST_CHECK(outbound->bp_connection == bp_type::non_bp);
 
    // without an on-chain peer key for prodt nothing is initialized; with one, the first update initializes, once
    BOOST_CHECK(!f.plugin.update_bp_producer_peers());
@@ -1286,6 +1296,58 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_before_initialization) {
    BOOST_CHECK(on_message(f.plugin, *client, { f.initial_entry("proda"_n) }) == gossip_reply::none);
    BOOST_CHECK(on_message(f.plugin, *client, { unsigned_initial }) == gossip_reply::close);
    BOOST_CHECK(client->bp_connection == bp_type::non_bp);
+
+   // the deferred message, handled now, is answered with this node's entries
+   BOOST_CHECK(on_message(f.plugin, *outbound, { f.initial_entry("proda"_n) }) == gossip_reply::send_all);
+   BOOST_CHECK(outbound->bp_connection == bp_type::bp_gossip);
+}
+
+/// An update that throws at one of two producers does not count as the one that initializes bp gossip, even when it
+/// left an initial message in use: the first update to complete does, and no later one.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_initialized_after_failed_update) {
+   gossip_fixture f;
+   f.plugin.set_bp_producer_peers({ "produ,127.0.0.1:" + leased_port(1) + ",127.0.0.1" });
+   const fc::crypto::private_key& t_key = f.peer_key("prodt"_n);
+   const fc::crypto::private_key& u_key = f.peer_key("produ"_n);
+   // the first producer the update signs for has a signature provider, the second has none
+   const bool t_first = f.plugin.config.my_bp_gossip_accounts.begin()->first == "prodt"_n;
+   f.plugin.signing_keys = { t_first ? t_key : u_key };
+   BOOST_CHECK_THROW(f.plugin.update_bp_producer_peers(), sysio::chain::plugin_config_exception);
+   BOOST_CHECK(f.plugin.bp_gossip_initialized());
+
+   f.plugin.signing_keys = { t_key, u_key };
+   BOOST_CHECK(f.plugin.update_bp_producer_peers());
+   BOOST_CHECK(!f.plugin.update_bp_producer_peers());
+   BOOST_CHECK_EQUAL(held_entries(f.plugin).size(), 2u);
+}
+
+/// This node's initial message goes to a session once it is established and, where peers must authenticate, its dialer
+/// has authenticated, whether or not the dialer is a configured bp.
+BOOST_AUTO_TEST_CASE(test_ready_for_initial_gossip) {
+   using bp_type = mock_connection::bp_connection_type;
+   mock_net_plugin plugin;
+   plugin.set_configured_bp_peers({ "proda,192.0.2.1:" + leased_port() }, {});
+   const auto configured = inbound_from("192.0.2.1");
+   const auto client     = inbound_from("192.0.2.9");
+   plugin.mark_bp_connection(configured.get());
+   BOOST_CHECK(configured->bp_connection == bp_type::bp_config);
+   for (const auto& dialer : { configured, client }) {
+      dialer->peer_authenticated = true; // as where peers need not authenticate
+      BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
+      dialer->peer_session_established = true;
+      BOOST_CHECK(plugin.ready_for_initial_gossip(*dialer));
+      dialer->peer_authenticated = false; // handshook, its peer_auth_message still to come
+      BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
+      dialer->peer_authenticated = true;
+      dialer->closing = true;
+      BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
+   }
+
+   // this node authenticates first to a peer it dialed, and is not kept waiting for the peer's answer
+   const auto outbound = outbound_to("192.0.2.1:" + leased_port());
+   BOOST_CHECK(!plugin.ready_for_initial_gossip(*outbound));
+   outbound->peer_session_established = true;
+   BOOST_CHECK(plugin.ready_for_initial_gossip(*outbound));
 }
 
 struct bp_peer_info_v2 : sysio::gossip_bp_peers_message::bp_peer_info_v1 {
