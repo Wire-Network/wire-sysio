@@ -545,6 +545,121 @@ BOOST_FIXTURE_TEST_CASE( finalizer_policy_diff_generation_header_validation_test
    produce_block();
 } FC_LOG_AND_RETHROW()
 
+// Header validation rejects a proposer policy diff that does not apply to the last proposed schedule, or whose result is
+// not a valid schedule. The block as produced is accepted, with no schedule in flight and with one.
+BOOST_FIXTURE_TEST_CASE( proposer_policy_diff_result_header_validation_test, validating_tester ) try {
+   create_accounts( {"alice"_n, "bob"_n, "carol"_n, "dave"_n} );
+   produce_block();
+
+   struct invalid_diff {
+      std::string                                error;
+      std::function<void(producer_auth_diff_t&)> tamper;
+   };
+   const std::vector<invalid_diff> invalid_diffs = {
+      {"producer schedule must not be empty", [](producer_auth_diff_t& diff) { diff.insert_indexes.clear(); }},
+      {"duplicate producer name", [](producer_auth_diff_t& diff) {
+         diff.insert_indexes[1].second = diff.insert_indexes[0].second;
+      }},
+      {"authority threshold must be positive", [](producer_auth_diff_t& diff) {
+         std::visit([](auto& authority) { authority.threshold = 0; }, diff.insert_indexes[0].second.authority);
+      }},
+      {"exceeds max", [](producer_auth_diff_t& diff) {
+         diff.remove_indexes.clear();
+         diff.insert_indexes.resize(config::max_producers, diff.insert_indexes[0]);
+         for (uint16_t i = 0; i < config::max_producers; ++i)
+            diff.insert_indexes[i].first = i;
+      }},
+      {"not in range", [](producer_auth_diff_t& diff) { diff.insert_indexes.back().first = config::max_producers; }}
+   };
+
+   for (const std::vector<account_name>& producers : {std::vector{"alice"_n, "bob"_n}, std::vector{"carol"_n, "dave"_n}}) {
+      set_producers(producers);
+      const signed_block_ptr blk = produce_block_no_validation();
+      BOOST_TEST_REQUIRE( !!blk->new_proposer_policy_diff );
+      BOOST_TEST_REQUIRE( blk->new_proposer_policy_diff->producer_auth_diff.insert_indexes.size() == 2u );
+      for (const auto& [error, tamper] : invalid_diffs) {
+         BOOST_TEST_CONTEXT(error) {
+            const signed_block_ptr bad = resigned_copy(blk, [&](signed_block& sb) {
+               tamper(sb.new_proposer_policy_diff->producer_auth_diff);
+            });
+            BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad),
+                                   invalid_block_header_extension,
+                                   [&](const fc::exception& e) {
+                                      return e.top_message().starts_with("new proposer policy is invalid") &&
+                                             e.top_message().find(error) != std::string::npos;
+                                   } );
+         }
+      }
+      validate_push_block(blk);
+      BOOST_TEST( validating_node->head().id() == blk->calculate_id() );
+   }
+   BOOST_TEST( !!block_handle_accessor::get_bsp(validating_node->head())->latest_proposed_proposer_policy );
+   produce_block();
+} FC_LOG_AND_RETHROW()
+
+// Header validation rejects a finalizer policy diff that does not apply to the last proposed policy, or whose result is
+// not a valid policy. The block as produced is accepted, with no policy in flight and with one.
+BOOST_FIXTURE_TEST_CASE( finalizer_policy_diff_result_header_validation_test, validating_tester ) try {
+   create_accounts( {"alice"_n, "bob"_n, "carol"_n, "dave"_n} );
+   produce_block();
+
+   struct invalid_diff {
+      std::string                                 error;
+      std::function<void(finalizer_policy_diff&)> tamper;
+   };
+   const std::vector<invalid_diff> invalid_diffs = {
+      {"finalizers must not be empty", [](finalizer_policy_diff& diff) { diff.finalizers_diff.insert_indexes.clear(); }},
+      {"duplicate public_key", [](finalizer_policy_diff& diff) {
+         diff.finalizers_diff.insert_indexes[1].second = diff.finalizers_diff.insert_indexes[0].second;
+      }},
+      {"not a canonical point on the curve", [](finalizer_policy_diff& diff) {
+         diff.finalizers_diff.insert_indexes[1].second.public_key.data.fill(0x42);
+      }},
+      {"must not be the identity point", [](finalizer_policy_diff& diff) {
+         diff.finalizers_diff.insert_indexes[1].second.public_key.data = {};
+      }},
+      {"weight must be positive", [](finalizer_policy_diff& diff) {
+         diff.finalizers_diff.insert_indexes[0].second.weight = 0;
+      }},
+      {"threshold (0) must be", [](finalizer_policy_diff& diff) { diff.threshold = 0; }},
+      {"threshold (3) must be", [](finalizer_policy_diff& diff) { ++diff.threshold; }},
+      {"exceeds max", [](finalizer_policy_diff& diff) {
+         auto& [remove_indexes, insert_indexes] = diff.finalizers_diff;
+         remove_indexes.clear();
+         insert_indexes.resize(config::max_finalizers, insert_indexes[0]);
+         for (uint32_t i = 0; i < config::max_finalizers; ++i)
+            insert_indexes[i].first = i;
+      }},
+      {"not in range", [](finalizer_policy_diff& diff) {
+         diff.finalizers_diff.insert_indexes.back().first = config::max_finalizers;
+      }}
+   };
+
+   for (const std::vector<account_name>& finalizers : {std::vector{"alice"_n, "bob"_n}, std::vector{"carol"_n, "dave"_n}}) {
+      set_finalizers({.finalizers = {{finalizers[0], 1}, {finalizers[1], 1}}, .threshold = 2, .local_finalizers = {}});
+      const signed_block_ptr blk = produce_block_no_validation();
+      BOOST_TEST_REQUIRE( !!blk->new_finalizer_policy_diff );
+      BOOST_TEST_REQUIRE( blk->new_finalizer_policy_diff->finalizers_diff.insert_indexes.size() == 2u );
+      for (const auto& [error, tamper] : invalid_diffs) {
+         BOOST_TEST_CONTEXT(error) {
+            const signed_block_ptr bad = resigned_copy(blk, [&](signed_block& sb) {
+               tamper(*sb.new_finalizer_policy_diff);
+            });
+            BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad),
+                                   invalid_block_header_extension,
+                                   [&](const fc::exception& e) {
+                                      return e.top_message().starts_with("new finalizer policy is invalid") &&
+                                             e.top_message().find(error) != std::string::npos;
+                                   } );
+         }
+      }
+      validate_push_block(blk);
+      BOOST_TEST( validating_node->head().id() == blk->calculate_id() );
+   }
+   BOOST_TEST( block_handle_accessor::get_bsp(validating_node->head())->proposed_finalizer_policies.size() == 2u );
+   produce_block();
+} FC_LOG_AND_RETHROW()
+
 BOOST_AUTO_TEST_CASE( transaction_receipt_digest_format_test )
 {
    // Golden-value test locking in the transaction_receipt digest format:

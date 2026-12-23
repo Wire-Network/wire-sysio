@@ -113,7 +113,8 @@ BOOST_AUTO_TEST_CASE(threshold_equal_to_half_weight_sum_test) { try {
    };
 
    // threshold must be greater than half of the sum of the weights
-   BOOST_REQUIRE_THROW( test_finality_transition(account_names, policy_input, false), sysio_assert_message_exception );
+   BOOST_REQUIRE_EXCEPTION( test_finality_transition(account_names, policy_input, false), wasm_execution_error,
+                            fc_exception_message_contains("must be > sum/2") );
 
 } FC_LOG_AND_RETHROW() }
 
