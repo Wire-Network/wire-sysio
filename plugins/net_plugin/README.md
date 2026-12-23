@@ -79,7 +79,8 @@ listen endpoint it arrived on.
 Two mechanisms add peers beyond the static `p2p-peer-address` list:
 
 - **`p2p-auto-bp-peer`** — `bp_account,host:port[:trx|:blk]`. The node connects to that producer's endpoint
-  automatically whenever the account is in the producer schedule. These entries are not gossiped.
+  automatically whenever the account is in the producer schedule. These entries are not gossiped. Only a host written
+  as an IP address lets the node recognize that producer's inbound connections, by their source address.
 - **`p2p-bp-gossip-endpoint`** — `bp_account,inbound_endpoint,outbound_ip_address`. The producer's peer key is
   read from the on-chain `peerkeys` table, registered there with the `regpeerkey` action, and the private half
   must be available as a `signature-provider` so this node can sign the gossip message it publishes. The
@@ -90,13 +91,17 @@ Two mechanisms add peers beyond the static `p2p-peer-address` list:
   message throws `producer_priv_key_not_found` — `Local producer has no private key in config.ini corresponding
   to public key "<key>"` — which surfaces as `Unable to update bp producer peers, error: ...` on `p2p_log`, and
   the endpoints are never advertised. The inbound endpoint is normally this node's listen endpoint, and the
-  outbound IP address is what peers use to allow this node through a firewall.
+  outbound IP address is what peers use to allow this node through a firewall, and to recognize its inbound
+  connections as a BP's.
 
   The peer key must be a K1 key: a node takes only canonical K1 signatures (low-S, compressed-key header byte) on
   gossip entries and closes a connection that sends any other. It keeps one entry per producer, inbound endpoint
   and outbound IP address, replaced only by one that expires later, so an entry signed again changes nothing and is
   not passed on. Each connection may send 64 gossip messages at once and one more every 5 seconds; the node drops
-  the messages over that and lowers the sender's peer score.
+  the messages over that and lowers the sender's peer score. A node sends its initial gossip message to each peer
+  after the handshake, and once more to every connected peer when its own gossip is first set up, as its peer key
+  is found on chain; it drops the gossip it receives before then. It answers an initial message with its entries only
+  on a BP gossip connection: an outbound one, or an inbound one it recognizes as a BP's by its source address.
 
 Which peers may connect is a separate question, answered by the connection allow-list: `allowed-connection`
 plus `peer-key` / `peer-private-key`. Repeated values are combined; `none` resets the policy to accept nobody,
@@ -120,15 +125,18 @@ With BP peering enabled the accept-time check is skipped and the limit is enforc
 once the duplicate, version and fork checks have passed; a session must open with a generation-1 handshake to get
 there, and once the node queues it a go-away it processes nothing more the session sends. It counts the inbound
 non-BP clients it has admitted that are not closing or being turned away, so a handshake that is rejected or still
-being checked is not counted. The handshake identifies a BP peer by its `p2p_address`, when that names a
-`p2p-auto-bp-peer` endpoint, or by the connection's source address: the host of a `p2p-auto-bp-peer` entry written
-as an IP address, or, on a node that gossips its own BP endpoints, the outbound IP address a gossiped BP signed. A
-BP peer identified either way is neither counted nor ever evicted, and a client the node later takes for a BP peer
-from its BP gossip stops counting. Matching by address needs the BP to connect from exactly that address, and
-exempts everything else that connects from it, such as the BP's other nodes behind the same NAT. A client over the
+being checked is not counted. The handshake identifies a BP peer by the connection's source address, never by the
+`p2p_address` the handshake names: the host of a `p2p-auto-bp-peer` entry written as an IP address, or, on a node
+that gossips its own BP endpoints, the outbound IP address a gossiped BP signed. A BP peer identified that way is
+neither counted nor ever evicted. A client whose source address the node learns from BP gossip later stops counting
+once it sends valid BP gossip; the gossip alone, signed by its producers and not by the peer sending it, makes no
+connection a BP's. Matching by address needs the BP to connect from exactly that address, and exempts everything
+else that connects from it, such as the BP's other nodes behind the same NAT. A BP connecting from any other
+address, such as one configured by host name, or behind a NAT or over an address family its gossip does not sign, is
+a client to the node, while the node's own outbound connection to it is still a BP connection. A client over the
 limit is then handled as at accept time: it takes the place of the lowest-scoring client below the eviction
-threshold, logging `max_client_count <n> exceeded, evicting low-score peer <id> (score <n>) for connection <id>`,
-or is closed without a go-away, with `max_client_count <n> exceeded, no evictable peer, closing connection <id>` at
+threshold, logging `max_client_count <n> exceeded, evicting low-score peer <id> (score <n>) for connection <id>`, or
+is closed without a go-away, with `max_client_count <n> exceeded, no evictable peer, closing connection <id>` at
 debug level. Admissions run one at a time, so a burst of handshakes never admits more than `max-clients`. The limit
 is approximate the other way: a client leaving as a newcomer is admitted can still be counted, so the newcomer may
 be refused although a place is freeing.
@@ -210,7 +218,7 @@ as a `nodeop --<name>` argument.
 |---|---|---|
 | `p2p-peer-address` | unset | `host:port[:trx\|:blk]` of a peer to connect to; may be repeated to compose a network. |
 | `p2p-auto-bp-peer` | unset | `bp_account,host:port[:trx\|:blk]` — connect to this block producer's node automatically while the account is in the producer schedule. Not gossiped. May be repeated. |
-| `p2p-bp-gossip-endpoint` | unset | `bp_account,inbound_endpoint,outbound_ip_address`. The peer key is read from the on-chain `peerkeys` table registered via the `regpeerkey` action; its private key must be configured as a `signature-provider`. The inbound endpoint is typically this node's listen endpoint; the outbound IP address is what peers use to allow this node through a firewall. May be repeated. |
+| `p2p-bp-gossip-endpoint` | unset | `bp_account,inbound_endpoint,outbound_ip_address`. The peer key is read from the on-chain `peerkeys` table registered via the `regpeerkey` action; its private key must be configured as a `signature-provider`. The inbound endpoint is typically this node's listen endpoint; the outbound IP address is what peers use to allow this node through a firewall, and to recognize its inbound connections as a BP's. May be repeated. |
 | `connection-cleanup-period` | `30` | Seconds to wait before cleaning up dead connections. |
 | `max-cleanup-time-msec` | `10` | Maximum connection cleanup time per cleanup call, in milliseconds. |
 | `p2p-keepalive-interval-ms` | `10000` | Peer heartbeat keepalive message interval, in milliseconds. Must be greater than 0. Twice this value is the connection heartbeat timeout. |

@@ -777,10 +777,9 @@ namespace sysio {
       std::atomic<proto_version_t>   protocol_version{static_cast<proto_version_t>(0)};
       proto_version_t                net_version = net_version_max;
       std::atomic<uint16_t>   consecutive_immediate_connection_close = 0;
-      // bp_config = p2p-auto-bp-peer, bp_gossip = validated gossip connection,
-      // bp_gossip_validating = gossip connection not yet validated: gossip received before peer keys were available,
-      //                        or an inbound connection from a gossiped bp's outbound ip address
-      //                        (bp_connection_manager::mark_inbound_bp_connection)
+      // bp_config = p2p-auto-bp-peer, bp_gossip_validating = from a gossiped bp's outbound ip address, not yet confirmed
+      // by its gossip (both by bp_connection_manager::bp_connection_type_by_address), bp_gossip = sent valid gossip
+      // (bp_connection_manager::mark_gossip_bp_connection)
       enum class bp_connection_type { non_bp, bp_config, bp_gossip, bp_gossip_validating };
       std::atomic<bp_connection_type> bp_connection = bp_connection_type::non_bp;
       /// set when this session queues a go-away, which ends it once written: nothing more the peer sends is
@@ -882,7 +881,10 @@ namespace sysio {
       void send_gossip_bp_peers_initial_message();
       void send_gossip_bp_peers_message();
    public:
-      static void send_gossip_bp_peers_message_to_bp_peers();
+      /// Send this node's bp gossip: its entries to bp_gossip connections, its initial message to the other bp
+      /// connections, and with every_peer to every other established session too, as when bp gossip has just been
+      /// initialized: those sessions handshook while the node had no initial message to send.
+      static void send_gossip_bp_peers_message_to_bp_peers(bool every_peer = false);
 
       bool populate_handshake( handshake_message& hello ) const;
 
@@ -1256,7 +1258,7 @@ namespace sysio {
       // do not include type in listen_address to avoid peer setting type on connection
       listen_address = net_utils::join_host_port(host, port);
       set_connection_type( peer_address() );
-      my_impl->mark_configured_bp_connection(this);
+      my_impl->mark_bp_connection(this);
       reset_peer_authentication_state();
       fc_ilog( p2p_conn_log, "created connection - {} to {}", connection_id, endpoint );
    }
@@ -3820,9 +3822,7 @@ namespace sysio {
          unique_conn_node_id = msg.node_id.short_id();
          g_conn.unlock();
 
-         my_impl->mark_configured_bp_connection(this);
-         if (incoming())
-            my_impl->mark_inbound_bp_connection(this);
+         my_impl->mark_bp_connection(this); // again for an outbound connection, whose close cleared its type
 
          if( incoming() ) {
             if (auto [host, port, type] = net_utils::split_host_port_type(msg.p2p_address); !host.empty())
@@ -3899,9 +3899,9 @@ namespace sysio {
             }
          }
 
-         // With auto bp peering, max_client_count is enforced here rather than in create_session(): a bp peer is told
-         // from a client by its handshake's p2p_address as well as its source address. Every check above that turns
-         // the connection away returns, and only an admitted session goes on to be established.
+         // With auto bp peering, max_client_count is enforced here rather than in create_session(), so that it counts
+         // neither bp peers, told from clients by their address above, nor the sessions the checks above turn away:
+         // each of those returns, and only an admitted session goes on to be established.
          if( !my_impl->admit_client(shared_from_this()) ) {
             return;
          }
@@ -4280,39 +4280,29 @@ namespace sysio {
          return;
       }
 
-      if (!my_impl->bp_gossip_initialized()) {
-         my_impl->set_bp_connection(this, bp_connection_type::bp_gossip_validating);
-         peer_dlog(p2p_msg_log, this, "received gossip_bp_peers_message before bp gossip initialized");
-         return;
-      }
-
-      const bool first_msg = msg.peers.size() == 1 && msg.peers[0].bp_peer_info.empty();
-      if (!my_impl->validate_gossip_bp_peers_message(msg)) {
+      const bool was_bp_gossip = bp_connection == bp_connection_type::bp_gossip;
+      const net_plugin_impl::gossip_bp_reply reply = my_impl->on_gossip_bp_peers_message(this, msg);
+      if (!was_bp_gossip && bp_connection == bp_connection_type::bp_gossip)
+         peer_dlog(p2p_msg_log, this, "bp gossip connection");
+      switch (reply) {
+      case net_plugin_impl::gossip_bp_reply::none:
+         break;
+      case net_plugin_impl::gossip_bp_reply::dropped:
+         peer_dlog(p2p_msg_log, this, "received gossip_bp_peers_message before bp gossip initialized, dropped");
+         break;
+      case net_plugin_impl::gossip_bp_reply::close:
          peer_wlog( p2p_msg_log, this, "bad gossip_bp_peers_message, closing");
          adjust_peer_score(peer_scoring::fatal_violation);
          no_retry = go_away_reason::fatal_other;
          enqueue( go_away_message( go_away_reason::fatal_other ) );
-         return;
-      }
-
-      if (msg.peers.empty())
-         return; // no current top producers in msg
-
-      // valid gossip peer connection
-      if (bp_connection != bp_connection_type::bp_gossip) {
-         peer_dlog(p2p_msg_log, this, "bp gossip connection");
-         my_impl->set_bp_connection(this, bp_connection_type::bp_gossip);
-      }
-
-      if (first_msg) {
-         // initial message case, send back our entire collection
+         break;
+      case net_plugin_impl::gossip_bp_reply::send_all:
          send_gossip_bp_peers_message();
-      } else {
-         bool diff = my_impl->update_gossip_bps(msg);
-         if (diff) { // update, let all our peers know about it
-            my_impl->connect_to_active_bp_peers();
-            send_gossip_bp_peers_message_to_bp_peers();
-         }
+         break;
+      case net_plugin_impl::gossip_bp_reply::broadcast:
+         my_impl->connect_to_active_bp_peers();
+         send_gossip_bp_peers_message_to_bp_peers();
+         break;
       }
    }
 
@@ -4338,9 +4328,9 @@ namespace sysio {
       enqueue_buffer(msg_type_t::gossip_bp_peers_message, {}, queued_buffer::queue_t::general, sb, go_away_reason::no_reason);
    }
 
-   void connection::send_gossip_bp_peers_message_to_bp_peers() {
+   void connection::send_gossip_bp_peers_message_to_bp_peers(bool every_peer) {
       assert(my_impl->bp_gossip_enabled());
-      my_impl->connections.for_each_connection([](const connection_ptr& c) {
+      my_impl->connections.for_each_connection([every_peer](const connection_ptr& c) {
          gossip_buffer_factory factory;
          if (c->socket_is_open()) {
             if (c->bp_connection == bp_connection_type::bp_gossip) {
@@ -4349,9 +4339,15 @@ namespace sysio {
                   peer_dlog(p2p_msg_log, c, "sending gossip_bp_peers_message");
                   c->enqueue_buffer(msg_type_t::gossip_bp_peers_message, {}, queued_buffer::queue_t::general, sb, go_away_reason::no_reason);
                });
-            } else if (c->bp_connection == bp_connection_type::bp_config || c->bp_connection == bp_connection_type::bp_gossip_validating) {
+            } else if (c->bp_connection != bp_connection_type::non_bp) {
                boost::asio::post(c->strand, [c]() {
                   c->send_gossip_bp_peers_initial_message();
+               });
+            } else if (every_peer) {
+               boost::asio::post(c->strand, [c]() {
+                  // a session not yet established is sent the initial message after its handshake
+                  if (!c->closed() && c->peer_session_established.load(std::memory_order_relaxed))
+                     c->send_gossip_bp_peers_initial_message();
                });
             }
          }
@@ -4552,8 +4548,8 @@ namespace sysio {
       dispatcher.expire_blocks( fork_db_root_num );
       dispatcher.expire_txns();
       if (expire_gossip_bp_peers()) {
-         update_bp_producer_peers();
-         connection::send_gossip_bp_peers_message_to_bp_peers();
+         const bool initialized = update_bp_producer_peers();
+         connection::send_gossip_bp_peers_message_to_bp_peers(initialized);
       }
       fc_dlog( p2p_log, "expire run time {}us", time_point::now() - now );
 
@@ -4594,9 +4590,9 @@ namespace sysio {
       if (cc.configured_peer_keys_updated()) {
          boost::asio::post(thread_pool.get_executor(), [this]() {
             try {
-               update_bp_producer_peers();
+               const bool initialized = update_bp_producer_peers();
                my_impl->connect_to_active_bp_peers();
-               connection::send_gossip_bp_peers_message_to_bp_peers();
+               connection::send_gossip_bp_peers_message_to_bp_peers(initialized);
             } catch (fc::exception& e) {
                fc_elog( p2p_log, "Unable to update bp producer peers, error: {}", e.to_detail_string());
             }
@@ -4831,7 +4827,8 @@ namespace sysio {
          ( "p2p-auto-bp-peer", bpo::value< vector<string> >()->composing(),
            "The account and public p2p endpoint of a block producer node to automatically connect to when it is in producer schedule. Not gossipped.\n"
            "When host is an IP address, inbound connections from it are that producer's: "
-           "never counted against max-clients or evicted.\n"
+           "never counted against max-clients or evicted. Inbound connections are told only by that address, "
+           "so with a host name only this node's own connection to the producer is.\n"
            "  Syntax: bp_account,host:port\n"
            "  Example:\n"
            "    producer1,p2p.prod.io:9876\n"
@@ -4842,6 +4839,7 @@ namespace sysio {
            "The BP account is the producer name. Used to retrieve peer-key from on-chain peerkeys table registered on-chain via regpeerkey action. "
            "The inbound connection endpoint is typically the listen endpoint of this node. "
            "The outbound connection IP address is typically the IP address of this node. Peer will use this value to allow access through firewall. "
+           "Peers that gossip take inbound connections from that address for this producer's: never counted against max-clients or evicted. "
            "Private key of peer-key should be configured via signature-provider.\n"
            " Syntax: bp_account,inbound_endpoint,outbound_ip_address\n"
            " Example:\n"
