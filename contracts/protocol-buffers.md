@@ -124,8 +124,9 @@ Protobuf types use the naming convention `protobuf::package.MessageType`. For si
 When `abi_serializer::set_abi()` encounters a non-empty `protobuf_types` field:
 
 1. Parses the FileDescriptorSet JSON into a `google::protobuf::FileDescriptorSet`
-2. Builds a `DescriptorPool` containing all message descriptors
-3. Creates a `DynamicMessageFactory` for runtime message construction
+2. Refuses the ABI if a file defines types under `google.protobuf`, which is reserved for protobuf's own types. Contract messages cannot use the well-known types (`Timestamp`, `Any`, ...)
+3. Builds a `DescriptorPool` containing all message descriptors
+4. Creates a `DynamicMessageFactory` for runtime message construction
 
 When serializing/deserializing action data:
 
