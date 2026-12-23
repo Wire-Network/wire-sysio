@@ -187,11 +187,6 @@ class TestHelper(object):
 
         Utils.ShuttingDown=True
 
-        # net_plugin logs this and stops the node, which exits normally
-        offStrandNodes = [node.nodeId for node in cluster.getAllNodes()
-                          if testSuccessful and node.findInLog("wrong strand: ")]
-        testSuccessful = testSuccessful and not offStrandNodes
-
         if testSuccessful:
             Utils.Print("Test succeeded.")
         else:
@@ -223,4 +218,5 @@ class TestHelper(object):
         if walletMgr:
             walletMgr.shutdown()
 
-        assert not offStrandNodes, f"nodes {offStrandNodes} logged a connection callback off its strand"
+        assert not (testSuccessful and cluster.offStrandNodes), \
+            f"nodes {cluster.offStrandNodes} logged a connection callback off its strand"
