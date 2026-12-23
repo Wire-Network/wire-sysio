@@ -578,20 +578,6 @@ extern const char* const state_history_plugin_abi = R"({
             ]
         },
         {
-            "name": "s_header", "fields": [
-                { "name": "contract_name", "type": "name" },
-                { "name": "previous_s_id", "type": "checksum256" },
-                { "name": "current_s_id", "type": "checksum256" },
-                { "name": "current_s_root", "type": "checksum256" },
-                { "name": "previous_block_num", "type": "uint32" }
-            ]
-        },
-        {
-            "name": "s_root_extension", "fields": [
-                { "name": "s_header_data", "type": "s_header" }
-            ]
-        },
-        {
             "name": "producer_schedule_change_extension", "base": "producer_authority_schedule", "fields": []
         },
         {
@@ -662,7 +648,7 @@ extern const char* const state_history_plugin_abi = R"({
         { "name": "elastic_limit_parameters", "types": ["elastic_limit_parameters_v0"] },
         { "name": "resource_limits_config", "types": ["resource_limits_config_v0"] },
         { "name": "block_signing_authority", "types": ["block_signing_authority_v0"] },
-        { "name": "block_header_extension", "types": ["protocol_feature_activation_extension", "s_root_extension"] }
+        { "name": "block_header_extension", "types": ["protocol_feature_activation_extension"] }
     ],
     "tables": [
         { "name": "account", "type": "account", "key_names": ["name"] },

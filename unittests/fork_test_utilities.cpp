@@ -60,3 +60,6 @@ bool produce_until_blocks_from( base_tester& t,
    });
 }
 
+void add_unproposed_policy_diff( signed_block& b, uint32_t next_schedule_version ) {
+   b.new_proposer_policy_diff = proposer_policy_diff{.version = next_schedule_version, .proposal_time = b.timestamp};
+}

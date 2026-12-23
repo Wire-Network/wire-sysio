@@ -52,8 +52,8 @@ BOOST_AUTO_TEST_SUITE(forked_tests_savanna)
 //   each fork containing 3 blocks, each having a different block corrupted (first
 //   second or third block of the fork).
 //
-// - blocks are corrupted by changing action_mroot, which allows them to be inserted
-//   in fork_db, but they won't validate.
+// - blocks are corrupted by adding a proposer policy that was not proposed, which allows them
+//   to be inserted in fork_db, but they won't validate.
 //
 // - make sure that the first two blocks of each fork have a timestamp earlier that the
 //   blocks of _nodes[0]'s fork, and that the last block of each fork has a timestamp later
@@ -114,10 +114,7 @@ BOOST_FIXTURE_TEST_CASE(fork_with_bad_block_savanna, savanna_cluster::cluster_t)
                // Corrupt this block (forks[j].blocks[j] is corrupted).
                // Do not corrupt the block by modifying finality_mroot, as finality_mroot is checked
                // by block header validation, _nodes[0].push_block(b) would fail.
-               emplace_extension(copy_b->header_extensions,
-                                 s_root_extension::extension_id(),
-                                 fc::raw::pack(s_root_extension()));
-
+               add_unproposed_policy_diff(*copy_b, _nodes[3].control->active_producers().version + 1);
             } else if (j < i) {
                // link to a corrupted chain (fork.blocks[j] was corrupted)
                copy_b->previous = fork.blocks.back()->calculate_id();
