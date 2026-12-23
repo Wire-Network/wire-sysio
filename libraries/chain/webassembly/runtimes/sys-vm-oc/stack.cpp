@@ -35,8 +35,11 @@ bool execution_stack::reserve(std::size_t max_call_depth, std::size_t max_frame_
    void * ptr = mmap(nullptr, new_stack_size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON|MAP_NORESERVE, 0, 0);
    if(ptr == MAP_FAILED)
       return false;
+   if(mprotect(ptr, new_guard_size, PROT_NONE) != 0) {
+      munmap(ptr, new_stack_size);
+      return false;
+   }
    reset();
-   mprotect(ptr, new_guard_size, PROT_NONE);
    stack_top = (char*)ptr + new_stack_size;
    stack_size = new_stack_size;
    frames_bytes_limit = frames_bytes;

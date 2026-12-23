@@ -34,7 +34,7 @@ struct execution_stack {
 
    /// Ensures the stack holds `max_call_depth` frames of `max_frame_bytes`. A mapped stack reserves address space;
    /// memory is committed only as calls reach it.
-   /// @return false when this node cannot map such a stack; the current stack is kept
+   /// @return false when this node cannot map such a stack or protect its guard; the current stack is kept
    bool reserve(std::size_t max_call_depth, std::size_t max_frame_bytes);
    void reset();
 

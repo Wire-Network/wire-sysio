@@ -6,7 +6,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <limits>
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 #if SYS_VM_HAS_ADDRESS_SANITIZER
 #   include <sanitizer/asan_interface.h>
@@ -118,6 +122,44 @@ BOOST_AUTO_TEST_CASE(sys_vm_oc_execution_stack_guard) {
    BOOST_CHECK(!stack.reserve(std::numeric_limits<std::size_t>::max(), mapped_frame_bytes));
    BOOST_CHECK(stack.stack_top == mapped_top);
 }
+
+#if !SYS_VM_HAS_ADDRESS_SANITIZER
+// A stack whose guard cannot be protected is not used. The process is at its limit of memory mappings, where the kernel
+// still maps a stack but does not split a guard off it. Not in ASan builds: ASan maps shadow memory for every mmap, and
+// aborts when it cannot.
+BOOST_AUTO_TEST_CASE(sys_vm_oc_execution_stack_guard_not_protected) {
+   std::ifstream max_map_count_file("/proc/sys/vm/max_map_count");
+   std::size_t max_map_count = 0;
+   max_map_count_file >> max_map_count;
+   BOOST_REQUIRE(max_map_count > 0);
+
+   sysio::chain::sysvmoc::execution_stack stack;
+   BOOST_REQUIRE(stack.reserve(mapped_call_depth, mapped_frame_bytes));
+   const void* const mapped_top   = stack.stack_top;
+   const std::size_t mapped_size  = stack.stack_size;
+   const std::size_t mapped_guard = stack.guard_size;
+
+   // Every other page of the region becomes a mapping of its own until no mapping can be split any more.
+   const std::size_t page_size   = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+   const std::size_t region_size = (max_map_count + 2) * page_size;
+   void* const region = mmap(nullptr, region_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+   BOOST_REQUIRE(region != MAP_FAILED);
+   bool at_limit = false;
+   for(std::size_t offset = page_size; !at_limit && offset < region_size; offset += 2 * page_size)
+      at_limit = mprotect(static_cast<char*>(region) + offset, page_size, PROT_READ) != 0;
+   const bool reserved = stack.reserve(2 * mapped_call_depth, mapped_frame_bytes);
+   munmap(region, region_size);
+
+   BOOST_REQUIRE(at_limit);
+   BOOST_CHECK(!reserved);
+   BOOST_CHECK(stack.stack_top == mapped_top);
+   BOOST_CHECK_EQUAL(stack.stack_size, mapped_size);
+   BOOST_CHECK_EQUAL(stack.guard_size, mapped_guard);
+
+   BOOST_CHECK(stack.reserve(2 * mapped_call_depth, mapped_frame_bytes));
+   BOOST_CHECK_GT(stack.stack_size, mapped_size);
+}
+#endif
 #endif
 
 BOOST_AUTO_TEST_SUITE_END()
