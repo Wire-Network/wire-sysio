@@ -17,6 +17,8 @@
 #include <fc/crypto/ethereum/ethereum_types.hpp>
 #include <boost/test/unit_test.hpp>
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -477,6 +479,74 @@ public:
            ("ram_weight", ram)
            ("network_gen", 0)
       );
+   }
+
+   /// Policy weights in units of 0.0001 SYS, in NET, CPU, RAM order.
+   using weight_units = std::array<int64_t, 3>;
+
+   /// Push addpolicy, expandpolicy or reducepolicy on network generation 0 with its weights packed as raw amounts,
+   /// which unlike an asset may exceed asset::max_amount.
+   action_result push_raw_policy( action_name policy_action, account_name issuer, account_name owner,
+                                  const weight_units& units ) {
+      const symbol sys(CORE_SYMBOL);
+      const auto weights = std::make_tuple(units[0], sys, units[1], sys, units[2], sys);
+      const auto parties = std::make_tuple(owner, issuer);
+      constexpr uint32_t time_block = 0;
+      constexpr uint8_t network_gen = NETWORK_GEN;
+
+      action act;
+      act.account = ROA;
+      act.name    = policy_action;
+      act.data    = policy_action == "addpolicy"_n
+                       ? fc::raw::pack(std::tuple_cat(parties, weights, std::make_tuple(time_block, network_gen)))
+                       : fc::raw::pack(std::tuple_cat(parties, weights, std::make_tuple(network_gen)));
+      return base_tester::push_action(std::move(act), issuer.to_uint64_t());
+   }
+
+   /// The SYS units `issuer` has not allocated yet.
+   int64_t unallocated_units( account_name issuer ) {
+      const fc::variant node = get_nodeowner(issuer);
+      return (node["total_sys"].as<asset>() - node["allocated_sys"].as<asset>()).get_amount();
+   }
+
+   /// Requires `policy_action` to refuse every combination of out-of-range weights, naming the first of them, and to
+   /// change nothing.
+   void require_out_of_range_weights_refused( action_name policy_action, account_name issuer, account_name owner ) {
+      constexpr std::array weight_names = {"NET", "CPU", "RAM"};
+      constexpr std::array out_of_range = {asset::max_amount + 1, std::numeric_limits<int64_t>::max(),
+                                           -asset::max_amount - 1, std::numeric_limits<int64_t>::min()};
+      constexpr uint32_t combinations = 1u << weight_names.size();
+      const auto to_json = [](const fc::variant& row) { return fc::json::to_string(row, fc::time_point::maximum()); };
+      const string         node_before   = to_json(get_nodeowner(issuer));
+      const string         policy_before = to_json(get_policy(owner, issuer));
+      const account_limits limits_before = get_limits(owner);
+
+      for (const int64_t amount : out_of_range) {
+         for (uint32_t selected = 1; selected < combinations; ++selected) {
+            weight_units units{};
+            for (size_t i = 0; i < units.size(); ++i) {
+               if (selected & (1u << i)) units[i] = amount;
+            }
+            const string first = weight_names[std::countr_zero(selected)];
+            BOOST_TEST_CONTEXT(policy_action << " NET " << units[0] << " CPU " << units[1] << " RAM " << units[2]) {
+               BOOST_CHECK_EQUAL(wasm_assert_msg("invalid " + first + " weight"),
+                                 push_raw_policy(policy_action, issuer, owner, units));
+               BOOST_CHECK_EQUAL(node_before, to_json(get_nodeowner(issuer)));
+               BOOST_CHECK_EQUAL(policy_before, to_json(get_policy(owner, issuer)));
+               BOOST_CHECK(get_limits(owner) == limits_before);
+            }
+         }
+      }
+   }
+
+   /// Requires `policy_action` to answer `message` when any single weight is asset::max_amount.
+   void require_max_amount_reaches( action_name policy_action, account_name issuer, account_name owner,
+                                    const std::array<string, 3>& messages ) {
+      for (size_t i = 0; i < messages.size(); ++i) {
+         weight_units units{};
+         units[i] = asset::max_amount;
+         BOOST_CHECK_EQUAL(wasm_assert_msg(messages[i]), push_raw_policy(policy_action, issuer, owner, units));
+      }
    }
 
    abi_serializer abi_ser;
@@ -2150,7 +2220,7 @@ BOOST_FIXTURE_TEST_CASE( addpolicy_sysio_ram_only, sysio_roa_full_tester ) try {
 // These lock in the validation added across addpolicy/expandpolicy/reducepolicy. The symbol guard
 // matters specifically for the same-but-wrong-symbol case (all three weights in one non-SYS symbol):
 // asset::operator+ only checks operands share a symbol and the affordability gate compares raw
-// amounts, so without check_core_symbol such a weight is silently accepted and mis-scales reserve
+// amounts, so without check_policy_weights such a weight is silently accepted and mis-scales reserve
 // accounting. Mixed symbols already fail at the asset addition; this is the case that did not.
 
 // addpolicy rejects a wrong-symbol (here TST) set of weights.
@@ -2198,6 +2268,60 @@ BOOST_FIXTURE_TEST_CASE( reducepolicy_wrong_symbol, sysio_roa_full_tester ) try 
       reduce_roa_policy(node_owners[2], user, "1.0000 TST", "1.0000 TST", "1.0000 TST", 0),
       sysio_assert_message_exception,
       sysio_assert_message_is("policy weights must be denominated in the core SYS symbol"));
+} FC_LOG_AND_RETHROW()
+
+// addpolicy takes weights up to the issuer's exact remaining budget and refuses one that is not a valid asset.
+BOOST_FIXTURE_TEST_CASE( addpolicy_weight_range, sysio_roa_full_tester ) try {
+   const account_name issuer = node_owners[2];
+   const account_name user   = create_newuser(issuer);
+   produce_block();
+   const string over_budget = "Not enough unallocated SYS for this policy.";
+
+   require_out_of_range_weights_refused("addpolicy"_n, issuer, user);
+   require_max_amount_reaches("addpolicy"_n, issuer, user, {over_budget, over_budget, over_budget});
+
+   const int64_t budget = unallocated_units(issuer);
+   BOOST_REQUIRE_GT(budget, 2);
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg(over_budget), push_raw_policy("addpolicy"_n, issuer, user, {budget - 1, 1, 1}));
+   BOOST_REQUIRE_EQUAL(success(), push_raw_policy("addpolicy"_n, issuer, user, {budget - 2, 1, 1}));
+   BOOST_REQUIRE_EQUAL(0, unallocated_units(issuer));
+} FC_LOG_AND_RETHROW()
+
+// expandpolicy holds its increments to the same range and budget.
+BOOST_FIXTURE_TEST_CASE( expandpolicy_weight_range, sysio_roa_full_tester ) try {
+   const account_name issuer = node_owners[2];
+   const account_name user   = create_newuser(issuer);
+   produce_block();
+   const string over_budget = "Issuer does not have enough unallocated SYS for this policy expansion.";
+   BOOST_REQUIRE_EQUAL(success(), push_raw_policy("addpolicy"_n, issuer, user, {1, 1, 1}));
+
+   require_out_of_range_weights_refused("expandpolicy"_n, issuer, user);
+   require_max_amount_reaches("expandpolicy"_n, issuer, user, {over_budget, over_budget, over_budget});
+
+   const int64_t budget = unallocated_units(issuer);
+   BOOST_REQUIRE_GT(budget, 2);
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg(over_budget),
+                       push_raw_policy("expandpolicy"_n, issuer, user, {budget - 1, 1, 1}));
+   BOOST_REQUIRE_EQUAL(success(), push_raw_policy("expandpolicy"_n, issuer, user, {budget - 2, 1, 1}));
+   BOOST_REQUIRE_EQUAL(0, unallocated_units(issuer));
+} FC_LOG_AND_RETHROW()
+
+// reducepolicy refuses a weight that is not a valid asset and takes the whole stored policy.
+BOOST_FIXTURE_TEST_CASE( reducepolicy_weight_range, sysio_roa_full_tester ) try {
+   const account_name issuer = node_owners[2];
+   const account_name user   = create_newuser(issuer);
+   produce_block();
+   const int64_t budget = unallocated_units(issuer);
+   BOOST_REQUIRE_EQUAL(success(), push_raw_policy("addpolicy"_n, issuer, user, {3, 2, 1}));
+
+   require_out_of_range_weights_refused("reducepolicy"_n, issuer, user);
+   require_max_amount_reaches("reducepolicy"_n, issuer, user,
+                              {"Cannot reduce NET below zero", "Cannot reduce CPU below zero",
+                               "Cannot reduce RAM below zero"});
+
+   BOOST_REQUIRE_EQUAL(success(), push_raw_policy("reducepolicy"_n, issuer, user, {3, 2, 1}));
+   BOOST_REQUIRE(get_policy(user, issuer).is_null());
+   BOOST_REQUIRE_EQUAL(budget, unallocated_units(issuer));
 } FC_LOG_AND_RETHROW()
 
 // ===== 1c. shared network_gen guard =====

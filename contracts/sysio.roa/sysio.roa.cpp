@@ -131,13 +131,16 @@ namespace sysio {
         return tier_sys_allocation(tier, total_amount) / SYSIO_POOL_SHARE_DIVISOR;
     }
 
-    // Every policy weight must be denominated in the core SYS symbol. asset arithmetic only checks
-    // that operands share a symbol, and the affordability gate compares raw amounts, so without this
+    // Every policy weight must be a valid asset denominated in the core SYS symbol. asset arithmetic only
+    // checks that operands share a symbol, and the affordability gate compares raw amounts, so without this
     // a weight in a different symbol/precision would be silently accepted and mis-scale the reserve
     // accounting. Validate at the boundary of every policy action.
-    static void check_core_symbol(const symbol& core, const asset& net, const asset& cpu, const asset& ram) {
+    static void check_policy_weights(const symbol& core, const asset& net, const asset& cpu, const asset& ram) {
         check(net.symbol == core && cpu.symbol == core && ram.symbol == core,
               "policy weights must be denominated in the core SYS symbol");
+        check(net.is_valid(), "invalid NET weight");
+        check(cpu.is_valid(), "invalid CPU weight");
+        check(ram.is_valid(), "invalid RAM weight");
     }
 
     int64_t roa::deploy_ram_gift(int64_t stored_ram_bytes) {
@@ -424,8 +427,8 @@ namespace sysio {
         check(is_account(owner), "owner account does not exist");
         check_policy_owner_limited(owner);
 
-        // Validate weights (symbol first, then sign).
-        check_core_symbol(state.total_sys.symbol, net_weight, cpu_weight, ram_weight);
+        // Validate weights (symbol and range first, then sign).
+        check_policy_weights(state.total_sys.symbol, net_weight, cpu_weight, ram_weight);
         check(net_weight.amount >= 0, "NET weight cannot be negative");
         check(cpu_weight.amount >= 0, "CPU weight cannot be negative");
         check(ram_weight.amount >= 0, "RAM weight cannot be negative");
@@ -499,8 +502,8 @@ namespace sysio {
         auto pol = policies.get(pol_key, "You have no policy for this owner.");
         check_policy_owner_limited(owner);
 
-        // Validate weights (zero increments allowed; symbol must be core SYS).
-        check_core_symbol(state.total_sys.symbol, net_weight, cpu_weight, ram_weight);
+        // Validate weights (zero increments allowed; valid assets in core SYS).
+        check_policy_weights(state.total_sys.symbol, net_weight, cpu_weight, ram_weight);
         check(net_weight.amount >= 0, "NET weight cannot be negative");
         check(cpu_weight.amount >= 0, "CPU weight cannot be negative");
         check(ram_weight.amount >= 0, "RAM weight cannot be negative");
@@ -583,8 +586,8 @@ namespace sysio {
         auto pol_key = policy_key{owner.value};
         auto pol_row = policies.get(pol_key, "You have no policy for this owner.");
 
-        // Reduction weights must be in the core SYS symbol (matches the stored policy weights).
-        check_core_symbol(state.total_sys.symbol, net_weight, cpu_weight, ram_weight);
+        // Reduction weights must be valid assets in the core SYS symbol (matches the stored policy weights).
+        check_policy_weights(state.total_sys.symbol, net_weight, cpu_weight, ram_weight);
 
         // A reduction is applied as a SUBTRACTION, so a negative weight ADDS quota. The bounds below
         // only cap the request from above -- a condition any negative amount satisfies whenever the

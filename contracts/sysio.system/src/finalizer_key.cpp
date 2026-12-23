@@ -218,13 +218,14 @@ namespace sysiosystem {
       // Proof of possession check
       check(sysio::bls_pop_verify(fin_key_g1, pop_g2), "proof of possession check failed");
 
-      // Insert the finalizer key into finalizer_keys table
+      // Insert the finalizer key into finalizer_keys table. Its text is stored in canonical form, whatever form it was
+      // given in.
       auto new_key_id = get_next_finalizer_key_id();
       std::vector<char> key_binary{ fin_key_g1.begin(), fin_key_g1.end() };
       _finalizer_keys.emplace( get_self(), finkey_key_t{new_key_id}, finalizer_key_info{
          .id                   = new_key_id,
          .finalizer_name       = finalizer_name,
-         .finalizer_key        = finalizer_key,
+         .finalizer_key        = sysio::encode_g1_to_bls_public_key(fin_key_g1),
          .finalizer_key_binary = key_binary,
       });
 
