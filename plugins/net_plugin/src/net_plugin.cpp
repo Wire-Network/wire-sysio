@@ -896,6 +896,7 @@ namespace sysio {
       void send_gossip_bp_peers_message();
       /// Sends the initial bp gossip to a session ready for it, then handles deferred_initial_gossip.
       void start_bp_gossip();
+      void reply_to_bp_gossip( net_plugin_impl::gossip_bp_reply reply );
       /// Sends our peer_auth_message, signed over the peer's auth_nonce, then the initial bp gossip, which the peer's
       /// session gate accepts once our peer_auth_message has authenticated us.
       void send_peer_auth();
@@ -4289,28 +4290,24 @@ namespace sysio {
 
    // called from connection strand
    void connection::handle_message( gossip_bp_peers_message& msg ) {
-      if (!my_impl->bp_gossip_enabled())
-         return;
+      if (my_impl->bp_gossip_enabled())
+         reply_to_bp_gossip(my_impl->on_gossip_bp_peers_message(this, msg, std::chrono::steady_clock::now()));
+   }
 
-      if (!bp_gossip_rate_limiter.try_consume(std::chrono::steady_clock::now())) {
-         peer_dlog(p2p_msg_log, this, "gossip_bp_peers_message over the rate limit, dropped");
-         adjust_peer_score(peer_scoring::bp_gossip_rate_exceeded);
-         return;
-      }
-
-      const bool was_bp_gossip = bp_connection == bp_connection_type::bp_gossip;
-      const net_plugin_impl::gossip_bp_reply reply = my_impl->on_gossip_bp_peers_message(this, msg);
-      if (!was_bp_gossip && bp_connection == bp_connection_type::bp_gossip)
-         peer_dlog(p2p_msg_log, this, "bp gossip connection");
+   // called from connection strand
+   void connection::reply_to_bp_gossip( net_plugin_impl::gossip_bp_reply reply ) {
       switch (reply) {
       case net_plugin_impl::gossip_bp_reply::none:
+         break;
+      case net_plugin_impl::gossip_bp_reply::over_limit:
+         peer_dlog(p2p_msg_log, this, "gossip_bp_peers_message over the rate limit, dropped");
+         adjust_peer_score(peer_scoring::bp_gossip_rate_exceeded);
          break;
       case net_plugin_impl::gossip_bp_reply::dropped:
          peer_dlog(p2p_msg_log, this, "received gossip_bp_peers_message before bp gossip initialized, dropped");
          break;
       case net_plugin_impl::gossip_bp_reply::deferred:
          peer_dlog(p2p_msg_log, this, "received gossip_bp_peers_message before bp gossip initialized, deferred");
-         deferred_initial_gossip = std::move(msg);
          break;
       case net_plugin_impl::gossip_bp_reply::close:
          peer_wlog( p2p_msg_log, this, "bad gossip_bp_peers_message, closing");
@@ -4356,8 +4353,7 @@ namespace sysio {
       if (!my_impl->ready_for_initial_gossip(*this))
          return;
       send_gossip_bp_peers_initial_message();
-      if (std::optional<gossip_bp_peers_message> msg = std::exchange(deferred_initial_gossip, std::nullopt))
-         handle_message(*msg);
+      reply_to_bp_gossip(my_impl->on_deferred_gossip_bp_peers_message(this));
    }
 
    // called from connection strand

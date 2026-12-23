@@ -27,6 +27,8 @@ struct mock_connection {
    bool go_away_queued     = false;
    bool peer_session_established = false;
    bool peer_authenticated       = false;
+   sysio::message_rate_limiter bp_gossip_rate_limiter{64, std::chrono::seconds(5)}; ///< as net_plugin's bp_gossip_msg_*
+   std::optional<sysio::gossip_bp_peers_message> deferred_initial_gossip;
    boost::asio::ip::address_v6 address;
    std::string peer_addr;       ///< as connection::peer_addr, the address an outbound connection dials; empty inbound
    std::string log_p2p_address; ///< as connection::log_p2p_address, the p2p_address of the handshake, peer chosen
@@ -1180,10 +1182,10 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_rate_limit) {
 
 using gossip_reply = mock_net_plugin::gossip_bp_reply;
 
-/// @return what plugin decides for a message of peers that conn sent
+/// @return what plugin decides for a message of peers that conn sent, all of a test's messages arriving at one time
 gossip_reply on_message(mock_net_plugin& plugin, mock_connection& conn, std::vector<signed_bp_peer> peers) {
    sysio::gossip_bp_peers_message msg = received(std::move(peers));
-   return plugin.on_gossip_bp_peers_message(&conn, msg);
+   return plugin.on_gossip_bp_peers_message(&conn, msg, sysio::message_rate_limiter::clock::time_point{});
 }
 
 /// An open outbound connection that dials address
@@ -1297,9 +1299,44 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_before_initialization) {
    BOOST_CHECK(on_message(f.plugin, *client, { unsigned_initial }) == gossip_reply::close);
    BOOST_CHECK(client->bp_connection == bp_type::non_bp);
 
-   // the deferred message, handled now, is answered with this node's entries
-   BOOST_CHECK(on_message(f.plugin, *outbound, { f.initial_entry("proda"_n) }) == gossip_reply::send_all);
+   // the deferred message, handled now, is answered with this node's entries, once
+   BOOST_CHECK(f.plugin.on_deferred_gossip_bp_peers_message(outbound.get()) == gossip_reply::send_all);
    BOOST_CHECK(outbound->bp_connection == bp_type::bp_gossip);
+   BOOST_CHECK(f.plugin.on_deferred_gossip_bp_peers_message(outbound.get()) == gossip_reply::none);
+}
+
+/// A deferred message is charged to its connection's rate limit once, as it is received: it is handled although the
+/// messages received before bp gossip was initialized used up the limit.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_deferred_message_charged_once) {
+   using bp_type = mock_connection::bp_connection_type;
+   constexpr uint32_t burst = mock_net_plugin::bp_gossip_msg_burst;
+   for (const uint32_t received_before : { burst - 1, burst }) {
+      gossip_fixture f;
+      const auto outbound = outbound_to("p2p.proda.example.com:" + f.port);
+      BOOST_REQUIRE_EQUAL(outbound->bp_gossip_rate_limiter.available(), burst);
+      for (uint32_t n = 0; n < received_before; ++n)
+         BOOST_REQUIRE(on_message(f.plugin, *outbound, { f.initial_entry("proda"_n) }) == gossip_reply::deferred);
+
+      BOOST_REQUIRE(f.initialize());
+      BOOST_CHECK(f.plugin.on_deferred_gossip_bp_peers_message(outbound.get()) == gossip_reply::send_all);
+      BOOST_CHECK(outbound->bp_connection == bp_type::bp_gossip);
+      BOOST_CHECK_EQUAL(outbound->bp_gossip_rate_limiter.available(), burst - received_before);
+
+      // a message received after it is charged as any other
+      const gossip_reply next = on_message(f.plugin, *outbound, { f.initial_entry("proda"_n) });
+      BOOST_CHECK(next == (received_before < burst ? gossip_reply::send_all : gossip_reply::over_limit));
+   }
+}
+
+/// A deferred message that proves invalid turns its connection away, as one handled when received does.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_deferred_message_invalid) {
+   gossip_fixture f;
+   const auto outbound = outbound_to("p2p.proda.example.com:" + f.port);
+   signed_bp_peer unsigned_initial{{ .producer_name = "proda"_n }};
+   BOOST_CHECK(on_message(f.plugin, *outbound, { unsigned_initial }) == gossip_reply::deferred);
+   BOOST_REQUIRE(f.initialize());
+   BOOST_CHECK(f.plugin.on_deferred_gossip_bp_peers_message(outbound.get()) == gossip_reply::close);
+   BOOST_CHECK(outbound->bp_connection == mock_connection::bp_connection_type::non_bp);
 }
 
 /// An update that throws at one of two producers does not count as the one that initializes bp gossip, even when it
@@ -1322,7 +1359,7 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_initialized_after_failed_update) {
 }
 
 /// This node's initial message goes to a session once it is established and, where peers must authenticate, its dialer
-/// has authenticated, whether or not the dialer is a configured bp.
+/// has authenticated, whether or not the dialer is a configured bp, unless the session is ending.
 BOOST_AUTO_TEST_CASE(test_ready_for_initial_gossip) {
    using bp_type = mock_connection::bp_connection_type;
    mock_net_plugin plugin;
@@ -1339,6 +1376,9 @@ BOOST_AUTO_TEST_CASE(test_ready_for_initial_gossip) {
       dialer->peer_authenticated = false; // handshook, its peer_auth_message still to come
       BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
       dialer->peer_authenticated = true;
+      dialer->go_away_queued = true;
+      BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
+      dialer->go_away_queued = false;
       dialer->closing = true;
       BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
    }

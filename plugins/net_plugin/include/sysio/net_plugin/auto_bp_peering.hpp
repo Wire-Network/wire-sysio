@@ -5,6 +5,7 @@
 #include <sysio/net_plugin/gossip_bps_index.hpp>
 #include <sysio/net_plugin/net_utils.hpp>
 #include <sysio/net_plugin/buffer_factory.hpp>
+#include <sysio/net_plugin/message_rate_limiter.hpp>
 #include <sysio/net_plugin/peer_scoring.hpp>
 #include <sysio/chain/controller.hpp>
 #include <sysio/chain/producer_schedule.hpp>
@@ -483,35 +484,59 @@ public:
           (conn->incoming() && type == bp_connection_type::non_bp &&
            bp_connection_type_by_address(*conn) == bp_connection_type::non_bp))
          return;
+      fc_dlog(p2p_msg_log, "connection {} is a bp gossip connection", conn->connection_id);
       set_bp_connection(conn, bp_connection_type::bp_gossip);
    }
 
-   /// What connection::handle_message does with a bp gossip message, as on_gossip_bp_peers_message() decides
+   /// What the connection does with a bp gossip message, as on_gossip_bp_peers_message() decides
    enum class gossip_bp_reply {
-      none,      ///< nothing more
-      dropped,   ///< nothing more: this node's bp gossip is not initialized
-      deferred,  ///< not initialized, and an initial message of a peer this node dialed: handle it once initialized
-      close,     ///< the message is invalid: turn the connection away
-      send_all,  ///< an initial message on a bp_gossip connection: send the sender this node's entries
-      broadcast  ///< the entries held changed: connect to the active bps and send the change to the bp peers
+      none,       ///< nothing more
+      over_limit, ///< the message is over the connection's rate limit and dropped: lower the peer's score
+      dropped,    ///< nothing more: this node's bp gossip is not initialized
+      deferred,   ///< nothing more: not initialized, and the message is kept for on_deferred_gossip_bp_peers_message()
+      close,      ///< the message is invalid: turn the connection away
+      send_all,   ///< an initial message on a bp_gossip connection: send the sender this node's entries
+      broadcast   ///< the entries held changed: connect to the active bps and send the change to the bp peers
    };
 
    /// Only called from connection strand.
-   /// @return true when conn can be sent this node's initial message: its session is established and, where peers must
-   ///         authenticate, a dialer has. A session that is not ready is sent it as it becomes so.
+   /// @return true when conn can be sent this node's initial message: its session is established, is not being turned
+   ///         away and, where peers must authenticate, a dialer has. A session that is not ready is sent it as it
+   ///         becomes so.
    static bool ready_for_initial_gossip(const Connection& conn) {
-      return !conn.closed() && conn.peer_session_established && (!conn.incoming() || conn.peer_authenticated);
+      return !conn.closed() && !conn.go_away_queued && conn.peer_session_established &&
+             (!conn.incoming() || conn.peer_authenticated);
    }
 
-   /// Only called from connection strand, for a bp gossip message conn sent within its rate limit, on a node with bp
-   /// gossip of its own. Before that gossip is initialized msg is dropped, except the initial message of a peer this
-   /// node dialed: the peer may recognize this node only by the entries sent in answer to it. Otherwise validate msg,
-   /// merge its entries unless it is an initial message, then mark_gossip_bp_connection(). An initial message is
-   /// answered with this node's entries only on a bp_gossip connection.
-   gossip_bp_reply on_gossip_bp_peers_message(Connection* conn, gossip_bp_peers_message& msg) {
+   /// Only called from connection strand, for a bp gossip message received from conn at now, on a node with bp gossip
+   /// of its own. Charge msg to conn's rate limit, then handle_gossip_bp_peers_message().
+   gossip_bp_reply on_gossip_bp_peers_message(Connection* conn, gossip_bp_peers_message& msg,
+                                              message_rate_limiter::clock::time_point now) {
+      if (!conn->bp_gossip_rate_limiter.try_consume(now))
+         return gossip_bp_reply::over_limit;
+      return handle_gossip_bp_peers_message(conn, msg);
+   }
+
+   /// Only called from connection strand. Handle the message conn deferred, if any, which was charged to its rate limit
+   /// as it was received.
+   gossip_bp_reply on_deferred_gossip_bp_peers_message(Connection* conn) {
+      std::optional<gossip_bp_peers_message> msg = std::exchange(conn->deferred_initial_gossip, std::nullopt);
+      return msg ? handle_gossip_bp_peers_message(conn, *msg) : gossip_bp_reply::none;
+   }
+
+   /// Only called from connection strand. Before this node's bp gossip is initialized msg is dropped, except the
+   /// initial message of a peer this node dialed, the last of which conn keeps: the peer may recognize this node only
+   /// by the entries sent in answer to it. Otherwise validate msg, merge its entries unless it is an initial message,
+   /// then mark_gossip_bp_connection(). An initial message is answered with this node's entries only on a bp_gossip
+   /// connection.
+   gossip_bp_reply handle_gossip_bp_peers_message(Connection* conn, gossip_bp_peers_message& msg) {
       const bool initial_msg = msg.peers.size() == 1 && msg.peers[0].bp_peer_info.empty();
-      if (!bp_gossip_initialized())
-         return initial_msg && !conn->incoming() ? gossip_bp_reply::deferred : gossip_bp_reply::dropped;
+      if (!bp_gossip_initialized()) {
+         if (!initial_msg || conn->incoming())
+            return gossip_bp_reply::dropped;
+         conn->deferred_initial_gossip = std::move(msg);
+         return gossip_bp_reply::deferred;
+      }
       if (!validate_gossip_bp_peers_message(msg))
          return gossip_bp_reply::close;
       if (msg.peers.empty())
