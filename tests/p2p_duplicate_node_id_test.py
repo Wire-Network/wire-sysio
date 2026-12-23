@@ -10,6 +10,8 @@ other still end with one session: the node with the higher node id keeps the one
 * ``higher_id``: with a node id higher than the node's, the node turns none of the same sessions away.
 * ``changed_id``: a session whose later handshake states another node id is closed.
 * ``mutual_dial``: two nodeops that dial each other, in either order, keep one session.
+* ``simultaneous_dial`` and ``simultaneous_dial_auth``: so do two whose handshakes overlap, under ``allowed-connection``
+  any and specified. Relays hold back what the nodes send until both have dialed.
 """
 
 import shutil
@@ -18,6 +20,7 @@ from pathlib import Path
 
 from TestHarness import TestHelper, Utils
 from TestHarness.TestHelper import AppArgs
+from p2p_peer_auth_grace_test import NODE_KEY_TEXT, TRUSTED_KEY_TEXT, Relay, launch_node
 from TestHarness.raw_p2p import (INITIAL_GENERATION, KEEPALIVE_SECONDS, LOOPBACK, NODE_ID_BYTES, POLL_SECONDS,
                                  RESPONSE_TIMEOUT_SECONDS, STARTUP_TIMEOUT_SECONDS, GoAwayReason, RawPeer,
                                  accept_connection, connect, launch_nodeop, listen, open_incoming, run_peers_until,
@@ -30,6 +33,9 @@ LOWEST_NODE_ID = bytes(NODE_ID_BYTES - 1) + bytes([1])
 HIGHEST_NODE_ID = bytes([0xFF] * NODE_ID_BYTES)
 # Long enough for the node to act on a session it was going to close, at its next keepalive tick at the latest.
 SETTLE_SECONDS = KEEPALIVE_SECONDS + 1
+# Alternate-P2P slots of the relays, clear of the per-case ones.
+RELAY_PORT_INDEX = 20
+SIMULTANEOUS_ROUNDS = 3
 CONNECTED = "added connection"
 DISCONNECTED = "connection removed"
 
@@ -169,6 +175,27 @@ def wait_for_one_session(nodes, kept_by_dialer):
         time.sleep(POLL_SECONDS)
 
 
+def dialed_by_higher(records, addresses):
+    """Whether the two nodes' records are of the session that the one with the higher node id dialed.
+
+    addresses holds the address each node is dialed at.
+    """
+    # A node's record holds the id of the other node, and its address only when this node dialed.
+    higher = 0 if records[1]["last_handshake"]["node_id"] > records[0]["last_handshake"]["node_id"] else 1
+    return records[higher]["peer"] == addresses[1 - higher] and not records[1 - higher]["peer"]
+
+
+def disconnect_nodes(nodes, addresses):
+    """Have the two nodes give up dialing each other, and wait until neither has a session."""
+    for node, address in zip(nodes, reversed(addresses)):
+        reply = node.processUrllibRequest("net", "disconnect", address)["payload"]
+        assert reply == DISCONNECTED, f"disconnect of {address}: {reply}"
+    deadline = time.monotonic() + RESPONSE_TIMEOUT_SECONDS
+    while any(open_sessions(node) for node in nodes):
+        assert time.monotonic() < deadline, "Nodes kept a session they were told to disconnect"
+        time.sleep(POLL_SECONDS)
+
+
 def run_mutual_dial(case_index, args):
     """Two nodes that dial each other keep the session that the one with the higher node id dialed."""
     nodes = []
@@ -180,29 +207,80 @@ def run_mutual_dial(case_index, args):
             nodes.append(node)
             addresses.append(f"{LOOPBACK}:{p2p_port}")
             wait_for_chain_id(node)
-
-        def dialed_by_higher(records):
-            """Whether the two nodes' records are of the session that the one with the higher node id dialed."""
-            # A node's record holds the id of the other node, and its address only when this node dialed.
-            higher = 0 if records[1]["last_handshake"]["node_id"] > records[0]["last_handshake"]["node_id"] else 1
-            return records[higher]["peer"] == addresses[1 - higher] and not records[1 - higher]["peer"]
-
         for first, second in ((0, 1), (1, 0)):
             connect_to(nodes[first], addresses[second])
             wait_for_one_session(nodes, lambda records: True)
             connect_to(nodes[second], addresses[first])
-            wait_for_one_session(nodes, dialed_by_higher)
-            for node, address in zip(nodes, reversed(addresses)):
-                reply = node.processUrllibRequest("net", "disconnect", address)["payload"]
-                assert reply == DISCONNECTED, f"disconnect of {address}: {reply}"
-            deadline = time.monotonic() + RESPONSE_TIMEOUT_SECONDS
-            while any(open_sessions(node) for node in nodes):
-                assert time.monotonic() < deadline, "Nodes kept a session they were told to disconnect"
-                time.sleep(POLL_SECONDS)
+            wait_for_one_session(nodes, lambda records: dialed_by_higher(records, addresses))
+            disconnect_nodes(nodes, addresses)
         Utils.Print("PASS: mutual_dial, two nodes that dial each other keep one session")
     finally:
         for node in nodes:
             stop_node(node, args)
+
+
+def dial_simultaneously(nodes, p2p_ports, relay_ports):
+    """Have each node dial the other through a relay, and forward nothing until both have; return the relays.
+
+    A node starts its handshake as soon as its dial connects, so the two handshakes then overlap at both nodes.
+    """
+    relays = []
+    with listen(relay_ports[0]) as first, listen(relay_ports[1]) as second:
+        for node, relay_port in zip(nodes, reversed(relay_ports)):
+            connect_to(node, f"{LOOPBACK}:{relay_port}")
+        for listener, dialer, p2p_port in ((first, nodes[1], p2p_ports[0]), (second, nodes[0], p2p_ports[1])):
+            connection = accept_connection(listener, dialer, time.monotonic() + RESPONSE_TIMEOUT_SECONDS)
+            assert connection is not None, f"Node did not dial its relay; see {dialer.data_dir / 'stderr.txt'}"
+            relays.append(Relay(connection, connect(p2p_port, "relay").connection))
+    for relay in relays:
+        relay.start()
+    return relays
+
+
+def check_simultaneous_dial(name, launch, args):
+    """Two nodes whose handshakes overlap keep the session that the one with the higher node id dialed.
+
+    launch(index, name, genesis_path) starts a node.
+    """
+    relay_ports = [Utils.getPort(Utils.PortAlternateP2P, RELAY_PORT_INDEX + index) for index in range(2)]
+    addresses = [f"{LOOPBACK}:{port}" for port in relay_ports]
+    nodes = []
+    p2p_ports = []
+    relays = []
+    try:
+        genesis_path, _ = write_genesis(Path(Utils.DataPath) / name)
+        for index in range(2):
+            node, p2p_port = launch(index, f"{name}/{index}", genesis_path)
+            nodes.append(node)
+            p2p_ports.append(p2p_port)
+            wait_for_chain_id(node)
+        for _ in range(SIMULTANEOUS_ROUNDS):
+            relays = dial_simultaneously(nodes, p2p_ports, relay_ports)
+            wait_for_one_session(nodes, lambda records: dialed_by_higher(records, addresses))
+            disconnect_nodes(nodes, addresses)
+            for relay in relays:
+                relay.stop()
+        Utils.Print(f"PASS: {name}, two nodes that dial each other at once keep one session")
+    finally:
+        for relay in relays:
+            relay.stop()
+        for node in nodes:
+            stop_node(node, args)
+
+
+def run_simultaneous_dial(case_index, args):
+    """Overlapping handshakes under the default allowed-connection any."""
+    check_simultaneous_dial("simultaneous_dial",
+                            lambda index, name, genesis_path: launch_nodeop(name, NET_API_ARGS, genesis_path), args)
+
+
+def run_simultaneous_dial_auth(case_index, args):
+    """Overlapping handshakes under allowed-connection specified, where a session is ready once authenticated."""
+    keys = (NODE_KEY_TEXT, TRUSTED_KEY_TEXT)
+    check_simultaneous_dial("simultaneous_dial_auth",
+                            lambda index, name, genesis_path: launch_node(name, NET_API_ARGS, genesis_path,
+                                                                          identity=keys[index],
+                                                                          trusted=keys[1 - index]), args)
 
 
 CASES = {
@@ -210,6 +288,8 @@ CASES = {
     "higher_id": run_higher_id,
     "changed_id": run_changed_id,
     "mutual_dial": run_mutual_dial,
+    "simultaneous_dial": run_simultaneous_dial,
+    "simultaneous_dial_auth": run_simultaneous_dial_auth,
 }
 
 
