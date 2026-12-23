@@ -953,4 +953,35 @@ BOOST_FIXTURE_TEST_CASE(parameter_ids_name_their_fields, host_tester) { try {
    });
 } FC_LOG_AND_RETHROW() }
 
+// check_transaction_authorization and check_permission_authorization check the deadline as they unpack each list. A
+// deadline that passes on the way ends the call before the byte left over, which is an error of its own.
+BOOST_FIXTURE_TEST_CASE(authorization_lists_check_the_deadline, host_tester) { try {
+   constexpr uint32_t         elements = 1 << 16;
+   constexpr fc::microseconds time_limit(100);
+   const auto zeroes_with_byte_left_over = [](size_t element_size) {
+      bytes list = fc::raw::pack(fc::unsigned_int(elements));
+      list.resize(list.size() + elements * element_size + 1);
+      return list;
+   };
+   const bytes keys        = zeroes_with_byte_left_over(fc::raw::pack_size(public_key_type{}));
+   const bytes permissions = zeroes_with_byte_left_over(fc::raw::pack_size(permission_level{}));
+   const bytes trx         = fc::raw::pack(transaction{});
+   const bytes none;
+
+   test_utils::with_interface(*this, make_transaction(contract), [&](webassembly::interface& host, auto& trx_context) {
+      const std::array<std::function<void()>, 4> calls{
+         [&] { host.check_transaction_authorization(trx, keys, none); },
+         [&] { host.check_transaction_authorization(trx, none, permissions); },
+         [&] { host.check_permission_authorization(contract, config::active_name, keys, none); },
+         [&] { host.check_permission_authorization(contract, config::active_name, none, permissions); }};
+      for (const std::function<void()>& call : calls)
+         BOOST_CHECK_THROW(call(), wasm_execution_error);
+      for (const std::function<void()>& call : calls) {
+         trx_context.transaction_timer.stop();
+         trx_context.transaction_timer.start(fc::time_point::now() + time_limit);
+         BOOST_CHECK_THROW(call(), deadline_exception);
+      }
+   });
+} FC_LOG_AND_RETHROW() }
+
 BOOST_AUTO_TEST_SUITE_END()

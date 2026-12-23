@@ -1,13 +1,66 @@
 #include <boost/test/unit_test.hpp>
 
+#include <fc/container/flat.hpp>
 #include <fc/io/json.hpp>
 #include <fc/exception/exception.hpp>
 #include <fc/filesystem.hpp>
+#include <fc/reflect/variant.hpp>
 #include <fc/variant_object.hpp>
 
 #include <filesystem>
+#include <functional>
 
 using namespace fc;
+
+namespace json_log_test {
+/// Counts its conversions to variant, and runs `on_convert` in each.
+struct tracked {
+   inline static size_t                conversions = 0;
+   inline static std::function<void()> on_convert;
+
+   uint32_t id = 0;
+
+   friend bool operator<(const tracked& a, const tracked& b) { return a.id < b.id; }
+};
+
+inline void to_variant(const tracked& t, fc::variant& v) {
+   ++tracked::conversions;
+   if (tracked::on_convert)
+      tracked::on_convert();
+   v = t.id;
+}
+
+struct holder {
+   std::string          name;
+   std::vector<tracked> items;
+};
+
+/// Has a to_variant that takes a yield, as the key and signature types do. Runs `before_yield`, yields, and then sets
+/// `finished`.
+struct yielding {
+   std::function<void()> before_yield;
+   mutable bool          finished = false;
+};
+
+inline void to_variant(const yielding& y, fc::variant& v, const fc::yield_function_t& yield = {}) {
+   y.before_yield();
+   yield();
+   y.finished = true;
+   v = true;
+}
+
+/// `count` items with ids from 0, and no conversions counted yet.
+std::vector<tracked> make_items(uint32_t count) {
+   std::vector<tracked> items(count);
+   for (uint32_t i = 0; i < count; ++i)
+      items[i].id = i;
+   tracked::conversions = 0;
+   tracked::on_convert  = nullptr;
+   return items;
+}
+} // namespace json_log_test
+
+FC_REFLECT(json_log_test::holder, (name)(items))
 
 BOOST_AUTO_TEST_SUITE(json_test_suite)
 
@@ -324,6 +377,94 @@ BOOST_AUTO_TEST_CASE(parse_escape_lenient_fallback) {
    };
    BOOST_CHECK_EQUAL(parse(R"(\z)"), "z");
    BOOST_CHECK_EQUAL(parse(R"(\q)"), "q");
+}
+
+BOOST_AUTO_TEST_CASE(to_log_string_past_deadline_converts_nothing) {
+   using namespace json_log_test;
+   const std::vector<tracked> items = make_items(1000);
+   const fc::flat_set<tracked> set(items.begin(), items.end());
+   const fc::time_point past = fc::time_point::now() - fc::seconds(1);
+
+   for (const std::string& text : {json::to_log_string(items, past), json::to_log_string(set, past),
+                                   json::to_log_string(holder{"h", items}, past)})
+      BOOST_TEST(text.starts_with("Unable to convert"));
+   BOOST_TEST(tracked::conversions == 0u);
+}
+
+// The deadline passes while the third element is converted, so the fourth is not started.
+BOOST_AUTO_TEST_CASE(to_log_string_stops_converting_at_deadline) {
+   using namespace json_log_test;
+   const auto conversions_until_stopped = [](const auto& value) {
+      fc::time_point deadline = fc::time_point::maximum();
+      tracked::conversions = 0;
+      tracked::on_convert  = [&] {
+         if (tracked::conversions == 3)
+            deadline = fc::time_point::now() - fc::seconds(1);
+      };
+      const std::string text = json::to_log_string(value, deadline);
+      tracked::on_convert = nullptr;
+      BOOST_TEST(text.starts_with("Unable to convert"));
+      return tracked::conversions;
+   };
+   const std::vector<tracked> items = make_items(1000);
+   BOOST_TEST(conversions_until_stopped(items) == 3u);
+   BOOST_TEST(conversions_until_stopped(fc::flat_set<tracked>(items.begin(), items.end())) == 3u);
+   BOOST_TEST(conversions_until_stopped(holder{"h", items}) == 3u);
+}
+
+BOOST_AUTO_TEST_CASE(to_log_string_before_deadline) {
+   using namespace json_log_test;
+   const std::vector<tracked> items = make_items(3);
+   const fc::time_point later = fc::time_point::maximum();
+   BOOST_TEST(json::to_log_string(items, later) == "[0,1,2]");
+   BOOST_TEST(json::to_log_string(holder{"h", items}, later) == R"({"name":"h","items":[0,1,2]})");
+   BOOST_TEST(tracked::conversions == 6u);
+}
+
+BOOST_AUTO_TEST_CASE(to_limited_log_string_lists) {
+   using strings = std::vector<std::string>;
+   BOOST_TEST(json::to_limited_log_string(strings{}) == "[]");
+   BOOST_TEST(json::to_limited_log_string(strings{"a", "b"}) == R"(["a","b"])");
+   BOOST_TEST(json::to_limited_log_string(json_log_test::make_items(3)) == "[0,1,2]");
+
+   // An element is listed if the text before it is below the limit, whatever its own size.
+   const size_t      limit = json::max_log_list_size;
+   const std::string opening = "[\"";
+   const std::string below(limit - 1 - opening.size() - 1, 'x'); // ["xx" has limit - 1 characters
+   BOOST_TEST(json::to_limited_log_string(strings{below, "b"}) == opening + below + R"(","b"])");
+   BOOST_TEST(json::to_limited_log_string(strings{below, "b", "c", "d"}) == opening + below + R"(","b"] and 2 more)");
+   BOOST_TEST(json::to_limited_log_string(strings{below + 'x', "b"}) == opening + below + R"(x"] and 1 more)");
+   BOOST_TEST(json::to_limited_log_string(strings{below + 'x'}) == opening + below + R"(x"])");
+
+   // Only the elements listed are converted.
+   const std::vector<json_log_test::tracked> items = json_log_test::make_items(10000);
+   const std::string text = json::to_limited_log_string(items);
+   BOOST_TEST(text.size() <= limit + 20);
+   BOOST_TEST(text.ends_with(fmt::format("] and {} more", items.size() - json_log_test::tracked::conversions)));
+}
+
+// The yield reaches a to_variant that takes one, and only conversions within to_log_string see it.
+BOOST_AUTO_TEST_CASE(to_log_string_yield_scope) {
+   using namespace json_log_test;
+   fc::time_point deadline = fc::time_point::maximum();
+   const yielding value{[&] { deadline = fc::time_point::now() - fc::seconds(1); }};
+   BOOST_TEST(json::to_log_string(value, deadline).starts_with("Unable to convert"));
+   BOOST_TEST(!value.finished);
+   BOOST_TEST(fc::variant(value).as_bool());
+   BOOST_TEST(value.finished);
+
+   // A nested call has its own deadline, and the outer one holds again after it.
+   const std::vector<tracked> items = make_items(1000);
+   deadline = fc::time_point::maximum();
+   tracked::on_convert  = [&] {
+      if (tracked::conversions == 1) {
+         BOOST_TEST(json::to_log_string(std::string("inner"), fc::time_point::maximum()) == "\"inner\"");
+         deadline = fc::time_point::now() - fc::seconds(1);
+      }
+   };
+   json::to_log_string(items, deadline);
+   tracked::on_convert = nullptr;
+   BOOST_TEST(tracked::conversions == 1u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

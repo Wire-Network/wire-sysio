@@ -963,9 +963,8 @@ BOOST_FIXTURE_TEST_CASE(signatures_past_the_largest_packed_size_are_refused, val
    BOOST_CHECK_THROW(run(assert_recover_key_calling(oversized, public_key)), sig_variable_size_limit_exception);
 } FC_LOG_AND_RETHROW() }
 
-// The largest public key assert_recover_key unpacks is a WebAuthn key whose relying party ID has
-// config::max_signature_variable_size bytes, with its variant index and length prefix in their longest form. It
-// cannot equal a recovered key. One byte more is refused before it is unpacked.
+// The largest public key assert_recover_key unpacks is a WebAuthn key with the longest relying party ID, its variant
+// index and length prefix in their longest form. One byte more is refused before it is unpacked.
 BOOST_FIXTURE_TEST_CASE(public_keys_past_the_largest_packed_size_are_refused, value_tester) { try {
    using webauthn_key_type = fc::crypto::webauthn::public_key;
    constexpr size_t variant_index_size = 1; // the WebAuthn index in its shortest form
@@ -982,8 +981,8 @@ BOOST_FIXTURE_TEST_CASE(public_keys_past_the_largest_packed_size_are_refused, va
    append_longest_varint(largest, magic_enum::enum_integer(fc::crypto::public_key::key_type::wa));
    largest.insert(largest.end(), packed_key.begin() + variant_index_size,
                   packed_key.begin() + variant_index_size + point_and_presence);
-   append_longest_varint(largest, config::max_signature_variable_size);
-   largest.insert(largest.end(), config::max_signature_variable_size, rpid_char);
+   append_longest_varint(largest, webauthn_key_type::max_rpid_size);
+   largest.insert(largest.end(), webauthn_key_type::max_rpid_size, rpid_char);
    bytes oversized = largest;
    oversized.push_back(junk_byte);
 

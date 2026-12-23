@@ -83,12 +83,12 @@ namespace {
                                                2 * max_varint_size +
                                                sysio::chain::config::max_signature_variable_size;
 
-   /// Largest packed public key that can equal one recovered from such a signature: a WebAuthn key, whose relying
-   /// party ID is part of the client data, behind a length prefix. Every other key type is smaller.
+   /// Largest packed public key: a WebAuthn key with the longest relying party ID, behind a length prefix. Every other
+   /// key type is smaller.
    constexpr size_t max_packed_public_key_size =
       max_varint_size + std::tuple_size_v<fc::crypto::webauthn::public_key::public_key_data_type> +
       sizeof(fc::crypto::webauthn::public_key::user_presence_t) + max_varint_size +
-      sysio::chain::config::max_signature_variable_size;
+      fc::crypto::webauthn::public_key::max_rpid_size;
 }
 
 namespace sysio::chain::webassembly {
