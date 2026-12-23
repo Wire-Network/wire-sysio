@@ -1200,10 +1200,12 @@ namespace sysio::chain {
    {
       uint32_t new_action_ordinal = trace->action_traces.size() + 1;
 
+      // Before the reserve: a throw after it would skip the caller's refresh of its pointer into action_traces.
+      add_inline_bytes( get_action_trace( action_ordinal ).act );
+
       trace->action_traces.reserve( std::bit_ceil(new_action_ordinal) ); // bit_ceil to avoid vector copy on every reserve call.
 
       const action& provided_action = get_action_trace( action_ordinal ).act;
-      add_inline_bytes( provided_action );
 
       // The reserve above is required so that the emplace_back below does not invalidate the provided_action reference,
       // which references an action within the `trace->action_traces` vector we are appending to.
