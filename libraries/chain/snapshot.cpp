@@ -569,6 +569,9 @@ void threaded_snapshot_reader::load_index() {
                        section_index_[i].name, section_index_[j].name);
          }
       }
+
+      SYS_ASSERT(compute_root_hash(section_index_) == root_hash_, snapshot_exception,
+                 "Snapshot root hash mismatch. File may be corrupted.");
    } FC_LOG_AND_RETHROW()
 }
 
@@ -583,9 +586,6 @@ void threaded_snapshot_reader::validate() {
          SYS_ASSERT(computed == entry.hash, snapshot_exception,
                     "Section '{}' hash mismatch. Snapshot file may be corrupted.", entry.name);
       }
-
-      SYS_ASSERT(compute_root_hash(section_index_) == root_hash_, snapshot_exception,
-                 "Snapshot root hash mismatch. File may be corrupted.");
 
       validated_ = true;
    } FC_LOG_AND_RETHROW()

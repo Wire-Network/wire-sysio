@@ -183,7 +183,8 @@ public:
             continue;
 
          try {
-            // Not validated, because that would hash every stored snapshot. A node validates the file it downloads.
+            // Opening checks the section index against the root hash. The section data is not validated, because that
+            // would read every stored snapshot in full; a node validates the file it downloads.
             threaded_snapshot_reader reader(entry.path());
 
             // Extract metadata via snapshot_info

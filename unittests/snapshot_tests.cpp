@@ -250,13 +250,13 @@ namespace {
       out.write(footer.data(), footer.size());
    }
 
-   /// Opens the snapshot at `path` and verifies its hashes, as a snapshot load does.
+   /// Opens the snapshot at `path` and verifies its section data, as a snapshot load does.
    void open_and_validate(const std::filesystem::path& path) {
       threaded_snapshot_reader reader(path);
       reader.validate();
    }
 
-   /// Requires that a snapshot whose section index was changed by `edit` is rejected with `expected_message`.
+   /// Requires that opening a snapshot whose section index was changed by `edit` fails with `expected_message`.
    void check_index_edit_rejected(const std::function<void(section_index&)>& edit,
                                   const std::string& expected_message) {
       fc::temp_directory tmp_dir;
@@ -268,7 +268,7 @@ namespace {
       BOOST_CHECK_NO_THROW(open_and_validate(path));
 
       edit_section_index(path, edit);
-      BOOST_CHECK_EXCEPTION(open_and_validate(path), snapshot_exception,
+      BOOST_CHECK_EXCEPTION(threaded_snapshot_reader{path}, snapshot_exception,
                             fc_exception_message_contains(expected_message));
    }
 
@@ -309,8 +309,8 @@ BOOST_AUTO_TEST_CASE(snapshot_root_hash_covers_name_row_count_and_data)
    }
 }
 
-// Opening a snapshot reads the stored root hash without checking the data; validate() checks it.
-BOOST_AUTO_TEST_CASE(snapshot_hashes_checked_by_validate)
+// Opening a snapshot does not check the section data; validate() does.
+BOOST_AUTO_TEST_CASE(snapshot_section_data_checked_by_validate)
 {
    fc::temp_directory tmp_dir;
    const std::filesystem::path path = tmp_dir.path() / "damaged_data.bin";
@@ -352,10 +352,40 @@ BOOST_AUTO_TEST_CASE(snapshot_section_row_count_change_rejected)
                              root_hash_mismatch);
 }
 
+// The root hash does not cover a section's offset and size, so validate() rejects a change to them.
 BOOST_AUTO_TEST_CASE(snapshot_section_location_change_rejected)
 {
-   check_index_edit_rejected([](section_index& index) { --index[1].data_offset; }, section_hash_mismatch);
-   check_index_edit_rejected([](section_index& index) { --index[0].data_size; }, section_hash_mismatch);
+   const auto check_rejected = [](const std::function<void(section_index&)>& edit) {
+      fc::temp_directory tmp_dir;
+      const std::filesystem::path path = tmp_dir.path() / "edited_location.bin";
+      write_test_snapshot(path);
+      edit_section_index(path, edit);
+
+      threaded_snapshot_reader reader(path);
+      BOOST_CHECK_EXCEPTION(reader.validate(), snapshot_exception,
+                            fc_exception_message_contains(section_hash_mismatch));
+   };
+   check_rejected([](section_index& index) { --index[1].data_offset; });
+   check_rejected([](section_index& index) { --index[0].data_size; });
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_footer_root_change_rejected)
+{
+   fc::temp_directory tmp_dir;
+   const std::filesystem::path path = tmp_dir.path() / "edited_root.bin";
+   write_test_snapshot(path);
+
+   // Overwrite the last byte of the root hash, which the index offset follows.
+   {
+      std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+      const std::streamoff position = -static_cast<std::streamoff>(sizeof(uint64_t) + 1);
+      file.seekg(position, std::ios::end);
+      const char original = static_cast<char>(file.get());
+      file.seekp(position, std::ios::end);
+      file.put(static_cast<char>(~original));
+   }
+   BOOST_CHECK_EXCEPTION(threaded_snapshot_reader{path}, snapshot_exception,
+                         fc_exception_message_contains(root_hash_mismatch));
 }
 
 BOOST_AUTO_TEST_CASE(snapshot_section_removal_rejected)

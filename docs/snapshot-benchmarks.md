@@ -210,5 +210,5 @@ underlying file streambuf.
 - **BLAKE3 library:** Uses the standalone `blake3` library from vcpkg, so builds
   without the `sys-vm-oc` runtime do not need LLVM.
 - **Per-section hash verification on load:** `validate()` re-hashes each section from
-  the memory-mapped file and compares against stored hashes. Opening a snapshot only
-  reads its header, footer and section index.
+  the memory-mapped file and compares against stored hashes. Opening a snapshot reads
+  its header, footer and section index, and checks the index against the root hash.

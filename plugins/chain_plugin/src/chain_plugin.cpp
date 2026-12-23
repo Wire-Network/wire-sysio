@@ -2137,8 +2137,8 @@ void chain_plugin_impl::fetch_snapshot_from_endpoint(
          download_url, fc::variant(download_payload), download_dest, download_options);
    }
 
-   // Compare the root hash stored in the file with the advertised one, then verify the file against it. On-chain
-   // attestation verification happens after syncing.
+   // Compare the file's root hash with the advertised one, then verify the section data. On-chain attestation
+   // verification happens after syncing.
    try {
       snapshot_reader = std::make_shared<threaded_snapshot_reader>(download_dest);
       const fc::crypto::blake3 stored_hash = snapshot_reader->get_root_hash();
@@ -2153,6 +2153,8 @@ void chain_plugin_impl::fetch_snapshot_from_endpoint(
       snapshot_reader.reset();
       std::error_code ec;
       std::filesystem::remove(download_dest, ec);
+      if (ec)
+         elog("Failed to delete rejected snapshot {}: {}", download_dest.string(), ec.message());
       throw;
    }
 

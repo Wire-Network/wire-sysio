@@ -451,27 +451,35 @@ try:
     Print("Test 10 PASSED")
 
     # ---------------------------------------------------------------
-    # Test 11: the startup catalog skips unreadable files
+    # Test 11: the startup catalog skips unusable files
     # ---------------------------------------------------------------
-    Print("=== Test 11: startup catalog skips unreadable files ===")
+    Print("=== Test 11: startup catalog skips unusable files ===")
 
     node0.kill(signal.SIGTERM)
 
-    # Overwrite the block_state section, which follows the 8-byte file header and the 4-byte chain_snapshot_header
-    # section. The directory scan has no fixed order, so several damaged files make it likely that one comes first.
+    # A damaged file has an unreadable block_state section, which follows the 8-byte file header and the 4-byte
+    # chain_snapshot_header section. A file with another root describes the same block as an intact one, but the root
+    # hash in its footer, 32 bytes before the 8-byte index offset, does not match its section index.
     damagedData = bytearray(diskData)
     damagedData[12:512] = b"\xff" * 500
-    for i in range(8):
-        with open(os.path.join(os.path.dirname(snapFile), f"snapshot-damaged-{i}.bin"), "wb") as f:
-            f.write(damagedData)
+    otherRootData = bytearray(diskData)
+    otherRootData[-40:-8] = bytes(byte ^ 0xff for byte in otherRootData[-40:-8])
 
-    assert node0.relaunch(), "Failed to relaunch API node beside damaged snapshots"
-    assert node0.findInLog(r"Failed to catalog snapshot .*snapshot-damaged-0\.bin") is not None, \
-        "Damaged snapshot was not reported"
-    for blockNum in (snapBlockNum, snap2BlockNum):
+    # The directory scan has no fixed order, so several copies make it likely that some come before and after the
+    # intact files.
+    for i in range(8):
+        for name, data in (("damaged", damagedData), ("other-root", otherRootData)):
+            with open(os.path.join(os.path.dirname(snapFile), f"snapshot-{name}-{i}.bin"), "wb") as f:
+                f.write(data)
+
+    assert node0.relaunch(), "Failed to relaunch API node beside unusable snapshots"
+    for blockNum, rootHash in ((snapBlockNum, snapRootHash), (snap2BlockNum, snap2Info["root_hash"])):
         result = node0.processUrllibRequest("snapshot", "by_block", payload={"block_num": blockNum}, silentErrors=True)
-        assert result is not None and result["payload"]["block_num"] == blockNum, \
-            f"Snapshot of block {blockNum} is missing from the catalog"
+        assert result is not None and result["payload"]["root_hash"] == rootHash, \
+            f"Catalog entry of block {blockNum} is not the intact snapshot: {result}"
+    for name in ("damaged", "other-root"):
+        assert node0.findInLog(rf"Failed to catalog snapshot .*snapshot-{name}-0\.bin") is not None, \
+            f"Unusable snapshot ({name}) was not reported"
 
     Print("Test 11 PASSED")
 

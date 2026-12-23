@@ -516,8 +516,8 @@ namespace sysio { namespace chain {
    /**
     * Memory-mapped snapshot reader for v1 format.
     *
-    * The constructor reads the header, footer and section index. It does not verify any hash: call validate() before
-    * loading state from the snapshot.
+    * The constructor reads the header, footer and section index, and checks the index against the root hash. It does
+    * not read the section data: call validate() before loading state from the snapshot.
     * Thread-local datastream state allows multiple threads to read different
     * sections concurrently from the same memory-mapped file.
     */
@@ -525,7 +525,7 @@ namespace sysio { namespace chain {
       public:
          explicit threaded_snapshot_reader(const std::filesystem::path& snapshot_path);
 
-         /// Verifies the section hashes and the root hash, reading the whole file. Does nothing once it has succeeded.
+         /// Verifies the hash of every section's data, reading the whole file. Does nothing once it has succeeded.
          void validate() override;
          void set_section( const string& section_name ) override;
          bool read_row( detail::abstract_snapshot_row_reader& row_reader ) override;
@@ -538,11 +538,11 @@ namespace sysio { namespace chain {
 
          bool has_section( const std::string& section_name ) const override;
 
-         /// Returns the root hash stored in the file footer, which validate() checks against the sections.
+         /// Returns the root hash stored in the file footer, which the constructor checked against the section index.
          fc::crypto::blake3 get_root_hash() const { return root_hash_; }
 
       private:
-         /// Reads the header, footer and section index.
+         /// Reads the header, footer and section index, and checks the index against the root hash.
          void load_index();
 
          fc::random_access_file                   snapshot_file;

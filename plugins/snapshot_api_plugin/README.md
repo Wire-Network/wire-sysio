@@ -199,7 +199,9 @@ added to the serving catalog and remains available through the explicit-block me
 
 ### Startup catalog
 
-On startup, the plugin scans the snapshots directory for existing `snapshot-*.bin` files and adds them to the catalog. No manual re-creation is needed after a restart. The scan reads only the metadata of each file and does not verify its hashes; a node validates the snapshot it downloads before loading it.
+On startup, the plugin scans the snapshots directory for existing `snapshot-*.bin` files and adds them to the catalog. No
+manual re-creation is needed after a restart. The scan skips files whose section index does not match their root hash. It
+does not hash the section data; a node validates the snapshot it downloads before loading it.
 
 ## API Endpoints
 
