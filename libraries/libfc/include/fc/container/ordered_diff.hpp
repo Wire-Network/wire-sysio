@@ -40,7 +40,7 @@ public:
    using container_size_type = typename Container<T>::size_type;
 
    struct diff_result {
-      static constexpr uint32_t          max_vector_size = MaxSize; ///< enforced by fc::raw::unpack
+      static constexpr uint32_t          max_sequence_size = MaxSize; ///< enforced by fc::raw::unpack
 
       Container<SizeType>                remove_indexes;
       Container<std::pair<SizeType, T>>  insert_indexes;

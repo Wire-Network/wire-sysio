@@ -32,9 +32,9 @@ struct raw_counted_element {
 };
 FC_REFLECT(raw_counted_element, (value))
 
-/// Vector members limited to max_vector_size elements when unpacked.
+/// Vector members limited to max_sequence_size elements when unpacked.
 struct raw_bounded_vectors {
-   static constexpr uint32_t max_vector_size = 3;
+   static constexpr uint32_t max_sequence_size = 3;
    std::vector<uint16_t>            first;
    std::vector<raw_counted_element> second;
 };
@@ -88,12 +88,12 @@ BOOST_AUTO_TEST_CASE(sequence_allocation_follows_decoding) {
    check.template operator()<boost::container::deque<raw_counted_element>>();
 }
 
-/// A class that declares max_vector_size unpacks vectors of up to that size; a longer one is rejected before any of its
-/// elements is constructed.
-BOOST_AUTO_TEST_CASE(max_vector_size_bounds_member_vectors) {
-   constexpr uint32_t limit = raw_bounded_vectors::max_vector_size;
+/// A class that declares max_sequence_size unpacks vectors of up to that size; a longer one is rejected before any of
+/// its elements is constructed.
+BOOST_AUTO_TEST_CASE(max_sequence_size_bounds_members) {
+   constexpr uint32_t limit = raw_bounded_vectors::max_sequence_size;
    const auto too_long = [](const fc::exception& e) {
-      return e.to_detail_string().find("vector size 4 exceeds the maximum 3") != std::string::npos;
+      return e.to_detail_string().find("sequence size 4 exceeds the maximum 3") != std::string::npos;
    };
 
    raw_bounded_vectors value{std::vector<uint16_t>(limit), std::vector<raw_counted_element>(limit)};

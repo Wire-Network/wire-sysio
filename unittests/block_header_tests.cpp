@@ -29,7 +29,7 @@ block_header repack(const block_header& header, std::optional<size_t> size = {})
 
 /// The error for a vector of one more than `max` elements.
 fc_exception_message_contains too_long(uint32_t max) {
-   return fc_exception_message_contains(fmt::format("vector size {} exceeds the maximum {}", max + 1, max));
+   return fc_exception_message_contains(fmt::format("sequence size {} exceeds the maximum {}", max + 1, max));
 }
 
 } // anonymous namespace
