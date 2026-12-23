@@ -809,6 +809,12 @@ namespace sysio {
       /// bounds the bp gossip messages this session handles; only accessed from the connection strand
       message_rate_limiter    bp_gossip_rate_limiter{net_plugin_impl::bp_gossip_msg_burst,
                                                      net_plugin_impl::bp_gossip_msg_refill_interval};
+      /// Bounds the blocks this session may send during LIB catch-up that do not link and are past the range asked of
+      /// it. A peer that does not know this node is behind sends those less than block_state::recent_block_max_age old,
+      /// then each new one. Only accessed from the connection strand.
+      message_rate_limiter    unreached_block_limiter{
+         uint32_t(block_state::recent_block_max_age.count() / config::block_interval_us),
+         std::chrono::milliseconds(config::block_interval_ms)};
       std::atomic<time_point> last_vote_received;
       /// True once this peer may send ordinary frames to normal handlers.
       std::atomic<bool>       peer_authenticated{false};
@@ -1525,6 +1531,7 @@ namespace sysio {
       peer_syncing_from_us = false;
       block_status_monitor_.reset();
       bp_gossip_rate_limiter.reset();
+      unreached_block_limiter.reset();
       ++consecutive_immediate_connection_close;
       {
          fc::lock_guard g_conn( conn_mtx );
@@ -4533,8 +4540,9 @@ namespace sysio {
             boost::asio::post(c->strand, [c, id, blk_num=ptr->block_num(), close_mode, unlinkable]() {
                peer_dlog( p2p_blk_log, c, "rejected block {} {}", blk_num, id );
                // while catching up, a block past the range asked of the peer is one we have not reached: tell the peer
-               // where we are, without a penalty
-               if( unlinkable && my_impl->sync_master->is_lib_catchup() && blk_num > c->sync_last_requested_block ) {
+               // where we are, without a penalty up to the limit
+               if( unlinkable && my_impl->sync_master->is_lib_catchup() && blk_num > c->sync_last_requested_block &&
+                   c->unreached_block_limiter.try_consume( std::chrono::steady_clock::now() ) ) {
                   c->send_handshake();
                   return;
                }
