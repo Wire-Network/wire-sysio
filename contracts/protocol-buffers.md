@@ -101,6 +101,7 @@ Contracts with protobuf actions produce ABIs with version `sysio::abi/1.3`. The 
       {
         "name": "pbexample.proto",
         "package": "pbexample",
+        "syntax": "proto3",
         "messageType": [
           {
             "name": "Greeting",
@@ -124,9 +125,15 @@ Protobuf types use the naming convention `protobuf::package.MessageType`. For si
 When `abi_serializer::set_abi()` encounters a non-empty `protobuf_types` field:
 
 1. Parses the FileDescriptorSet JSON into a `google::protobuf::FileDescriptorSet`
-2. Refuses the ABI if a file defines types under `google.protobuf`, which is reserved for protobuf's own types. Contract messages cannot use the well-known types (`Timestamp`, `Any`, ...)
-3. Builds a `DescriptorPool` containing all message descriptors
+2. Refuses the ABI if
+   - a file is not proto3, or has a group, a type name without a leading dot (`.package.Message`), or a map entry that no map field uses. Compilers write none of these
+   - a file defines types under `google.protobuf`, which is reserved for protobuf's own types. Contract messages cannot use the well-known types (`Timestamp`, `Any`, ...)
+   - a message has more than 256 fields
+   - all files together define more than 1,024 messages, or have more than 256 KiB of file names and full names (`package.Message.field`, ...)
+3. Builds a `DescriptorPool` from the messages and enums. Services, extensions, reserved ranges and all options except `packed` and `map_entry` are ignored
 4. Creates a `DynamicMessageFactory` for runtime message construction
+
+`setabi` stores a refused ABI all the same. No action of that account can then be packed or decoded through it, including actions that do not use the refused file.
 
 When serializing/deserializing action data:
 
