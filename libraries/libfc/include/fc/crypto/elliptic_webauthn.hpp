@@ -19,6 +19,10 @@ class public_key {
       /// Most bytes a relying party ID may have. A DNS name has at most 253.
       static constexpr size_t max_rpid_size = 255;
 
+      /// Bytes of the largest packed key: the point, the user presence, the length prefix (two bytes from 128 up) and
+      /// the relying party ID.
+      static constexpr size_t max_packed_size = std::tuple_size_v<public_key_data_type> + 1 + 2 + max_rpid_size;
+
       //Used for base58 de/serialization
       using data_type = public_key;
       public_key serialize() const { return *this; }
@@ -86,6 +90,14 @@ class public_key {
 class signature {
    public:
       static constexpr bool is_recoverable = true;
+
+      /// Most bytes variable_size() may return for a signature read from text.
+      static constexpr size_t max_variable_size = 16'384;
+
+      /// Bytes of the largest packed signature read from text: the compact signature, a length prefix of up to three
+      /// bytes for each of the two variable-size parts, and those parts.
+      static constexpr size_t max_packed_size = sizeof(fc::crypto::r1::compact_signature) + 2 * 3 + max_variable_size;
+
       //used for base58 de/serialization
       using data_type = signature;
       signature serialize()const { return *this; }

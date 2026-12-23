@@ -3,19 +3,19 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 //
-// Pure-bytes base58 encode/decode adapted from Bitcoin Core's
-// src/base58.cpp. No OpenSSL BIGNUM dependency. The algorithm runs in
-// O(n*m) on small fixed-size keys/signatures, which is negligible in
-// practice and removes the per-call heap allocations OpenSSL's BIGNUM
-// path introduced.
+// Base58 encode/decode without OpenSSL BIGNUM. The text format, whitespace
+// handling and leading zeros follow Bitcoin Core's src/base58.cpp. The
+// conversions work on limbs of several digits or bytes.
 
 #include <fc/crypto/base58.hpp>
 #include <fc/exception/exception.hpp>
+#include <fc/int128.hpp>
 
 #include <boost/container/small_vector.hpp>
 
 #include <algorithm>
-#include <cassert>
+#include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -26,11 +26,20 @@ namespace {
 constexpr const char* b58_alphabet =
    "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-/// Inline capacity for the working buffer used inside encode/decode.
-/// Covers any input up to ~92 bytes without touching the heap; signatures
-/// are 65 bytes, public keys 33, private keys 32, so all production callers
-/// stay on the stack. Larger inputs fall back to a heap allocation.
-constexpr size_t b58_inline_capacity = 128;
+/// Limbs held without touching the heap: enough for 128 bytes in either direction. Signatures have 65 bytes, public
+/// keys 33 and private keys 32, each with a 4-byte checksum.
+constexpr size_t inline_limbs = 40;
+
+/// Digits converted at a time when decoding: 58^10 is the largest power of 58 a uint64_t holds.
+constexpr size_t digits_per_chunk = 10;
+
+/// Digits in one 32-bit limb when encoding, and the base such limbs have.
+constexpr size_t   digits_per_limb = 5;
+constexpr uint64_t limb_base       = 58ull * 58 * 58 * 58 * 58;
+
+/// Bytes converted at a time when encoding, and those between two yields.
+constexpr size_t bytes_per_chunk = 4;
+constexpr size_t bytes_per_yield = 64;
 
 /// Reverse lookup table: maps an ASCII byte to its base58 digit value, or -1
 /// if the byte is not a valid base58 character. Sized at 256 so any unsigned
@@ -56,109 +65,102 @@ constexpr int8_t b58_reverse[256] = {
 
 /// Encode the byte range [pbegin, pend) as a base58 string.
 ///
-/// Algorithm: treat the input as a big-endian unsigned integer and
-/// repeatedly divide by 58, collecting remainders as base58 digits.
-/// The division is implemented in-place on a working buffer that holds
-/// the partial quotient in base58. Leading zero bytes in the input are
-/// preserved as leading '1' characters in the output.
+/// The bytes are read as a big-endian integer into limbs of base 58^5, least significant first, four bytes at a time.
+/// Leading zero bytes become leading '1' characters.
 ///
-/// `yield` is invoked unconditionally on entry and again after the
-/// conversion loop, plus periodically inside the loop. A deadline-bound
-/// caller (abi_serializer with a deadline yield) can therefore interrupt
-/// even small key/signature encodes -- whose input length never reaches
-/// the in-loop yield cadence and whose leading-zero bytes are skipped
-/// before the loop -- and can abort the O(n*m) encode of an
-/// attacker-controlled large input partway through.
-std::string encode_base58(const char* pbegin, const char* pend,
-                          const fc::yield_function_t& yield) {
-   // Honor an already-expired deadline before doing any work. Small
-   // inputs (32/33/65-byte keys and signatures) and all-zero inputs
-   // would otherwise reach no yield site at all.
+/// `yield` is called on entry, every bytes_per_yield input bytes, and after the conversion.
+std::string encode_base58(const char* pbegin, const char* pend, const fc::yield_function_t& yield) {
    yield();
-   size_t zeroes = 0;
-   while (pbegin != pend && *pbegin == 0) {
-      ++pbegin;
-      ++zeroes;
-   }
-   const size_t size = fc::max_base58_size(static_cast<size_t>(pend - pbegin));
-   boost::container::small_vector<unsigned char, b58_inline_capacity> b58(size);
-   size_t length = 0;
-   size_t outer = 0;
-   while (pbegin != pend) {
-      if ((++outer & 0x3F) == 0) // every 64 input bytes
-         yield();
-      int carry = static_cast<unsigned char>(*pbegin);
-      size_t i = 0;
-      // b58 = b58 * 256 + carry, walking from least to most significant digit.
-      for (auto it = b58.rbegin(); (carry != 0 || i < length) && it != b58.rend(); ++it, ++i) {
-         carry += 256 * (*it);
-         *it = static_cast<unsigned char>(carry % 58);
-         carry /= 58;
+   const char* first = std::find_if(pbegin, pend, [](char c) { return c != 0; });
+   const size_t zeroes = static_cast<size_t>(first - pbegin);
+
+   boost::container::small_vector<uint32_t, inline_limbs> limbs;
+   limbs.reserve(fc::max_base58_size(static_cast<size_t>(pend - first)) / digits_per_limb + 1);
+   size_t since_yield = 0;
+   while (first != pend) {
+      const size_t bytes = std::min(bytes_per_chunk, static_cast<size_t>(pend - first));
+      uint64_t carry = 0;
+      for (size_t i = 0; i < bytes; ++i)
+         carry = carry << 8 | static_cast<unsigned char>(*first++);
+      // limbs = limbs * 256^bytes + chunk; a limb is below 2^30, so no step passes 64 bits.
+      for (uint32_t& limb : limbs) {
+         carry += static_cast<uint64_t>(limb) << (8 * bytes);
+         limb = static_cast<uint32_t>(carry % limb_base);
+         carry /= limb_base;
       }
-      assert(carry == 0);
-      length = i;
-      ++pbegin;
+      for (; carry != 0; carry /= limb_base)
+         limbs.push_back(static_cast<uint32_t>(carry % limb_base));
+
+      since_yield += bytes;
+      if (since_yield >= bytes_per_yield) {
+         yield();
+         since_yield = 0;
+      }
    }
-   // Final deadline checkpoint: the in-loop yield only fires on multiples
-   // of the cadence, so a deadline that expired late in a non-multiple
-   // length is observed here before the result propagates.
    yield();
-   auto it = b58.begin() + (size - length);
-   while (it != b58.end() && *it == 0)
-      ++it;
+
    std::string str;
-   str.reserve(zeroes + static_cast<size_t>(b58.end() - it));
-   str.assign(zeroes, '1');
-   while (it != b58.end())
-      str += b58_alphabet[*(it++)];
+   str.reserve(zeroes + limbs.size() * digits_per_limb);
+   for (uint32_t limb : limbs) {
+      for (size_t i = 0; i < digits_per_limb; ++i, limb /= 58)
+         str += b58_alphabet[limb % 58];
+   }
+   str.resize(str.find_last_not_of(b58_alphabet[0]) + 1);
+   str.append(zeroes, b58_alphabet[0]);
+   std::reverse(str.begin(), str.end());
    return str;
 }
 
-/// Decode a base58-encoded NUL-terminated string into a byte vector.
+/// Decode a base58-encoded NUL-terminated string into a byte vector. Whitespace around the digits is skipped.
 /// Returns false on invalid input (unknown character, trailing garbage).
 ///
-/// Mirrors encode_base58 in reverse: walks the input characters and
-/// builds the big-endian base256 representation by repeatedly
-/// multiplying the working buffer by 58 and adding the current digit.
+/// The digits are read into 64-bit limbs, least significant first, ten at a time.
 bool decode_base58(const char* psz, std::vector<unsigned char>& vch) {
    vch.clear();
    while (*psz && std::isspace(static_cast<unsigned char>(*psz)))
       ++psz;
    size_t zeroes = 0;
-   while (*psz == '1') {
+   while (*psz == b58_alphabet[0]) {
       ++zeroes;
       ++psz;
    }
-   const size_t psz_len = std::strlen(psz);
-   // log(58) / log(256) ~= 0.733, round up via *733/1000 + 1.
-   const size_t size = psz_len * 733 / 1000 + 1;
-   boost::container::small_vector<unsigned char, b58_inline_capacity> b256(size);
-   size_t length = 0;
+
+   boost::container::small_vector<uint64_t, inline_limbs> limbs;
    while (*psz && !std::isspace(static_cast<unsigned char>(*psz))) {
-      const int digit = b58_reverse[static_cast<unsigned char>(*psz)];
-      if (digit < 0)
-         return false;
-      int carry = digit;
-      size_t i = 0;
-      // b256 = b256 * 58 + carry.
-      for (auto it = b256.rbegin(); (carry != 0 || i < length) && it != b256.rend(); ++it, ++i) {
-         carry += 58 * (*it);
-         *it = static_cast<unsigned char>(carry % 256);
-         carry /= 256;
+      uint64_t scale = 1;
+      uint64_t chunk = 0;
+      for (size_t i = 0; i < digits_per_chunk && *psz && !std::isspace(static_cast<unsigned char>(*psz)); ++i, ++psz) {
+         const int digit = b58_reverse[static_cast<unsigned char>(*psz)];
+         if (digit < 0)
+            return false;
+         scale *= 58;
+         chunk = chunk * 58 + static_cast<uint64_t>(digit);
       }
-      assert(carry == 0);
-      length = i;
-      ++psz;
+      // limbs = limbs * scale + chunk
+      fc::uint128 carry = chunk;
+      for (uint64_t& limb : limbs) {
+         carry += static_cast<fc::uint128>(limb) * scale;
+         limb = static_cast<uint64_t>(carry);
+         carry >>= 64;
+      }
+      if (carry != 0)
+         limbs.push_back(static_cast<uint64_t>(carry));
    }
    while (std::isspace(static_cast<unsigned char>(*psz)))
       ++psz;
    if (*psz != 0)
       return false;
-   auto it = b256.begin() + (size - length);
-   vch.reserve(zeroes + static_cast<size_t>(b256.end() - it));
-   vch.assign(zeroes, 0x00);
-   while (it != b256.end())
-      vch.push_back(*(it++));
+
+   // Least significant byte first, then reversed.
+   vch.reserve(limbs.size() * sizeof(uint64_t) + zeroes);
+   for (uint64_t limb : limbs) {
+      for (size_t i = 0; i < sizeof(uint64_t); ++i, limb >>= 8)
+         vch.push_back(static_cast<unsigned char>(limb));
+   }
+   while (!vch.empty() && vch.back() == 0)
+      vch.pop_back();
+   vch.insert(vch.end(), zeroes, 0);
+   std::ranges::reverse(vch);
    return true;
 }
 

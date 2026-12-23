@@ -1,5 +1,4 @@
 #include <fc-lite/crypto/chain_types.hpp>
-#include <fc/crypto/base58.hpp>
 #include <fc/crypto/public_key.hpp>
 #include <fc/crypto/common.hpp>
 #include <fc/crypto/key_serdes.hpp>
@@ -9,25 +8,11 @@
 
 namespace fc::crypto {
 
-   namespace {
-      /// Bytes behind the base58 text of the largest public key, a WebAuthn key with the longest relying party ID: the
-      /// point, the user presence, the length prefix (two bytes from 128 up), the ID and the checksum.
-      constexpr size_t max_base58_key_bytes =
-         std::tuple_size_v<webauthn::public_key::public_key_data_type> + sizeof(webauthn::public_key::user_presence_t) +
-         2 + webauthn::public_key::max_rpid_size + sizeof(uint32_t);
-
-      /// Longest text from_string reads. Every other key type is shorter than a WebAuthn key.
-      constexpr size_t max_public_key_string_size =
-         std::string_view{"PUB_WA_"}.size() + fc::max_base58_size(max_base58_key_bytes);
-   }
-
    public_key public_key::recover( const signature& c, const sha256& digest ) {
       return public_key(std::visit([&](const auto& s) { return public_key::storage_type(s.recover(digest)); }, c._storage));
    }
 
    public_key public_key::from_string(const std::string& str, key_type type) {
-      FC_ASSERT(str.size() <= max_public_key_string_size, "Public key text has {} characters, the maximum is {}",
-                str.size(), max_public_key_string_size);
       switch (type) {
       case key_type::k1:
       case key_type::r1:
