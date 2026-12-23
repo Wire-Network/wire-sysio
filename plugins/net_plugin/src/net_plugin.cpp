@@ -1503,7 +1503,8 @@ namespace sysio {
 
    // called from connection strand
    void connection::_close( bool reconnect, bool shutdown ) {
-      if (socket_open)
+      const bool was_open = socket_is_open();
+      if (was_open)
          peer_ilog(p2p_conn_log, this, "closing");
       else
          peer_dlog(p2p_conn_log, this, "close called on already closed socket");
@@ -1552,8 +1553,8 @@ namespace sysio {
       bp_connection = bp_connection_type::non_bp;
       go_away_queued = false;
 
-      // if recently received a block from the connection then reset all connection block nacks
-      if (last_received_block_time.load() >= my_impl->last_block_received_time.load() - fc::seconds(3)) {
+      // if this connection recently received a block, or none has been received yet, reset all connection block nacks
+      if (was_open && last_received_block_time.load() >= my_impl->last_block_received_time.load() - fc::seconds(3)) {
          sync_manager::send_block_nack_resets();
       }
 
