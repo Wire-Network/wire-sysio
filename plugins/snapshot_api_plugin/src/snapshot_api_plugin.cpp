@@ -183,11 +183,10 @@ public:
             continue;
 
          try {
+            // Not validated, because that would hash every stored snapshot. A node validates the file it downloads.
             threaded_snapshot_reader reader(entry.path());
-            reader.load_index(); // fast - reads footer only
 
             // Extract metadata via snapshot_info
-            reader.return_to_header();
             auto info = snapshot_info(reader);
 
             auto block_num = info["head_block_id"].as<block_id_type>();

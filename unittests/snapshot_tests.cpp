@@ -250,6 +250,12 @@ namespace {
       out.write(footer.data(), footer.size());
    }
 
+   /// Opens the snapshot at `path` and verifies its hashes, as a snapshot load does.
+   void open_and_validate(const std::filesystem::path& path) {
+      threaded_snapshot_reader reader(path);
+      reader.validate();
+   }
+
    /// Requires that a snapshot whose section index was changed by `edit` is rejected with `expected_message`.
    void check_index_edit_rejected(const std::function<void(section_index&)>& edit,
                                   const std::string& expected_message) {
@@ -259,10 +265,10 @@ namespace {
 
       // Rewriting the index unchanged keeps the file valid.
       edit_section_index(path, [](section_index&) {});
-      BOOST_CHECK_NO_THROW(threaded_snapshot_reader{path});
+      BOOST_CHECK_NO_THROW(open_and_validate(path));
 
       edit_section_index(path, edit);
-      BOOST_CHECK_EXCEPTION(threaded_snapshot_reader{path}, snapshot_exception,
+      BOOST_CHECK_EXCEPTION(open_and_validate(path), snapshot_exception,
                             fc_exception_message_contains(expected_message));
    }
 
@@ -301,6 +307,27 @@ BOOST_AUTO_TEST_CASE(snapshot_root_hash_covers_name_row_count_and_data)
       integrity_writer.finalize();
       BOOST_CHECK_EQUAL(integrity_writer.get_integrity_hash().str(), expected_root);
    }
+}
+
+// Opening a snapshot reads the stored root hash without checking the data; validate() checks it.
+BOOST_AUTO_TEST_CASE(snapshot_hashes_checked_by_validate)
+{
+   fc::temp_directory tmp_dir;
+   const std::filesystem::path path = tmp_dir.path() / "damaged_data.bin";
+   const fc::crypto::blake3 root_hash = write_test_snapshot(path);
+   BOOST_CHECK_NO_THROW(open_and_validate(path));
+
+   // Overwrite the first byte of section data, which follows the magic and version.
+   {
+      std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+      file.seekp(2 * sizeof(uint32_t));
+      file.put('\xff');
+   }
+
+   threaded_snapshot_reader reader(path);
+   BOOST_CHECK_EQUAL(reader.get_root_hash().str(), root_hash.str());
+   BOOST_CHECK_EXCEPTION(reader.validate(), snapshot_exception,
+                         fc_exception_message_contains(section_hash_mismatch));
 }
 
 BOOST_AUTO_TEST_CASE(snapshot_section_name_change_rejected)

@@ -38,9 +38,21 @@ def test_success():
 def test_failure():
     assert(None == Utils.processSysioUtilCmd("snapshot info nonexistentfile.bin", "do snap info"))
 
+def test_damaged_snapshot():
+    """Snapshot info refuses a file whose data does not match its hashes."""
+    with gzip.open(expected_results[0]['file'], 'rb') as compressed_snap_file:
+        contents = bytearray(compressed_snap_file.read())
+    contents[len(contents) // 2] ^= 0xff
+    with tempfile.NamedTemporaryFile('wb') as damaged_snap_file:
+        damaged_snap_file.write(contents)
+        damaged_snap_file.flush()
+        os.fsync(damaged_snap_file.fileno())
+        assert(None == Utils.processSysioUtilCmd(f"snapshot info {damaged_snap_file.name}", "do snap info"))
+
 try:
     test_success()
     test_failure()
+    test_damaged_snapshot()
 
     testSuccessful=True
 except Exception as e:

@@ -478,12 +478,10 @@ threaded_snapshot_reader::threaded_snapshot_reader(const std::filesystem::path& 
   mapped_snap(snapshot_file, boost::interprocess::read_only),
   mapped_snap_addr((char*)mapped_snap.get_address())
 {
-   validate();
+   load_index();
 }
 
 void threaded_snapshot_reader::load_index() {
-   if(index_loaded_)
-      return;
    try {
       const uint64_t file_size = mapped_snap.get_size();
       // header = magic(uint32) + version(uint32), footer = num_sections(uint32) + root_hash(blake3) + index_offset(uint64)
@@ -527,7 +525,6 @@ void threaded_snapshot_reader::load_index() {
       SYS_ASSERT(num_sections <= max_num_sections, snapshot_exception,
                  "Snapshot claims {} sections, maximum is {}", num_sections, max_num_sections);
 
-      section_index_.clear();
       section_index_.reserve(num_sections);
 
       for(uint32_t i = 0; i < num_sections; i++) {
@@ -572,16 +569,12 @@ void threaded_snapshot_reader::load_index() {
                        section_index_[i].name, section_index_[j].name);
          }
       }
-
-      index_loaded_ = true;
    } FC_LOG_AND_RETHROW()
 }
 
 void threaded_snapshot_reader::validate() {
    if(validated_)
       return;
-
-   load_index();
 
    try {
       // Verify per-section hashes by re-hashing each section's data from mmap
@@ -608,8 +601,6 @@ bool threaded_snapshot_reader::has_section(const std::string& section_name) cons
 }
 
 void threaded_snapshot_reader::set_section(const string& section_name) {
-   SYS_ASSERT(index_loaded_, snapshot_exception, "Snapshot index must be loaded before reading sections");
-
    for(const auto& entry : section_index_) {
       if(entry.name == section_name) {
          cur_row = 0;
@@ -668,8 +659,6 @@ size_t threaded_snapshot_reader::section_row_count() const {
 }
 
 size_t threaded_snapshot_reader::total_row_count() {
-   SYS_ASSERT(index_loaded_, snapshot_exception, "Snapshot index must be loaded before querying row count");
-
    size_t total = 0;
    for(const auto& entry : section_index_) {
       total += entry.row_count;

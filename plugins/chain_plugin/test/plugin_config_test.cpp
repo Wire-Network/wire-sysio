@@ -49,6 +49,7 @@ constexpr auto read_mode_option_name = "--read-mode";
 constexpr auto snapshot_without_attestation_table_filename =
    "snapshot-without-attestation-table.bin";
 constexpr auto valid_snapshot_filename = "snapshot-with-valid-attestation.bin";
+constexpr auto damaged_snapshot_filename = "snapshot-with-damaged-data.bin";
 constexpr auto unconfigured_snapshot_filename = "snapshot-without-enabled-attestation.bin";
 constexpr auto unscheduled_snapshot_filename = "snapshot-at-unscheduled-height.bin";
 constexpr auto tampered_snapshot_filename = "snapshot-with-rewritten-config.bin";
@@ -270,6 +271,11 @@ void drop_reversible_blocks(const std::string& blocks_dir) {
 /** Return the pending-attestation marker path in the default state directory of `node_dir`. */
 std::filesystem::path pending_attestation_marker(const std::string& node_dir) {
    return std::filesystem::path{node_dir} / "state" / sysio::snapshot_attestation_pending_filename;
+}
+
+/** Path of the chain state database under a node's data directory. */
+std::filesystem::path shared_memory_file(const std::string& node_dir) {
+   return std::filesystem::path{node_dir} / sysio::chain::config::default_state_dir_name / "shared_memory.bin";
 }
 
 /** Initialize chain_plugin on existing directories without a snapshot, as a plain restart does. */
@@ -722,6 +728,77 @@ BOOST_FIXTURE_TEST_CASE(
    // Verified state carries no pending marker, so a plain restart reuses it.
    BOOST_CHECK(!std::filesystem::exists(pending_attestation_marker(node_path)));
    BOOST_CHECK(restart_chain_plugin(source_blocks_path, node_path) == sysio::chain::exit_code::SUCCESS);
+}
+
+/**
+ * A snapshot that does not match its hashes, or the root hash its endpoint advertised, is rejected before any state is
+ * created. A rejected download is deleted, so a retry on the same directories succeeds; a local file is kept.
+ */
+BOOST_FIXTURE_TEST_CASE(chain_plugin_rejects_damaged_snapshot_before_creating_state,
+                       snapshot_attest_test_support::snapshot_attest_fixture) {
+   set_snap_config(snapshot_attest_test_support::single_provider_minimum,
+                   snapshot_attest_test_support::test_block_spacing);
+   control->abort_block();
+   const auto snapshot_block_num = control->head().block_num();
+
+   fc::temp_directory snapshot_dir;
+   const auto intact_path = snapshot_dir.path() / valid_snapshot_filename;
+   const auto damaged_path = snapshot_dir.path() / damaged_snapshot_filename;
+   const auto snapshot_root_hash = write_chain_plugin_snapshot(*control, intact_path);
+   std::filesystem::copy_file(intact_path, damaged_path);
+   {
+      // Overwrite one byte in the middle of the section data; the index and footer stay intact.
+      std::fstream damaged(damaged_path, std::ios::binary | std::ios::in | std::ios::out);
+      const auto position = static_cast<std::streamoff>(std::filesystem::file_size(damaged_path) / 2);
+      damaged.seekg(position);
+      const char original = static_cast<char>(damaged.get());
+      damaged.seekp(position);
+      damaged.put(static_cast<char>(~original));
+   }
+   extend_block_log_past_snapshot(*this);
+   const auto source_blocks_path = get_config().blocks_dir.string();
+   validate_and_close();
+   drop_reversible_blocks(source_blocks_path);
+
+   fc::temp_directory node_dir;
+   const auto node_path = node_dir.path().string();
+   const auto initializes = [&](const char* option_name, const std::string& option_value) {
+      sysio::chain::application exe({.enable_resource_monitor = false});
+      std::array args{
+         chain_plugin_test_program_name,
+         option_name, option_value.c_str(),
+         blocks_dir_option_name, source_blocks_path.c_str(),
+         config_dir_option_name, node_path.c_str(),
+         data_dir_option_name, node_path.c_str(),
+      };
+      return exe.init<sysio::chain_plugin>(args.size(), const_cast<char**>(args.data()))
+             == sysio::chain::exit_code::SUCCESS;
+   };
+
+   BOOST_CHECK(!initializes(snapshot_option_name, damaged_path.string()));
+   BOOST_CHECK(std::filesystem::exists(damaged_path));
+   BOOST_CHECK(!std::filesystem::exists(shared_memory_file(node_path)));
+
+   const auto download_path = node_dir.path() / "snapshots"
+                              / ("snapshot-bootstrap-" + std::to_string(snapshot_block_num) + ".bin");
+   struct endpoint_case {
+      std::string             description;
+      std::filesystem::path   served_path;
+      fc::crypto::blake3      advertised_root_hash;
+      bool                    accepted;
+   };
+   for (const auto& endpoint_case : {
+           endpoint_case{"damaged data", damaged_path, snapshot_root_hash, false},
+           endpoint_case{"other root hash", intact_path, fc::crypto::blake3(other_snapshot_hash), false},
+           endpoint_case{"intact", intact_path, snapshot_root_hash, true}}) {
+      BOOST_TEST_CONTEXT(endpoint_case.description) {
+         snapshot_endpoint_server endpoint(snapshot_block_num, endpoint_case.advertised_root_hash,
+                                           endpoint_case.served_path);
+         BOOST_CHECK_EQUAL(initializes(snapshot_endpoint_option_name, endpoint.url()), endpoint_case.accepted);
+         BOOST_CHECK_EQUAL(std::filesystem::exists(download_path), endpoint_case.accepted);
+         BOOST_CHECK_EQUAL(std::filesystem::exists(shared_memory_file(node_path)), endpoint_case.accepted);
+      }
+   }
 }
 
 /** An auto-fetch refuses to start over retained reversible blocks, and starts once only the block log remains. */

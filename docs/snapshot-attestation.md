@@ -94,7 +94,7 @@ Key points:
   for direct section lookup.
 - An "integrity hash" path computes the same root hash with no file I/O, for cheap periodic
   self-checks.
-- BLAKE3 is provided by the LLVM build already linked into the tree; no new dependency.
+- BLAKE3 is provided by the standalone `blake3` library from vcpkg.
 
 The format, its design rationale, the rejected alternatives, and benchmark results are
 documented in `docs/snapshot-benchmarks.md`.

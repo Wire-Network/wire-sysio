@@ -516,7 +516,8 @@ namespace sysio { namespace chain {
    /**
     * Memory-mapped snapshot reader for v1 format.
     *
-    * Parses the section index on validate() for O(1) section lookup.
+    * The constructor reads the header, footer and section index. It does not verify any hash: call validate() before
+    * loading state from the snapshot.
     * Thread-local datastream state allows multiple threads to read different
     * sections concurrently from the same memory-mapped file.
     */
@@ -524,6 +525,7 @@ namespace sysio { namespace chain {
       public:
          explicit threaded_snapshot_reader(const std::filesystem::path& snapshot_path);
 
+         /// Verifies the section hashes and the root hash, reading the whole file. Does nothing once it has succeeded.
          void validate() override;
          void set_section( const string& section_name ) override;
          bool read_row( detail::abstract_snapshot_row_reader& row_reader ) override;
@@ -536,21 +538,19 @@ namespace sysio { namespace chain {
 
          bool has_section( const std::string& section_name ) const override;
 
-         /// Parse header, footer, and section index without verifying hashes.
-         /// Sufficient for lightweight operations like chain_id extraction.
-         void load_index();
-
-         /// Returns the root hash read from the file header (valid after validate()).
+         /// Returns the root hash stored in the file footer, which validate() checks against the sections.
          fc::crypto::blake3 get_root_hash() const { return root_hash_; }
 
       private:
+         /// Reads the header, footer and section index.
+         void load_index();
+
          fc::random_access_file                   snapshot_file;
          const boost::interprocess::mapped_region mapped_snap;
          const char* const                        mapped_snap_addr;
 
          std::vector<snapshot_section_entry>       section_index_;
          fc::crypto::blake3                       root_hash_;
-         bool                                     index_loaded_ = false;
          bool                                     validated_ = false;
 
          thread_local inline static fc::datastream<const char*> ds = fc::datastream<const char*>(nullptr, 0);
