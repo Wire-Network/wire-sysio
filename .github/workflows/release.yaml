@@ -114,7 +114,7 @@ jobs:
       # build-metadata.json is TRANSPORT metadata from the linux tag build (the
       # wire-cdt release the build actually installed) — read it, then remove it
       # so the verify suite, the checksums list and `gh release upload dist/*`
-      # all see exactly the seven-package set they always have.
+      # all see exactly the five-package set.
       - name: Extract build metadata
         id: metadata
         run: |
@@ -240,15 +240,13 @@ jobs:
           # `sha256sum dist/*` would write `dist/`-prefixed paths into the file
           # (useless to a downloader running `sha256sum -c` next to the assets)
           # and would depend on glob order to avoid hashing the checksums file
-          # itself. Seven package assets + two version manifests + this file =
-          # the ten release assets.
+          # itself. Five package assets + two version manifests + this file =
+          # the eight release assets.
           (
             cd dist
             sha256sum \
               "wire-sysio_${version}_amd64.deb" \
-              "wire-sysio-dev_${version}_amd64.deb" \
               "wire-sysio-${version}-x86_64.rpm" \
-              "wire-sysio-dev-${version}-x86_64.rpm" \
               "wire-sysio-${version}-x86_64.tar.gz" \
               "wire-sysio-${version}-macos-arm64.tar.gz" \
               "wire-sysio-system-contracts-${version}.tar.gz" \

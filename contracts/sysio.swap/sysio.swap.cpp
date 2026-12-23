@@ -1,5 +1,13 @@
 #include <sysio.swap/sysio.swap.hpp>
 #include <sysio.swap/utils.hpp>
+#include <sysio.synd/sysio.synd.hpp>
+#include <sysio.liq/sysio.liq.hpp>
+#include <sysio.chains/sysio.chains.hpp>
+#include <sysio.authex/sysio.authex.hpp>
+#include <sysio/opp/attestations/attestations.pb.hpp>
+#include <zpp_bits.h>
+#include <sysio/crypto.hpp>
+#include <limits>
 #include <tuple>
 
 namespace {
@@ -180,6 +188,285 @@ void swap::exchange( name user, symbol_code pair_token,
     auto ext_asset_out = process_exch(pair_token, ext_asset_in, min_expected);
     add_signed_ext_balance(user, -ext_asset_in);
     add_signed_ext_balance(user, ext_asset_out);
+}
+
+namespace {
+    void commit_order_terms(name contract, name holder, name keeper, uint64_t grant_version, uint64_t id,
+                            asset input, asset min_return, uint64_t max_fee,
+                            opp::swap_order::order_settlement& destination) {
+        // Zero the commitment field before hashing the immutable terms in ABI order.
+        destination.terms_id.assign(32, 0);
+        const auto bytes = pack(std::make_tuple(contract, holder, keeper, grant_version, id,
+                                               input, min_return, max_fee, destination));
+        const auto digest = sha256(bytes.data(), bytes.size()).extract_as_byte_array();
+        destination.terms_id.assign(digest.begin(), digest.end());
+    }
+
+    void validate_order(uint64_t id, asset input, asset min_return, const opp::swap_order::order_settlement& destination) {
+        check(id != 0, "swap order: id must be nonzero");
+        check(input.is_valid() && input.amount > 0, "swap order: invalid input");
+        check(min_return.is_valid() && min_return.amount > 0, "swap order: invalid minimum return");
+        check(input.symbol.code() != min_return.symbol.code(), "swap order: identical tokens");
+        using namespace opp::swap_order;
+        const bool solana = destination.linked_key.size() == solana_key_size &&
+                            destination.token_account.size() == 32 && destination.pool.size() == 32;
+        const bool ethereum = destination.linked_key.size() == ethereum_key_size &&
+                              destination.token_account.empty() && destination.pool.empty();
+        check(solana || ethereum, "swap order: invalid settlement keys");
+        check(destination.min_native > 0, "swap order: invalid native minimum");
+        check(destination.deadline > current_time_point().sec_since_epoch(), "swap order: expired");
+        const liq::stats tokens(synd::LIQ_ACCOUNT);
+        const auto source = tokens.try_get(liq::symbol_key{input.symbol.code().raw()});
+        check(source && source->supply.symbol == input.symbol, "swap order: source token is not registered");
+        const auto chain_kind = chains::outpost_kind_of(liq::CHAINS_ACCOUNT, source->chain_code);
+        const bool to_solana = destination.linked_key.size() == opp::swap_order::solana_key_size;
+        const auto expected_source = to_solana ? opp::types::CHAIN_KIND_EVM : opp::types::CHAIN_KIND_SVM;
+        check(chain_kind == expected_source, "swap order: source and destination must be different families");
+        const auto target = tokens.try_get(liq::symbol_key{min_return.symbol.code().raw()});
+        check(target && target->supply.symbol == min_return.symbol, "swap order: return token is not registered");
+        const auto expected_target = to_solana ? opp::types::CHAIN_KIND_SVM : opp::types::CHAIN_KIND_EVM;
+        check(chains::outpost_kind_of(liq::CHAINS_ACCOUNT, target->chain_code) == expected_target,
+              "swap order: return token does not match the destination chain family");
+    }
+}
+
+void swap::authorder(name holder, uint64_t id, asset input, asset min_return,
+                     uint64_t max_fee, opp::swap_order::order_settlement destination) {
+    using namespace opp::swap_order;
+    require_auth(permission_level{holder, "active"_n});
+    validate_order(id, input, min_return, destination);
+    // An empty keeper and zero grant version distinguish direct holder authorization.
+    commit_order_terms(get_self(), holder, name{}, 0, id, input, min_return, max_fee, destination);
+    orders(get_self(), holder.value).emplace(holder, order_key{id},
+        order_record{input, min_return, max_fee, std::move(destination), state::pending, asset{0, min_return.symbol}, 0},
+        "swap order: id already used");
+}
+
+void swap::allowswap(name holder, name keeper) {
+    using namespace opp::swap_order;
+    require_auth(permission_level{holder, "active"_n});
+    check(keeper == name{} || is_account(keeper), "swap order: keeper does not exist");
+    keeper_grants grants(get_self());
+    const holder_key k{holder};
+    if (grants.try_get(k)) {
+        grants.modify(name{}, k, [&](auto& grant) {
+            check(grant.version < std::numeric_limits<uint64_t>::max(), "swap order: grant exhausted");
+            grant.keeper = keeper;
+            ++grant.version;
+        });
+    } else {
+        grants.emplace(holder, k, keeper_grant{keeper, 1});
+    }
+}
+
+void swap::proposeord(name holder, name keeper, uint64_t id, asset input, asset min_return,
+                      uint64_t max_fee, opp::swap_order::order_settlement destination) {
+    using namespace opp::swap_order;
+    require_auth(keeper);
+    const auto grant = keeper_grants(get_self()).get(holder_key{holder}, "swap order: no keeper grant");
+    check(grant.keeper == keeper, "swap order: keeper is not authorized");
+    validate_order(id, input, min_return, destination);
+    commit_order_terms(get_self(), holder, keeper, grant.version, id, input, min_return, max_fee, destination);
+    const auto origin_kind = destination.linked_key.size() == solana_key_size
+        ? opp::types::CHAIN_KIND_EVM : opp::types::CHAIN_KIND_SVM;
+    authex::links_t links(synd::AUTHEX_ACCOUNT);
+    auto by_namechain = links.get_index<"bynamechain"_n>();
+    const auto origin = by_namechain.find(to_namechain_key(holder, origin_kind));
+    check(origin != by_namechain.end(), "swap order: source wallet is not linked");
+    const auto source_key = pubkey_to_bytes(origin->pub_key);
+    check(authex::funding_account_by_key(synd::AUTHEX_ACCOUNT, origin_kind, source_key) == holder,
+          "swap order: holder is not the source wallet funding account");
+    auto order = order_record{input, min_return, max_fee, std::move(destination), state::proposed,
+                              asset{0, min_return.symbol}, grant.version};
+    order.source_key = source_key;
+    orders(get_self(), holder.value).emplace(keeper, order_key{id}, order,
+                                            "swap order: id already used");
+}
+
+void swap::onsrcorder(name holder, uint64_t id, uint64_t chain_code, std::vector<char> terms_id,
+                      uint64_t credited, uint64_t token_code, std::vector<char> source_key) {
+    using namespace opp::swap_order;
+    require_sender(synd::MSGCH_ACCOUNT);
+    orders book(get_self(), holder.value);
+    const auto drop = [&](std::string_view reason) {
+        print("sysio.swap::onsrcorder: DROP order approval holder=", holder, " id=", id, " -- ", reason, "\n");
+    };
+    const auto order = book.try_get(order_key{id});
+    if (!order || order->status != state::proposed || order->destination.terms_id != terms_id) {
+        return drop("no matching proposed order");
+    }
+    if (order->destination.deadline <= current_time_point().sec_since_epoch()) return drop("order expired");
+    if (credited < static_cast<uint64_t>(order->input.amount)) return drop("credit below order input");
+    if (order->source_key != source_key) return drop("wrong source wallet");
+    const auto grant = keeper_grants(get_self()).try_get(holder_key{holder});
+    if (!grant || grant->keeper == name{} || grant->version != order->grant_version) {
+        return drop("keeper grant revoked");
+    }
+    const auto input = liq::stats(synd::LIQ_ACCOUNT).try_get(liq::symbol_key{order->input.symbol.code().raw()});
+    if (!input || input->chain_code.value != chain_code || input->token_code.value != token_code ||
+        input->supply.symbol != order->input.symbol) return drop("wrong source chain or token");
+    // Only an existing, keeper-funded row changes. A bad or duplicate approval cannot block consensus.
+    book.modify(name{}, order_key{id}, [](auto& data) { data.status = state::pending; });
+}
+
+void swap::onsrcupdate(name holder, uint64_t id, uint64_t chain_code, std::vector<char> terms_id,
+                       std::vector<char> source_key, uint64_t revision, uint64_t min_return,
+                       uint64_t min_native, bool cancelled) {
+    using namespace opp::swap_order;
+    require_sender(synd::MSGCH_ACCOUNT);
+    orders book(get_self(), holder.value);
+    const auto drop = [&](std::string_view reason) {
+        print("sysio.swap::onsrcupdate: DROP order update holder=", holder, " id=", id, " -- ", reason, "\n");
+    };
+    const auto order = book.try_get(order_key{id});
+    if (!order || order->destination.terms_id != terms_id || order->source_key != source_key)
+        return drop("wrong order or source wallet");
+    if (order->status == state::cancelled || order->conversion_cancelled || revision <= order->revision)
+        return drop("terminal order or stale revision");
+    if (order->destination.deadline <= current_time_point().sec_since_epoch()) return drop("order expired");
+    const auto input = liq::stats(synd::LIQ_ACCOUNT).try_get(liq::symbol_key{order->input.symbol.code().raw()});
+    if (!input || input->chain_code.value != chain_code) return drop("wrong source chain");
+
+    const bool executed = order->status == state::executed;
+    if (!cancelled && (min_return == 0 || min_native == 0 ||
+        min_return > static_cast<uint64_t>(order->min_return.amount) ||
+        min_native > order->destination.min_native))
+        return drop("threshold revision may only lower a minimum");
+    if (!cancelled && min_native == order->destination.min_native &&
+        (executed || min_return == static_cast<uint64_t>(order->min_return.amount)))
+        return drop("revision does not lower an applicable minimum");
+
+    // Updating depot state must not depend on outbound queue capacity. The keeper emits
+    // the latest snapshot in a separate action once it sees the accepted revision.
+    book.modify(name{}, order_key{id}, [&](auto& current) {
+        current.revision = revision;
+        current.conversion_queued = false;
+        if (cancelled) {
+            if (executed) current.conversion_cancelled = true;
+            else current.status = state::cancelled;
+        } else {
+            if (!executed) current.min_return.amount = static_cast<int64_t>(min_return);
+            current.destination.min_native = min_native;
+        }
+    });
+}
+
+void swap::emitconv(name holder, uint64_t id) {
+    using namespace opp::swap_order;
+    orders book(get_self(), holder.value);
+    const auto order = book.get(order_key{id}, "swap order: order not found");
+    check(order.status == state::executed && order.conversion_amount > 0, "swap order: no conversion authorized");
+    check(!order.conversion_queued, "swap order: revision already queued");
+    check(order.destination.deadline > current_time_point().sec_since_epoch(), "swap order: expired");
+    const auto output = liq::stats(synd::LIQ_ACCOUNT).get(liq::symbol_key{order.output.symbol.code().raw()},
+                                                   "swap order: output token is not registered");
+    const auto chain_kind = chains::outpost_kind_of(liq::CHAINS_ACCOUNT, output.chain_code);
+    check(chain_kind.has_value(), "swap order: destination chain is not registered");
+
+    opp::attestations::AutoConvertLIQ message;
+    message.terms_id = order.destination.terms_id;
+    message.revision = order.revision;
+    message.chain_code = output.chain_code.value;
+    message.user = opp::types::ChainAddress{*chain_kind, order.destination.linked_key};
+    message.input = opp::types::TokenAmount{output.token_code.value, order.conversion_amount};
+    message.token_account = order.destination.token_account;
+    message.pool = order.destination.pool;
+    message.min_native = order.destination.min_native;
+    message.deadline = order.destination.deadline;
+    message.cancelled = order.conversion_cancelled;
+    std::vector<char> data;
+    auto out = zpp::bits::out{data, zpp::bits::no_size{}};
+    check(out(message) == zpp::bits::errc{}, "swap order: cannot encode conversion");
+    book.modify(name{}, order_key{id}, [](auto& row) { row.conversion_queued = true; });
+    action(permission_level{get_self(), "active"_n}, synd::MSGCH_ACCOUNT, "queueout"_n,
+           std::make_tuple(output.chain_code.value, opp::types::ATTESTATION_TYPE_AUTO_CONVERT_LIQ,
+                           std::move(data))).send();
+}
+
+void swap::cancelorder(name holder, uint64_t id) {
+    using namespace opp::swap_order;
+    orders book(get_self(), holder.value);
+    const auto order = book.get(order_key{id}, "swap order: order not found");
+    if (order.destination.deadline <= current_time_point().sec_since_epoch()) {
+        // Every origin commitment includes the deadline. A later proposal using this id
+        // has different terms, and the old approval cannot activate it.
+        check(order.status != state::exchanging && order.status != state::returning,
+              "swap order: settlement in progress");
+        book.erase(order_key{id});
+        return;
+    }
+    require_auth(permission_level{holder, "active"_n});
+    if (order.status == state::executed && order.grant_version == 0) {
+        check(!order.conversion_cancelled, "swap order: conversion already cancelled");
+        book.modify(name{}, order_key{id}, [](auto& row) {
+            ++row.revision;
+            row.conversion_cancelled = true;
+            row.conversion_queued = false;
+        });
+        return;
+    }
+    check(order.status == state::pending || order.status == state::proposed,
+          "swap order: order is not pending");
+    book.modify(name{}, order_key{id}, [](auto& row) { row.status = state::cancelled; });
+}
+
+void swap::execorder(name holder, uint64_t id) {
+    using namespace opp::swap_order;
+    require_clear();
+    orders book(get_self(), holder.value);
+    const auto order = book.get(order_key{id}, "swap order: order not found");
+    check(order.status == state::pending, "swap order: order is not pending");
+    check(order.destination.deadline > current_time_point().sec_since_epoch(), "swap order: expired");
+    const auto grant_version = order.grant_version;
+    if (grant_version != 0) {
+        const auto grant = keeper_grants(get_self()).try_get(holder_key{holder});
+        check(grant && grant->keeper != name{} && grant->version == grant_version,
+              "swap order: grant revoked");
+        if (!has_auth(holder)) require_auth(grant->keeper);
+    } else {
+        require_auth(holder);
+    }
+    const auto system_token = configured().system_token;
+    const auto input = liq::stats(synd::LIQ_ACCOUNT).get(liq::symbol_key{order.input.symbol.code().raw()},
+                                                 "swap order: input token is not registered");
+    const auto bridge = process_exch(input.pair_symbol, extended_asset{order.input, synd::LIQ_ACCOUNT},
+                                     asset{1, system_token.get_symbol()});
+    check(bridge.get_extended_symbol() == system_token, "swap order: unexpected bridge token");
+    book.modify(name{}, order_key{id}, [](auto& data) { data.status = state::exchanging; });
+
+    const permission_level authority{get_self(), "active"_n};
+    action(authority, synd::LIQ_ACCOUNT, order_move_action, std::make_tuple(holder, id)).send();
+    action(authority, get_self(), order_finish_action, std::make_tuple(holder, id, bridge)).send();
+}
+
+void swap::finishorder(name holder, uint64_t id, extended_asset bridge) {
+    using namespace opp::swap_order;
+    require_sender(get_self());
+    orders book(get_self(), holder.value);
+    const auto order = book.get(order_key{id}, "swap order: order not found");
+    check(order.status == state::exchanging, "swap order: first leg has not run");
+    const auto output = liq::stats(synd::LIQ_ACCOUNT).get(liq::symbol_key{order.min_return.symbol.code().raw()},
+                                                  "swap order: output token is not registered");
+    const auto purchased = process_exch(output.pair_symbol, bridge, order.min_return);
+    check(purchased.contract == synd::LIQ_ACCOUNT, "swap order: unexpected output contract");
+    book.modify(name{}, order_key{id}, [&](auto& data) {
+        data.output = purchased.quantity;
+        data.status = state::returning;
+    });
+
+    const permission_level authority{get_self(), "active"_n};
+    action(authority, synd::LIQ_ACCOUNT, order_move_action, std::make_tuple(holder, id)).send();
+    action(authority, liq::SYND_ACCOUNT, order_return_action, std::make_tuple(holder, id)).send();
+}
+
+void swap::doneorder(name holder, uint64_t id, int64_t amount) {
+    using namespace opp::swap_order;
+    require_sender(liq::SYND_ACCOUNT);
+    orders(get_self(), holder.value).modify(name{}, order_key{id}, [&](auto& order) {
+        check(order.status == state::returning, "swap order: second leg has not run");
+        order.conversion_amount = amount;
+        order.status = state::executed;
+    });
 }
 
 int64_t swap::quote_out(int64_t pool_in, int64_t pool_out, int64_t amount_in, int fee) {

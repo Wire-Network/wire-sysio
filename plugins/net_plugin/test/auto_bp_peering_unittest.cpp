@@ -513,6 +513,27 @@ BOOST_AUTO_TEST_CASE(test_configured_bp_ipv6_peer_address) {
    BOOST_CHECK_EQUAL(sorted(plugin.gossip_bp_addresses_to_drop()), (std::vector<std::string>{ unscheduled }));
 }
 
+/// A scheduled producer gossiped after the schedule became active is not pruned, although active_bps does not hold it
+/// until the bp peers are next dialed.
+BOOST_AUTO_TEST_CASE(test_scheduled_gossip_bp_not_dropped) {
+   mock_net_plugin plugin;
+   const std::string port = leased_port();
+   const std::string scheduled = "192.0.2.1:" + port, unscheduled = "192.0.2.2:" + port;
+   plugin.set_bp_producer_peers({ "proda,192.0.2.3:" + port + ",192.0.2.3" });
+   plugin.connections.resolve_and_connect = [](std::string host, std::string p2p_address) {};
+   plugin.lib_catchup = false;
+   plugin.on_active_schedule(test_schedule1);
+
+   {
+      fc::lock_guard g(plugin.gossip_bps.mtx);
+      BOOST_REQUIRE(plugin.gossip_bps.index.insert(gossip_peer("prodk"_n, scheduled, "192.0.2.1")).second);
+      BOOST_REQUIRE(plugin.gossip_bps.index.insert(gossip_peer("prodt"_n, unscheduled, "192.0.2.2")).second);
+   }
+
+   BOOST_CHECK(!plugin.get_active_bps().contains("prodk"_n));
+   BOOST_CHECK_EQUAL(sorted(plugin.gossip_bp_addresses_to_drop()), (std::vector<std::string>{ unscheduled }));
+}
+
 BOOST_AUTO_TEST_CASE(test_mark_inbound_configured_bp_by_address) {
    using bp_type = mock_connection::bp_connection_type;
    mock_net_plugin plugin;

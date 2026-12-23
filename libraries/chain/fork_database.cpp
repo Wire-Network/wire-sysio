@@ -9,8 +9,12 @@
 #include <fc/io/fstream.hpp>
 #include <fc/io/cfile.hpp>
 #include <fmt/format.h>
+#include <algorithm>
+#include <deque>
 #include <fstream>
+#include <limits>
 #include <mutex>
+#include <vector>
 
 namespace sysio::chain {
    using boost::multi_index_container;
@@ -72,6 +76,18 @@ namespace sysio::chain {
       block_timestamp_type   pending_savanna_lib_timestamp; // cached timestamp of pending_savanna_lib block
       fork_multi_index_type  index;
 
+      /// Ids of the blocks on the pending Savanna LIB's branch, from the block after the root up to the pending LIB,
+      /// oldest first; pending_lib_branch[i] is block pending_lib_branch_first_num + i. With it, fetch_branch(pending
+      /// LIB, b) tells whether `b` is on that branch with one lookup instead of a walk through every block between the
+      /// pending LIB and the root. log_irreversible asks after each block applied, and during sync the pending LIB
+      /// runs far ahead of the applied head, so the walk made catching up quadratic in the blocks awaiting apply.
+      /// A block's ancestors never change, so the ids stay true while their blocks are in the index: the branch is
+      /// extended as the pending LIB advances, built when the pending LIB's block is added after it was set (as on
+      /// open), trimmed as the root advances, and cleared when the root is reset or a block on it is removed. Empty
+      /// when unknown, e.g. while the pending LIB is not in the index; fetch_branch then walks as before.
+      std::deque<block_id_type> pending_lib_branch;
+      block_num_type            pending_lib_branch_first_num = 0;
+
       explicit fork_database_impl(const std::filesystem::path& data_dir) : data_dir(data_dir) {}
 
       void             open_impl( const char* desc, const std::filesystem::path& fork_db_file, fc::cfile_datastream& ds, validator_t& validator );
@@ -88,6 +104,9 @@ namespace sysio::chain {
       void             remove_impl( block_num_type block_num );
       bsp_t            head_impl(include_root_t include_root) const;
       bool             set_pending_savanna_lib_impl(const block_id_type& id, block_timestamp_type timestamp);
+      void             extend_pending_lib_branch_impl();
+      bool             on_pending_lib_branch_impl( const block_id_type& id ) const;
+      size_t           branch_capacity_impl( const block_id_type& h ) const;
       bool             is_descendant_of_impl(const block_id_type& ancestor, const block_id_type& descendant) const;
       branch_t         fetch_branch_impl( const block_id_type& h, uint32_t trim_after_block_num ) const;
       block_branch_t   fetch_block_branch_impl( const block_id_type& h, uint32_t trim_after_block_num ) const;
@@ -190,6 +209,7 @@ namespace sysio::chain {
       pending_savanna_lib_id = block_id_type{};
       pending_savanna_lib_timestamp = block_timestamp_type{};
       index.clear();
+      pending_lib_branch.clear();
    }
 
    template<class BSP>
@@ -215,6 +235,17 @@ namespace sysio::chain {
          b = get_block_impl( blocks_to_remove.back() );
          SYS_ASSERT( b || blocks_to_remove.back() == root->id(), fork_database_exception,
                      "invariant violation: orphaned branch was present in forked database" );
+      }
+
+      // The pending LIB's branch now starts after the new root, if the new root is on it. Trimmed before the blocks
+      // below the new root are removed, so that removing them does not clear it.
+      if( on_pending_lib_branch_impl( id ) ) {
+         const block_num_type new_root_num = block_header::num_from_id( id );
+         pending_lib_branch.erase( pending_lib_branch.begin(),
+                                   pending_lib_branch.begin() + (new_root_num - pending_lib_branch_first_num + 1) );
+         pending_lib_branch_first_num = new_root_num + 1;
+      } else {
+         pending_lib_branch.clear();
       }
 
       // The new root block should be erased from the fork database index individually rather than with the remove method,
@@ -283,6 +314,9 @@ namespace sysio::chain {
 
       if (!inserted.second)
          return fork_db_add_t::duplicate;
+      // A pending LIB set before its block was added, as on open, gets its branch once the block is in.
+      if (pending_lib_branch.empty() && n->id() == pending_savanna_lib_id)
+         extend_pending_lib_branch_impl();
       const bool new_head = n == head_impl(include_root_t::no);
       if (new_head && n->previous() == prev_head->id())
          return fork_db_add_t::appended_to_head;
@@ -361,9 +395,68 @@ namespace sysio::chain {
          dlog("set fork db pending savanna lib {}: {}", block_header::num_from_id(id), id);
          pending_savanna_lib_id = id;
          pending_savanna_lib_timestamp = timestamp;
+         extend_pending_lib_branch_impl();
          return true;
       }
       return false;
+   }
+
+   /// Brings pending_lib_branch up to the pending LIB: walks from the pending LIB back to the end of the kept branch
+   /// and appends the blocks walked, or, when the pending LIB does not extend the kept branch, rebuilds it from the
+   /// root. Leaves it empty when the pending LIB does not link to the root through the index.
+   template<class BSP>
+   void fork_database_impl<BSP>::extend_pending_lib_branch_impl() {
+      if (!root)
+         return;
+      const block_num_type root_num = block_header::num_from_id(root->id());
+      // the newest ids first, from the pending LIB down to the block after `stop_num`; and the id of the block before
+      // the last one walked, or of the pending LIB if none was
+      auto walk_down_to = [&](block_num_type stop_num) {
+         std::vector<block_id_type> ids;
+         block_id_type below = pending_savanna_lib_id;
+         for (auto i = index.find(pending_savanna_lib_id); i != index.end() && (*i)->block_num() > stop_num;
+              i = index.find((*i)->previous())) {
+            ids.push_back((*i)->id());
+            below = (*i)->previous();
+         }
+         return std::pair{std::move(ids), below};
+      };
+
+      if (!pending_lib_branch.empty()) {
+         const block_num_type end_num = pending_lib_branch_first_num + pending_lib_branch.size() - 1;
+         auto [ids, below] = walk_down_to(end_num);
+         if (!ids.empty() && below == pending_lib_branch.back()) {
+            pending_lib_branch.insert(pending_lib_branch.end(), ids.rbegin(), ids.rend());
+            return;
+         }
+      }
+      // not kept yet, or the pending LIB is on another branch than the one kept
+      auto [ids, below] = walk_down_to(root_num);
+      if (!ids.empty() && below == root->id()) {
+         pending_lib_branch.assign(ids.rbegin(), ids.rend());
+         pending_lib_branch_first_num = block_header::num_from_id(pending_lib_branch.front());
+      } else {
+         pending_lib_branch.clear();
+      }
+   }
+
+   /// Whether block `id` is on the kept branch of the pending LIB.
+   template<class BSP>
+   bool fork_database_impl<BSP>::on_pending_lib_branch_impl( const block_id_type& id ) const {
+      const block_num_type num = block_header::num_from_id(id);
+      if (pending_lib_branch.empty() || num < pending_lib_branch_first_num)
+         return false;
+      const size_t i = num - pending_lib_branch_first_num;
+      return i < pending_lib_branch.size() && pending_lib_branch[i] == id;
+   }
+
+   /// Room for a branch from `h` down to the root: a block for each block number above the root, at most every block
+   /// in the index, and one more for the old root, which log_irreversible appends when it advances the root.
+   template<class BSP>
+   size_t fork_database_impl<BSP>::branch_capacity_impl( const block_id_type& h ) const {
+      const block_num_type h_num    = block_header::num_from_id(h);
+      const block_num_type root_num = root ? root->block_num() : 0;
+      return std::min<size_t>(index.size(), h_num > root_num ? h_num - root_num : 0) + 1;
    }
 
    template<class BSP>
@@ -403,7 +496,7 @@ namespace sysio::chain {
    fork_database_type<BSP>::branch_t
    fork_database_impl<BSP>::fetch_branch_impl(const block_id_type& h, uint32_t trim_after_block_num) const {
       branch_t result;
-      result.reserve(index.size());
+      result.reserve(branch_capacity_impl(h));
       for (auto i = index.find(h); i != index.end(); i = index.find((*i)->previous())) {
          if ((*i)->block_num() <= trim_after_block_num)
             result.push_back(*i);
@@ -422,8 +515,15 @@ namespace sysio::chain {
    template <class BSP>
    fork_database_type<BSP>::branch_t
    fork_database_impl<BSP>::fetch_branch_impl(const block_id_type& h, const block_id_type& b) const {
+      if (h == pending_savanna_lib_id && !pending_lib_branch.empty()) {
+         // The pending LIB's branch is kept: `b` is on it, or the result is empty. When it is, the result is `b` and
+         // the blocks below it down to the root, as walking from `h` would collect them, without walking from `h`.
+         if (!on_pending_lib_branch_impl(b))
+            return {};
+         return fetch_branch_impl(b, std::numeric_limits<uint32_t>::max());
+      }
       branch_t result;
-      result.reserve(index.size());
+      result.reserve(branch_capacity_impl(b));
       bool found_branch = false;
       for (auto i = index.find(h); i != index.end(); i = index.find((*i)->previous())) {
          if ((*i)->id() == b)
@@ -445,7 +545,7 @@ namespace sysio::chain {
    block_branch_t
    fork_database_impl<BSP>::fetch_block_branch_impl(const block_id_type& h, uint32_t trim_after_block_num) const {
       block_branch_t result;
-      result.reserve(index.size());
+      result.reserve(branch_capacity_impl(h));
       for (auto i = index.find(h); i != index.end(); i = index.find((*i)->previous())) {
          if ((*i)->block_num() <= trim_after_block_num)
             result.push_back((*i)->block);
@@ -605,6 +705,8 @@ namespace sysio::chain {
       }
 
       for( const auto& block_id : remove_queue ) {
+         if( on_pending_lib_branch_impl( block_id ) )
+            pending_lib_branch.clear(); // its blocks are no longer all in the index
          index.erase( block_id );
       }
    }
@@ -617,6 +719,8 @@ namespace sysio::chain {
 
    template<class BSP>
    void fork_database_impl<BSP>::remove_impl( block_num_type block_num ) {
+      if( !pending_lib_branch.empty() && block_num < pending_lib_branch_first_num + pending_lib_branch.size() )
+         pending_lib_branch.clear(); // blocks on it are removed
       // doesn't matter which index as there is no index over block_num
       for (auto itr = index.template get<0>().begin(); itr != index.template get<0>().end(); ) {
          if ((*itr)->block_num() >= block_num) {

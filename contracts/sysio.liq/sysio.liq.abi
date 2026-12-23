@@ -176,6 +176,20 @@
             ]
         },
         {
+            "name": "ordmove",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "pending_yield",
             "base": "",
             "fields": [
@@ -363,6 +377,11 @@
         {
             "name": "mintyield",
             "type": "mintyield",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "ordmove",
+            "type": "ordmove",
             "ricardian_contract": ""
         },
         {

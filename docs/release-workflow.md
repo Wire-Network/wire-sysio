@@ -205,14 +205,12 @@ flowchart TD
 
 ## Release assets
 
-Ten assets, excluding GitHub's auto-added source archives:
+Eight assets, excluding GitHub's auto-added source archives:
 
 | Asset | Produced by |
 |---|---|
 | `wire-sysio_<version>_amd64.deb` | linux tag build (`cpack -G DEB`, base component) |
-| `wire-sysio-dev_<version>_amd64.deb` | linux tag build (dev component) |
 | `wire-sysio-<version>-x86_64.rpm` | linux tag build (`cpack -G RPM`, base component) |
-| `wire-sysio-dev-<version>-x86_64.rpm` | linux tag build (dev component) |
 | `wire-sysio-<version>-x86_64.tar.gz` | linux tag build (`package-tgz`) |
 | `wire-sysio-<version>-macos-arm64.tar.gz` | macOS tag build (`package-tgz`) |
 | `wire-sysio-system-contracts-<version>.tar.gz` | linux tag build (`sysio.*/{*.wasm,*.abi}`) |
@@ -234,7 +232,7 @@ it can never be glob-matched as a platform tarball — every verification in
 - `verify-tgz.sh --no-service` on the macOS tarball (asserts the binaries and
   licenses are present AND that the service files are **absent** — those
   `install()` rules are gated on `NOT APPLE`).
-- `verify-deb.sh` / `verify-rpm.sh` on the base + dev packages.
+- `verify-deb.sh` / `verify-rpm.sh` on the deb and rpm.
 - A contracts-bundle check: the tarball must contain both `sysio.*.wasm` and
   `sysio.*.abi` entries.
 

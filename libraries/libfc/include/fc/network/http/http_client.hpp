@@ -97,8 +97,64 @@ inline constexpr size_t failure_kind_count = magic_enum::enum_count<failure_kind
 /** Return a stable metric label for @p failure. */
 std::string_view failure_kind_name(failure_kind failure);
 
+/** Typed detail of a failed outbound HTTP request. */
+struct request_failure {
+   /// Category of the failure.
+   failure_kind kind = failure_kind::io;
+   /// Status of the response that failed the request, for failure_kind::http_status; nullopt otherwise.
+   std::optional<uint32_t> status;
+};
+
+/** Return the stable label of @p failure: its kind's failure_kind_name, then `:<status>` when it carries one. */
+std::string to_string(const request_failure& failure);
+
+/** Holds the request_failure of a request_exception, whatever fc exception type that is. */
+class request_failure_carrier {
+public:
+   explicit request_failure_carrier(request_failure failure)
+      : _failure(failure) {}
+   /** Out-of-line to pin one vtable and typeinfo for request_failure_of's cross-cast. */
+   virtual ~request_failure_carrier();
+
+   /** The failure the exception reports. */
+   const request_failure& failure() const { return _failure; }
+
+private:
+   request_failure _failure;
+};
+
+/**
+ * Exception of a failed outbound HTTP request, carrying its request_failure. `Base` is the fc type callers catch:
+ * fc::canceled_exception for failure_kind::cancelled, fc::timeout_exception for a timeout kind, fc::exception
+ * otherwise. throw_request_failure picks it.
+ */
+template <typename Base>
+class request_exception : public Base, public request_failure_carrier {
+public:
+   request_exception(fc::log_message&& message, request_failure failure)
+      : Base(std::move(message))
+      , request_failure_carrier(failure) {}
+
+   std::shared_ptr<fc::exception> dynamic_copy_exception() const override {
+      return std::make_shared<request_exception>(*this);
+   }
+   void rethrow() const override { throw *this; }
+};
+
+/** Return the request_failure @p error carries, or nullopt when it is not a request_exception. */
+std::optional<request_failure> request_failure_of(const fc::exception& error);
+
+/** Throw the request_exception for @p failure, with @p message, of the fc type its kind selects. */
+[[noreturn]] void throw_request_failure(const request_failure& failure, const std::string& message);
+
 /** Return whether @p host is valid for HTTP authority serialization and TLS identity checks. */
 bool is_safe_network_host(std::string_view host);
+
+/**
+ * Return whether @p raw_url names an endpoint the transport can reach: an `http` or `https` URL whose host passes
+ * is_safe_network_host, with no fragment.
+ */
+bool is_supported_endpoint_url(std::string_view raw_url);
 
 /** Return only the scheme, host, and explicit port of @p target for safe diagnostics. */
 std::string sanitized_endpoint(const url& target);

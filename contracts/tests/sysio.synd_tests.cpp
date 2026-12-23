@@ -455,6 +455,12 @@ public:
       return push(SYND_ACCOUNT, synd_abi_ser, signer, "retsent"_n, mvo()
          ("chain_code", codename_mvo(chain_code))("epoch_index", epoch)("request_ids", request_ids));
    }
+   /// Refund `holder`'s return `request_id` of `amount` net base units, by default as governance.
+   action_result refundreturn(uint64_t request_id, uint64_t amount, name holder = "alice"_n,
+                              std::string_view token_code = LIQSOL, name signer = SYSIO_ACCOUNT) {
+      return push(SYND_ACCOUNT, synd_abi_ser, signer, "refundreturn"_n, mvo()
+         ("request_id", request_id)("holder", holder)("token_code", codename_mvo(token_code))("amount", amount));
+   }
    /// Build `chain_code`'s outbound envelope at the depot's current epoch, as `sysio.epoch::advance` does.
    action_result buildenv(std::string_view chain_code) {
       return push(MSGCH_ACCOUNT, msgch_abi_ser, EPOCH_ACCOUNT, "buildenv"_n,
@@ -879,6 +885,10 @@ public:
    fc::variant return_row(uint64_t request_id) {
       return decode(synd_abi_ser, "return_row", get_row_by_id(SYND_ACCOUNT, SYND_ACCOUNT, "returns"_n, request_id));
    }
+   /// The receipt of `request_id`'s refund; null while it has not been refunded.
+   fc::variant refund_row(uint64_t request_id) {
+      return decode(synd_abi_ser, "refund_row", get_row_by_id(SYND_ACCOUNT, SYND_ACCOUNT, "refunds"_n, request_id));
+   }
    /// The `sent_epoch` of `request_id`'s `returns` row: the epoch of the envelope that carried it, 0 until then.
    uint32_t sent_epoch(uint64_t request_id) {
       const auto row = return_row(request_id);
@@ -901,6 +911,13 @@ public:
       sysio_system::test_support::write_kv_row(
          *this, MSGCH_ACCOUNT, "outpcons"_n, slug_value(chain_code),
          msgch_abi_ser.variant_to_binary("outpost_consensus_entry", row, fixture_abi_yield_function()));
+   }
+   /// Ship `chain_code`'s queued messages in its envelope of `epoch`, then record the outpost as having
+   /// consumed that envelope, the point after which `refundreturn` accepts the returns it carried.
+   void consume_envelope(std::string_view chain_code, uint32_t epoch) {
+      BOOST_REQUIRE_EQUAL(success(), set_epoch(epoch));
+      BOOST_REQUIRE_EQUAL(success(), buildenv(chain_code));
+      accept_outpost_epoch(chain_code, epoch);
    }
    fc::variant pool_row(std::string_view token_code) {
       return decode(synd_abi_ser, "pool_row",
@@ -1401,6 +1418,7 @@ BOOST_FIXTURE_TEST_CASE(liq_has_none_of_the_moved_actions, sysio_synd_tester) tr
    BOOST_REQUIRE(!has_table(liq_abi, "parked"_n));
    BOOST_REQUIRE(!has_table(liq_abi, "liqcounters"_n));
    BOOST_REQUIRE(has_table(synd_abi, "parked"_n));
+   BOOST_REQUIRE(has_table(synd_abi, "refunds"_n));
    BOOST_REQUIRE(!has_table(synd_abi, "desyndlog"_n));
    BOOST_REQUIRE(has_table(synd_abi, "returns"_n));
    // A return expires by itself; only the refund is an action.
@@ -1757,36 +1775,43 @@ BOOST_FIXTURE_TEST_CASE(outstanding_returns_record_the_original_obligation, sysi
                                          ed_bytes(ed_key()), LIQSOL, 3 * UNIT));
 } FC_LOG_AND_RETHROW()
 
-/// Governance refunds a definitively cancelled obligation: the pending record is consumed exactly once, the
-/// fee stays charged and the refund goes to the original holder.
+/// Governance refunds a definitively cancelled obligation: only as the pending record states it, exactly once,
+/// with the fee still charged and the refund going to the original holder.
 BOOST_FIXTURE_TEST_CASE(return_resolution_is_authorized_exact_and_once, sysio_synd_tester) try {
    BOOST_REQUIRE_EQUAL(success(), liq_mint("alice"_n, LIQSOL, 100 * UNIT));
    BOOST_REQUIRE_EQUAL(success(), link_svm("alice"_n, ed_signer()));
    BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.desynd_fee_bps = 1000}));
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 10 * UNIT));
-   const auto resolve = [&](name signer, name action, uint64_t id) {
-      return push(SYND_ACCOUNT, synd_abi_ser, signer, action, mvo()("request_id", id));
-   };
-   BOOST_REQUIRE(mentions(resolve("alice"_n, "refundreturn"_n, 1), "missing authority of sysio"));
+   consume_envelope(SOLANA, 1);
+   constexpr uint64_t NET = 9 * UNIT;
+   BOOST_REQUIRE(mentions(refundreturn(1, NET, "alice"_n, LIQSOL, "alice"_n), "missing authority of sysio"));
+   const auto mismatch = wasm_assert_msg("refund does not match the outstanding return");
+   BOOST_REQUIRE_EQUAL(mismatch, refundreturn(1, NET, "bob"_n));
+   BOOST_REQUIRE_EQUAL(mismatch, refundreturn(1, NET, "alice"_n, LIQETH));
+   BOOST_REQUIRE_EQUAL(mismatch, refundreturn(1, 10 * UNIT));   // the quantity before its fee
    BOOST_REQUIRE(!return_row(1).is_null());
-   BOOST_REQUIRE_EQUAL(success(), resolve(SYSIO_ACCOUNT, "refundreturn"_n, 1));
+   BOOST_REQUIRE(refund_row(1).is_null());
+
+   BOOST_REQUIRE_EQUAL(success(), refundreturn(1, NET));
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>(99 * UNIT), liq_balance("alice"_n));
    BOOST_REQUIRE_EQUAL(UNIT, feepot_balance(LIQSOL));
    BOOST_REQUIRE(return_row(1).is_null());
-   BOOST_REQUIRE_EQUAL(wasm_assert_msg("outstanding return not found"), resolve(SYSIO_ACCOUNT, "refundreturn"_n, 1));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("return already refunded"), refundreturn(1, NET));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(99 * UNIT), liq_balance("alice"_n));
    BOOST_REQUIRE_EQUAL(2u, counters_row()["next_request_id"].as_uint64());
 } FC_LOG_AND_RETHROW()
 
-/// A failed inline restoration leaves the outstanding record available for later recovery.
+/// A failed inline restoration leaves the outstanding record available for later recovery, and no receipt.
 BOOST_FIXTURE_TEST_CASE(return_refund_failure_preserves_obligation, sysio_synd_tester) try {
    BOOST_REQUIRE_EQUAL(success(), liq_mint("alice"_n, LIQSOL, 10 * UNIT));
    BOOST_REQUIRE_EQUAL(success(), link_svm("alice"_n, ed_signer()));
    BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {}));
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 10 * UNIT));
+   consume_envelope(SOLANA, 1);
    BOOST_REQUIRE_EQUAL(success(), liq_mint("bob"_n, LIQSOL, static_cast<uint64_t>(asset::max_amount)));
-   BOOST_REQUIRE_EQUAL(wasm_assert_msg("supply exceeds the asset range"),
-      push(SYND_ACCOUNT, synd_abi_ser, SYSIO_ACCOUNT, "refundreturn"_n, mvo()("request_id", 1)));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("supply exceeds the asset range"), refundreturn(1, 10 * UNIT));
    BOOST_REQUIRE(!return_row(1).is_null());
+   BOOST_REQUIRE(refund_row(1).is_null());
    BOOST_REQUIRE_EQUAL(0, liq_balance("alice"_n));
 } FC_LOG_AND_RETHROW()
 
@@ -1804,6 +1829,228 @@ std::vector<std::vector<uint64_t>> retsent_notices(sysio_synd_tester& t) {
    }
    return notices;
 }
+
+BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_independently, sysio_synd_tester) try {
+   constexpr auto holder = "alice"_n;
+   constexpr uint64_t seed = 1'000 * UNIT;
+   constexpr uint64_t input = 10 * UNIT;
+   const auto source_pair = symbol::from_string("9,ETHPOOL");
+   const auto destination_pair = symbol::from_string("9,SOLPOOL");
+   const auto linked = ed_signer();
+
+   abi_serializer holder_abi;
+   deploy(holder, contracts::util::reenter_desyndicate_wasm(), contracts::util::reenter_desyndicate_abi(),
+          holder_abi, false);
+   authority auth(get_public_key(holder, "active"));
+   auth.accounts.push_back(permission_level_weight{{holder, config::sysio_code_name}, 1});
+   set_authority(holder, config::active_name, auth, config::owner_name);
+   produce_blocks();
+   BOOST_REQUIRE_EQUAL(config::default_max_inline_action_depth,
+                       control->get_global_properties().configuration.max_inline_action_depth);
+
+   BOOST_REQUIRE_EQUAL(success(), link_svm(holder, linked));
+   BOOST_REQUIRE_EQUAL(success(), liq_mint(holder, LIQETH, input));
+   BOOST_REQUIRE_EQUAL(success(), create_pool(ETH, LIQETH, source_pair, seed, seed, 30, 0, 86'400, 30, 1000));
+   BOOST_REQUIRE_EQUAL(success(), create_pool(SOLANA, LIQSOL, destination_pair, seed, seed, 30, 0, 86'400, 30, 1000));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.desynd_fee_bps = 100}));
+
+   const auto authorize = [&](uint64_t id, uint64_t max_fee, int64_t min_return,
+                              const std::vector<char>& key) {
+      return push(SWAP_ACCOUNT, swap_abi_ser, holder, "authorder"_n, mvo()
+         ("holder", holder)("id", id)
+         ("input", asset(input, LIQETH_SYM))("min_return", asset(min_return, LIQSOL_SYM))("max_fee", max_fee)
+         ("destination", mvo()
+            ("linked_key", key)
+            ("token_account", std::string(64, 'b'))("pool", std::string(64, 'c'))
+            ("terms_id", std::vector<char>{})("min_native", uint64_t{1})("deadline", uint64_t{4'000'000'000})));
+   };
+   const auto execute = [&](uint64_t id) {
+      return push(holder, holder_abi, holder, "execswap"_n, mvo()("id", id));
+   };
+   const auto pool_liq = [&](symbol pair) {
+      return swap_pool_row(pair)["pool1"]["quantity"].as<asset>().get_amount();
+   };
+
+   const auto linked_key = ed_bytes(linked.get_public_key());
+   BOOST_REQUIRE_EQUAL(success(), authorize(1, 0, UNIT, linked_key));
+   BOOST_REQUIRE_EQUAL(success(), authorize(2, UNIT, UNIT, linked_key));
+   BOOST_REQUIRE_EQUAL(success(), authorize(3, UNIT, UNIT, ed_bytes(ed_key())));
+   // For these pool reserves 9.7 LIQSOL clears the AMM minimum but misses it after the 1% return fee.
+   BOOST_REQUIRE_EQUAL(success(), authorize(4, UNIT, 97 * UNIT / 10, linked_key));
+   const auto source_before = pool_liq(source_pair);
+   const auto destination_before = pool_liq(destination_pair);
+   const auto supply_before = supply(LIQSOL_SYM);
+   const auto assert_unsettled = [&] {
+      BOOST_CHECK_EQUAL(liq_balance(holder, LIQETH_SYM), input);
+      BOOST_CHECK_EQUAL(pool_liq(source_pair), source_before);
+      BOOST_CHECK_EQUAL(pool_liq(destination_pair), destination_before);
+      BOOST_CHECK_EQUAL(supply(LIQSOL_SYM), supply_before);
+      BOOST_CHECK_EQUAL(feepot_balance(LIQSOL), 0u);
+      BOOST_CHECK(return_ids().empty());
+      BOOST_CHECK(attestation_row(1).is_null());
+   };
+   BOOST_REQUIRE(mentions(execute(1), "fee"));
+   assert_unsettled();
+   BOOST_REQUIRE(mentions(execute(3), "swap order: linked wallet changed"));
+   assert_unsettled();
+   BOOST_REQUIRE(mentions(execute(4), "swap order: net return below minimum"));
+   assert_unsettled();
+
+   BOOST_REQUIRE_EQUAL(success(), execute(2));
+   BOOST_REQUIRE(executed(SWAP_ACCOUNT, "finishorder"_n));
+   BOOST_REQUIRE(executed(SYND_ACCOUNT, "desyndorder"_n));
+   BOOST_REQUIRE(executed(SWAP_ACCOUNT, "doneorder"_n));
+   BOOST_CHECK_EQUAL(liq_balance(holder, LIQETH_SYM), 0);
+   BOOST_CHECK_EQUAL(liq_balance(holder, LIQSOL_SYM), 0);
+   BOOST_CHECK_EQUAL(pool_liq(source_pair), source_before + input);
+
+   const auto payout = attestation_row(1);
+   BOOST_REQUIRE(!payout.is_null());
+   BOOST_CHECK(attestation_row(2).is_null());
+   BOOST_CHECK_EQUAL(payout["type"].as_string(), "ATTESTATION_TYPE_DESYNDICATE_LIQ");
+   const auto data = payout["data"].as<std::vector<char>>();
+   sysio::opp::attestations::DesyndicateLIQ message;
+   BOOST_REQUIRE(message.ParseFromArray(data.data(), static_cast<int>(data.size())));
+   BOOST_CHECK_EQUAL(message.request_id(), 1u);
+   BOOST_CHECK_EQUAL(message.amount().token_code(), slug_value(LIQSOL));
+   const auto net = message.amount().amount();
+   const auto fee = feepot_balance(LIQSOL);
+   BOOST_CHECK_GE(net, UNIT);
+   BOOST_CHECK_GT(fee, 0u);
+   BOOST_CHECK_EQUAL(supply(LIQSOL_SYM), supply_before - net);
+   BOOST_CHECK_EQUAL(message.total_syndicated(), supply_before - net);
+   const auto settled = decode(swap_abi_ser, "order_record",
+      get_row_by_id(SWAP_ACCOUNT, holder, "swaporders"_n, 2));
+   BOOST_REQUIRE(!settled.is_null());
+   BOOST_CHECK_EQUAL(settled["status"].as_string(), "executed");
+   BOOST_CHECK_EQUAL(settled["conversion_amount"].as_uint64(), net);
+   BOOST_CHECK_EQUAL(liq_balance(SYND_ACCOUNT, LIQSOL_SYM), fee);
+   BOOST_CHECK_EQUAL(pool_liq(destination_pair), destination_before - net - fee);
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: order is not pending"), execute(2));
+
+   BOOST_REQUIRE_EQUAL(success(), set_epoch(4));
+   BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
+   BOOST_CHECK(attestation_row(1).is_null());
+   BOOST_CHECK(attestation_row(2).is_null());
+   const auto row = decode(msgch_abi_ser, "outbound_envelope",
+      get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outenvelopes"_n, 1));
+   BOOST_REQUIRE(!row.is_null());
+   const auto packed = row["raw_envelope"].as<std::vector<char>>();
+   sysio::opp::Envelope envelope;
+   BOOST_REQUIRE(envelope.ParseFromArray(packed.data(), static_cast<int>(packed.size())));
+   BOOST_REQUIRE_EQUAL(envelope.messages_size(), 1);
+   const auto& attestations = envelope.messages(0).payload().attestations();
+   BOOST_REQUIRE_EQUAL(attestations.size(), 1);
+   BOOST_CHECK(attestations[0].type() == ATTESTATION_TYPE_DESYNDICATE_LIQ);
+   BOOST_CHECK_EQUAL(sent_epoch(1), 4u);
+
+   // Ordinary outbound producers, and a top-level SWAP_ACCOUNT call, cannot queue a conversion.
+   for (const auto caller : {SYND_ACCOUNT, MSGCH_ACCOUNT, SWAP_ACCOUNT}) {
+      BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: invalid inline sender"),
+         push(MSGCH_ACCOUNT, msgch_abi_ser, caller, "queueout"_n, mvo()
+            ("chain_code", slug_value(SOLANA))
+            ("attest_type", static_cast<uint32_t>(ATTESTATION_TYPE_AUTO_CONVERT_LIQ))
+            ("data", std::vector<char>{})));
+   }
+   BOOST_CHECK(attestation_row(2).is_null());
+   const auto call_order = [&](name caller, name action) {
+      return push(SWAP_ACCOUNT, swap_abi_ser, caller, action, mvo()("holder", holder)("id", 2));
+   };
+   const auto read_conversion = [&](uint64_t id) {
+      const auto conversion = attestation_row(id);
+      BOOST_REQUIRE(!conversion.is_null());
+      BOOST_CHECK_EQUAL(conversion["type"].as_string(), "ATTESTATION_TYPE_AUTO_CONVERT_LIQ");
+      const auto bytes = conversion["data"].as<std::vector<char>>();
+      sysio::opp::attestations::AutoConvertLIQ request;
+      BOOST_REQUIRE(request.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
+      return request;
+   };
+   BOOST_REQUIRE_EQUAL(success(), call_order("bob"_n, "emitconv"_n));
+   const auto request = read_conversion(2);
+   const auto terms = settled["destination"]["terms_id"].as<std::vector<char>>();
+   BOOST_CHECK_EQUAL(request.terms_id(), std::string(terms.begin(), terms.end()));
+   BOOST_CHECK_EQUAL(request.revision(), 0u);
+   BOOST_CHECK_EQUAL(request.chain_code(), slug_value(SOLANA));
+   BOOST_CHECK_EQUAL(request.input().token_code(), slug_value(LIQSOL));
+   BOOST_CHECK_EQUAL(request.input().amount(), net);
+   BOOST_CHECK_EQUAL(request.user().address(), message.user().address());
+   BOOST_CHECK_EQUAL(request.token_account(), std::string(32, '\xbb'));
+   BOOST_CHECK_EQUAL(request.pool(), std::string(32, '\xcc'));
+   BOOST_CHECK_EQUAL(request.min_native(), 1u);
+   BOOST_CHECK_EQUAL(request.deadline(), 4'000'000'000u);
+   BOOST_CHECK(!request.cancelled());
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
+
+   BOOST_CHECK(mentions(call_order("bob"_n, "cancelorder"_n), "missing authority of alice"));
+   BOOST_REQUIRE_EQUAL(success(), call_order(holder, "cancelorder"_n));
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: conversion already cancelled"), call_order(holder, "cancelorder"_n));
+   BOOST_REQUIRE_EQUAL(success(), call_order("bob"_n, "emitconv"_n));
+   BOOST_CHECK(!read_conversion(2).cancelled());
+   const auto cancellation = read_conversion(3);
+   BOOST_CHECK_EQUAL(cancellation.terms_id(), request.terms_id());
+   BOOST_CHECK_EQUAL(cancellation.revision(), 1u);
+   BOOST_CHECK(cancellation.cancelled());
+   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
+
+   BOOST_REQUIRE_EQUAL(success(), set_epoch(5));
+   BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
+   BOOST_CHECK(attestation_row(2).is_null());
+   BOOST_CHECK(attestation_row(3).is_null());
+   BOOST_CHECK_EQUAL(sent_epoch(1), 4u);
+} FC_LOG_AND_RETHROW()
+
+BOOST_FIXTURE_TEST_CASE(ethereum_payout_preference_confers_no_swap_spending_authority, sysio_synd_tester) try {
+   constexpr auto holder = "alice"_n;
+   constexpr auto funding = "bob"_n;
+   constexpr auto evm = ChainKind::CHAIN_KIND_EVM;
+   constexpr uint64_t seed = 1'000 * UNIT;
+   constexpr uint64_t input = 10 * UNIT;
+   constexpr uint64_t max_fee = std::numeric_limits<uint64_t>::max();
+   const auto signer = fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em);
+   const auto key = signer.get_public_key();
+   const auto pubkey = em_bytes(key);
+   const auto native = fc::crypto::ethereum::address_to_bytes(key);
+   const std::vector<char> address(native.begin(), native.end());
+   for (const auto account : {funding, holder}) {
+      BOOST_REQUIRE_EQUAL(success(), push(AUTHEX_ACCOUNT, authex_abi_ser, AUTHEX_ACCOUNT, "recordlink"_n, mvo()
+         ("account", account)("chain_kind", evm)("pub_key", key)("native_address", address)));
+   }
+   const uint64_t nonce = control->head().block_time().time_since_epoch().count() / 1000;
+   const auto proof = sysio_system::test_support::sign_evm_role(
+      signer, get_chain_id(), SYND_ACCOUNT, "setevmpayout"_n, holder, ETH, address, nonce);
+   BOOST_REQUIRE_EQUAL(success(), push(SYND_ACCOUNT, synd_abi_ser, holder, "setevmpayout"_n, mvo()
+      ("holder", holder)("chain_code", codename_mvo(ETH))("address", address)("proof", proof)("nonce", nonce)));
+
+   BOOST_REQUIRE_EQUAL(success(), create_pool(SOLANA, LIQSOL, symbol::from_string("9,SOLPOOL"), seed, seed, 30, 0, 86'400, 30, 1000));
+   BOOST_REQUIRE_EQUAL(success(), create_pool(ETH, LIQETH, symbol::from_string("9,ETHPOOL"), seed, seed, 30, 0, 86'400, 30, 1000));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(ETH, LIQETH, {}));
+   for (const auto account : {holder, funding}) {
+      BOOST_REQUIRE_EQUAL(success(), liq_mint(account, LIQSOL, input));
+      BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, account, "authorder"_n, mvo()
+         ("holder", account)("id", 1)
+         ("input", asset(input, LIQSOL_SYM))("min_return", asset(UNIT, LIQETH_SYM))("max_fee", max_fee)
+         ("destination", mvo()
+            ("linked_key", pubkey)("token_account", std::vector<char>{})("pool", std::vector<char>{})
+            ("terms_id", std::vector<char>{})("min_native", uint64_t{1})("deadline", uint64_t{4'000'000'000}))));
+   }
+   const auto execute = [&](name account) {
+      return push(SWAP_ACCOUNT, swap_abi_ser, account, "execorder"_n, mvo()("holder", account)("id", 1));
+   };
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: Ethereum spending wallet must fund the holder"), execute(holder));
+   BOOST_CHECK_EQUAL(liq_balance(holder), input);
+   BOOST_REQUIRE(return_ids().empty());
+   BOOST_REQUIRE(attestation_row(1).is_null());
+
+   BOOST_REQUIRE_EQUAL(success(), liq_mint(holder, LIQETH, UNIT));
+   BOOST_REQUIRE_EQUAL(success(), push(SYND_ACCOUNT, synd_abi_ser, holder, "desyndevm"_n, mvo()
+      ("holder", holder)("quantity", asset(UNIT, LIQETH_SYM))("max_fee", max_fee)("expected_address", address)));
+   BOOST_CHECK(return_row(1)["pubkey"].as<std::vector<char>>() == pubkey);
+
+   BOOST_REQUIRE_EQUAL(success(), execute(funding));
+   BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, funding, "emitconv"_n,
+      mvo()("holder", funding)("id", 1)));
+   BOOST_CHECK_EQUAL(attestation_row(3)["type"].as_string(), "ATTESTATION_TYPE_AUTO_CONVERT_LIQ");
+} FC_LOG_AND_RETHROW()
 
 /// A `returns` row records the epoch of the outbound envelope that carried its DESYNDICATE_LIQ: 0 while the
 /// attestation is queued, then the epoch `buildenv` built the envelope at. Desyndications that ride one
@@ -1917,24 +2164,45 @@ BOOST_FIXTURE_TEST_CASE(returns_spilled_across_envelopes_record_the_envelope_eac
    BOOST_REQUIRE_EQUAL(4u, sent_epoch(4));
 } FC_LOG_AND_RETHROW()
 
-/// A return governance refunds before its envelope is built leaves the build whole: the notice for its
-/// request id finds no row and is dropped with a diagnostic.
-BOOST_FIXTURE_TEST_CASE(a_return_resolved_before_its_envelope_is_built_leaves_the_build_whole,
-                        sysio_synd_tester) try {
+/// Governance refunds a return only once its outpost has consumed the envelope that carried it. Before that the
+/// depot cannot stop the payout: a queued DESYNDICATE_LIQ still ships with the next envelope, and a shipped one is
+/// paid or stored when the outpost processes it, so a refund would pay the holder twice.
+BOOST_FIXTURE_TEST_CASE(a_return_is_refunded_only_once_its_outpost_consumed_it, sysio_synd_tester) try {
    BOOST_REQUIRE_EQUAL(success(), liq_mint("alice"_n, LIQSOL, 100 * UNIT));
    BOOST_REQUIRE_EQUAL(success(), link_svm("alice"_n, ed_signer()));
    BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {}));
+   const auto not_consumed = wasm_assert_msg("outpost has not consumed the envelope carrying this return");
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 10 * UNIT));
-   BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 5 * UNIT));
-   BOOST_REQUIRE_EQUAL(success(),
-      push(SYND_ACCOUNT, synd_abi_ser, SYSIO_ACCOUNT, "refundreturn"_n, mvo()("request_id", 1)));
 
+   // Queued: the next envelope ships it.
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("return not yet sent to its outpost"), refundreturn(1, 10 * UNIT));
+
+   // Shipped in epoch 1's envelope to an outpost that has accepted no epoch yet.
    BOOST_REQUIRE_EQUAL(success(), set_epoch(1));
    BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
-   BOOST_REQUIRE((retsent_notices(*this) == std::vector<std::vector<uint64_t>>{{1, 2}}));
-   BOOST_REQUIRE(console_has("sysio.synd::retsent: DROP -- no outstanding return for the request id"));
+   BOOST_REQUIRE((retsent_notices(*this) == std::vector<std::vector<uint64_t>>{{1}}));
+   BOOST_REQUIRE_EQUAL(1u, sent_epoch(1));
+   BOOST_REQUIRE_EQUAL(not_consumed, refundreturn(1, 10 * UNIT));
+
+   // A second return ships in epoch 2's envelope.
+   BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 5 * UNIT));
+   BOOST_REQUIRE_EQUAL(success(), set_epoch(2));
+   BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
+   BOOST_REQUIRE_EQUAL(2u, sent_epoch(2));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(85 * UNIT), liq_balance("alice"_n));
+
+   // The outpost accepts epoch 1: the first return is consumed and refundable, the second is not.
+   accept_outpost_epoch(SOLANA, 1);
+   BOOST_REQUIRE_EQUAL(not_consumed, refundreturn(2, 5 * UNIT));
+   BOOST_REQUIRE_EQUAL(success(), refundreturn(1, 10 * UNIT));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(95 * UNIT), liq_balance("alice"_n));
    BOOST_REQUIRE(return_row(1).is_null());
-   BOOST_REQUIRE_EQUAL(1u, sent_epoch(2));
+
+   // Once the outpost accepts epoch 2, the second is refundable too.
+   accept_outpost_epoch(SOLANA, 2);
+   BOOST_REQUIRE_EQUAL(success(), refundreturn(2, 5 * UNIT));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(100 * UNIT), liq_balance("alice"_n));
+   BOOST_REQUIRE(return_row(2).is_null());
 } FC_LOG_AND_RETHROW()
 
 /// `retsent` is sysio.msgch's alone. It stamps a row once, only for the outpost whose envelope carried
@@ -2128,29 +2396,67 @@ BOOST_FIXTURE_TEST_CASE(expiry_leaves_unsent_unconsumed_and_other_outposts_retur
    BOOST_REQUIRE((return_ids() == std::vector<uint64_t>{4, 5, 6, 7, 8}));
 } FC_LOG_AND_RETHROW()
 
-/// `refundreturn` reaches any return that still has its row, consumed or not, and none that has expired.
-BOOST_FIXTURE_TEST_CASE(a_refund_reaches_a_live_return_and_not_an_expired_one, sysio_synd_tester) try {
+/// `refundreturn` reaches a consumed return whether its row remains or an ordinary desyndication has expired it,
+/// and the receipt it leaves refuses a second refund on either path.
+BOOST_FIXTURE_TEST_CASE(a_consumed_return_is_refunded_once_live_or_expired, sysio_synd_tester) try {
    BOOST_REQUIRE_EQUAL(success(), liq_mint("alice"_n, LIQSOL, 100 * UNIT));
    BOOST_REQUIRE_EQUAL(success(), link_svm("alice"_n, ed_signer()));
    BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {}));
-   const auto refund = [&](uint64_t id) {
-      return push(SYND_ACCOUNT, synd_abi_ser, SYSIO_ACCOUNT, "refundreturn"_n, mvo()("request_id", id));
-   };
+   const auto already_refunded = wasm_assert_msg("return already refunded");
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 10 * UNIT));
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 7 * UNIT));
-   BOOST_REQUIRE_EQUAL(success(), set_epoch(1));
-   BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
-   accept_outpost_epoch(SOLANA, 1);
+   consume_envelope(SOLANA, 1);
 
    // Consumed, and still there until a desyndication expires it.
-   BOOST_REQUIRE_EQUAL(success(), refund(2));
+   BOOST_REQUIRE_EQUAL(success(), refundreturn(2, 7 * UNIT));
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>(90 * UNIT), liq_balance("alice"_n));
    BOOST_REQUIRE((return_ids() == std::vector<uint64_t>{1}));
 
+   // The next desyndication expires return 1 before governance refunds it.
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 3 * UNIT));
    BOOST_REQUIRE((return_ids() == std::vector<uint64_t>{3}));
-   BOOST_REQUIRE_EQUAL(wasm_assert_msg("outstanding return not found"), refund(1));
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>(87 * UNIT), liq_balance("alice"_n));
+   BOOST_REQUIRE_EQUAL(success(), refundreturn(1, 10 * UNIT));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(97 * UNIT), liq_balance("alice"_n));
+   const auto receipt = refund_row(1);
+   BOOST_REQUIRE(!receipt.is_null());
+   BOOST_REQUIRE_EQUAL(1u, receipt["request_id"].as_uint64());
+   BOOST_REQUIRE_EQUAL("alice", receipt["holder"].as_string());
+   BOOST_REQUIRE_EQUAL(LIQSOL, receipt["token_code"].as_string());
+   BOOST_REQUIRE_EQUAL(10 * UNIT, receipt["amount"].as_uint64());
+
+   // Neither path refunds a request twice, whatever the arguments.
+   BOOST_REQUIRE_EQUAL(already_refunded, refundreturn(1, 10 * UNIT));
+   BOOST_REQUIRE_EQUAL(already_refunded, refundreturn(1, UNIT, "bob"_n));
+   BOOST_REQUIRE_EQUAL(already_refunded, refundreturn(2, 7 * UNIT));
+
+   // The live return is still held to its row and its envelope.
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("return not yet sent to its outpost"), refundreturn(3, 3 * UNIT));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(97 * UNIT), liq_balance("alice"_n));
+} FC_LOG_AND_RETHROW()
+
+/// Without a `returns` row, a refund needs a request id the contract issued, and a mint that fails leaves no
+/// receipt, so the refund can be submitted again.
+BOOST_FIXTURE_TEST_CASE(an_expired_refund_needs_an_issued_id_and_a_successful_mint, sysio_synd_tester) try {
+   BOOST_REQUIRE_EQUAL(success(), liq_mint("alice"_n, LIQSOL, 100 * UNIT));
+   BOOST_REQUIRE_EQUAL(success(), link_svm("alice"_n, ed_signer()));
+   BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {}));
+   const auto never_issued = wasm_assert_msg("return request id was never issued");
+   BOOST_REQUIRE_EQUAL(never_issued, refundreturn(1, UNIT));   // before the first desyndication
+   BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 10 * UNIT));
+   consume_envelope(SOLANA, 1);
+   BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, UNIT));
+   BOOST_REQUIRE((return_ids() == std::vector<uint64_t>{2}));
+
+   BOOST_REQUIRE_EQUAL(never_issued, refundreturn(0, UNIT));
+   BOOST_REQUIRE_EQUAL(never_issued, refundreturn(3, UNIT));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("amount must be positive"), refundreturn(1, 0));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("to account does not exist"), refundreturn(1, 10 * UNIT, "nosuchacct"_n));
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("token_code has no shadow symbol"),
+                       refundreturn(1, 10 * UNIT, "alice"_n, "NOSHADOW"));
+   BOOST_REQUIRE(refund_row(1).is_null());
+   BOOST_REQUIRE_EQUAL(success(), refundreturn(1, 10 * UNIT));
+   BOOST_REQUIRE_EQUAL(static_cast<int64_t>(99 * UNIT), liq_balance("alice"_n));
 } FC_LOG_AND_RETHROW()
 
 /// Repeated desyndications do not grow `returns`: while each epoch's envelope is consumed, every call erases
@@ -5734,10 +6040,10 @@ BOOST_FIXTURE_TEST_CASE(a_released_yield_counts_before_it_is_queued, sysio_synd_
    BOOST_REQUIRE_EQUAL(1u, mismatch_rows().size());
 } FC_LOG_AND_RETHROW()
 
-// No false alarm after a refusal: governance returns a desyndication the outpost refused with
-// `sysio.liq::recredit`, which grows the supply directly, and the outpost still holds what it never paid.
-// The next comparison sees the recredit with nothing recorded in `sysio.synd`: custody 20 matches
-// 16 + 4 exactly, where a check that missed the recredit would read an excess of 4.
+// No false alarm after a refusal: governance returns a desyndication the outpost consumed and refused with
+// `refundreturn`, whose mint grows the supply directly, and the outpost still holds what it never paid.
+// The next comparison sees the refund with nothing recorded in `sysio.synd`: custody 20 matches
+// 16 + 4 exactly, where a check that missed the refund would read an excess of 4.
 BOOST_FIXTURE_TEST_CASE(a_return_refund_is_seen_by_the_next_comparison, sysio_synd_tester) try {
    const auto     pubkey = ed_bytes(ed_key());
    constexpr auto SVM    = ChainKind::CHAIN_KIND_SVM;
@@ -5746,9 +6052,9 @@ BOOST_FIXTURE_TEST_CASE(a_return_refund_is_seen_by_the_next_comparison, sysio_sy
    BOOST_REQUIRE_EQUAL(success(), setconfig(SOLANA, LIQSOL, {.desynd_burst = 100 * UNIT}));
    BOOST_REQUIRE_EQUAL(success(), desyndicate("alice"_n, 4 * UNIT));
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>(16 * UNIT), supply());
+   consume_envelope(SOLANA, 1);
    // The outpost refused it; governance returns the 4 to alice.
-   BOOST_REQUIRE_EQUAL(success(), push(SYND_ACCOUNT, synd_abi_ser, SYSIO_ACCOUNT, "refundreturn"_n,
-                                       mvo()("request_id", 1)));
+   BOOST_REQUIRE_EQUAL(success(), refundreturn(1, 4 * UNIT));
    BOOST_REQUIRE_EQUAL(static_cast<int64_t>(20 * UNIT), supply());
    const auto ledger_before = ledger_row(SOLANA, LIQSOL);
 

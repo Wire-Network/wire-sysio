@@ -69,7 +69,6 @@ namespace opreg_action {
 constexpr auto regoperator = "regoperator"_n;
 constexpr auto deposit     = "deposit"_n;
 constexpr auto withdraw    = "withdraw"_n;
-constexpr auto cancelwtdw  = "cancelwtdw"_n;
 constexpr auto claimremit  = "claimremit"_n;
 } // namespace opreg_action
 
@@ -87,7 +86,6 @@ constexpr char type[]             = "type";
 constexpr char is_bootstrapped[]  = "is_bootstrapped";
 constexpr char token_code[]       = "token_code";
 constexpr char amount[]           = "amount";
-constexpr char request_id[]       = "request_id";
 constexpr char status[]           = "status";
 constexpr char next_withdraw_id[] = "next_withdraw_id";
 } // namespace opreg_field
@@ -7896,11 +7894,6 @@ struct terminated_producer_tester : public producer_score_tester {
          (opreg_field::account, account)(opreg_field::token_code, collateral_token)(opreg_field::amount, amount));
    }
 
-   action_result cancelwtdw(account_name account, uint64_t request_id) {
-      return push_opreg_action(account, opreg_action::cancelwtdw, mvo()
-         (opreg_field::account, account)(opreg_field::request_id, request_id));
-   }
-
    action_result claimremit(account_name account) {
       return push_opreg_action(account, opreg_action::claimremit, mvo()
          (opreg_field::account, account)(opreg_field::token_code, collateral_token));
@@ -8794,27 +8787,22 @@ BOOST_FIXTURE_TEST_CASE( terminated_producer_is_paid_held_blocks_once_bonded_aga
    assert_payout_pays_held_blocks(names, target, held);
 } FC_LOG_AND_RETHROW()
 
-// A withdrawal queued before termination outlives it, and the queue is per account: it reserves part
-// of the new registration's bond until it is cancelled.
-BOOST_FIXTURE_TEST_CASE( stale_withdrawal_holds_back_a_rebonded_producer_until_cancelled,
+// Termination drops the withdrawals queued before it, so none reserves any of the new registration's
+// bond: a terminated producer that registers and posts the whole required bond is ACTIVE at once.
+BOOST_FIXTURE_TEST_CASE( termination_drops_a_queued_withdrawal_before_the_producer_bonds_again,
                          terminated_producer_tester ) try {
-   constexpr uint64_t stale_amount = base_min_bond / 2;   // any part of the bond
+   constexpr uint64_t queued_amount = base_min_bond / 2;   // any part of the bond
    const auto names  = setup_paid_producers();
    const auto target = names[0];
-   BOOST_REQUIRE_EQUAL( success(), withdraw(target, stale_amount) );
-   const uint64_t stale_request = last_withdraw_request_id();
+   BOOST_REQUIRE_EQUAL( success(), withdraw(target, queued_amount) );
+   const uint64_t queued_request = last_withdraw_request_id();
    BOOST_REQUIRE_EQUAL( success(), terminate_operator(target) );
-   BOOST_REQUIRE( withdraw_request_queued(stale_request) );
+   BOOST_REQUIRE( !withdraw_request_queued(queued_request) );
    const uint32_t held = unpaid_blocks_of(target);
 
-   // Register and post the whole required bond at once, while the request is still queued.
+   // Register and post the whole required bond: the next payout pays every held block.
    BOOST_REQUIRE_EQUAL( success(), regoperator(target) );
    BOOST_REQUIRE_EQUAL( success(), credit_collateral(target, base_min_bond) );
-   BOOST_REQUIRE( OperatorStatus::OPERATOR_STATUS_UNKNOWN == operator_status(target) );
-
-   // Cancelling it frees the bond, and the next payout pays every held block.
-   BOOST_REQUIRE_EQUAL( success(), cancelwtdw(target, stale_request) );
-   BOOST_REQUIRE( !withdraw_request_queued(stale_request) );
    BOOST_REQUIRE( OperatorStatus::OPERATOR_STATUS_ACTIVE == operator_status(target) );
    assert_payout_pays_held_blocks(names, target, held);
 } FC_LOG_AND_RETHROW()

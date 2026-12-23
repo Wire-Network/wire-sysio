@@ -77,8 +77,8 @@ namespace sysio {
       /// Requires this contract's authority.
       [[sysio::action]] void create(symbol sym, sysio::slug_name chain_code, sysio::slug_name token_code);
 
-      /// Privileged supply repair requiring this contract's authority; never recover a return that
-      /// still has its row in sysio.synd::returns, which must use request-keyed refundreturn instead.
+      /// Privileged supply repair requiring this contract's authority. Never recovers a desyndication's
+      /// return: `sysio.synd::refundreturn` does, once per request id, whether or not its row has expired.
       [[sysio::action]] void recredit(name holder, asset quantity);
 
       // -----------------------------------------------------------------------
@@ -131,6 +131,8 @@ namespace sysio {
       /// Move `quantity` of a shadow from `from` to `to`, settling both rows first. While the
       /// `sysio.andon` cord is pulled, refused unless `to` is a custody contract. Auth=from.
       [[sysio::action]] void transfer(name from, name to, asset quantity, string memo);
+      /// Move only the input or output recorded on an in-flight order into its fixed custodian.
+      [[sysio::action]] void ordmove(name holder, uint64_t id);
 
       /// Credit an existing custody obligation without notifying either account. Only sysio.synd
       /// and sysio.bond may debit their own balance. Settles both yield positions, preserves supply,
@@ -271,6 +273,8 @@ namespace sysio {
       /// Apply `delta` to `owner`'s row for its symbol through the funnel, billed to `sysio`. A row
       /// created here is stamped at the current index, so no history is credited.
       void adjust_account(name owner, const asset& delta);
+      /// Apply normal transfer checks and accounting after the entry point authorizes the move.
+      void move_liq(name from, name to, asset quantity, const string& memo, bool notify);
       /// Grow `sym`'s supply by `quantity`; false (and no change) past its headroom.
       bool grow_supply(symbol_code sym, uint64_t quantity);
       /// Advance `sym`'s index by `quantity` WIRE over its supply, carrying the

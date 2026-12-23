@@ -30,12 +30,27 @@
                     "type": "uint64"
                 }
             ]
+        },
+        {
+            "name": "execswap",
+            "base": "",
+            "fields": [
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
         }
     ],
     "actions": [
         {
             "name": "arm",
             "type": "arm",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "execswap",
+            "type": "execswap",
             "ricardian_contract": ""
         }
     ],

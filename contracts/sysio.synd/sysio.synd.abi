@@ -198,6 +198,20 @@
             ]
         },
         {
+            "name": "desyndorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "dropenv",
             "base": "",
             "fields": [
@@ -913,11 +927,45 @@
             ]
         },
         {
+            "name": "refund_row",
+            "base": "",
+            "fields": [
+                {
+                    "name": "request_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "amount",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "refundreturn",
             "base": "",
             "fields": [
                 {
                     "name": "request_id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "token_code",
+                    "type": "slug_name"
+                },
+                {
+                    "name": "amount",
                     "type": "uint64"
                 }
             ]
@@ -1358,6 +1406,11 @@
             "ricardian_contract": ""
         },
         {
+            "name": "desyndorder",
+            "type": "desyndorder",
+            "ricardian_contract": ""
+        },
+        {
             "name": "dropenv",
             "type": "dropenv",
             "ricardian_contract": ""
@@ -1532,6 +1585,14 @@
             "key_names": ["token_code","chain_kind","pubkey"],
             "key_types": ["uint64","uint64","bytes"],
             "table_id": 38854
+        },
+        {
+            "name": "refunds",
+            "type": "refund_row",
+            "index_type": "i64",
+            "key_names": ["request_id"],
+            "key_types": ["uint64"],
+            "table_id": 39366
         },
         {
             "name": "returns",

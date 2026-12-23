@@ -14,13 +14,16 @@ TRUSTED_MOUNT_EXPRESSION = (
     "${{ (" + TRUSTED_SOURCE_CONDITION + ") && '" + HOST_COREDUMP_MOUNT + "' || '' }}"
 )
 TRUSTED_CORE_UPLOAD_CONDITION = "${{ failure() && (" + TRUSTED_SOURCE_CONDITION + ") }}"
+TRUSTED_CLEANUP_CONDITION = "${{ " + TRUSTED_SOURCE_CONDITION + " }}"
 EXPECTED_HOST_MOUNT_COUNT = 1
-EXPECTED_CORES_REFERENCE_COUNT = 2
+EXPECTED_CORES_REFERENCE_COUNT = 3
 CONTAINER_MARKER = "    container:\n"
 CONTAINER_END_MARKER = "    env:\n"
 LOG_UPLOAD_MARKER = "      - name: Upload logs from failed tests\n"
 CORE_UPLOAD_MARKER = "      - name: Upload core files from failed tests\n"
 CORE_UPLOAD_END_MARKER = "      - name: Check CPU Features\n"
+CORE_CLEANUP_MARKER = "      - name: Clear stale core dumps\n"
+CORE_CLEANUP_END_MARKER = "      - uses: actions/checkout@"
 
 
 def extract_block(contents: str, start_marker: str, end_marker: str) -> str:
@@ -54,6 +57,7 @@ def main() -> None:
     container = normalize_whitespace(extract_block(workflow, CONTAINER_MARKER, CONTAINER_END_MARKER))
     log_upload = normalize_whitespace(extract_block(workflow, LOG_UPLOAD_MARKER, CORE_UPLOAD_MARKER))
     core_upload = normalize_whitespace(extract_block(workflow, CORE_UPLOAD_MARKER, CORE_UPLOAD_END_MARKER))
+    core_cleanup = normalize_whitespace(extract_block(workflow, CORE_CLEANUP_MARKER, CORE_CLEANUP_END_MARKER))
 
     require_count(
         HOST_COREDUMP_MOUNT,
@@ -70,7 +74,17 @@ def main() -> None:
         "/cores",
         EXPECTED_CORES_REFERENCE_COUNT,
         workflow,
-        "Only the guarded mount and guarded artifact may reference /cores.",
+        "Only the guarded mount, guarded cleanup, and guarded artifact may reference /cores.",
+    )
+    require(
+        TRUSTED_CLEANUP_CONDITION,
+        core_cleanup,
+        "The stale-core cleanup must be skipped for fork pull requests.",
+    )
+    require(
+        "rm -rf /cores",
+        core_cleanup,
+        "The stale-core cleanup must clear /cores.",
     )
     if "/cores" in log_upload:
         raise RuntimeError("The general failure-log artifact must not contain /cores.")

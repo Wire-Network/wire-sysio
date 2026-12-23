@@ -1368,16 +1368,19 @@ BOOST_FIXTURE_TEST_CASE( bls_weighted_sum_deadline_test, bls_point_tester ) { tr
 
 /// bls_pairing checks the deadline in its Miller loop too: a deadline that falls after the points are read and before
 /// the call ends stops it. The test times the reading with a list whose last point is invalid, which bls_pairing reads
-/// to the end and then refuses, and times the whole call with valid points. Without a check in the Miller loop the call
-/// with the deadline between the two would return.
+/// to the end and then refuses, and times the whole call with valid points. The call with the deadline has many times
+/// the pairs, and its deadline is as many times later, so a timer that fires late still fires before that call ends.
+/// Without a check in the Miller loop it would return.
 BOOST_FIXTURE_TEST_CASE( bls_pairing_miller_loop_deadline_test, bls_point_tester ) { try {
    signed_transaction trx;
    trx.actions.emplace_back( vector<permission_level>{{account, config::active_name}}, account, ""_n, bytes{} );
    set_transaction_headers( trx );
    trx.sign( get_private_key(account, "active"), get_chain_id() );
 
-   constexpr size_t pairs   = 64;
-   constexpr int    samples = 3;
+   constexpr size_t pairs          = 64; // whole batches, so the time grows with the pairs
+   constexpr int    samples        = 3;
+   constexpr size_t deadline_scale = 16; // the call with the deadline has this many times the pairs
+   static_assert( pairs % config::bls_pairing_batch_size == 0 );
    const std::vector<char> g1_points = repeated(encode(bls12_381::g1::one()), pairs);
    const std::vector<char> g2_points = repeated(encode(bls12_381::g2::one()), pairs);
    std::vector<char>       g2_last_invalid = g2_points;
@@ -1403,11 +1406,13 @@ BOOST_FIXTURE_TEST_CASE( bls_pairing_miller_loop_deadline_test, bls_point_tester
    // The pairing after the reading has to leave room for a deadline in between.
    BOOST_REQUIRE_GT( 2 * total.count(), 3 * reading.count() );
 
+   const std::vector<char> g1_deadline = repeated(g1_points, deadline_scale);
+   const std::vector<char> g2_deadline = repeated(g2_points, deadline_scale);
+   const fc::microseconds  time_limit((reading + total).count() / 2 * deadline_scale);
    sysio::test_utils::with_interface( *this, trx, [&]( interface& host, transaction_context& trx_context ) {
       trx_context.transaction_timer.stop();
-      trx_context.transaction_timer.start( fc::time_point::now() + reading +
-                                           fc::microseconds((total - reading).count() / 2) );
-      BOOST_CHECK_THROW( host.bls_pairing(g1_points, g2_points, result), deadline_exception );
+      trx_context.transaction_timer.start( fc::time_point::now() + time_limit );
+      BOOST_CHECK_THROW( host.bls_pairing(g1_deadline, g2_deadline, result), deadline_exception );
    } );
 } FC_LOG_AND_RETHROW() }
 

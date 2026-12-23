@@ -1,28 +1,33 @@
 # Platform bootstrap configuration
 
-Launch-day chains, tokens, shadow-liq yield pools and pre-launch syndicated
-positions are described by a single human-authored JSON file validated against
-a protobuf schema. The bootstrap tool replays that file onto the chain inside
-the bootstrap window (before the network genesis: no `sysio.epoch` `netgenesis`
-row), where every registration is privilege-gated and lands active inline.
+The production bootstrap in wire-tools-ts (`docs/production-bootstrap.md`)
+derives launch-day shadow-liq yield pools and syndicated positions from each
+outpost's frozen pre-launch export. Separate registry steps register chains
+and tokens before the import. These privileged registrations take effect
+immediately during the bootstrap window.
+
+The importer writes the planned pools and positions to
+`lco-import-bootstrap-platform-config.json` as a `BootstrapPlatformConfig`
+record. It then replays the plan on-chain before network genesis, while
+`sysio.epoch` has no `netgenesis` row.
 
 | Need | Artifact |
 |---|---|
 | A T5 allocation set aside to back the WIRE side of the launch yield pools | `BootstrapPlatformConfig.t5_dex_allocation` — drained by `sysio.liq::regliqpool` |
-| A file the bootstrap tool reads for these settings | `etc/config/dex/dex-config.*.json` |
-| A defined input shape for that file | `libraries/opp/proto/sysio/opp/bootstrap/bootstrap.proto` → message `BootstrapPlatformConfig` |
+| Test datasets in that shape | `etc/config/dex/dex-config.*.json` |
+| The shape | `libraries/opp/proto/sysio/opp/bootstrap/bootstrap.proto` → message `BootstrapPlatformConfig` |
 
 The schema lives with the other OPP protos, so the existing codegen pipelines
 emit the host C++ (`bootstrap.pb.h`), contract (`bootstrap.pb.hpp`), and
-TS/Solidity/Solana models with no build-system changes. The JSON file is the
+TS/Solidity/Solana models with no build-system changes. The JSON files are the
 canonical protobuf-JSON encoding of `BootstrapPlatformConfig`.
 
 ## Files
 
 - `libraries/opp/proto/sysio/opp/bootstrap/bootstrap.proto` — the schema.
-- `etc/config/dex/dex-config.launch.example.json` — strawman mainnet launch
-  config (placeholder economics; mainnet token addresses marked
-  VERIFY-BEFORE-LAUNCH).
+- `etc/config/dex/dex-config.launch.example.json` — a registry example with
+  three chains and five tokens. The USDC and USDT addresses are marked for
+  verification before launch.
 - `etc/config/dex/dex-config.dev.json` — the dev-cluster dataset (3 chains,
   9 tokens, 2 liq pools, 3 syndications).
 - `libraries/opp/test/test_bootstrap_platform_config.cpp` — strict-parse +
@@ -106,6 +111,8 @@ gate independently checks the real treasury balance, so the earmark must sit
 4. Remainder `D − W` stays in the treasury, inert and outside emissions
    accounting.
 
+The production bootstrap sets `D = W`, so it leaves no remainder.
+
 Putting `D` *inside* `t5_distributable` instead would make the emissions math
 count WIRE that has physically left the treasury — the readiness gate blocks at
 launch scale, and effective emissions headroom silently shrinks by `W`. Hence
@@ -166,9 +173,10 @@ bootstrap client must create/deploy/configure the kicker in its LIQ flow.
 
 ## Validation
 
-Parsing is **strict**: unknown / misspelled keys are rejected, not dropped,
-because the file is hand-authored and drives irreversible actions. The
-validator in `test_bootstrap_platform_config.cpp` enforces:
+For the `dex-config.*.json` test fixtures, `test_bootstrap_platform_config.cpp`
+rejects unknown keys during parsing and checks the invariants below. The
+production import record omits `chains` and `tokens`, so the checks that
+require registry entries cannot be applied to that file alone.
 
 | # | Invariant |
 |---|---|
@@ -189,20 +197,3 @@ Run the test:
 ninja -C build test_opp
 ./build/libraries/opp/test_opp --run_test=bootstrap_platform_config
 ```
-
-## Follow-ups
-
-- Wire the bootstrap tool to consume `BootstrapPlatformConfig` (the cluster
-  phases become a loop over the parsed config, in order: chains → tokens →
-  bindings → liq pools → syndication import), injecting per-deployment contract
-  addresses from deployment artifacts into the dev config.
-- Fill in launch economics (`t5_dex_allocation` + per-pool amounts) and verified
-  mainnet addresses; freeze `dex-config.mainnet.json`.
-
-## Open questions
-
-- The earmark `D` and per-pool amounts are economics decisions (placeholders
-  today).
-- Whether to unify the emissions genesis numbers (`A`, `t5_distributable`,
-  `t5_floor`) with this config so the `A − D` arithmetic is checkable in one
-  place.

@@ -1,6 +1,7 @@
 #include <ranges>
 
 #include <fc/log/logger.hpp>
+#include <fc/network/http/http_client.hpp>
 
 #include <sysio/http_client_plugin/http_client_options.hpp>
 #include <sysio/outpost_solana_client_plugin.hpp>
@@ -114,9 +115,8 @@ void outpost_solana_client_plugin::plugin_initialize(const variables_map& option
       auto parts = fc::split(client_spec, ',');
       SYS_ASSERT(parts.size() == 3,
                  chain::plugin_config_exception,
-                 "Invalid {} spec '{}' (expected: <client-id>,<sig-provider-id>,<rpc-url>)",
-                 option_name_client,
-                 client_spec);
+                 "Invalid {} spec (expected: <client-id>,<sig-provider-id>,<rpc-url>)",
+                 option_name_client);
 
       auto& id     = parts[0];
       auto& sig_id = parts[1];
@@ -125,8 +125,10 @@ void outpost_solana_client_plugin::plugin_initialize(const variables_map& option
                  "Invalid {} spec: Solana client id must not be empty", option_name_client);
       SYS_ASSERT(!sig_id.empty(), chain::plugin_config_exception,
                  "Invalid {} spec for client '{}': signer name must not be empty", option_name_client, id);
-      SYS_ASSERT(!url.empty(), chain::plugin_config_exception,
-                 "Invalid {} spec for client '{}': RPC URL must not be empty", option_name_client, id);
+      SYS_ASSERT(fc::http::is_supported_endpoint_url(url), chain::plugin_config_exception,
+                 "Invalid {} spec for client '{}': RPC URL must be an http or https URL with a valid host and no "
+                 "fragment",
+                 option_name_client, id);
       SYS_ASSERT(sig_mgr.is_explicitly_configured_provider(sig_id),
                  chain::plugin_config_exception,
                  "Outpost Solana client '{}' references signer '{}', but no explicitly named "

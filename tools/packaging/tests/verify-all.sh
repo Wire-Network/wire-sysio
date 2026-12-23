@@ -16,9 +16,7 @@
 # bare `wire-sysio-*.tar.gz`. That pattern globs the linux tarball, the macOS
 # tarball and the system-contracts bundle that tag builds add, and the verifier
 # silently checks whichever one sorted first -- so a broken tarball can ship
-# having "passed". Every tarball pattern here is ARCH-SUFFIXED, and the base rpm
-# is matched as `wire-sysio-[0-9]*` so the `-dev` rpm can never be picked up in
-# its place.
+# having "passed". Every tarball pattern here is ARCH-SUFFIXED.
 #
 # The system-contracts bundle is deliberately NOT verified here: it exists only
 # on the tag/release path and its check (wasm + abi presence) is a different
@@ -43,10 +41,10 @@ if [[ -n "$version" ]]; then
    "$here/verify-tgz.sh" "$dir/wire-sysio-${version}-x86_64.tar.gz"
    # --no-service: the macOS tarball must carry no Linux service payload.
    "$here/verify-tgz.sh" --no-service "$dir/wire-sysio-${version}-macos-arm64.tar.gz"
-   "$here/verify-deb.sh" "$dir/wire-sysio_${version}_amd64.deb" "$dir/wire-sysio-dev_${version}_amd64.deb"
-   "$here/verify-rpm.sh" "$dir/wire-sysio-${version}-x86_64.rpm" "$dir/wire-sysio-dev-${version}-x86_64.rpm"
+   "$here/verify-deb.sh" "$dir/wire-sysio_${version}_amd64.deb"
+   "$here/verify-rpm.sh" "$dir/wire-sysio-${version}-x86_64.rpm"
 else
    "$here/verify-tgz.sh" "$dir"/wire-sysio-*-x86_64.tar.gz
-   "$here/verify-deb.sh" "$dir"/wire-sysio_*.deb "$dir"/wire-sysio-dev_*.deb
-   "$here/verify-rpm.sh" "$dir"/wire-sysio-[0-9]*.rpm "$dir"/wire-sysio-dev-*.rpm
+   "$here/verify-deb.sh" "$dir"/wire-sysio_*.deb
+   "$here/verify-rpm.sh" "$dir"/wire-sysio-[0-9]*.rpm
 fi
