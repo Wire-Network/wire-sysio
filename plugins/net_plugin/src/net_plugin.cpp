@@ -977,6 +977,9 @@ namespace sysio {
 
       /// Reset the pre-session and peer-auth ordinary-frame gates.
       void reset_peer_authentication_state();
+      /// Clear an earlier session's benign_other, which only governs redialing, once this session is accepted; left
+      /// set, should_sync_from() would keep this peer out of sync after one span. Called from connection strand.
+      void clear_benign_no_retry();
 
       void queue_write(msg_type_t net_msg,
                        std::optional<block_num_type> block_num,
@@ -1397,6 +1400,11 @@ namespace sysio {
       peer_session_established.store(false, std::memory_order_relaxed);
    }
 
+   void connection::clear_benign_no_retry() {
+      if( no_retry == go_away_reason::benign_other )
+         no_retry = go_away_reason::no_reason;
+   }
+
    connection_status connection::get_status()const {
       connection_status stat;
       stat.connection_id = connection_id;
@@ -1643,6 +1651,10 @@ namespace sysio {
       if (closed())
          return;
       boost::asio::post(strand, [c = shared_from_this(), mode]() {
+         // the connection can close after the check above; a handshake counted now would make the next session's
+         // first handshake generation 2
+         if (c->closed())
+            return;
          fc::unique_lock g_conn( c->conn_mtx );
          handshake_message hello;
          if( !c->populate_handshake( hello ) )
@@ -3796,9 +3808,10 @@ namespace sysio {
       // a session that skips it.
       const bool first_handshake = !peer_session_established.load(std::memory_order_relaxed);
       if( first_handshake && msg.generation != 1 ) {
+         // benign_other so the peer redials; a peer that lost its first handshake to a close sends generation 2
          peer_wlog( p2p_msg_log, this, "first handshake has generation {}, not 1", msg.generation );
-         no_retry = go_away_reason::fatal_other;
-         enqueue( go_away_message{ go_away_reason::fatal_other } );
+         no_retry = go_away_reason::benign_other;
+         enqueue( go_away_message{ go_away_reason::benign_other } );
          return;
       }
 
@@ -3943,6 +3956,7 @@ namespace sysio {
                });
             }
          } else {
+            clear_benign_no_retry(); // with authentication, handle_message(peer_auth_message) clears it
             // Queue initial gossip behind the handshake posted above so the peer's session gate can accept it.
             boost::asio::post(strand, [c = shared_from_this()]() {
                if( !c->closed() )
@@ -3997,10 +4011,7 @@ namespace sysio {
       if( incoming() )
          send_peer_auth();
       peer_authenticated.store(true, std::memory_order_relaxed);
-      // An earlier session's benign_other (an expired grace window, say) only governs redialing. This session has
-      // authenticated, so clear it; left set, should_sync_from() would keep this peer out of sync after one span.
-      if( no_retry == go_away_reason::benign_other )
-         no_retry = go_away_reason::no_reason;
+      clear_benign_no_retry();
       // Re-process peer's handshake now that auth is complete; initial
       // handshake handling deferred sync negotiation while the peer was gated.
       {
