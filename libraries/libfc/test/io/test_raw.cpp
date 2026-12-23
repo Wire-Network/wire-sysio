@@ -111,6 +111,20 @@ BOOST_AUTO_TEST_CASE(max_sequence_size_bounds_members) {
    BOOST_CHECK_EXCEPTION(raw::unpack<raw_bounded_vectors>(raw::pack(value)), fc::exception, too_long);
 }
 
+/// A Boost vector packs as a std::vector does, whatever the size of its elements.
+BOOST_AUTO_TEST_CASE(boost_vector_packs_as_std_vector) {
+   const auto check = []<typename T>(std::initializer_list<T> elements) {
+      const boost::container::vector<T> value(elements);
+      const std::vector<char> packed = raw::pack(value);
+      BOOST_CHECK(packed == raw::pack(std::vector<T>(elements)));
+      BOOST_CHECK(raw::unpack<boost::container::vector<T>>(packed) == value);
+   };
+   check.template operator()<uint8_t>({1, 2, 255});
+   check.template operator()<uint16_t>({1, 2, 300});
+   check.template operator()<uint64_t>({1, uint64_t{1} << 40});
+   check.template operator()<std::string>({"one", "two"});
+}
+
 /// A forged byte count on both bounded and unknown-length streams allocates at most one chunk before failing.
 BOOST_AUTO_TEST_CASE(byte_allocation_follows_reads) {
    const auto packed = raw::pack(unsigned_int{MAX_SIZE_OF_BYTE_ARRAYS});
