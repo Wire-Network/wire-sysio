@@ -284,6 +284,31 @@ public:
          ("snapshot_hash", snapshot_hash));
    }
 
+   /// Vote as `producer@active` and return the vote's return value, decoded with the contract's ABI result type.
+   fc::variant votesnaphash_return_value(name producer, const fc::sha256& block_id, const fc::sha256& snapshot_hash) {
+      const auto trace = base_tester::push_action(config::system_account_name, "votesnaphash"_n, producer, mvo()
+         ("producer", producer)
+         ("block_id", block_id)
+         ("snapshot_hash", snapshot_hash));
+      produce_block();
+      BOOST_REQUIRE(trace && !trace->except);
+      BOOST_REQUIRE_EQUAL(1u, trace->action_traces.size());
+      return abi_ser.binary_to_variant(abi_ser.get_action_result_type("votesnaphash"_n),
+                                       trace->action_traces.front().return_value, fixture_abi_yield_function());
+   }
+
+   /// Require that a vote's decoded return value is the final record stored for `block_num`.
+   void require_returned_record(const fc::variant& returned, uint32_t block_num) {
+      const auto record = getsnaphash(block_num);
+      BOOST_REQUIRE(!returned.is_null());
+      BOOST_REQUIRE(!record.is_null());
+      for (const auto* field : {"block_num", "block_id", "snapshot_hash", "attested_at_block"}) {
+         BOOST_TEST_CONTEXT(field) {
+            BOOST_CHECK_EQUAL(record[field].as_string(), returned[field].as_string());
+         }
+      }
+   }
+
    /// Give `producer` a snapshot permission holding `key` under active, linked to `votesnaphash`, as an operator would.
    void link_snapshot_permission(name producer, const public_key_type& key) {
       set_authority(producer, snapshot_permission, authority(key), config::active_name);
@@ -1052,6 +1077,44 @@ BOOST_FIXTURE_TEST_CASE(votesnaphash_quorum_reached, snapshot_voting_tester) { t
    auto rec = getsnaphash(block_num);
    BOOST_REQUIRE_EQUAL(false, rec.is_null());
    BOOST_REQUIRE_EQUAL(block_num, rec["block_num"].as_uint64());
+} FC_LOG_AND_RETHROW() }
+
+/// Only the vote that finalizes a tuple returns the record: votes below K, exact retries below K, and votes on the
+/// final tuple return no value.
+BOOST_FIXTURE_TEST_CASE(votesnaphash_returns_the_record_only_when_it_finalizes, snapshot_voting_tester) { try {
+   BOOST_REQUIRE_EQUAL(success(), setsnpcfg(2));
+   produce_blocks();
+
+   const auto block_num     = vote_block_num();
+   const auto block_id      = make_block_id(block_num);
+   const auto snapshot_hash = make_snap_hash(150);
+
+   BOOST_REQUIRE(votesnaphash_return_value("producer1"_n, block_id, snapshot_hash).is_null());
+   BOOST_REQUIRE(votesnaphash_return_value("producer1"_n, block_id, snapshot_hash).is_null());
+   BOOST_REQUIRE(getsnaphash(block_num).is_null());
+
+   const auto finalized = votesnaphash_return_value("producer2"_n, block_id, snapshot_hash);
+   require_returned_record(finalized, block_num);
+   BOOST_CHECK_EQUAL(block_num, finalized["block_num"].as_uint64());
+   BOOST_CHECK_EQUAL(block_id, finalized["block_id"].as<fc::sha256>());
+   BOOST_CHECK_EQUAL(snapshot_hash, finalized["snapshot_hash"].as<fc::sha256>());
+
+   BOOST_REQUIRE(votesnaphash_return_value("producer3"_n, block_id, snapshot_hash).is_null());
+   BOOST_REQUIRE(votesnaphash_return_value("producer1"_n, block_id, snapshot_hash).is_null());
+} FC_LOG_AND_RETHROW() }
+
+/// An exact retry that meets a newly lowered K finalizes the tuple and returns the record.
+BOOST_FIXTURE_TEST_CASE(votesnaphash_retry_that_finalizes_returns_the_record, snapshot_voting_tester) { try {
+   BOOST_REQUIRE_EQUAL(success(), setsnpcfg(2));
+   produce_blocks();
+
+   const auto block_num     = vote_block_num();
+   const auto block_id      = make_block_id(block_num);
+   const auto snapshot_hash = make_snap_hash(151);
+   BOOST_REQUIRE(votesnaphash_return_value("producer1"_n, block_id, snapshot_hash).is_null());
+
+   BOOST_REQUIRE_EQUAL(success(), setsnpcfg(1));
+   require_returned_record(votesnaphash_return_value("producer1"_n, block_id, snapshot_hash), block_num);
 } FC_LOG_AND_RETHROW() }
 
 // Snapshot service is a SCORING factor, and the only per-producer history it can be scored from is

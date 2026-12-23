@@ -44,7 +44,8 @@ on:
 permissions:
   contents: read
   # Required for the publish step's OIDC role assumption (CodeArtifact cargo
-  # publish). PR validation never requests a token — the credentials step is
+  # publish) and for npm trusted publishing of the @wireio bundle packages.
+  # PR validation never requests a token — the credentials step is
   # gated to push/workflow_dispatch below.
   id-token: write
 
@@ -68,8 +69,9 @@ jobs:
 
       - name: Install deps
         run: |
-          # PR validation must not expose the npm publish token to dependency
-          # install lifecycle scripts; publishing is scoped to the push-only step.
+          # Keep lifecycle scripts out of PR validation; publishing credentials
+          # (OIDC-minted, npm trusted publishing) exist only in the push-only
+          # publish step.
           cd ./libraries/opp/tools
           pnpm install --no-frozen-lockfile --ignore-scripts
 
@@ -110,12 +112,15 @@ jobs:
       - name: Generate & Publish OPP Bundles
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           CHANNEL: ${{ inputs.channel }}
           PACKAGE_VERSION: ${{ inputs.package-version }}
         run: |
-          # setup-node's registry configuration reads NODE_AUTH_TOKEN. Supply the
-          # secret only to this push/dispatch step, never to PR validation or the earlier install step.
+          # npm auth is OIDC trusted publishing (SEC-112): each @wireio bundle
+          # package on npmjs.com names this repository + workflow as its trusted
+          # publisher, and npm >= 11.5.1 (Node 24) mints a short-lived publish
+          # token from the job's id-token. No NODE_AUTH_TOKEN / NPM_TOKEN secret
+          # is supplied; setup-node's registry-url config stays for the registry
+          # selection only.
           args=(--publish)
           # `channel` only exists on the dispatch path (empty on push); 'none'
           # keeps the legacy no-channel behavior byte-identical.

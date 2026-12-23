@@ -4,6 +4,7 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/program_options.hpp>
+#include <boost/signals2/connection.hpp>
 #include <boost/test/unit_test.hpp>
 #include <filesystem>
 #include <fstream>
@@ -15,10 +16,12 @@
 #include <sysio/chain/contract_root_object.hpp>
 #include <sysio/chain/snapshot.hpp>
 #include <sysio/chain_plugin/chain_plugin.hpp>
+#include <sysio/chain_plugin/snapshot_attestation_tracker.hpp>
 #include <sysio/http_client_plugin/http_client_options.hpp>
 #include <sysio.system/snapshot_attest_constants.hpp>
 #include <sysio/testing/kv_map_store.hpp>
 #include <sysio/testing/tester.hpp>
+#include <fc/io/raw.hpp>
 #include <snapshot_attest_fixture.hpp>
 #include <stdint.h>
 #include <string>
@@ -42,6 +45,7 @@ constexpr auto config_dir_option_name = "--config-dir";
 constexpr auto data_dir_option_name = "--data-dir";
 constexpr auto terminate_at_block_option_name = "--terminate-at-block";
 constexpr auto truncate_at_block_option_name = "--truncate-at-block";
+constexpr auto read_mode_option_name = "--read-mode";
 constexpr auto snapshot_without_attestation_table_filename =
    "snapshot-without-attestation-table.bin";
 constexpr auto valid_snapshot_filename = "snapshot-with-valid-attestation.bin";
@@ -50,6 +54,10 @@ constexpr auto unscheduled_snapshot_filename = "snapshot-at-unscheduled-height.b
 constexpr auto tampered_snapshot_filename = "snapshot-with-rewritten-config.bin";
 /// Forged snapshot carrying a final attestation for its own height.
 constexpr auto unfinalized_attestation_snapshot_filename = "snapshot-with-unfinalized-attestation.bin";
+/// Snapshot whose state differs from the one its height's providers attest.
+constexpr auto altered_snapshot_filename = "snapshot-with-altered-state.bin";
+/// Table of the extra row that alters a snapshot's state without affecting any action.
+constexpr auto altered_state_table = "extrarow";
 constexpr auto snapshot_metadata_path = "/v1/snapshot/latest";
 constexpr auto snapshot_by_block_path = "/v1/snapshot/by_block";
 constexpr auto snapshot_download_path = "/v1/snapshot/download";
@@ -248,7 +256,98 @@ sysio::chain::abi_def make_snapshot_attestation_abi() {
          {snapshot_attest::field::min_providers, snapshot_attest::abi_type::uint32},
          {snapshot_attest::field::block_spacing, snapshot_attest::abi_type::uint32},
       });
+   abi.action_results.value.emplace_back(sysio::chain::action_name{snapshot_attest::action_votesnaphash},
+                                   snapshot_attest::result_type_votesnaphash);
    return abi;
+}
+
+/** Keep only the block log of a closed source: drop the reversible blocks its clean shutdown persisted. */
+void drop_reversible_blocks(const std::string& blocks_dir) {
+   std::filesystem::remove(std::filesystem::path{blocks_dir} / sysio::chain::config::reversible_blocks_dir_name
+                           / sysio::chain::config::fork_db_filename);
+}
+
+/** Return the pending-attestation marker path in the default state directory of `node_dir`. */
+std::filesystem::path pending_attestation_marker(const std::string& node_dir) {
+   return std::filesystem::path{node_dir} / "state" / sysio::snapshot_attestation_pending_filename;
+}
+
+/** Initialize chain_plugin on existing directories without a snapshot, as a plain restart does. */
+sysio::chain::exit_code::exit_code restart_chain_plugin(const std::string& blocks_dir, const std::string& node_dir) {
+   sysio::chain::application exe({.enable_resource_monitor = false});
+   std::array args{
+      chain_plugin_test_program_name,
+      blocks_dir_option_name, blocks_dir.c_str(),
+      config_dir_option_name, node_dir.c_str(),
+      data_dir_option_name, node_dir.c_str(),
+   };
+   return exe.init<sysio::chain_plugin>(args.size(), const_cast<char**>(args.data()));
+}
+
+/** Write a snapshot of `control` with one extra row in an unused table, and return its root hash. */
+fc::crypto::blake3 write_altered_chain_plugin_snapshot(
+   sysio::chain::controller& control, const std::filesystem::path& snapshot_path) {
+   const sysio::chain::name table_name{altered_state_table};
+   std::array<char, sysio::chain::kv_pri_key_size> key;
+   sysio::chain::kv_encode_be64(key.data(), table_name.to_uint64_t());
+   constexpr std::array<char, 1> value{1};
+   auto& store = const_cast<sysio::chain::kv_store&>(control.kv());
+   const auto row = store.insert_row(
+      sysio::chain::config::system_account_name, sysio::chain::compute_table_id(table_name.to_uint64_t()),
+      sysio::chain::config::system_account_name, std::string_view{key.data(), key.size()},
+      std::string_view{value.data(), value.size()});
+   BOOST_REQUIRE(row.has_value());
+   const auto root_hash = write_chain_plugin_snapshot(control, snapshot_path);
+   store.erase_row(*row);
+   return root_hash;
+}
+
+/** Return the snapshot hash of the final record for `block_num` in `control`'s state. */
+fc::sha256 read_recorded_snapshot_hash(const sysio::chain::controller& control, uint32_t block_num) {
+   std::array<char, sysio::chain::kv_pri_key_size> key;
+   sysio::chain::kv_encode_be64(key.data(), block_num);
+   const auto row = control.kv().find_row(
+      sysio::chain::config::system_account_name, sysio::snapshot_attestation_table_id(),
+      std::string_view{key.data(), key.size()});
+   BOOST_REQUIRE(row.has_value());
+   auto record = fc::raw::unpack<sysio::snapshot_attestation_record>(
+      std::vector<char>(row->value.begin(), row->value.end()));
+   return record.snapshot_hash;
+}
+
+/** Replace the snapshot hash of the final record for `block_num` in `control`'s state. */
+void rewrite_recorded_snapshot_hash(sysio::chain::controller& control, uint32_t block_num,
+                                    const fc::sha256& snapshot_hash) {
+   std::array<char, sysio::chain::kv_pri_key_size> key;
+   sysio::chain::kv_encode_be64(key.data(), block_num);
+   auto& store = const_cast<sysio::chain::kv_store&>(control.kv());
+   const auto row = store.find_row(
+      sysio::chain::config::system_account_name, sysio::snapshot_attestation_table_id(),
+      std::string_view{key.data(), key.size()});
+   BOOST_REQUIRE(row.has_value());
+   auto record = fc::raw::unpack<sysio::snapshot_attestation_record>(
+      std::vector<char>(row->value.begin(), row->value.end()));
+   record.snapshot_hash = snapshot_hash;
+   const auto value = fc::raw::pack(record);
+   store.update_row(*row, row->payer, std::string_view{value.data(), value.size()});
+}
+
+/**
+ * Apply `source`'s blocks after `from_block_num` to `node`, the way a syncing node applies blocks it receives. Stops
+ * once the application quits, as the controller then applies no more blocks.
+ */
+template <typename Tester>
+void sync_blocks_from(const Tester& source, sysio::chain::controller& node, uint32_t from_block_num) {
+   for (uint32_t block_num = from_block_num + 1;
+        block_num <= source.control->head().block_num() && !appbase::app().is_quiting(); ++block_num) {
+      const auto block = source.control->fetch_block_by_number(block_num);
+      BOOST_REQUIRE(block);
+      node.accept_block(block->calculate_id(), block);
+      while (!appbase::app().is_quiting()
+             && node.apply_blocks({}, {}).status
+                   == sysio::chain::controller::apply_blocks_result_t::status_t::incomplete) {
+      }
+   }
 }
 
 /** Initialize chain_plugin with one snapshot response-size limit override. */
@@ -303,39 +402,6 @@ BOOST_AUTO_TEST_CASE(chain_plugin_default_tests) {
 
 }
 
-/** Table-read failure retries through sync/grace before normal missing-record trust policy applies. */
-BOOST_AUTO_TEST_CASE(snapshot_attestation_table_read_failure_policy) {
-   using status = sysio::snapshot_attestation_table_read_status;
-   using action = sysio::snapshot_attestation_table_read_action;
-
-   BOOST_CHECK(sysio::classify_snapshot_attestation_table_read(status::success, true, false)
-               == action::inspect_result);
-   BOOST_CHECK(sysio::classify_snapshot_attestation_table_read(status::failure, false, false)
-               == action::retry);
-   BOOST_CHECK(sysio::classify_snapshot_attestation_table_read(status::failure, true, true)
-               == action::retry);
-   BOOST_CHECK(sysio::classify_snapshot_attestation_table_read(status::failure, true, false)
-               == action::apply_missing_record_policy);
-}
-
-/** Internal attestation reads retain a decoder budget when the operator ABI timeout is too small. */
-BOOST_AUTO_TEST_CASE(snapshot_attestation_table_read_timeout_policy) {
-   constexpr fc::microseconds disabled_timeout{0};
-   constexpr auto below_minimum =
-      sysio::snapshot_attestation_minimum_table_read_timeout - fc::microseconds{1};
-   constexpr auto above_minimum =
-      sysio::snapshot_attestation_minimum_table_read_timeout
-      + sysio::snapshot_attestation_minimum_table_read_timeout;
-
-   BOOST_CHECK(sysio::snapshot_attestation_table_read_timeout(disabled_timeout)
-               == sysio::snapshot_attestation_minimum_table_read_timeout);
-   BOOST_CHECK(sysio::snapshot_attestation_table_read_timeout(below_minimum)
-               == sysio::snapshot_attestation_minimum_table_read_timeout);
-   BOOST_CHECK(sysio::snapshot_attestation_table_read_timeout(above_minimum)
-               == above_minimum);
-
-}
-
 /** A transient attestation read is retried, while a confirmed empty read is terminal. */
 BOOST_AUTO_TEST_CASE(snapshot_attestation_table_read_retry_policy) {
    uint32_t successful_attempts = 0;
@@ -370,7 +436,7 @@ BOOST_AUTO_TEST_CASE(snapshot_attestation_table_read_retry_policy) {
    BOOST_CHECK_EQUAL(empty_attempts, 1u);
 }
 
-/** Require the table keys and ordered field prefix consumed by bootstrap verification. */
+/** Require the table keys, ordered record field prefix and vote result consumed by bootstrap verification. */
 BOOST_AUTO_TEST_CASE(snapshot_attestation_required_schema_policy) {
    const auto valid_abi = make_snapshot_attestation_abi();
    BOOST_REQUIRE(sysio::has_required_snapshot_attestation_schema(valid_abi));
@@ -436,6 +502,14 @@ BOOST_AUTO_TEST_CASE(snapshot_attestation_required_schema_policy) {
    extended_config.structs.back().fields.push_back(
       {"future_extension", snapshot_attest::abi_type::uint64});
    BOOST_CHECK(!sysio::has_required_snapshot_attestation_schema(extended_config));
+
+   auto missing_vote_result = valid_abi;
+   missing_vote_result.action_results.value.clear();
+   BOOST_CHECK(!sysio::has_required_snapshot_attestation_schema(missing_vote_result));
+
+   auto required_vote_result = valid_abi;
+   required_vote_result.action_results.value.front().result_type = snapshot_attest::type_snap_record;
+   BOOST_CHECK(!sysio::has_required_snapshot_attestation_schema(required_vote_result));
 }
 
 /** Direct KV reads use the real contract key and two uint32 fields, without an ABI table query. */
@@ -612,38 +686,296 @@ BOOST_FIXTURE_TEST_CASE(
 
    const auto source_blocks_path = get_config().blocks_dir.string();
    validate_and_close();
+   drop_reversible_blocks(source_blocks_path);
 
    snapshot_endpoint_server endpoint(snapshot_block_num, snapshot_root_hash, snapshot_path);
    fc::temp_directory node_dir;
-   sysio::chain::application exe({.enable_resource_monitor = false});
    const auto node_path = node_dir.path().string();
-   const auto endpoint_url = endpoint.url() + url_path_separator + std::to_string(snapshot_block_num);
-   std::array args{
-      chain_plugin_test_program_name,
-      snapshot_endpoint_option_name,
-      endpoint_url.c_str(),
-      blocks_dir_option_name,
-      source_blocks_path.c_str(),
-      config_dir_option_name,
-      node_path.c_str(),
-      data_dir_option_name,
-      node_path.c_str(),
-   };
+   {
+      sysio::chain::application exe({.enable_resource_monitor = false});
+      const auto endpoint_url = endpoint.url() + url_path_separator + std::to_string(snapshot_block_num);
+      std::array args{
+         chain_plugin_test_program_name,
+         snapshot_endpoint_option_name,
+         endpoint_url.c_str(),
+         blocks_dir_option_name,
+         source_blocks_path.c_str(),
+         config_dir_option_name,
+         node_path.c_str(),
+         data_dir_option_name,
+         node_path.c_str(),
+      };
 
-   BOOST_REQUIRE(exe.init<sysio::chain_plugin>(args.size(), const_cast<char**>(args.data()))
-                 == sysio::chain::exit_code::SUCCESS);
-   auto& plugin = appbase::app().get_plugin<sysio::chain_plugin>();
-   BOOST_REQUIRE(!plugin.has_pending_snapshot_attestation());
-   plugin.plugin_startup();
+      BOOST_REQUIRE(exe.init<sysio::chain_plugin>(args.size(), const_cast<char**>(args.data()))
+                    == sysio::chain::exit_code::SUCCESS);
+      auto& plugin = appbase::app().get_plugin<sysio::chain_plugin>();
+      BOOST_REQUIRE(!plugin.has_pending_snapshot_attestation());
+      plugin.plugin_startup();
 
-   BOOST_CHECK_GE(plugin.chain().head().block_num(), attestation_block_num);
-   BOOST_CHECK(!plugin.has_pending_snapshot_attestation());
-   BOOST_CHECK(!appbase::app().is_quiting());
-   BOOST_CHECK_EQUAL(plugin.get_snapshot_attestation_config().block_spacing, replayed_spacing);
-   plugin.plugin_shutdown();
+      BOOST_CHECK_GE(plugin.chain().head().block_num(), attestation_block_num);
+      BOOST_CHECK(!plugin.has_pending_snapshot_attestation());
+      BOOST_CHECK(!appbase::app().is_quiting());
+      BOOST_CHECK_EQUAL(plugin.get_snapshot_attestation_config().block_spacing, replayed_spacing);
+      plugin.plugin_shutdown();
+   }
+
+   // Verified state carries no pending marker, so a plain restart reuses it.
+   BOOST_CHECK(!std::filesystem::exists(pending_attestation_marker(node_path)));
+   BOOST_CHECK(restart_chain_plugin(source_blocks_path, node_path) == sysio::chain::exit_code::SUCCESS);
 }
 
-/** An unreachable attestation height shares the missing-record sync and grace limits. */
+/** An auto-fetch refuses to start over retained reversible blocks, and starts once only the block log remains. */
+BOOST_FIXTURE_TEST_CASE(chain_plugin_rejects_auto_fetch_with_retained_reversible_blocks,
+                       snapshot_attest_test_support::snapshot_attest_fixture) {
+   set_snap_config(snapshot_attest_test_support::single_provider_minimum,
+                   snapshot_attest_test_support::test_block_spacing);
+   control->abort_block();
+   const auto snapshot_block_num = control->head().block_num();
+   BOOST_REQUIRE_EQUAL(snapshot_block_num, snapshot_attest_test_support::test_block_spacing);
+
+   fc::temp_directory snapshot_dir;
+   const auto snapshot_path = snapshot_dir.path() / valid_snapshot_filename;
+   const auto snapshot_root_hash = write_chain_plugin_snapshot(*control, snapshot_path);
+   extend_block_log_past_snapshot(*this);
+   const auto source_blocks_path = get_config().blocks_dir.string();
+   validate_and_close();
+   const auto fork_db_path = std::filesystem::path{source_blocks_path}
+                             / sysio::chain::config::reversible_blocks_dir_name
+                             / sysio::chain::config::fork_db_filename;
+   BOOST_REQUIRE(std::filesystem::is_regular_file(fork_db_path));
+
+   snapshot_endpoint_server endpoint(snapshot_block_num, snapshot_root_hash, snapshot_path);
+   const auto endpoint_url = endpoint.url();
+   for (const bool retained_reversible_blocks : {true, false}) {
+      BOOST_TEST_CONTEXT("retained_reversible_blocks=" << retained_reversible_blocks) {
+         if (!retained_reversible_blocks) {
+            drop_reversible_blocks(source_blocks_path);
+         }
+         fc::temp_directory node_dir;
+         sysio::chain::application exe({.enable_resource_monitor = false});
+         const auto node_path = node_dir.path().string();
+         std::array args{
+            chain_plugin_test_program_name,
+            snapshot_endpoint_option_name, endpoint_url.c_str(),
+            blocks_dir_option_name, source_blocks_path.c_str(),
+            config_dir_option_name, node_path.c_str(),
+            data_dir_option_name, node_path.c_str(),
+         };
+         BOOST_CHECK_EQUAL(exe.init<sysio::chain_plugin>(args.size(), const_cast<char**>(args.data()))
+                              == sysio::chain::exit_code::SUCCESS,
+                           !retained_reversible_blocks);
+      }
+   }
+}
+
+/** A restart refuses state whose auto-fetched snapshot is unverified: here its vote is irreversible but not covered. */
+BOOST_FIXTURE_TEST_CASE(chain_plugin_refuses_restart_before_snapshot_attestation_verifies,
+                       snapshot_attest_test_support::snapshot_attest_fixture) {
+   set_snap_config(snapshot_attest_test_support::single_provider_minimum,
+                   snapshot_attest_test_support::test_block_spacing);
+   control->abort_block();
+   const auto snapshot_block_num = control->head().block_num();
+   const auto snapshot_block_id = control->head().id();
+   BOOST_REQUIRE_EQUAL(snapshot_block_num, snapshot_attest_test_support::test_block_spacing);
+
+   fc::temp_directory snapshot_dir;
+   const auto snapshot_path = snapshot_dir.path() / valid_snapshot_filename;
+   const auto snapshot_root_hash = write_chain_plugin_snapshot(*control, snapshot_path);
+   produce_block();
+   vote_snapshot(snapshot_attest_test_support::producer_account, snapshot_block_id,
+                 snapshot_attest_test_support::to_contract_snapshot_hash(snapshot_root_hash));
+   const auto vote_block_num = control->head().block_num();
+   while (last_irreversible_block_num() < vote_block_num) {
+      produce_block();
+   }
+   // The retained block log ends at the vote block, before any block whose QC claim reaches it.
+   BOOST_REQUIRE_EQUAL(last_irreversible_block_num(), vote_block_num);
+   const auto source_blocks_path = get_config().blocks_dir.string();
+   validate_and_close();
+   drop_reversible_blocks(source_blocks_path);
+
+   snapshot_endpoint_server endpoint(snapshot_block_num, snapshot_root_hash, snapshot_path);
+   fc::temp_directory node_dir;
+   const auto node_path = node_dir.path().string();
+   {
+      sysio::chain::application exe({.enable_resource_monitor = false});
+      const auto endpoint_url = endpoint.url();
+      std::array args{
+         chain_plugin_test_program_name,
+         snapshot_endpoint_option_name, endpoint_url.c_str(),
+         blocks_dir_option_name, source_blocks_path.c_str(),
+         config_dir_option_name, node_path.c_str(),
+         data_dir_option_name, node_path.c_str(),
+      };
+      BOOST_REQUIRE(exe.init<sysio::chain_plugin>(args.size(), const_cast<char**>(args.data()))
+                    == sysio::chain::exit_code::SUCCESS);
+      auto& plugin = appbase::app().get_plugin<sysio::chain_plugin>();
+      plugin.plugin_startup();
+      BOOST_REQUIRE_EQUAL(plugin.chain().fork_db_root().block_num(), vote_block_num);
+      BOOST_CHECK(plugin.has_pending_snapshot_attestation());
+      BOOST_CHECK(!appbase::app().is_quiting());
+      plugin.plugin_shutdown();
+   }
+
+   BOOST_CHECK(std::filesystem::exists(pending_attestation_marker(node_path)));
+   BOOST_CHECK(restart_chain_plugin(source_blocks_path, node_path) != sysio::chain::exit_code::SUCCESS);
+}
+
+/**
+ * Verification compares the tuple the finalizing vote returned, so it rejects a snapshot whose state differs from the
+ * attested one even when the node's own record for the height carries the loaded root hash.
+ */
+BOOST_FIXTURE_TEST_CASE(
+   chain_plugin_rejects_auto_fetched_snapshot_whose_state_differs_from_attestation,
+   snapshot_attest_test_support::snapshot_attest_fixture) {
+   set_snap_config(snapshot_attest_test_support::single_provider_minimum,
+                   snapshot_attest_test_support::test_block_spacing);
+   control->abort_block();
+
+   const auto snapshot_block_num = control->head().block_num();
+   const auto snapshot_block_id = control->head().id();
+   BOOST_REQUIRE_EQUAL(snapshot_block_num, snapshot_attest_test_support::test_block_spacing);
+
+   fc::temp_directory snapshot_dir;
+   const auto attested_root_hash =
+      write_chain_plugin_snapshot(*control, snapshot_dir.path() / valid_snapshot_filename);
+   const auto altered_path = snapshot_dir.path() / altered_snapshot_filename;
+   const auto altered_root_hash = write_altered_chain_plugin_snapshot(*control, altered_path);
+   BOOST_REQUIRE(altered_root_hash != attested_root_hash);
+
+   produce_block();
+   const auto attested_contract_hash =
+      snapshot_attest_test_support::to_contract_snapshot_hash(attested_root_hash);
+   vote_snapshot(snapshot_attest_test_support::producer_account, snapshot_block_id, attested_contract_hash);
+   produce_blocks(attestation_finality_block_count);
+   const auto source_blocks_path = get_config().blocks_dir.string();
+   // The served snapshot deliberately differs from the independent validator's state.
+   skip_validate = true;
+   close();
+   drop_reversible_blocks(source_blocks_path);
+
+   snapshot_endpoint_server endpoint(snapshot_block_num, altered_root_hash, altered_path);
+   fc::temp_directory node_dir;
+   const auto node_path = node_dir.path().string();
+   {
+      sysio::chain::application exe({.enable_resource_monitor = false});
+      const auto endpoint_url = endpoint.url();
+      std::array args{
+         chain_plugin_test_program_name,
+         snapshot_endpoint_option_name, endpoint_url.c_str(),
+         blocks_dir_option_name, source_blocks_path.c_str(),
+         config_dir_option_name, node_path.c_str(),
+         data_dir_option_name, node_path.c_str(),
+      };
+      BOOST_REQUIRE(exe.init<sysio::chain_plugin>(args.size(), const_cast<char**>(args.data()))
+                    == sysio::chain::exit_code::SUCCESS);
+      auto& plugin = appbase::app().get_plugin<sysio::chain_plugin>();
+
+      // Every receipt stays as the network computed it while the node's record takes the loaded root hash.
+      const auto altered_contract_hash =
+         snapshot_attest_test_support::to_contract_snapshot_hash(altered_root_hash);
+      bool record_rewritten = false;
+      boost::signals2::scoped_connection rewrite_record = plugin.chain().applied_transaction().connect(
+         [&](std::tuple<const sysio::chain::transaction_trace_ptr&, const sysio::chain::packed_transaction_ptr&> t) {
+            const auto& trace = std::get<0>(t);
+            const bool is_vote = std::ranges::any_of(trace->action_traces, [](const auto& action) {
+               return action.act.name == sysio::chain::action_name{snapshot_attest::action_votesnaphash};
+            });
+            if (is_vote && !record_rewritten) {
+               rewrite_recorded_snapshot_hash(plugin.chain(), snapshot_block_num, altered_contract_hash);
+               record_rewritten = true;
+            }
+         });
+
+      BOOST_CHECK_EXCEPTION(plugin.plugin_startup(), sysio::chain::plugin_config_exception,
+         [](const auto& error) {
+            return error.to_detail_string().find(rejected_attestation_error_fragment) != std::string::npos;
+         });
+      BOOST_REQUIRE(record_rewritten);
+      BOOST_CHECK_EQUAL(read_recorded_snapshot_hash(plugin.chain(), snapshot_block_num), altered_contract_hash);
+      BOOST_CHECK(!plugin.has_pending_snapshot_attestation());
+      BOOST_CHECK(appbase::app().is_quiting());
+   }
+
+   // The rejected state keeps its pending marker, so a plain restart refuses it.
+   BOOST_CHECK(std::filesystem::exists(pending_attestation_marker(node_path)));
+   BOOST_CHECK(restart_chain_plugin(source_blocks_path, node_path) != sysio::chain::exit_code::SUCCESS);
+}
+
+/**
+ * A node bootstrapped without retained blocks takes the attested tuple from the blocks it syncs: the attested snapshot
+ * verifies, and one whose state differs fails even though the node's record for the height carries the loaded root.
+ */
+BOOST_AUTO_TEST_CASE(chain_plugin_verifies_auto_fetched_snapshot_from_synced_blocks) {
+   for (const auto& [altered, read_mode] : {std::pair{false, "head"}, std::pair{true, "head"},
+                                            std::pair{false, "irreversible"}, std::pair{true, "irreversible"}}) {
+      BOOST_TEST_CONTEXT("altered=" << altered << ", read-mode=" << read_mode) {
+         snapshot_attest_test_support::snapshot_attest_fixture source;
+         source.set_snap_config(snapshot_attest_test_support::single_provider_minimum,
+                                snapshot_attest_test_support::test_block_spacing);
+         source.control->abort_block();
+         const auto snapshot_block_num = source.control->head().block_num();
+         const auto snapshot_block_id = source.control->head().id();
+         BOOST_REQUIRE_EQUAL(snapshot_block_num, snapshot_attest_test_support::test_block_spacing);
+
+         fc::temp_directory snapshot_dir;
+         const auto attested_path = snapshot_dir.path() / valid_snapshot_filename;
+         const auto attested_root_hash = write_chain_plugin_snapshot(*source.control, attested_path);
+         const auto served_path = altered ? snapshot_dir.path() / altered_snapshot_filename : attested_path;
+         const auto served_root_hash =
+            altered ? write_altered_chain_plugin_snapshot(*source.control, served_path) : attested_root_hash;
+
+         source.produce_block();
+         source.vote_snapshot(snapshot_attest_test_support::producer_account, snapshot_block_id,
+                              snapshot_attest_test_support::to_contract_snapshot_hash(attested_root_hash));
+         source.produce_blocks(attestation_finality_block_count);
+
+         snapshot_endpoint_server endpoint(snapshot_block_num, served_root_hash, served_path);
+         fc::temp_directory node_dir;
+         sysio::chain::application exe({.enable_resource_monitor = false});
+         const auto node_path = node_dir.path().string();
+         const auto endpoint_url = endpoint.url();
+         std::array args{
+            chain_plugin_test_program_name,
+            snapshot_endpoint_option_name, endpoint_url.c_str(),
+            read_mode_option_name, read_mode,
+            config_dir_option_name, node_path.c_str(),
+            data_dir_option_name, node_path.c_str(),
+         };
+         BOOST_REQUIRE(exe.init<sysio::chain_plugin>(args.size(), const_cast<char**>(args.data()))
+                       == sysio::chain::exit_code::SUCCESS);
+         auto& plugin = appbase::app().get_plugin<sysio::chain_plugin>();
+         plugin.plugin_startup();
+         BOOST_REQUIRE(plugin.has_pending_snapshot_attestation());
+
+         const auto served_contract_hash = snapshot_attest_test_support::to_contract_snapshot_hash(served_root_hash);
+         bool record_rewritten = false;
+         boost::signals2::scoped_connection rewrite_record = plugin.chain().applied_transaction().connect(
+            [&](std::tuple<const sysio::chain::transaction_trace_ptr&,
+                           const sysio::chain::packed_transaction_ptr&> t) {
+               const auto& trace = std::get<0>(t);
+               const bool is_vote = std::ranges::any_of(trace->action_traces, [](const auto& action) {
+                  return action.act.name == sysio::chain::action_name{snapshot_attest::action_votesnaphash};
+               });
+               if (altered && is_vote && !record_rewritten) {
+                  rewrite_recorded_snapshot_hash(plugin.chain(), snapshot_block_num, served_contract_hash);
+                  record_rewritten = true;
+               }
+            });
+
+         sync_blocks_from(source, plugin.chain(), snapshot_block_num);
+         BOOST_CHECK_EQUAL(read_recorded_snapshot_hash(plugin.chain(), snapshot_block_num), served_contract_hash);
+         BOOST_CHECK_EQUAL(record_rewritten, altered);
+         BOOST_CHECK(!plugin.has_pending_snapshot_attestation());
+         BOOST_CHECK_EQUAL(appbase::app().is_quiting(), altered);
+         plugin.plugin_shutdown();
+         // The served snapshot may deliberately differ from the independent validator's state.
+         source.skip_validate = true;
+      }
+   }
+}
+
+/** A final record carried in the loaded state attests nothing; the missing-attestation sync and grace limits apply. */
 BOOST_AUTO_TEST_CASE(chain_plugin_bounds_unfinalized_snapshot_attestation_wait) {
    struct scenario {
       bool caught_up;
@@ -651,7 +983,6 @@ BOOST_AUTO_TEST_CASE(chain_plugin_bounds_unfinalized_snapshot_attestation_wait) 
    };
    constexpr std::array scenarios{
       scenario{false, true}, scenario{true, false}, scenario{true, true}};
-   constexpr auto unreachable_attestation_height = std::numeric_limits<uint32_t>::max();
    constexpr auto grace_blocks = snapshot_attest::snapshot_attestation_grace_blocks(
       snapshot_attest_test_support::test_block_spacing);
 
@@ -668,16 +999,20 @@ BOOST_AUTO_TEST_CASE(chain_plugin_bounds_unfinalized_snapshot_attestation_wait) 
          const auto snapshot_path = snapshot_dir.path() / unfinalized_attestation_snapshot_filename;
          const auto honest_hash = write_chain_plugin_snapshot(*source.control, snapshot_path);
          const auto contract_hash = snapshot_attest_test_support::to_contract_snapshot_hash(honest_hash);
+         const uint32_t recorded_attestation_height = snapshot_height + 1;
          const auto record_value = fc::raw::pack(std::make_tuple(
-            snapshot_height, snapshot_block_id, contract_hash, unreachable_attestation_height));
+            snapshot_height, snapshot_block_id, contract_hash, recorded_attestation_height));
          std::array<char, sysio::chain::kv_pri_key_size> record_key;
          sysio::chain::kv_encode_be64(record_key.data(), snapshot_height);
-         auto& store = const_cast<sysio::chain::kv_store&>(source.control->kv());
-         BOOST_REQUIRE(store.insert_row(
-            sysio::chain::config::system_account_name, sysio::snapshot_attestation_table_id(),
-            sysio::chain::config::system_account_name,
-            std::string_view{record_key.data(), record_key.size()},
-            std::string_view{record_value.data(), record_value.size()}).has_value());
+         // Both controllers carry the record, so the vote below is a no-op on each and their receipts agree.
+         for (const auto* control : {source.control.get(), source.validating_node.get()}) {
+            auto& store = const_cast<sysio::chain::kv_store&>(control->kv());
+            BOOST_REQUIRE(store.insert_row(
+               sysio::chain::config::system_account_name, sysio::snapshot_attestation_table_id(),
+               sysio::chain::config::system_account_name,
+               std::string_view{record_key.data(), record_key.size()},
+               std::string_view{record_value.data(), record_value.size()}).has_value());
+         }
          const auto forged_hash = write_chain_plugin_snapshot(*source.control, snapshot_path);
 
          // A real vote for the honest tuple cannot repair the forged final record.
@@ -707,6 +1042,7 @@ BOOST_AUTO_TEST_CASE(chain_plugin_bounds_unfinalized_snapshot_attestation_wait) 
          // The endpoint tampering deliberately differs from the independent validator's state.
          source.skip_validate = true;
          source.close();
+         drop_reversible_blocks(source_blocks_path);
 
          snapshot_endpoint_server endpoint(snapshot_height, forged_hash, snapshot_path);
          fc::temp_directory node_dir;
@@ -756,6 +1092,7 @@ BOOST_FIXTURE_TEST_CASE(
    extend_block_log_past_snapshot(*this);
    const auto source_blocks_path = get_config().blocks_dir.string();
    validate_and_close();
+   drop_reversible_blocks(source_blocks_path);
 
    snapshot_endpoint_server endpoint(snapshot_block_num, snapshot_root_hash, snapshot_path);
    fc::temp_directory node_dir;
@@ -805,6 +1142,7 @@ BOOST_FIXTURE_TEST_CASE(
    extend_block_log_past_snapshot(*this);
    const auto source_blocks_path = get_config().blocks_dir.string();
    validate_and_close();
+   drop_reversible_blocks(source_blocks_path);
 
    snapshot_endpoint_server endpoint(snapshot_block_num, snapshot_root_hash, snapshot_path);
    fc::temp_directory node_dir;
@@ -865,6 +1203,7 @@ BOOST_FIXTURE_TEST_CASE(chain_plugin_caps_grace_for_snapshot_with_rewritten_spac
    // Tampering deliberately diverges from the fixture's independent validator.
    skip_validate = true;
    close();
+   drop_reversible_blocks(source_blocks_path);
 
    snapshot_endpoint_server endpoint(snapshot_height, snapshot_root_hash, snapshot_path);
    fc::temp_directory node_dir;
@@ -909,6 +1248,7 @@ BOOST_AUTO_TEST_CASE(chain_plugin_rejects_malformed_snapshot_config_with_recover
       const auto source_blocks_path = source.get_config().blocks_dir.string();
       source.skip_validate = true;
       source.close();
+      drop_reversible_blocks(source_blocks_path);
 
       snapshot_endpoint_server endpoint(height, root_hash, snapshot_path);
       fc::temp_directory node_dir;

@@ -1,7 +1,7 @@
 """Raw-socket P2P sessions with a standalone nodeop, for tests that need exact control of what crosses the wire.
 
 A RawPeer speaks just enough of the net_plugin protocol to hold a session open: framing, the handshake, time
-messages, block nacks and peer_auth_message. It records the node's handshakes, pings and go-away. The module also
+messages, block nacks and peer_auth_message. It records the node's handshakes, pings, peer_auth_messages and go-away. The module also
 launches a single nodeop on loopback, outside any Cluster, and waits on what that node logs and reports.
 """
 
@@ -49,12 +49,13 @@ LINGER_RESET = struct.pack("ii", 1, 0)
 FRAME_LENGTH = struct.Struct("<I")
 TIME_FIELDS = struct.Struct("<qqqq")
 GO_AWAY_REASON = struct.Struct("<i")
-# handshake_message fields ahead of its two strings: network_version, chain_id, node_id,
+# handshake_message fields ahead of its two strings: network_version, chain_id, node_id, auth_nonce,
 # fork_db_root_id, fork_db_head_id, chain_head_id, generation.
-HANDSHAKE_FIELDS = struct.Struct("<H32s32s32s32s32sh")
+HANDSHAKE_FIELDS = struct.Struct("<H32s32s32s32s32s32sh")
 NETWORK_VERSION = 1
 INITIAL_GENERATION = 1
 NODE_ID_BYTES = 32
+AUTH_NONCE_BYTES = 32
 # The node's log prefix names a session by these bytes of its peer's node id, in hex (fc::sha256::short_id).
 SHORT_ID_START = 4
 SHORT_ID_END = 12
@@ -116,12 +117,16 @@ class RawPeer:
         # (host, port) of our end, which the node reports as the session's remote address; kept past a close.
         self.local_address = connection.getsockname()[:2]
         self.node_id = secrets.token_bytes(NODE_ID_BYTES)
+        self.auth_nonce = secrets.token_bytes(AUTH_NONCE_BYTES)
         self.buffer = bytearray()
         self.closed = False
         self.last_ping = None
         self.chain_id = None
         self.remote_node_id = None
+        self.remote_auth_nonce = None
         self.handshake_generations = []
+        # Bodies of the node's peer_auth_messages: its public key, then its signature.
+        self.node_peer_auths = []
         self.node_pings = 0
         self.go_away = None
         self.go_away_time = None
@@ -150,8 +155,8 @@ class RawPeer:
 
     def handshake_frame(self, chain_id, generation=INITIAL_GENERATION, fork_db_root_id=ZERO_BLOCK_ID):
         """Return a handshake frame for an empty chain, or for one whose root, and head, is fork_db_root_id."""
-        fields = HANDSHAKE_FIELDS.pack(NETWORK_VERSION, chain_id, self.node_id, fork_db_root_id, fork_db_root_id,
-                                       ZERO_BLOCK_ID, generation)
+        fields = HANDSHAKE_FIELDS.pack(NETWORK_VERSION, chain_id, self.node_id, self.auth_nonce, fork_db_root_id,
+                                       fork_db_root_id, ZERO_BLOCK_ID, generation)
         address = f"{LOOPBACK}:{self.local_address[1]}"
         return frame(MessageTag.handshake, fields + pack_string(address) + pack_string(AGENT_NAME))
 
@@ -166,13 +171,22 @@ class RawPeer:
         return frame(MessageTag.block_request, head_id)
 
     def auth_digest(self):
-        """Return the digest the node verifies: sha256(node id, our node id, chain id), see peer_auth.hpp."""
-        return hashlib.sha256(self.remote_node_id + self.node_id + self.chain_id).digest()
+        """Return the digest the node verifies: sha256(node id, our node id, chain id, node's auth nonce), see
+        peer_auth.hpp."""
+        return hashlib.sha256(self.remote_node_id + self.node_id + self.chain_id + self.remote_auth_nonce).digest()
+
+    @staticmethod
+    def peer_auth_body(public_key, signature):
+        """Return a peer_auth_message body claiming a K1 public key with a K1 signature."""
+        return bytes([K1_VARIANT_INDEX]) + public_key + bytes([K1_VARIANT_INDEX]) + signature
+
+    def send_peer_auth_body(self, body):
+        """Send a peer_auth_message with this body."""
+        self.send(frame(MessageTag.peer_auth, body))
 
     def send_peer_auth(self, public_key, signature):
         """Send a peer_auth_message claiming a K1 public key with a K1 signature."""
-        body = bytes([K1_VARIANT_INDEX]) + public_key + bytes([K1_VARIANT_INDEX]) + signature
-        self.send(frame(MessageTag.peer_auth, body))
+        self.send_peer_auth_body(self.peer_auth_body(public_key, signature))
 
     def send_block_nack(self, block_id):
         """Send a block_nack_message: tell the node we already have the block with this 32-byte id."""
@@ -185,7 +199,7 @@ class RawPeer:
         self.send(frame(MessageTag.time, TIME_FIELDS.pack(0, 0, time.time_ns(), 0)))
 
     def receive(self):
-        """Drain available bytes and record the node's handshakes, pings and go-away."""
+        """Drain available bytes and record the node's handshakes, pings, peer_auth_messages and go-away."""
         try:
             data = self.connection.recv(RECV_BYTES)
         except ConnectionResetError:
@@ -204,8 +218,11 @@ class RawPeer:
             del self.buffer[:frame_end]
             tag = payload[0]
             if tag == MessageTag.handshake:
-                _, self.chain_id, self.remote_node_id, _, _, _, generation = HANDSHAKE_FIELDS.unpack_from(payload, 1)
+                (_, self.chain_id, self.remote_node_id, self.remote_auth_nonce, _, _, _,
+                 generation) = HANDSHAKE_FIELDS.unpack_from(payload, 1)
                 self.handshake_generations.append(generation)
+            elif tag == MessageTag.peer_auth:
+                self.node_peer_auths.append(payload[1:])
             elif tag == MessageTag.time:
                 # An origin of zero marks a ping the node started, not a reply to ours.
                 if TIME_FIELDS.unpack_from(payload, 1)[0] == 0:
@@ -436,9 +453,14 @@ def answer_handshake(peer):
     peer.send_handshake(peer.chain_id)
 
 
-def open_incoming(p2p_port, chain_id, label):
-    """Dial the node, handshake, and wait for its handshake in reply."""
+def open_incoming(p2p_port, chain_id, label, node_id=None):
+    """Dial the node, handshake, and wait for its handshake in reply.
+
+    The session claims node_id, if given, instead of a random one.
+    """
     peer = connect(p2p_port, label)
+    if node_id is not None:
+        peer.node_id = node_id
     peer.send_handshake(chain_id)
     assert peer.run_until(lambda: peer.handshake_generations, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
         f"{label}: node did not answer the handshake (go_away {peer.describe_go_away()})"

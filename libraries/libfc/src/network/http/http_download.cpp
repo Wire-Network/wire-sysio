@@ -118,7 +118,7 @@ public:
          auto message = "HTTP POST failed with status " + std::to_string(_status);
          if (!_error_body.empty())
             message += ": " + _error_body;
-         throw transport_failure(failure_kind::http_status, std::move(message));
+         throw transport_failure(failure_kind::http_status, std::move(message), false, _status);
       }
 
       _file->commit();

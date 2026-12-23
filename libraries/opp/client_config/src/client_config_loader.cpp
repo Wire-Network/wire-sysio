@@ -2,7 +2,6 @@
 
 #include <fc/network/ethereum/ethereum_transaction_policy.hpp>
 #include <fc/network/http/http_client.hpp>
-#include <fc/network/url.hpp>
 
 #include <google/protobuf/message.h>
 #include <google/protobuf/util/json_util.h>
@@ -49,8 +48,6 @@ constexpr auto incomplete = "<incomplete>";
 constexpr auto zero = "0";
 } // namespace diagnostic_observation
 
-constexpr std::string_view http_url_scheme = "http";
-constexpr std::string_view https_url_scheme = "https";
 constexpr auto positive_uint32_range = "1..UINT32_MAX";
 constexpr auto unavailable_allowed_value = "n/a";
 constexpr auto read_block_tag_values = "EVM_READ_BLOCK_TAG_FINALIZED|EVM_READ_BLOCK_TAG_SAFE|EVM_READ_BLOCK_TAG_LATEST";
@@ -114,22 +111,11 @@ fc::uint256 parse_policy_value(std::string_view value, std::string_view field) {
 
 /** Validate an RPC URL without reflecting credentials, query parameters, or fragments. */
 void validate_rpc_url(std::string_view raw_url) {
-   if (raw_url.contains('#')) {
+   if (!fc::http::is_supported_endpoint_url(raw_url)) {
       throw_client_config_failure(client_config_reason::rpc_url_invalid,
                                   configuration_field::rpc_url,
                                   diagnostic_observation::invalid);
    }
-   try {
-      const fc::url parsed{std::string(raw_url)};
-      const bool supported_scheme = parsed.proto() == http_url_scheme || parsed.proto() == https_url_scheme;
-      if (supported_scheme && parsed.host() && fc::http::is_safe_network_host(*parsed.host())) {
-         return;
-      }
-   } catch (const std::exception&) {
-   }
-   throw_client_config_failure(client_config_reason::rpc_url_invalid,
-                               configuration_field::rpc_url,
-                               diagnostic_observation::invalid);
 }
 
 /** Validate a client's read confirmation: a readable tag, and depth settings only where they apply. */
