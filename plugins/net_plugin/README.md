@@ -42,7 +42,9 @@ violation is a hard failure rather than silent corruption.
   It normally holds two chunks: once the newest chunk's last block has arrived and less than a chunk is left to
   apply, it requests the next, so a chunk stays buffered while the next one is fetched. Blocks that other peers
   deliver out of order can take it a little further ahead, and in irreversible read mode it may fetch further ahead
-  while finality pauses. Blocks are propagated as they are accepted, during sync only those less than 30 seconds old,
+  while finality pauses. Sync advances only by the next needed block from the peer asked for it, and a peer that does
+  not send it within 8 seconds is replaced. Blocks from other peers are accepted, but do not move sync along or start
+  it over. Blocks are propagated as they are accepted, during sync only those less than 30 seconds old,
   which includes the node's own. A peer that claims a head block number the chain cannot have reached yet, allowing
   15 seconds of clock skew, is disconnected and may reconnect. Block notices and block nacks let a peer say it
   already has a block instead of receiving it again; `p2p-disable-block-nack` turns that off, and it defaults to on

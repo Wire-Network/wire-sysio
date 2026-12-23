@@ -224,8 +224,12 @@ namespace sysio {
       void sync_reset_fork_db_root_num( const connection_ptr& conn, bool closing );
       void sync_timeout(const connection_ptr& c, const boost::system::error_code& ec);
       void sync_wait(const connection_ptr& c);
-      void sync_reassign_fetch( const connection_ptr& c );
-      void rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode );
+      /// If `c` is the sync source, has another peer asked for the rest of its range.
+      /// @return whether `c` was the sync source
+      bool sync_reassign_fetch( const connection_ptr& c );
+      /// @param requested whether the block was in a sync range asked of `c`: only then may sync start over from the
+      ///        fork database root
+      void rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode, bool requested );
       /// Called on the dispatcher strand when blocks staged from `sender` were dropped because a QC or the producer
       /// signatures of a block among them failed their check. Restarts lib catchup from the fork database root,
       /// whether or not `sender` is still connected and wherever the dropped blocks lie, since they may be on a branch
@@ -773,7 +777,8 @@ namespace sysio {
       std::atomic<uint32_t>   peer_fork_db_root_num{0};
 
       std::atomic<uint32_t>   sync_ordinal{0};
-      // when syncing from a peer, the last block expected of the current range
+      // the last sync range asked of this peer, inclusive; both zero when there is none. Connection strand only
+      uint32_t                sync_first_requested_block{0};
       uint32_t                sync_last_requested_block{0};
 
       alignas(hardware_destructive_interference_sz)
@@ -978,6 +983,10 @@ namespace sysio {
 
       void cancel_sync_wait();
       void sync_wait();
+      /// Whether block `blk_num` is in the last sync range asked of this peer. Called from the connection strand.
+      bool sync_requested( uint32_t blk_num ) const {
+         return blk_num >= sync_first_requested_block && blk_num <= sync_last_requested_block;
+      }
       /// Answer a block at or below the fork database root received while not syncing from a peer: nack it, so the
       /// peer stops broadcasting it to this node, and stop waiting on a sync response from the peer.
       /// Called from connection strand.
@@ -1543,6 +1552,7 @@ namespace sysio {
       sent_handshake_count = 0;
       if( !shutdown) my_impl->sync_master->sync_reset_fork_db_root_num( shared_from_this(), true );
       cancel_sync_wait();
+      sync_first_requested_block = 0;
       sync_last_requested_block = 0;
       org = std::chrono::nanoseconds{0};
       latest_msg_time = std::chrono::steady_clock::time_point::min();
@@ -1905,6 +1915,7 @@ namespace sysio {
    void connection::cancel_sync() {
       peer_dlog( p2p_blk_log, this, "cancel sync_wait, write queue size {} bytes", buffer_queue.write_queue_size() );
       cancel_sync_wait();
+      sync_first_requested_block = 0;
       sync_last_requested_block = 0;
       flush_queues();
       peer_ilog(p2p_blk_log, this, "sending empty request but not calling sync wait");
@@ -2079,6 +2090,7 @@ namespace sysio {
 
    // called from connection strand
    void connection::request_sync_blocks(uint32_t start, uint32_t end) {
+      sync_first_requested_block = start;
       sync_last_requested_block = end;
       sync_request_message srm = {start,end};
       enqueue( net_message(srm) );
@@ -2389,7 +2401,10 @@ namespace sysio {
       }
 
       stages current_sync_state = sync_state;
-      if( current_sync_state != lib_catchup || !sync_recently_active()) {
+      // no peer is late while every block asked for is in the fork database, waiting to be applied
+      const bool waiting_to_apply = !sync_source && sync_last_requested_num != 0 &&
+                                    my_impl->chain_plug->chain().fork_db_head().block_num() >= sync_last_requested_num;
+      if( current_sync_state != lib_catchup || (!waiting_to_apply && !sync_recently_active()) ) {
          peer_dlog(p2p_blk_log, c, "requesting next chuck, set to lib_catchup and request_next_chunk, sync_state {}, sync_next_expected_num {}",
                    stage_str(current_sync_state), sync_next_expected_num);
          set_state( lib_catchup );
@@ -2446,8 +2461,8 @@ namespace sysio {
    void sync_manager::sync_timeout(const connection_ptr& c, const boost::system::error_code& ec) {
       if( !ec ) {
          peer_dlog(p2p_blk_log, c, "sync timed out");
-         sync_reassign_fetch( c );
-         c->close(true);
+         if( sync_reassign_fetch( c ) ) // nothing is due from a peer that is no longer the sync source
+            c->close(true);
       } else if( ec != boost::asio::error::operation_aborted ) { // don't log on operation_aborted, called on destroy
          peer_elog( p2p_blk_log, c, "setting timer for sync request got error {}", ec.message() );
       }
@@ -2456,9 +2471,10 @@ namespace sysio {
    }
 
    // called from connection strand
-   void sync_manager::sync_reassign_fetch(const connection_ptr& c) {
+   bool sync_manager::sync_reassign_fetch(const connection_ptr& c) {
       fc::unique_lock g( sync_mtx );
-      if( c == sync_source ) {
+      const bool was_source = c == sync_source;
+      if( was_source ) {
          peer_ilog(p2p_blk_log, c, "reassign_fetch, our last req is {}, next expected is {}",
                    sync_last_requested_num, sync_next_expected_num);
          c->cancel_sync();
@@ -2468,6 +2484,7 @@ namespace sysio {
          sync_source.reset();
          request_next_chunk();
       }
+      return was_source;
    }
 
    // called from c's connection strand
@@ -2659,10 +2676,10 @@ namespace sysio {
    }
 
    // called from connection strand
-   void sync_manager::rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode ) {
+   void sync_manager::rejected_block( const connection_ptr& c, uint32_t blk_num, closing_mode mode, bool requested ) {
       c->block_status_monitor_.rejected();
       c->adjust_peer_score(peer_scoring::block_rejected);
-      {
+      if( requested ) {
          // reset sync on rejected block
          fc::lock_guard g( sync_mtx );
          if (sync_last_requested_num != 0 && blk_num <= sync_next_expected_num-1) // no need to reset if we already reset and are syncing again
@@ -2726,7 +2743,7 @@ namespace sysio {
          return;
       }
       if (c) {
-         c->latest_blk_time = sync_active_time = std::chrono::steady_clock::now(); // reset when we receive a block
+         c->latest_blk_time = std::chrono::steady_clock::now(); // reset when we receive a block
          if (blk_latency.count() < config::block_interval_us && c->peer_syncing_from_us) {
             // a peer will not send us a recent block unless it is synced
             c->peer_syncing_from_us = false;
@@ -2784,23 +2801,28 @@ namespace sysio {
             send_handshakes();
          } else {
             if (!blk_applied) {
-               if (blk_num >= c->sync_last_requested_block) {
-                  peer_dlog(p2p_blk_log, c, "calling cancel_sync_wait, block {}, sync_last_requested_block {}",
-                            blk_num, c->sync_last_requested_block);
-                  sync_source.reset();
-                  c->cancel_sync_wait();
-               } else {
-                  peer_dlog(p2p_blk_log, c, "calling sync_wait, block {}", blk_num);
-                  c->sync_wait();
+               // sync advances only by the next needed block from the peer asked for it; anything else, a block we have
+               // included, neither extends the wait for that peer nor ends its range
+               const bool advances =
+                  c == sync_source && c->sync_requested(blk_num) && blk_num == sync_next_expected_num;
+               if (advances) {
+                  sync_active_time = std::chrono::steady_clock::now();
+                  if (blk_num == c->sync_last_requested_block) {
+                     peer_dlog(p2p_blk_log, c, "calling cancel_sync_wait, block {}, sync_last_requested_block {}",
+                               blk_num, c->sync_last_requested_block);
+                     sync_source.reset();
+                     c->cancel_sync_wait();
+                  } else {
+                     peer_dlog(p2p_blk_log, c, "calling sync_wait, block {}", blk_num);
+                     c->sync_wait();
+                  }
                }
 
                if (sync_last_requested_num == 0) { // block was rejected
                   sync_next_expected_num = my_impl->get_fork_db_root_num() + 1;
                   peer_dlog(p2p_blk_log, c, "Reset sync_next_expected_num to {}", sync_next_expected_num);
-               } else {
-                  if (blk_num == sync_next_expected_num) {
-                     ++sync_next_expected_num;
-                  }
+               } else if (advances) {
+                  ++sync_next_expected_num;
                }
                if (blk_num >= sync_known_fork_db_root_num) {
                   peer_dlog(p2p_blk_log, c, "received non-applied block {} >= {}, will send handshakes when caught up",
@@ -2812,7 +2834,7 @@ namespace sysio {
                      send_handshakes_when_synced = true;
                   }
                } else {
-                  if (is_sync_request_ahead_allowed(blk_num)) {
+                  if (is_sync_request_ahead_allowed(sync_next_expected_num - 1)) {
                      // block was not applied, possibly because we already have the block
                      fc_dlog(p2p_blk_log, "Requesting {} blocks ahead, head: {} fhead {} blk_num: {} sync_next_expected_num {} "
                                           "sync_last_requested_num: {} sync_last_requested_block: {}",
@@ -2831,7 +2853,9 @@ namespace sysio {
                // outside irreversible mode a block was just applied, so the controller needs no kick
                const auto kick =
                   read_mode == db_read_mode::IRREVERSIBLE ? kick_controller_t::yes : kick_controller_t::no;
-               if (is_sync_request_ahead_allowed(blk_num, kick)) {
+               // while the source has blocks to send, its response timer covers them: ask no one again
+               const bool range_due = sync_source && sync_last_requested_num != 0;
+               if (!range_due && is_sync_request_ahead_allowed(blk_num, kick)) {
                   fc_dlog(p2p_blk_log, "Requesting blocks, head: {} fhead {} blk_num: {} sync_next_expected_num {} "
                                        "sync_last_requested_num: {}",
                           my_impl->get_chain_head_num(), my_impl->get_fork_db_head_num(),
@@ -4195,14 +4219,14 @@ namespace sysio {
             return;
          }
 
-         if (peer_requested) {
-            // This happens when peer already requested some range and sync is still in progress
-            // It could be higher in case of peer requested head catchup and current request is lib catchup
-            // So to make sure peer will receive all requested blocks we assign end_block to highest value
-            peer_requested->end_block = std::max(msg.end_block, peer_requested->end_block);
-         }
-         else {
-            peer_requested = peer_sync_state(msg.start_block, msg.end_block, msg.start_block-1, peer_sync_state::sync_t::peer_sync);
+         // This happens when peer already requested some range and sync is still in progress
+         // It could be higher in case of peer requested head catchup and current request is lib catchup
+         // So to make sure peer will receive all requested blocks we assign end_block to highest value
+         const uint32_t end_block = peer_requested ? std::max(msg.end_block, peer_requested->end_block) : msg.end_block;
+         if (peer_requested && msg.start_block > peer_requested->last) {
+            peer_requested->end_block = end_block;
+         } else { // none in progress, or it is past the first block requested now: send from there
+            peer_requested = peer_sync_state(msg.start_block, end_block, msg.start_block-1, peer_sync_state::sync_t::peer_sync);
          }
          enqueue_sync_block();
       }
@@ -4457,7 +4481,8 @@ namespace sysio {
    void connection::handle_message( const block_id_type& id, signed_block_ptr ptr, fc::time_point received_time ) {
       // post to dispatcher strand so that we don't have multiple threads validating the block header
       peer_dlog(p2p_blk_log, this, "posting block {} to dispatcher strand", ptr->block_num());
-      boost::asio::dispatch(my_impl->dispatcher.strand, [id, c{shared_from_this()}, ptr{std::move(ptr)}, cid=connection_id, received_time]() mutable {
+      const bool requested = sync_requested( ptr->block_num() ); // now: the peer may be asked for another range next
+      boost::asio::dispatch(my_impl->dispatcher.strand, [id, c{shared_from_this()}, ptr{std::move(ptr)}, cid=connection_id, received_time, requested]() mutable {
          if (app().is_quiting()) // large sync span can have many of these queued up, exit quickly
             return;
          controller& cc = my_impl->chain_plug->chain();
@@ -4473,8 +4498,8 @@ namespace sysio {
                      ptr->block_num(), id.short_id(), cid );
             return;
          }
-         // while sync blocks keep coming, old ones are staged and their QCs checked together
-         const bool stage = my_impl->sync_master->more_sync_blocks_due( ptr->block_num() );
+         // while sync blocks keep coming, old ones asked of the peer are staged and their QCs checked together
+         const bool stage = requested && my_impl->sync_master->more_sync_blocks_due( ptr->block_num() );
          const block_id_type fork_db_head_before = cc.fork_db_head().id();
          try {
             const bool from_the_future = net_utils::rejects_block_from_the_future(
@@ -4530,15 +4555,15 @@ namespace sysio {
                fc_dlog(p2p_blk_log, "unlinkable_block {} : {}, previous {} : {}",
                        ptr->block_num(), id, block_header::num_from_id(ptr->previous), ptr->previous);
             }
-            boost::asio::post(c->strand, [c, id, blk_num=ptr->block_num(), close_mode, unlinkable]() {
+            boost::asio::post(c->strand, [c, id, blk_num=ptr->block_num(), close_mode, unlinkable, requested]() {
                peer_dlog( p2p_blk_log, c, "rejected block {} {}", blk_num, id );
-               // while catching up, a block past the range asked of the peer is one we have not reached: tell the peer
-               // where we are, without a penalty
-               if( unlinkable && my_impl->sync_master->is_lib_catchup() && blk_num > c->sync_last_requested_block ) {
+               // while catching up, a block not asked of the peer is likely one we have not reached: tell the peer where
+               // we are, without a penalty
+               if( unlinkable && !requested && my_impl->sync_master->is_lib_catchup() ) {
                   c->send_handshake();
                   return;
                }
-               my_impl->sync_master->rejected_block( c, blk_num, close_mode );
+               my_impl->sync_master->rejected_block( c, blk_num, close_mode, requested );
             });
             return;
          }
@@ -4707,7 +4732,8 @@ namespace sysio {
          if( c->connection_id != sender )
             return false;
          boost::asio::post( c->strand, [c, blk_num]() {
-            my_impl->sync_master->rejected_block( c, blk_num, sync_manager::closing_mode::immediately );
+            // sync has started over already
+            my_impl->sync_master->rejected_block( c, blk_num, sync_manager::closing_mode::immediately, false );
          } );
          return true;
       } );
