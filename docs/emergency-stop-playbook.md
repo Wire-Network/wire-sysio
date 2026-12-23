@@ -43,7 +43,7 @@ and `OLD_ETH_PANIC` (when the panic account is replaced), `PAUSE_BLOCK` (the Eth
 first `pause()`), `REQUEST_ID` (a deferred desyndication being paid), `RELAY_SIGNER` (a Solana
 relay signer's public key), and, for an envelope in doubt, `CHALLENGER`, `CHAIN_CODE`, `TOKEN_CODE`,
 `EPOCH_INDEX` and `BOND_REQUEST_ID` (see [Holding and ruling](#holding-and-ruling-steps-5-and-6)), and,
-for return resolution, `REQUEST_ID` alone (see
+for return resolution, `REQUEST_ID`, `HOLDER`, `TOKEN_CODE` and `AMOUNT` (see
 [Reconciling](#reconciling-a-desyndication-the-outpost-did-not-pay)). Pair-level custody reconciliation
 uses `CHAIN_CODE`, `TOKEN_CODE` and `REPORTED` (verified live custody in base units).
 
@@ -477,33 +477,43 @@ submission alone does not prove cancellation: a queued or replayable payout may 
 - **Paid and final:** nothing to do on the depot; the row expires by itself.
 - **Pending, stored or still payable:** pay/retry on the outpost. Never refund.
 - **Irreversibly rejected or cancelled:** only after proving nothing was paid and no payable external
-  obligation remains, governance restores the net burned amount to the original holder. While the
-  `returns` row exists, call `refundreturn(request_id)`: it restores exactly that amount and erases the
-  row atomically, and a duplicate refund fails. Once the row has expired, call
-  `sysio.liq::recredit(holder, quantity)` with the holder and net amount from the request's
-  `desyndicate` trace and the outpost's drop event. The fee stays collected. Governance can do either
-  while the depot is frozen: restoring shadow mints into custody accounting without paying out
-  external assets.
+  obligation remains, governance restores the net burned amount to the original holder with
+  `refundreturn(request_id, holder, token_code, amount)`. It writes a `refunds` receipt with the mint, and
+  a request that has one is refused, so an ambiguous submission can be resubmitted safely. While the
+  `returns` row exists, take the arguments from it: they must match, and a return whose envelope the
+  outpost has not consumed yet (`sent_epoch` 0, or above the outpost's `outpcons` epoch) is refused. Once
+  the row has expired, take the holder and net amount from the desyndication's trace and check the amount
+  against the outpost's drop event; the depot can no longer check them. The trace is the one whose queued
+  DESYNDICATE_LIQ carries the request id: a `desyndicate`, a `desyndevm` or, for a swap order, a
+  `desyndorder`, each of which names the holder. The fee stays
+  collected. Governance can refund while the depot is frozen: restoring shadow mints into custody
+  accounting without paying out external assets.
 
 ```bash
 clio -u "$DEPOT_URL" get table sysio.synd returns -S sysio.synd -r -l 50
+clio -u "$DEPOT_URL" get table sysio.synd refunds -S sysio.synd -r -l 50   # requests already refunded
 cast call --rpc-url "$ETH_RPC_URL" "$SYNDICATION_POOL" 'desyndicationsPaid(uint64)(bool)' "$REQUEST_ID"
 cast call --rpc-url "$ETH_RPC_URL" "$SYNDICATION_POOL" 'pendingDesyndications(uint64)(address,uint64,uint8)' "$REQUEST_ID"
 ANCHOR_PROVIDER_URL="$SOL_RPC" ANCHOR_WALLET="$SOL_ADMIN_KEYPAIR" npx ts-node scripts/wire-config/emergencyStop.ts pending
 ```
 
-After irreversible cancellation is independently proven, with nothing paid or still payable, refund a
-request that still has its row:
+After irreversible cancellation is independently proven, with nothing paid or still payable, refund the
+request. `HOLDER` is the original holder, `TOKEN_CODE` the burned token's code object and `AMOUNT` the net
+burned amount in base units:
 
 ```bash
-clio -u "$DEPOT_URL" push action sysio.synd refundreturn "[$REQUEST_ID]" -p sysio@active
+clio -u "$DEPOT_URL" push action sysio.synd refundreturn \
+  "{\"request_id\": $REQUEST_ID, \"holder\": \"$HOLDER\", \"token_code\": $TOKEN_CODE, \"amount\": $AMOUNT}" \
+  -p sysio@active
 ```
 
-Never `sysio.liq::recredit` a request that still has its `returns` row: the row stays open, allowing a
-later refund to mint the same amount again. The Ethereum drops
+Never `sysio.liq::recredit` a return: it leaves no receipt, so a later refund of the same request would
+mint the amount again. A receipt is final, so check the arguments before submitting. If a refund named the
+wrong holder or too small an amount, `recredit` the difference to the original holder and record the request
+id with the incident; that is the only use of `recredit` here. The Ethereum drops
 `already paid` / `already pending` and Solana's `DesyndicateLIQAlreadyPending` are duplicate notices,
 never evidence of irreversible cancellation. Retain the incident's paid/cancelled transaction evidence
-externally; depot return rows are erased rather than archived.
+externally; depot return rows are erased rather than archived, and only a refund leaves a receipt.
 
 ### A shortfall-triggered pull
 
