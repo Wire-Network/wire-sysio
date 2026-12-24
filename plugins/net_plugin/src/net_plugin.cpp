@@ -2684,9 +2684,9 @@ namespace sysio {
       }
       if( source ) {
          // closing the sync source requests the next range, from the fork database root, of another peer
-         peer_ilog( p2p_blk_log, source, "blocks staged from connection {} failed their checks; closing to "
-                                         "reconnect and sync again from block {}",
-                    sender, my_impl->get_fork_db_root_num() + 1 );
+         fc_ilog( p2p_blk_log, "blocks staged from connection {} failed their checks; closing connection {} to "
+                               "reconnect and sync again from block {}",
+                  sender, source->connection_id, my_impl->get_fork_db_root_num() + 1 );
          source->close( true );
       }
       return source;

@@ -1,8 +1,9 @@
 """Raw-socket P2P sessions with a standalone nodeop, for tests that need exact control of what crosses the wire.
 
-A RawPeer speaks just enough of the net_plugin protocol to hold a session open: framing, the handshake, time
-messages, block nacks and peer_auth_message. It records the node's handshakes, pings, peer_auth_messages and go-away. The module also
-launches a single nodeop on loopback, outside any Cluster, and waits on what that node logs and reports.
+A RawPeer speaks just enough of the net_plugin protocol to hold a session open and serve blocks: framing, the handshake,
+time messages, status notices, blocks, block nacks and peer_auth_message. It records the node's handshakes, pings, sync
+requests, peer_auth_messages and go-away. The module also launches a single nodeop on loopback, outside any Cluster, and
+waits on what that node logs and reports.
 """
 
 import collections
@@ -49,6 +50,10 @@ LINGER_RESET = struct.pack("ii", 1, 0)
 FRAME_LENGTH = struct.Struct("<I")
 TIME_FIELDS = struct.Struct("<qqqq")
 GO_AWAY_REASON = struct.Struct("<i")
+# peer_status_notice: lib_sync, fork_db_root_id, fork_db_head_id, earliest_available_block_num.
+STATUS_NOTICE_FIELDS = struct.Struct("<?32s32sI")
+# sync_request_message: start_block, end_block; both zero cancel the request before it.
+SYNC_REQUEST_FIELDS = struct.Struct("<II")
 # handshake_message fields ahead of its two strings: network_version, chain_id, node_id, auth_nonce,
 # fork_db_root_id, fork_db_head_id, chain_head_id, generation.
 HANDSHAKE_FIELDS = struct.Struct("<H32s32s32s32s32s32sh")
@@ -71,7 +76,10 @@ class MessageTag(IntEnum):
     handshake = 0
     go_away = 1
     time = 2
+    peer_status_notice = 3
     block_request = 4
+    sync_request = 5
+    signed_block = 6
     block_nack = 9
     peer_auth = 14
 
@@ -128,6 +136,8 @@ class RawPeer:
         # Bodies of the node's peer_auth_messages: its public key, then its signature.
         self.node_peer_auths = []
         self.node_pings = 0
+        # (first, last) block numbers of each range the node asked this session for.
+        self.sync_requests = []
         self.go_away = None
         self.go_away_time = None
 
@@ -160,9 +170,18 @@ class RawPeer:
         address = f"{LOOPBACK}:{self.local_address[1]}"
         return frame(MessageTag.handshake, fields + pack_string(address) + pack_string(AGENT_NAME))
 
-    def send_handshake(self, chain_id, generation=INITIAL_GENERATION):
-        """Send a handshake for an empty chain; a first one of generation 1 is what the node accepts."""
-        self.send(self.handshake_frame(chain_id, generation))
+    def send_handshake(self, chain_id, generation=INITIAL_GENERATION, fork_db_root_id=ZERO_BLOCK_ID):
+        """Send a handshake_frame(); a first one of generation 1 is what the node accepts."""
+        self.send(self.handshake_frame(chain_id, generation, fork_db_root_id))
+
+    def send_lib_sync_notice(self, block_id):
+        """Tell the node to sync up to the block with this 32-byte id, our root and head, from a log starting at 1."""
+        assert len(block_id) == BLOCK_ID_BYTES, f"Block id must be {BLOCK_ID_BYTES} bytes, got {len(block_id)}"
+        self.send(frame(MessageTag.peer_status_notice, STATUS_NOTICE_FIELDS.pack(True, block_id, block_id, 1)))
+
+    def send_block(self, packed_block):
+        """Send a packed signed_block."""
+        self.send(frame(MessageTag.signed_block, packed_block))
 
     @staticmethod
     def block_request_frame(head_id):
@@ -199,7 +218,8 @@ class RawPeer:
         self.send(frame(MessageTag.time, TIME_FIELDS.pack(0, 0, time.time_ns(), 0)))
 
     def receive(self):
-        """Drain available bytes and record the node's handshakes, pings, peer_auth_messages and go-away."""
+        """Drain available bytes and record the node's handshakes, pings, sync requests, peer_auth_messages and
+        go-away."""
         try:
             data = self.connection.recv(RECV_BYTES)
         except ConnectionResetError:
@@ -227,6 +247,10 @@ class RawPeer:
                 # An origin of zero marks a ping the node started, not a reply to ours.
                 if TIME_FIELDS.unpack_from(payload, 1)[0] == 0:
                     self.node_pings += 1
+            elif tag == MessageTag.sync_request:
+                first, last = SYNC_REQUEST_FIELDS.unpack_from(payload, 1)
+                if last != 0:
+                    self.sync_requests.append((first, last))
             elif tag == MessageTag.go_away and self.go_away is None:
                 self.go_away = GoAwayReason(GO_AWAY_REASON.unpack_from(payload, 1)[0])
                 self.go_away_time = time.monotonic()
@@ -453,15 +477,15 @@ def answer_handshake(peer):
     peer.send_handshake(peer.chain_id)
 
 
-def open_incoming(p2p_port, chain_id, label, node_id=None):
+def open_incoming(p2p_port, chain_id, label, node_id=None, fork_db_root_id=ZERO_BLOCK_ID):
     """Dial the node, handshake, and wait for its handshake in reply.
 
-    The session claims node_id, if given, instead of a random one.
+    The session claims node_id, if given, instead of a random one, and fork_db_root_id as its root and head.
     """
     peer = connect(p2p_port, label)
     if node_id is not None:
         peer.node_id = node_id
-    peer.send_handshake(chain_id)
+    peer.send_handshake(chain_id, fork_db_root_id=fork_db_root_id)
     assert peer.run_until(lambda: peer.handshake_generations, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
         f"{label}: node did not answer the handshake (go_away {peer.describe_go_away()})"
     return peer
