@@ -902,9 +902,9 @@ namespace sysio {
       void send_peer_auth();
    public:
       /// Send this node's bp gossip: its entries to bp_gossip connections, its initial message to the other bp
-      /// connections ready for it, and with every_peer to every other ready session too, as when bp gossip has just
-      /// been initialized: those sessions handshook while the node had no initial message to send.
-      static void send_gossip_bp_peers_message_to_bp_peers(bool every_peer = false);
+      /// connections ready for it, and the first time it has one, to every other ready session too
+      /// (bp_connection_manager::take_initial_gossip_announcement).
+      static void send_gossip_bp_peers_message_to_bp_peers();
 
       bool populate_handshake( handshake_message& hello ) const;
 
@@ -985,6 +985,9 @@ namespace sysio {
 
       /// Reset the pre-session and peer-auth ordinary-frame gates.
       void reset_peer_authentication_state();
+      /// Clear an earlier session's benign_other, which only governs redialing, once this session is accepted; left
+      /// set, should_sync_from() would keep this peer out of sync after one span. Called from connection strand.
+      void clear_benign_no_retry();
 
       void queue_write(msg_type_t net_msg,
                        std::optional<block_num_type> block_num,
@@ -1405,6 +1408,11 @@ namespace sysio {
       peer_session_established.store(false, std::memory_order_relaxed);
    }
 
+   void connection::clear_benign_no_retry() {
+      if( no_retry == go_away_reason::benign_other )
+         no_retry = go_away_reason::no_reason;
+   }
+
    connection_status connection::get_status()const {
       connection_status stat;
       stat.connection_id = connection_id;
@@ -1652,6 +1660,10 @@ namespace sysio {
       if (closed())
          return;
       boost::asio::post(strand, [c = shared_from_this(), mode]() {
+         // the connection can close after the check above; a handshake counted now would make the next session's
+         // first handshake generation 2
+         if (c->closed())
+            return;
          fc::unique_lock g_conn( c->conn_mtx );
          handshake_message hello;
          if( !c->populate_handshake( hello ) )
@@ -2681,9 +2693,9 @@ namespace sysio {
       }
       if( source ) {
          // closing the sync source requests the next range, from the fork database root, of another peer
-         peer_ilog( p2p_blk_log, source, "blocks staged from connection {} failed their checks; closing to "
-                                         "reconnect and sync again from block {}",
-                    sender, my_impl->get_fork_db_root_num() + 1 );
+         fc_ilog( p2p_blk_log, "blocks staged from connection {} failed their checks; closing connection {} to "
+                               "reconnect and sync again from block {}",
+                  sender, source->connection_id, my_impl->get_fork_db_root_num() + 1 );
          source->close( true );
       }
       return source;
@@ -3805,9 +3817,10 @@ namespace sysio {
       // a session that skips it.
       const bool first_handshake = !peer_session_established.load(std::memory_order_relaxed);
       if( first_handshake && msg.generation != 1 ) {
+         // benign_other so the peer redials; a peer that lost its first handshake to a close sends generation 2
          peer_wlog( p2p_msg_log, this, "first handshake has generation {}, not 1", msg.generation );
-         no_retry = go_away_reason::fatal_other;
-         enqueue( go_away_message{ go_away_reason::fatal_other } );
+         no_retry = go_away_reason::benign_other;
+         enqueue( go_away_message{ go_away_reason::benign_other } );
          return;
       }
 
@@ -3950,6 +3963,7 @@ namespace sysio {
                });
             }
          } else {
+            clear_benign_no_retry(); // with authentication, handle_message(peer_auth_message) clears it
             // Queue initial gossip behind the handshake posted above so the peer's session gate can accept it.
             boost::asio::post(strand, [c = shared_from_this()]() {
                if( !c->closed() )
@@ -4004,10 +4018,7 @@ namespace sysio {
       if( incoming() )
          send_peer_auth();
       peer_authenticated.store(true, std::memory_order_relaxed);
-      // An earlier session's benign_other (an expired grace window, say) only governs redialing. This session has
-      // authenticated, so clear it; left set, should_sync_from() would keep this peer out of sync after one span.
-      if( no_retry == go_away_reason::benign_other )
-         no_retry = go_away_reason::no_reason;
+      clear_benign_no_retry();
       // Re-process peer's handshake now that auth is complete; initial
       // handshake handling deferred sync negotiation while the peer was gated.
       {
@@ -4361,17 +4372,24 @@ namespace sysio {
       assert(my_impl->bp_gossip_enabled());
       gossip_buffer_factory factory;
       const send_buffer_type& sb = my_impl->get_gossip_bp_send_buffer(factory);
+      if (!sb) {
+         peer_dlog(p2p_msg_log, this, "no gossip_bp_peers_message to send");
+         return;
+      }
       peer_dlog(p2p_msg_log, this, "sending gossip_bp_peers_message");
       enqueue_buffer(msg_type_t::gossip_bp_peers_message, {}, queued_buffer::queue_t::general, sb, go_away_reason::no_reason);
    }
 
-   void connection::send_gossip_bp_peers_message_to_bp_peers(bool every_peer) {
+   void connection::send_gossip_bp_peers_message_to_bp_peers() {
       assert(my_impl->bp_gossip_enabled());
+      const bool every_peer = my_impl->take_initial_gossip_announcement();
       my_impl->connections.for_each_connection([every_peer](const connection_ptr& c) {
          gossip_buffer_factory factory;
          if (c->socket_is_open()) {
             if (c->bp_connection == bp_connection_type::bp_gossip) {
                const send_buffer_type& sb = my_impl->get_gossip_bp_send_buffer(factory);
+               if (!sb)
+                  return;
                boost::asio::post(c->strand, [sb, c]() {
                   peer_dlog(p2p_msg_log, c, "sending gossip_bp_peers_message");
                   c->enqueue_buffer(msg_type_t::gossip_bp_peers_message, {}, queued_buffer::queue_t::general, sb, go_away_reason::no_reason);
@@ -4578,9 +4596,10 @@ namespace sysio {
       uint32_t fork_db_root_num = get_fork_db_root_num();
       dispatcher.expire_blocks( fork_db_root_num );
       dispatcher.expire_txns();
-      if (expire_gossip_bp_peers()) {
-         const bool initialized = update_bp_producer_peers();
-         connection::send_gossip_bp_peers_message_to_bp_peers(initialized);
+      const name_set_t due_accounts = expire_gossip_bp_peers();
+      // an account that cannot be signed for stays due, so send only a change
+      if (!due_accounts.empty() && update_bp_producer_peers(due_accounts)) {
+         connection::send_gossip_bp_peers_message_to_bp_peers();
       }
       fc_dlog( p2p_log, "expire run time {}us", time_point::now() - now );
 
@@ -4620,12 +4639,9 @@ namespace sysio {
       chain::controller& cc = chain_plug->chain();
       if (cc.configured_peer_keys_updated()) {
          boost::asio::post(thread_pool.get_executor(), [this]() {
-            try {
-               const bool initialized = update_bp_producer_peers();
+            if (update_bp_producer_peers(my_bp_gossip_accounts())) {
                my_impl->connect_to_active_bp_peers();
-               connection::send_gossip_bp_peers_message_to_bp_peers(initialized);
-            } catch (fc::exception& e) {
-               fc_elog( p2p_log, "Unable to update bp producer peers, error: {}", e.to_detail_string());
+               connection::send_gossip_bp_peers_message_to_bp_peers();
             }
          });
       }

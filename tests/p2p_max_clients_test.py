@@ -459,7 +459,7 @@ def run_handshake_rejections(case_index, args):
         skipper = connect(p2p_port, "generation skipper")
         peers.append(skipper)
         assert_turned_away(skipper, skipper.handshake_frame(chain_id, generation=SKIPPED_GENERATION),
-                           GoAwayReason.fatal_other, peers)
+                           GoAwayReason.benign_other, peers)
         coalesced_skippers = []
         for index in range(COALESCED_SESSIONS):
             coalesced = connect(p2p_port, f"coalesced skipper {index}")
@@ -468,7 +468,7 @@ def run_handshake_rejections(case_index, args):
             assert_turned_away(coalesced, (coalesced.handshake_frame(chain_id, generation=SKIPPED_GENERATION) +
                                            coalesced.handshake_frame(chain_id, fork_db_root_id=genesis_id) +
                                            coalesced.block_request_frame(unknown_head)),
-                               GoAwayReason.fatal_other, peers)
+                               GoAwayReason.benign_other, peers)
         forked = connect(p2p_port, "forked")
         peers.append(forked)
         assert_turned_away(forked, (forked.handshake_frame(chain_id, fork_db_root_id=forked_root) +

@@ -221,10 +221,10 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(chain_config_packed_stability, T, validating_teste
 
    // Verify packed size is stable.
    // If this changes, the packed WASM intrinsic format has changed.
-   // 68 = 8 (uint64) + 7x4 (uint32) + 4 (lifetime) + 4 (inline_size)
+   // 72 = 8 (uint64) + 7x4 (uint32) + 4 (lifetime) + 4 (inline_size)
    //    + 2 (inline_depth) + 2 (auth_depth) + 4x4 (action_return, kv_key, kv_value, kv_sec_key)
-   //    + 4 (notify_cpu_stipend)
-   BOOST_CHECK_EQUAL(packed.size(), 68u);
+   //    + 4 (notify_cpu_stipend) + 4 (max_transaction_inline_bytes)
+   BOOST_CHECK_EQUAL(packed.size(), 72u);
 
    // Round-trip: unpack and verify all fields match
    chain_config_v0 unpacked;
@@ -244,6 +244,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(chain_config_packed_stability, T, validating_teste
    BOOST_CHECK_EQUAL(unpacked.max_inline_action_depth, v0.max_inline_action_depth);
    BOOST_CHECK_EQUAL(unpacked.max_authority_depth, v0.max_authority_depth);
    BOOST_CHECK_EQUAL(unpacked.notify_cpu_stipend, v0.notify_cpu_stipend);
+   BOOST_CHECK_EQUAL(unpacked.max_transaction_inline_bytes, v0.max_transaction_inline_bytes);
 }
 
 // ============================================================================
@@ -274,6 +275,36 @@ BOOST_AUTO_TEST_CASE(chain_config_validate_min_max_transaction_net_usage) {
 
    chain_config at_floor = cfg;
    at_floor.max_transaction_net_usage = config::min_max_transaction_net_usage;
+   BOOST_CHECK_NO_THROW(at_floor.validate());
+}
+
+// ============================================================================
+// chain_config::validate() bounds: max_transaction_inline_bytes floor
+// An msig exec sends its setparams inline, so a cap below the floor could block the setparams that would raise it.
+// ============================================================================
+
+BOOST_AUTO_TEST_CASE(chain_config_validate_min_max_transaction_inline_bytes) {
+   chain_config cfg = genesis_state{}.initial_configuration;
+   BOOST_CHECK_EQUAL(cfg.max_transaction_inline_bytes, config::default_max_transaction_inline_bytes);
+   BOOST_CHECK_EQUAL(config::default_max_transaction_inline_bytes, 2u * 1024 * 1024);
+   cfg.validate();
+
+   auto expect_rejected = [](chain_config c) {
+      BOOST_CHECK_EXCEPTION(c.validate(), action_validate_exception, [](const action_validate_exception& e) {
+         return e.top_message().find("max transaction inline bytes must be at least") != std::string::npos;
+      });
+   };
+
+   chain_config zero = cfg;
+   zero.max_transaction_inline_bytes = 0;
+   expect_rejected(zero);
+
+   chain_config undersized = cfg;
+   undersized.max_transaction_inline_bytes = config::min_max_transaction_inline_bytes - 1;
+   expect_rejected(undersized);
+
+   chain_config at_floor = cfg;
+   at_floor.max_transaction_inline_bytes = config::min_max_transaction_inline_bytes;
    BOOST_CHECK_NO_THROW(at_floor.validate());
 }
 
