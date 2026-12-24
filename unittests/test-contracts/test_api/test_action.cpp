@@ -88,6 +88,18 @@ void test_action::require_notice( uint64_t receiver, uint64_t code, uint64_t act
    sysio_assert( false, "Should've failed" );
 }
 
+void test_action::require_notice_list( uint64_t receiver, uint64_t code, uint64_t action ) {
+   (void)code;(void)action;
+   if( receiver != "testapi"_n.value ) return;
+   std::vector<char> data( action_data_size() );
+   read_action_data( data.data(), data.size() );
+   sysio::datastream<const char*> ds( data.data(), data.size() );
+   std::vector<sysio::name> recipients;
+   ds >> recipients;
+   for( const sysio::name recipient : recipients )
+      sysio::require_recipient( recipient );
+}
+
 void test_action::require_notice_tests( uint64_t receiver, uint64_t code, uint64_t action ) {
    sysio::print( "require_notice_tests" );
    if( receiver == "testapi"_n.value ) {

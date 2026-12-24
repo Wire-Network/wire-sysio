@@ -383,6 +383,7 @@ std::vector<config_parameter> config_parameters() {
       parameter(chain_config::max_kv_value_size_id, &chain_config::max_kv_value_size),
       parameter(chain_config::max_kv_secondary_key_size_id, &chain_config::max_kv_secondary_key_size),
       parameter(chain_config::notify_cpu_stipend_id, &chain_config::notify_cpu_stipend),
+      parameter(chain_config::max_transaction_inline_bytes_id, &chain_config::max_transaction_inline_bytes),
    };
 }
 

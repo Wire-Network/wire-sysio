@@ -34,6 +34,7 @@ struct chain_config_v0 {
       max_kv_value_size_id,
       max_kv_secondary_key_size_id,
       notify_cpu_stipend_id,
+      max_transaction_inline_bytes_id,
       PARAMS_COUNT
    };
 
@@ -61,6 +62,10 @@ struct chain_config_v0 {
    /// pays only past it, and 0 means no stipend. Applied where CPU is measured; validators bill a receipt's entries as
    /// given.
    uint32_t   notify_cpu_stipend          = config::default_notify_cpu_stipend;
+
+   /// Bytes the inline actions and notifications of one transaction may carry together, each counted as its packed
+   /// action. The input actions are not counted.
+   uint32_t   max_transaction_inline_bytes = config::default_max_transaction_inline_bytes;
 
    void validate()const;
 
@@ -90,7 +95,8 @@ struct chain_config_v0 {
                            lhs.max_kv_key_size,
                            lhs.max_kv_value_size,
                            lhs.max_kv_secondary_key_size,
-                           lhs.notify_cpu_stipend
+                           lhs.notify_cpu_stipend,
+                           lhs.max_transaction_inline_bytes
                         )
                ==
                std::tie(   rhs.max_block_net_usage,
@@ -109,7 +115,8 @@ struct chain_config_v0 {
                            rhs.max_kv_key_size,
                            rhs.max_kv_value_size,
                            rhs.max_kv_secondary_key_size,
-                           rhs.notify_cpu_stipend
+                           rhs.notify_cpu_stipend,
+                           rhs.max_transaction_inline_bytes
                         );
    };
 
@@ -136,7 +143,8 @@ protected:
                      << "Max KV Key Size: " << max_kv_key_size << ", "
                      << "Max KV Value Size: " << max_kv_value_size << ", "
                      << "Max KV Secondary Key Size: " << max_kv_secondary_key_size << ", "
-                     << "Notify CPU Stipend: " << notify_cpu_stipend;
+                     << "Notify CPU Stipend: " << notify_cpu_stipend << ", "
+                     << "Max Transaction Inline Bytes: " << max_transaction_inline_bytes;
    }
 };
 
@@ -167,7 +175,7 @@ FC_REFLECT(sysio::chain::chain_config_v0,
 
            (max_action_return_value_size)
            (max_kv_key_size)(max_kv_value_size)(max_kv_secondary_key_size)
-           (notify_cpu_stipend)
+           (notify_cpu_stipend)(max_transaction_inline_bytes)
 )
 
 namespace fc {
@@ -239,6 +247,9 @@ inline DataStream &operator<<(DataStream &s, const sysio::chain::data_entry<sysi
       case chain_config_v0::notify_cpu_stipend_id:
       fc::raw::pack(s, entry.config.notify_cpu_stipend);
       break;
+      case chain_config_v0::max_transaction_inline_bytes_id:
+      fc::raw::pack(s, entry.config.max_transaction_inline_bytes);
+      break;
       default:
       FC_THROW_EXCEPTION(config_parse_error, "DataStream& operator<<: no such id: {}", entry.id);
    }
@@ -309,6 +320,9 @@ inline DataStream &operator>>(DataStream &s, sysio::chain::data_entry<sysio::cha
       break;
       case chain_config_v0::notify_cpu_stipend_id:
       fc::raw::unpack(s, entry.config.notify_cpu_stipend);
+      break;
+      case chain_config_v0::max_transaction_inline_bytes_id:
+      fc::raw::unpack(s, entry.config.max_transaction_inline_bytes);
       break;
       default:
       FC_THROW_EXCEPTION(sysio::chain::config_parse_error, "DataStream& operator<<: no such id: {}", entry.id);
