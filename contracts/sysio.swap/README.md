@@ -102,6 +102,11 @@ replay revisions are tracked independently from the WIRE snapshot revision, so
 queued source deltas add to intervening holder edits. A matching cancellation
 is terminal even when its source revision is older than an accepted reduction.
 Once the depot trade executes, only the native payout floor can change.
+Execution begins the independent conversion phase at revision zero, before a
+conversion snapshot can exist. All relaxed thresholds and the origin replay
+boundary are preserved; subsequent conversion amendments advance its snapshot
+revision. Initial requests retain normal queue admission even if the pending
+order was amended; later non-cancel snapshots leave 10% outbound headroom.
 Anyone can call `emitconv` to queue the latest conversion revision
 once. The resulting `AUTO_CONVERT_LIQ` carries the stored terms or cancellation.
 A cancellation takes effect when the destination applies it. An earlier

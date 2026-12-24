@@ -504,6 +504,9 @@ void swap::doneorder(name holder, uint64_t id, int64_t amount) {
     orders(get_self(), holder.value).modify(name{}, order_key{id}, [&](auto& order) {
         check(order.status == state::returning, "swap order: second leg has not run");
         order.conversion_amount = amount;
+        // No conversion snapshot can exist before execution. Its revision starts here;
+        // pending-term reductions and the independent source replay boundary are preserved.
+        order.revision = 0;
         order.status = state::executed;
     });
 }

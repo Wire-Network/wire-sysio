@@ -27,6 +27,10 @@ under a new source revision applies it again. Replaying an already accepted
 revision does nothing. OPP authenticates the committed source stream and keeps
 its order. `source_revision` is the origin replay boundary; the independent
 `revision` advances for accepted origin updates and WIRE holder updates alike.
+Execution starts the independent conversion phase at revision zero, before any
+conversion snapshot can have been emitted. All relaxed minimums and the origin
+`source_revision` are preserved. Later conversion amendments advance that phase's
+snapshot revision.
 
 Cancellation uses the same attestation with `cancelled = true`, independently
 of either delta. It prevents future execution or conversion requests on WIRE.
@@ -79,8 +83,10 @@ retry `emitconv` after capacity is available. These rules bound contention
 without per-wallet quotas or source-side copies of the initial terms.
 
 Build the OPP packages from this schema before building the outposts and Tools.
-Deploy the matching `sysio.msgch` and `sysio.swap` contracts as a coupled set:
-the dispatcher's `onsrcupdate` call and the receiving ABI use the delta fields.
+Deploy matching `sysio.msgch`, `sysio.swap`, `sysio.liq` and `sysio.synd`
+contracts as one set on fresh pre-launch state. The dispatcher and swap ABI use
+the delta fields; LIQ's authorized move and syndication's authorized return both
+decode the shared order row, including `source_revision`.
 Then publish the generated models and client types through the normal release
 pipeline. Standalone consumers need those published packages; a platform build
 uses the generated sibling packages directly.
