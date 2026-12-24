@@ -1,4 +1,4 @@
-# Origin-authorized swap updates
+# Holder and wallet controls for native swaps
 
 The order's linked origin wallet can relax a stalled swap or cancel it with a
 transaction on that origin chain. The customer's WIRE account continues to own
@@ -14,9 +14,10 @@ fields are unsigned reduction magnitudes:
 | `min_return_delta` | Subtract from the minimum destination LIQ output of the WIRE trade | Nine-decimal LIQ base units |
 | `min_native_delta` | Subtract from the minimum final native payout | Nine-decimal native base units; lamports for SOL, 10^9 wei for ETH |
 
-One reduction may be zero. A non-cancel update must lower an applicable minimum
-and leave both minimums positive; an invalid reduction is dropped without
-changing the order or its revision. Once the WIRE trade executed, its LIQ output
+One reduction may be zero. A non-cancel update must lower an applicable minimum;
+reductions saturate at one base unit, so independently queued reductions commute
+even when their sum reaches the floor. A no-effect update is dropped without
+changing the order or its accepted source revision. Once the WIRE trade executed, its LIQ output
 is fixed and only a reduction of the native minimum can affect settlement.
 The source adapters do not copy or reconstruct WIRE's threshold state.
 
@@ -24,7 +25,8 @@ Distinct valid reductions add: reducing a minimum by 5 and then by 10 has the
 same final result as reducing it by 10 and then by 5. Repeating a positive value
 under a new source revision applies it again. Replaying an already accepted
 revision does nothing. OPP authenticates the committed source stream and keeps
-its order; the order's highest accepted revision is the replay boundary.
+its order. `source_revision` is the origin replay boundary; the independent
+`revision` advances for accepted origin updates and WIRE holder updates alike.
 
 Cancellation uses the same attestation with `cancelled = true`, independently
 of either delta. It prevents future execution or conversion requests on WIRE.
@@ -35,7 +37,30 @@ An accepted update marks the conversion snapshot as needing emission. The
 keeper calls `emitconv` separately, so outbound capacity cannot prevent WIRE
 from recording a relaxation or cancellation. `AUTO_CONVERT_LIQ` continues to
 carry an absolute native minimum and revision; destination handlers accept a
-newer, consistent snapshot and preserve terminal status.
+newer, consistent non-cancel snapshot and preserve terminal status. A matching
+authenticated cancellation takes precedence even if its revision is older.
+
+The holder can also sign `sysio.swap::updateorder(holder, id, min_return_delta,
+min_native_delta)` with `holder@active`, or call `cancelorder`, including for
+origin-approved orders. Local holder edits do not advance `source_revision`, so
+queued origin deltas still apply in full. After WIRE execution, cancellation
+stops the remaining native conversion request; it does not undo the LIQ trade
+or ordinary return.
+
+On the destination chain, the recorded owner/recipient can directly relax or
+cancel an unfilled conversion: `update_auto_conversion` on Solana and
+`updateEthSwapOrder` on Ethereum. These controls change only the native minimum
+or terminal cancellation flag. Each destination tracks the last raw WIRE
+minimum separately from its effective minimum, which includes wallet-local
+reductions. A newer WIRE snapshot applies only the decrease from the previous
+raw WIRE minimum, preserving all local reductions. No-effect local reductions
+are rejected; the floor is one lamport or one nanoETH respectively. Cancellation
+cannot reopen, redirect or undo a filled conversion. A received cancellation
+from any authorized path is terminal; an unseen remote cancellation cannot
+atomically stop an already completed fill.
+
+These optional amendments add no approval or transaction to the initial swap:
+the origin transaction still funds and authorizes the swap in one submission.
 
 Ordinary `DESYNDICATE_LIQ` and conversion authorization remain independent
 attestations. Desyndication pays the holder's LIQ account even when conversion
