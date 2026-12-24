@@ -1,9 +1,9 @@
 """Raw-socket P2P sessions with a standalone nodeop, for tests that need exact control of what crosses the wire.
 
-A RawPeer speaks just enough of the net_plugin protocol to hold a session open: framing, the handshake, time messages,
-status notices, blocks, block nacks and peer_auth_message. It records the node's handshakes, pings, sync requests,
-blocks, votes, peer_auth_messages and go-away. The module also launches a single nodeop on loopback, outside any
-Cluster, and waits on what that node logs and reports.
+A RawPeer speaks just enough of the net_plugin protocol to hold a session open and serve blocks: framing, the handshake,
+time messages, status notices, blocks, block nacks and peer_auth_message. It records the node's handshakes, pings, sync
+requests, blocks, votes, peer_auth_messages and go-away. The module also launches a single nodeop on loopback, outside
+any Cluster, and waits on what that node logs and reports.
 """
 
 import collections

@@ -174,7 +174,10 @@ class TestHelper(object):
     
     @staticmethod
     def shutdown(cluster, walletMgr, testSuccessful=True, dumpErrorDetails=False):
-        """Cluster and WalletMgr shutdown and cleanup."""
+        """Cluster and WalletMgr shutdown and cleanup.
+
+        Fails a successful test if a node logged that a connection callback ran off its strand.
+        """
         assert(cluster)
         assert(isinstance(cluster, Cluster))
         if walletMgr:
@@ -214,3 +217,6 @@ class TestHelper(object):
         cluster.shutdown()
         if walletMgr:
             walletMgr.shutdown()
+
+        assert not (testSuccessful and cluster.offStrandNodes), \
+            f"nodes {cluster.offStrandNodes} logged a connection callback off its strand"

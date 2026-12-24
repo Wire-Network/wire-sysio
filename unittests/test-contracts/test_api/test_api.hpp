@@ -178,6 +178,8 @@ struct test_action {
    static void test_dummy_action();
    static void require_notice(uint64_t receiver, uint64_t code, uint64_t action);
    static void require_notice_tests(uint64_t receiver, uint64_t code, uint64_t action);
+   /// Notifies every account in the std::vector<name> the action data starts with. Bytes after it are ignored.
+   static void require_notice_list(uint64_t receiver, uint64_t code, uint64_t action);
    static void require_auth();
    static void assert_false();
    static void assert_true();

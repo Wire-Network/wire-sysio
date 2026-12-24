@@ -200,6 +200,7 @@ namespace sysio {
    struct gossip_buffer_factory : public buffer_factory {
 
       /// caches result for subsequent calls
+      /// @return null when gossip_bp_peers holds no entry, as peers refuse an empty message
       const send_buffer_type& get_send_buffer(const gossip_bp_index_t& gossip_bp_peers) {
          if( !send_buffer ) {
             send_buffer = create_send_buffer(gossip_bp_peers);
@@ -213,6 +214,8 @@ namespace sysio {
          constexpr uint32_t which = to_index(msg_type_t::gossip_bp_peers_message);
 
          fc::lock_guard g(gossip_bp_peers.mtx);
+         if( gossip_bp_peers.index.empty() )
+            return {};
 
          // match net_message static_variant pack
          const uint32_t which_size = fc::raw::pack_size( unsigned_int( which ) );
