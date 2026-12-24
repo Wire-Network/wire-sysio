@@ -119,6 +119,8 @@ class Cluster(object):
 
         self.filesToCleanup=[]
         self.testFailed=False
+        # ids of the nodes that logged a connection callback off its strand, once shutdown has read the node logs
+        self.offStrandNodes=None
         self.alternateVersionLabels=Cluster.__defaultAlternateVersionLabels()
         self.biosNode = None
         self.nodeopVers=nodeopVers
@@ -1726,7 +1728,11 @@ class Cluster(object):
                 Cluster.dumpErrorDetailImpl(fileName)
 
     def shutdown(self):
-        """Shut down all nodeop instances launched by this Cluster."""
+        """Shut down all nodeop instances launched by this Cluster.
+
+        The first call records in offStrandNodes the nodes that logged a connection callback off its strand, and keeps
+        the logs if there are any.
+        """
         if not self.keepRunning:
             Utils.Print('Cluster shutting down.')
             for node in self.nodes:
@@ -1739,6 +1745,13 @@ class Cluster(object):
         # Make sure to cleanup all trx generators that may have been started and still generating trxs
         if self.trxGenLauncher is not None:
             self.trxGenLauncher.killAll()
+
+        # Read only now: the logs may be removed below, or moved by the caller. net_plugin logs this and stops the node,
+        # which exits normally.
+        if self.offStrandNodes is None:
+            self.offStrandNodes = [node.nodeId for node in self.getAllNodes() if node.findInLog("wrong strand: ")]
+        if self.offStrandNodes:
+            self.testFailed = True
 
         self.cleanup()
 

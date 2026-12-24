@@ -363,6 +363,7 @@ add_np_test(NAME light_validation_sync_test COMMAND tests/light_validation_sync_
 add_np_test(NAME sync_staged_qc_test COMMAND tests/sync_staged_qc_test.py -v)
 add_np_test(NAME sync_staged_qc_forged_peer_test COMMAND tests/sync_staged_qc_forged_peer_test.py -v)
 add_np_test(NAME sync_staged_qc_handoff_test COMMAND tests/sync_staged_qc_forged_peer_test.py -v --handoff)
+add_np_test(NAME sync_staged_qc_third_peer_test COMMAND tests/sync_staged_qc_forged_peer_test.py -v --third-peer)
 add_np_test(NAME proto_abi_test COMMAND tests/proto_abi_test.py -v)
 add_np_test(NAME nodeownreg_test COMMAND tests/nodeownreg_test.py -v)
 add_np_test(NAME clio_system_createlink_test COMMAND tests/clio_system_createlink_test.py -v)

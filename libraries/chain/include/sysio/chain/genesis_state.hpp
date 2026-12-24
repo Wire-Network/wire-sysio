@@ -38,7 +38,8 @@ struct genesis_state {
       .max_kv_value_size                    = config::default_max_kv_value_size,             ///< maximum KV value size in bytes
       .max_kv_secondary_key_size            = config::default_max_kv_secondary_key_size,    ///< maximum KV secondary key size in bytes
 
-      .notify_cpu_stipend                   = config::default_notify_cpu_stipend
+      .notify_cpu_stipend                   = config::default_notify_cpu_stipend,
+      .max_transaction_inline_bytes         = config::default_max_transaction_inline_bytes
    };
 
    static constexpr wasm_config default_initial_wasm_configuration {

@@ -88,9 +88,10 @@ Two mechanisms add peers beyond the static `p2p-peer-address` list:
   appears at runtime instead. The gossip key has to be reachable through `producer_plugin`'s signature-provider
   set, which is populated only when `producer-name` is configured; when it is missing there, signing the gossip
   message throws `producer_priv_key_not_found` — `Local producer has no private key in config.ini corresponding
-  to public key "<key>"` — which surfaces as `Unable to update bp producer peers, error: ...` on `p2p_log`, and
-  the endpoints are never advertised. The inbound endpoint is normally this node's listen endpoint, and the
-  outbound IP address is what peers use to allow this node through a firewall.
+  to public key "<key>"` — which surfaces as `Unable to sign gossip of configured BP <account>, error: ...` on
+  `p2p_log`. The account's entries already signed stay advertised until they expire, and other accounts configured
+  on the node are not affected. The inbound endpoint is normally this node's listen endpoint, and the outbound IP
+  address is what peers use to allow this node through a firewall.
 
   The peer key must be a K1 key: a node takes only canonical K1 signatures (low-S, compressed-key header byte) on
   gossip entries and closes a connection that sends any other, or a message with more entries than 8 for each producer
@@ -294,13 +295,15 @@ Lines an operator should recognize:
   than listen endpoints, `net-threads` or the keepalive interval not greater than 0, an over-long
   `agent-name`, `At least one peer-key must accompany 'allowed-connection=specified'`, and
   `At least one peer-private-key must accompany 'allowed-connection=producers' or 'allowed-connection=specified'`.
-- `Unable to update bp producer peers, error: ...` on `p2p_log` — a configured `p2p-bp-gossip-endpoint` could
-  not be published because signing its gossip message failed. The gossip key must be reachable through
-  `producer_plugin`'s signature-provider set, which is populated only when `producer-name` is configured;
-  otherwise signing throws `producer_priv_key_not_found` — `Local producer has no private key in config.ini
-  corresponding to public key "<key>"`. A configured BP with no `peerkeys` row is a separate, non-throwing
-  case: it logs `On-chain K1 peer-key not found for configured BP <account>` and stops connecting to gossip
-  peers, so it never reaches this line. So does a configured BP whose `peerkeys` row holds a key that is not K1.
+- `Unable to sign gossip of configured BP <account>, error: ...` on `p2p_log` — the `p2p-bp-gossip-endpoint`
+  entries of the account could not be signed. Signing is tried again, and this logged again, every 3 seconds while
+  an endpoint of the account has no entry, or one that expires within 30 minutes or was signed with an earlier peer
+  key. The gossip key must be reachable through `producer_plugin`'s signature-provider set, which is populated only
+  when `producer-name` is configured; otherwise signing throws `producer_priv_key_not_found` — `Local producer has
+  no private key in config.ini corresponding to public key "<key>"`. A configured BP with no `peerkeys` row is a
+  separate, non-throwing case: it logs `On-chain K1 peer-key not found for configured BP <account>` and stops
+  connecting to gossip peers, so it never reaches this line. So does a configured BP whose `peerkeys` row holds a
+  key that is not K1.
 - Shutdown: `shutdown..` and `exit shutdown` at debug level on `p2p_log`.
 
 ## Tests

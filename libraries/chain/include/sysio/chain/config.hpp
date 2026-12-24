@@ -80,6 +80,10 @@ namespace sysio::chain::config {
   static constexpr uint32_t   default_subjective_cpu_us                    = 300000; /// default subjective cpu given to each account
   /// Genesis value of chain_config::notify_cpu_stipend, in microseconds
   static constexpr uint32_t   default_notify_cpu_stipend                   = 100;
+  /// Genesis value of chain_config::max_transaction_inline_bytes
+  static constexpr uint32_t   default_max_transaction_inline_bytes         = 2 * 1024 * 1024;
+  /// Least chain_config::max_transaction_inline_bytes that validate() accepts: a setparams sent inline still fits
+  static constexpr uint32_t   min_max_transaction_inline_bytes             = 10 * 1024;
   /// Billable NET of a minimal sysio.token::transfer: 98 bytes of transaction overhead with one K1 signature, plus the
   /// 77-byte action with one authorization and a 10-character memo.
   static constexpr uint32_t   minimal_transfer_net_usage                   = 175;

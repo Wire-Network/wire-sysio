@@ -64,6 +64,8 @@ BOOST_FIXTURE_TEST_CASE(throw_test, params_tester){
                           fc_exception_message_contains("max KV secondary key size must be between") );
    BOOST_CHECK_EXCEPTION( [&]{action("throwstipend"_n, mvo());}(), chain::action_validate_exception,
                           fc_exception_message_contains("notify cpu stipend cannot exceed max transaction cpu usage") );
+   BOOST_CHECK_EXCEPTION( [&]{action("throwinline"_n, mvo());}(), chain::action_validate_exception,
+                          fc_exception_message_contains("max transaction inline bytes must be at least") );
    BOOST_CHECK_THROW( [&]{action("getthrow1"_n, mvo());}(), chain::config_parse_error);
    BOOST_CHECK_THROW( [&]{action("getthrow2"_n, mvo());}(), fc::out_of_range_exception);
    action("getshort"_n, mvo());
