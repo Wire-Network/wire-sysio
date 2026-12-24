@@ -1649,6 +1649,26 @@ BOOST_AUTO_TEST_CASE(startup_rejects_named_signer_with_wrong_key_type) {
    }), sysio::chain::plugin_config_exception);
 }
 
+/// An RPC URL the transport cannot use is refused at startup, naming the client but not echoing the URL, with or
+/// without a configured chain id.
+BOOST_AUTO_TEST_CASE(startup_rejects_unsupported_rpc_url_without_echoing_it) {
+   for (const std::string url : {"ws://127.0.0.1:8545", "http://bad host:8545", "http://127.0.0.1:8545/#secret-key"}) {
+      for (const std::string chain_id : {"", ",31337"}) {
+         BOOST_TEST_CONTEXT(url << chain_id) {
+            BOOST_CHECK_EXCEPTION(initialize_outpost_plugin({
+               "--signature-provider",
+               named_ethereum_signature_provider(),
+               "--outpost-ethereum-client",
+               "client-a,signer-a," + url + chain_id,
+            }), sysio::chain::plugin_config_exception, [&](const fc::exception& error) {
+               const std::string detail = error.to_detail_string();
+               return detail.find("client-a") != std::string::npos && detail.find(url) == std::string::npos;
+            });
+         }
+      }
+   }
+}
+
 BOOST_AUTO_TEST_CASE(startup_uses_configured_id_without_querying_different_rpc_id) {
    auto rpc_server = chain_id_rpc_server();
    initialize_outpost_plugin({

@@ -374,6 +374,35 @@ BOOST_AUTO_TEST_CASE(startup_rejects_empty_rpc_url) {
    }), sysio::chain::plugin_config_exception);
 }
 
+/// An RPC URL the transport cannot use is refused at startup, naming the client but not echoing the URL.
+BOOST_AUTO_TEST_CASE(startup_rejects_unsupported_rpc_url_without_echoing_it) {
+   for (const std::string url : {"ws://127.0.0.1:8899", "http://bad host:8899", "http://127.0.0.1:8899/#secret-key"}) {
+      BOOST_TEST_CONTEXT(url) {
+         BOOST_CHECK_EXCEPTION(initialize_outpost_plugin({
+            "--signature-provider",
+            named_solana_signature_provider(),
+            "--outpost-solana-client",
+            "client-a,signer-a," + url,
+         }), sysio::chain::plugin_config_exception, [&](const fc::exception& error) {
+            const std::string detail = error.to_detail_string();
+            return detail.find("client-a") != std::string::npos && detail.find(url) == std::string::npos;
+         });
+      }
+   }
+}
+
+/// A spec with the wrong number of fields is refused without echoing it, so a URL credential stays out of the log.
+BOOST_AUTO_TEST_CASE(startup_rejects_malformed_spec_without_echoing_it) {
+   BOOST_CHECK_EXCEPTION(initialize_outpost_plugin({
+      "--signature-provider",
+      named_solana_signature_provider(),
+      "--outpost-solana-client",
+      "client-a,signer-a,http://user:secret-key@127.0.0.1:8899,extra",
+   }), sysio::chain::plugin_config_exception, [](const fc::exception& error) {
+      return error.to_detail_string().find("secret-key") == std::string::npos;
+   });
+}
+
 BOOST_AUTO_TEST_CASE(startup_rejects_four_field_client_spec) {
    BOOST_CHECK_THROW(initialize_outpost_plugin({
       "--signature-provider",
