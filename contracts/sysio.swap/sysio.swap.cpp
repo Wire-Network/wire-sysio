@@ -251,11 +251,11 @@ namespace {
         return delta < minimum ? minimum - delta : 1;
     }
 
-    /// Advance the WIRE snapshot revision while preserving independent origin replay state.
+    /// Supersede a queued snapshot once; further unsent reductions accumulate in that version.
     void apply_order_update(opp::swap_order::order_record& order, uint64_t return_delta,
                             uint64_t native_delta, bool cancelled) {
         using namespace opp::swap_order;
-        ++order.revision;
+        if (order.conversion_queued) ++order.revision;
         order.conversion_queued = false;
         if (cancelled) {
             if (order.status == state::executed) order.conversion_cancelled = true;
@@ -438,9 +438,7 @@ void swap::cancelorder(name holder, uint64_t id) {
         check(!order.conversion_cancelled, "swap order: conversion already cancelled");
         check(order.revision < std::numeric_limits<uint64_t>::max(), "swap order: revision exhausted");
         book.modify(name{}, order_key{id}, [](auto& row) {
-            ++row.revision;
-            row.conversion_cancelled = true;
-            row.conversion_queued = false;
+            apply_order_update(row, 0, 0, true);
         });
         return;
     }
@@ -504,9 +502,6 @@ void swap::doneorder(name holder, uint64_t id, int64_t amount) {
     orders(get_self(), holder.value).modify(name{}, order_key{id}, [&](auto& order) {
         check(order.status == state::returning, "swap order: second leg has not run");
         order.conversion_amount = amount;
-        // No conversion snapshot can exist before execution. Its revision starts here;
-        // pending-term reductions and the independent source replay boundary are preserved.
-        order.revision = 0;
         order.status = state::executed;
     });
 }

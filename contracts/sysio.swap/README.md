@@ -102,11 +102,11 @@ replay revisions are tracked independently from the WIRE snapshot revision, so
 queued source deltas add to intervening holder edits. A matching cancellation
 is terminal even when its source revision is older than an accepted reduction.
 Once the depot trade executes, only the native payout floor can change.
-Execution begins the independent conversion phase at revision zero, before a
-conversion snapshot can exist. All relaxed thresholds and the origin replay
-boundary are preserved; subsequent conversion amendments advance its snapshot
-revision. Initial requests retain normal queue admission even if the pending
-order was amended; later non-cancel snapshots leave 10% outbound headroom.
+The WIRE revision counts previously queued conversion snapshots superseded by
+the current terms. An amendment advances it only if that snapshot was already
+queued; further unsent amendments accumulate in the same version. Queued messages
+remain immutable. Initial requests retain revision zero and normal queue admission
+even if amended before emission; later non-cancel snapshots leave 10% outbound headroom.
 Anyone can call `emitconv` to queue the latest conversion revision
 once. The resulting `AUTO_CONVERT_LIQ` carries the stored terms or cancellation.
 A cancellation takes effect when the destination applies it. An earlier
@@ -114,8 +114,8 @@ revision may settle before then. The ordinary `DESYNDICATE_LIQ` return is indepe
 outpost chooses the ordinary payout from the linked wallet's preferences and checks
 that the conversion source is a token account derived from and owned by that wallet.
 
-The recorded destination wallet can reduce or cancel its pending LIQ-to-native
-conversion directly. Destinations track the last WIRE minimum separately from
+After the conversion request arrives, the recorded destination wallet can reduce
+or cancel its pending LIQ-to-native conversion directly. Destinations track the last WIRE minimum separately from
 the effective minimum: a new WIRE snapshot contributes only its additional
 reduction, preserving wallet-local reductions. Cancellation from either path
 is terminal and takes precedence over revision ordering. These optional controls

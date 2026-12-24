@@ -1862,7 +1862,7 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
          ("destination", mvo()
             ("linked_key", key)
             ("token_account", std::string(64, 'b'))("pool", std::string(64, 'c'))
-            ("terms_id", std::vector<char>{})("min_native", uint64_t{1})("deadline", uint64_t{4'000'000'000})));
+            ("terms_id", std::vector<char>{})("min_native", uint64_t{10})("deadline", uint64_t{4'000'000'000})));
    };
    const auto execute = [&](uint64_t id) {
       return push(holder, holder_abi, holder, "execswap"_n, mvo()("id", id));
@@ -1898,10 +1898,10 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
 
    // A pending-term relaxation must not turn the first conversion into an update.
    BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, holder, "updateorder"_n,
-      mvo()("holder", holder)("id", 2)("min_return_delta", 1)("min_native_delta", 0)));
+      mvo()("holder", holder)("id", 2)("min_return_delta", 1)("min_native_delta", 2)));
    const auto amended = decode(swap_abi_ser, "order_record",
       get_row_by_id(SWAP_ACCOUNT, holder, "swaporders"_n, 2));
-   BOOST_CHECK_EQUAL(amended["revision"].as_uint64(), 1u);
+   BOOST_CHECK_EQUAL(amended["revision"].as_uint64(), 0u);
    BOOST_REQUIRE_EQUAL(success(), execute(2));
    BOOST_REQUIRE(executed(SWAP_ACCOUNT, "finishorder"_n));
    BOOST_REQUIRE(executed(SYND_ACCOUNT, "desyndorder"_n));
@@ -1974,6 +1974,9 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
       BOOST_REQUIRE(request.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
       return request;
    };
+   // A relaxation after execution must also leave the first conversion on the normal lane.
+   BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, holder, "updateorder"_n,
+      mvo()("holder", holder)("id", 2)("min_return_delta", 0)("min_native_delta", 1)));
    // Fill the update lane, then admit the amended order's first conversion normally.
    constexpr uint32_t outbound_capacity = 512;
    constexpr uint32_t headroom_percent = 10;
@@ -1997,7 +2000,7 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
    BOOST_CHECK_EQUAL(request.user().address(), message.user().address());
    BOOST_CHECK_EQUAL(request.token_account(), std::string(32, '\xbb'));
    BOOST_CHECK_EQUAL(request.pool(), std::string(32, '\xcc'));
-   BOOST_CHECK_EQUAL(request.min_native(), 1u);
+   BOOST_CHECK_EQUAL(request.min_native(), 7u);
    BOOST_CHECK_EQUAL(request.deadline(), 4'000'000'000u);
    BOOST_CHECK(!request.cancelled());
    BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));

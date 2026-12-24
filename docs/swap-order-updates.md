@@ -26,11 +26,11 @@ same final result as reducing it by 10 and then by 5. Repeating a positive value
 under a new source revision applies it again. Replaying an already accepted
 revision does nothing. OPP authenticates the committed source stream and keeps
 its order. `source_revision` is the origin replay boundary; the independent
-`revision` advances for accepted origin updates and WIRE holder updates alike.
-Execution starts the independent conversion phase at revision zero, before any
-conversion snapshot can have been emitted. All relaxed minimums and the origin
-`source_revision` are preserved. Later conversion amendments advance that phase's
-snapshot revision.
+`revision` counts previously queued conversion snapshots superseded by the current
+terms. The first edit after a snapshot was queued advances this version; further
+unsent edits accumulate in that version. Pending orders and executed orders whose
+initial conversion has not been queued retain revision zero. No queued message is
+modified, and the origin `source_revision` remains independent.
 
 Cancellation uses the same attestation with `cancelled = true`, independently
 of either delta. It prevents future execution or conversion requests on WIRE.
@@ -51,8 +51,9 @@ queued origin deltas still apply in full. After WIRE execution, cancellation
 stops the remaining native conversion request; it does not undo the LIQ trade
 or ordinary return.
 
-On the destination chain, the recorded owner/recipient can directly relax or
-cancel an unfilled conversion: `update_auto_conversion` on Solana and
+After its conversion request arrives on the destination chain, the recorded
+owner/recipient can directly relax or cancel an unfilled conversion:
+`update_auto_conversion` on Solana and
 `updateEthSwapOrder` on Ethereum. These controls change only the native minimum
 or terminal cancellation flag. Each destination tracks the last raw WIRE
 minimum separately from its effective minimum, which includes wallet-local
