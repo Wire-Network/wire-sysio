@@ -218,17 +218,25 @@ envelope for an epoch only after accepting the depot's, so the row is consumed o
 of its outpost, oldest first, before writing its own. Nothing else erases them: the rows left when
 desyndication to an outpost stops stay until the next one.
 
-**Repairing a release.** Paying and storing need nothing on the depot. A release the outpost dropped, or
-one an outpost never consumes, is repaired by governance (`sysio`):
+**Repairing a release.** Paying and storing need nothing on the depot. A release the outpost consumed and
+dropped is repaired by governance (`sysio`):
 
-- `refundreturn(request_id)`, while the row exists: restores the exact stored net amount to the original
-  holder and erases the row in the same action. The fee stays charged, a failed mint rolls back the
-  erase, and a repeat fails.
-- `sysio.liq::recredit(holder, quantity)`, once the row has expired: the holder and net amount come from
-  the request's `desyndicate` trace and the outpost's drop event. It has no request-level deduplication,
-  so never use it for a request that still has a row.
+`refundreturn(request_id, holder, token_code, amount)` mints the net amount back to the original holder and
+writes the request's `refunds` receipt in the same transaction. The fee stays charged, a failed mint leaves
+no receipt, and a request with a receipt is refused, so resubmitting a refund is safe.
 
-Either is a trusted governance determination from external evidence. A queued or pending payout, a
+- While the `returns` row exists, the arguments must match it and the refund erases it. A return still
+  queued (`sent_epoch` 0), or in an envelope the outpost has not accepted yet, is refused: until then the
+  release still ships and pays, so a refund would pay twice. A release whose envelope the outpost never
+  consumes stays in transit: `refundreturn` cannot reach it.
+- Once the row has expired, the holder and net amount come from the desyndication's trace (`desyndicate`,
+  `desyndevm` or, for a swap order, `desyndorder`) and the outpost's drop event. The contract checks only
+  that the request id was issued and has no receipt.
+
+A receipt is final. `sysio.liq::recredit` leaves none, so it never repairs a release; its one use here is to
+correct a refund submitted with the wrong holder or amount.
+
+A refund is a trusted governance determination from external evidence. A queued or pending payout, a
 timeout, or an `already paid` / `already pending` response is not a rejection: the release may still pay.
 
 ## The solvency check
@@ -326,8 +334,8 @@ Every writer of the depot outstanding is matched by custody, or is a launch or g
 | `mintyield` (pending) | `:138-150` | the yield the outpost claimed into custody before it reported it |
 | `queueyield` | `:205` | moves pending into supply; the outstanding is unchanged |
 | `burn` | `:118` | lowers the outstanding: a desyndication, an INVALID ruling, `dropenv` |
-| `mint` (from `refundreturn`) | governance | restores a return that still has its row, only after irreversible external cancellation; erases the row atomically |
-| `recredit` | privileged repair | exceptional repair only; never for a return that still has its row |
+| `mint` (from `refundreturn`) | governance | restores a return only after irreversible external cancellation, once per request id |
+| `recredit` | privileged repair | exceptional repair only; never for a return |
 | `regliqpool` | `:355` | launch: the LCO liquidity, "already in outpost custody" (`:353-354`) |
 
 ### What happens on each side
@@ -539,6 +547,7 @@ Repeated freezes cannot raise capacity beyond that cap.
 | `buckets` | outpost, token, direction | level and the time last ticked, one per direction (SYNDICATION, DESYNDICATION) |
 | `ledger` | outpost, token | release and underwriting cursors; `retained_from_epoch` replay floor; `unsettled_invalid`, the INVALID envelopes not settled yet |
 | `returns` | request id | original holder, destination family/key, outpost, token, exact net burned amount and `sent_epoch`; erased by a later `desyndicate` once the outpost has consumed its envelope, or by `refundreturn` |
+| `refunds` | request id | the receipt of a refunded return: holder, token and net amount minted back; written by `refundreturn` and never erased |
 | `feepot` | token | collected fees, with a yield position; bounties are paid from it, and its yield goes to `sysio` |
 | `yieldpool` | token | the WIRE `sysio.synd`'s holder row earned, pulled from `sysio.liq` and credited out to held, parked and fee positions |
 | `syndcursors` | outpost | the highest sequence admitted (replay guard) |
