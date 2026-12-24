@@ -78,6 +78,7 @@ public:
       ) override;
 
    bool                   is_producer_key(const chain::public_key_type& key) const;
+   /// Sign a p2p digest with a configured key, as `fc::crypto::signing_purpose::message`.
    chain::signature_type  sign_compact(const chain::public_key_type& key, const fc::sha256& digest) const;
 
    virtual void plugin_initialize(const boost::program_options::variables_map& options);

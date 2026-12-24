@@ -26,6 +26,7 @@
 
 using namespace sysio;
 using namespace chain;
+using fc::crypto::signing_purpose;
 
 struct act_sig {
    sysio::chain::signature_type sig;
@@ -5176,7 +5177,8 @@ BOOST_AUTO_TEST_CASE(built_in_array_packing_honors_deadline)
    const abi_serializer abis(fc::json::from_string(built_in_payload_abi).as<abi_def>(), yield_fn());
    const auto resolver = [&abis](const account_name&) -> std::optional<abi_serializer> { return abis; };
    const fc::crypto::private_key key = fc::crypto::private_key::generate();
-   const std::vector<signature_type> sigs(signature_count, key.sign(fc::sha256::hash(std::string("data"))));
+   const std::vector<signature_type> sigs(signature_count,
+                                          key.sign(fc::sha256::hash(std::string("data")), signing_purpose::message));
    const fc::variant trx_var = single_action_transaction("sigs", fc::mutable_variant_object()("sigs", sigs));
 
    signed_transaction unlimited;
@@ -5204,7 +5206,8 @@ BOOST_AUTO_TEST_CASE(built_in_array_decoding_honors_deadline)
    const abi_serializer abis(fc::json::from_string(built_in_payload_abi).as<abi_def>(), yield_fn());
    const auto resolver = [&abis](const account_name&) -> std::optional<abi_serializer> { return abis; };
    const fc::crypto::private_key key = fc::crypto::private_key::generate();
-   const std::vector<signature_type> sigs(signature_count, key.sign(fc::sha256::hash(std::string("data"))));
+   const std::vector<signature_type> sigs(signature_count,
+                                          key.sign(fc::sha256::hash(std::string("data")), signing_purpose::message));
 
    signed_transaction trx;
    trx.actions.emplace_back(std::vector<permission_level>{}, "hello"_n, "sigs"_n, fc::raw::pack(sigs));

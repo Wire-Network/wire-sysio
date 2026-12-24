@@ -79,6 +79,11 @@ fc::crypto::keccak256 hash_user_message(std::span<const uint8_t> payload) {
    return keccak256::hash(eth_message);
 }
 
+fc::crypto::keccak256 hash_signing_text(signing_purpose purpose, const fc::sha256& digest) {
+   const std::string text = signing_text(purpose, digest);
+   return hash_user_message(to_uint8_span(text));
+}
+
 fc::em::public_key to_em_public_key(const std::string& pubkey_hex) {
    auto clean_hex         = trim_public_key(pubkey_hex);
    auto pubkey_bytes      = hex_to_bytes(clean_hex);

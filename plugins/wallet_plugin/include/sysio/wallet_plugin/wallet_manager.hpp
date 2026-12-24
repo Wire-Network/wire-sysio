@@ -53,9 +53,11 @@ public:
    /// Sign digest with the private keys specified via their public keys.
    /// @param digest the digest to sign.
    /// @param key the public key of the corresponding private key to sign the digest with
+   /// @param purpose what the signature is for, see fc::crypto::private_key::sign
    /// @return signature over the digest
    /// @throws fc::exception if corresponding private keys not found in unlocked wallets
-   chain::signature_type sign_digest(const chain::digest_type& digest, const public_key_type& key);
+   chain::signature_type sign_digest(const chain::digest_type& digest, const public_key_type& key,
+                                     fc::crypto::signing_purpose purpose);
 
    /// Create a new wallet.
    /// A new wallet is created in file dir/{name}.wallet see set_dir.

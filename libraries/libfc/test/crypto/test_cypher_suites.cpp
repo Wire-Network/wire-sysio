@@ -105,9 +105,9 @@ BOOST_AUTO_TEST_CASE(test_k1_recovery) try {
    auto digest = sha256::hash(payload, const_strlen(payload));
    auto key = private_key::generate();
    auto pub = key.get_public_key();
-   auto sig = key.sign(digest);
+   auto sig = key.sign(digest, signing_purpose::transaction);
 
-   auto recovered_pub = public_key::recover(sig, digest);
+   auto recovered_pub = public_key::recover(sig, digest, signing_purpose::transaction);
 
    BOOST_CHECK_EQUAL(recovered_pub.to_string({}), pub.to_string({}));
    BOOST_CHECK_EQUAL(sig.to_string({}), fc::crypto::signature::from_string(sig.to_string({})).to_string({}));
@@ -124,9 +124,9 @@ BOOST_AUTO_TEST_CASE(test_r1_recovery) try {
    auto digest = sha256::hash(payload, const_strlen(payload));
    auto key = private_key::generate(private_key::key_type::r1);
    auto pub = key.get_public_key();
-   auto sig = key.sign(digest);
+   auto sig = key.sign(digest, signing_purpose::transaction);
 
-   auto recovered_pub = public_key::recover(sig, digest);
+   auto recovered_pub = public_key::recover(sig, digest, signing_purpose::transaction);
 
    BOOST_CHECK_EQUAL(recovered_pub.to_string({}), pub.to_string({}));
    BOOST_CHECK_EQUAL(sig.to_string({}), fc::crypto::signature::from_string(sig.to_string({})).to_string({}));
@@ -286,11 +286,12 @@ BOOST_AUTO_TEST_CASE(test_em_recovery_of_trx) try {
    auto        digest_raw = fc::sha256::hash(payload); // pretend payload is a transaction
    auto        key     = fc::crypto::private_key::generate(private_key::key_type::em);
    auto        pub     = key.get_public_key();
-   auto        sig     = key.sign(digest_raw);
+   auto        sig     = key.sign(digest_raw, signing_purpose::transaction);
    std::string sig_str = sig.to_string({});
    BOOST_TEST(fc::em::public_key::is_canonical(sig.get<em::signature_shim>()._data));
 
-   auto recovered_pub = public_key(em::public_key_shim(sig.get<em::signature_shim>().recover(digest_raw)));
+   auto recovered_pub = public_key(
+      em::public_key_shim(sig.get<em::signature_shim>().recover(digest_raw, signing_purpose::transaction)));
 
    BOOST_CHECK_EQUAL(recovered_pub.to_string({}), pub.to_string({}));
    BOOST_CHECK_EQUAL(sig_str, fc::crypto::signature::from_string(sig_str, fc::crypto::signature::sig_type::em).to_string({}));
@@ -332,7 +333,7 @@ BOOST_AUTO_TEST_CASE(test_em_is_canonical) try {
 
    // Generate a private key
    auto priv = fc::crypto::private_key::generate(private_key::key_type::em);
-   auto sig = priv.sign(msg);
+   auto sig = priv.sign(msg, signing_purpose::transaction);
 
    // Force S > n/2 to simulate a non-canonical signature
    signature non_canonical = sig;
@@ -373,7 +374,8 @@ BOOST_AUTO_TEST_CASE(test_k1_is_canonical) try {
 
    for (int n = 0; n < k1_canonical_digests; ++n) {
       const sha256 digest = sha256::hash("k1 canonical form " + std::to_string(n));
-      const ecc::compact_signature sig = key.sign(digest).get<ecc::signature_shim>()._data;
+      const ecc::compact_signature sig =
+         key.sign(digest, signing_purpose::transaction).get<ecc::signature_shim>()._data;
       const ecc::public_key expected = ecc::public_key::recover(sig, digest);
       BOOST_TEST(ecc::public_key::is_canonical(sig));
 
@@ -413,14 +415,15 @@ BOOST_AUTO_TEST_CASE(test_high_s_recovers_the_signing_key) try {
    for (const private_key::key_type type : ecdsa_key_types) {
       BOOST_TEST_CONTEXT(magic_enum::enum_name(type)) {
          const private_key key = private_key::generate(type);
-         const signature sig = key.sign(digest);
+         const signature sig = key.sign(digest, signing_purpose::transaction);
          const std::vector<char> packed = fc::raw::pack(sig);
          const std::vector<char> high_s = ecdsa_forms::high_s_form(packed, sig.type());
 
          // signing writes the low s, so n - s is the high one
          BOOST_TEST((ecdsa_forms::get(high_s, sig.type(), ecdsa_forms::part::s) >
                      ecdsa_forms::get(packed, sig.type(), ecdsa_forms::part::s)));
-         BOOST_TEST((public_key::recover(fc::raw::unpack<signature>(high_s), digest) == key.get_public_key()));
+         BOOST_TEST((public_key::recover(fc::raw::unpack<signature>(high_s), digest, signing_purpose::transaction) ==
+                     key.get_public_key()));
       }
    }
 } FC_LOG_AND_RETHROW();
@@ -432,7 +435,7 @@ BOOST_AUTO_TEST_CASE(test_signature_scalar_range) try {
    const sha256 digest = sha256::hash(std::string("scalar range"));
    for (const private_key::key_type type : ecdsa_key_types) {
       BOOST_TEST_CONTEXT(magic_enum::enum_name(type)) {
-         const signature sig = private_key::generate(type).sign(digest);
+         const signature sig = private_key::generate(type).sign(digest, signing_purpose::transaction);
          const signature::sig_type signature_type = sig.type();
          const std::vector<char> packed = fc::raw::pack(sig);
          const scalar& order = ecdsa_forms::order_of(signature_type);
@@ -559,7 +562,7 @@ BOOST_AUTO_TEST_CASE(test_ed_sig_str) try {
    // Generate a real 96-byte ED25519 signature (64 sig + 32 embedded pubkey)
    auto priv = fc::crypto::private_key::generate(private_key::key_type::ed);
    auto digest = fc::sha256::hash(std::string("test_ed_sig_str"));
-   auto sig = priv.sign(digest);
+   auto sig = priv.sign(digest, signing_purpose::transaction);
    auto sig_str = sig.to_string({});
    BOOST_TEST(!sig_str.empty());
    // Roundtrip: base58 -> signature -> base58
@@ -579,30 +582,30 @@ BOOST_AUTO_TEST_CASE(test_ed_sig_str) try {
 // --- ed25519 recovery KAT: public_key::recover is the single verification path shared by
 // transaction authorization, the recover_key intrinsic, and the assert_recover_key intrinsic.
 // Pins that (a) recover returns the signer's embedded pub, (b) the payload actually signed is
-// the HEX-ENCODED digest (Phantom-wallet compatibility -- see ed::private_key_shim::sign_sha256),
-// not the raw 32 digest bytes, and (c) recovery against a different digest throws rather than
-// returning a key. A host-side ed verify that disagrees on (b) -- as assert_recover_key once
-// did by verifying over the raw bytes -- rejects every signature this path accepts.
+// the digest's signing_text, not the raw 32 digest bytes, and (c) recovery against a different
+// digest throws rather than returning a key. A host-side ed verify that disagrees on (b) -- as
+// assert_recover_key once did by verifying over the raw bytes -- rejects every signature this
+// path accepts.
 BOOST_AUTO_TEST_CASE(test_ed_recovery) try {
    auto priv = private_key::generate(private_key::key_type::ed);
    auto pub = priv.get_public_key();
    auto digest = sha256::hash(std::string("wire ed recovery payload"));
-   auto sig = priv.sign(digest);
+   auto sig = priv.sign(digest, signing_purpose::transaction);
 
    // (a) full-path recovery agrees with the signer's public key
-   auto recovered = public_key::recover(sig, digest);
+   auto recovered = public_key::recover(sig, digest, signing_purpose::transaction);
    BOOST_CHECK_EQUAL(recovered.to_string({}), pub.to_string({}));
 
-   // (b) the signed payload is the hex-encoded digest, not the raw digest bytes
+   // (b) the signed payload is the digest's signing_text, not the raw digest bytes
    auto& ed_sig = sig.get<ed::signature_shim>();
    auto& ed_pub = pub.get<ed::public_key_shim>();
-   const std::string hex = fc::to_hex(digest.data(), digest.data_size());
-   BOOST_TEST( ed_sig.verify_solana(reinterpret_cast<const uint8_t*>(hex.data()), hex.size(), ed_pub));
+   const std::string text = signing_text(signing_purpose::transaction, digest);
+   BOOST_TEST( ed_sig.verify_solana(reinterpret_cast<const uint8_t*>(text.data()), text.size(), ed_pub));
    BOOST_TEST(!ed_sig.verify_solana(reinterpret_cast<const uint8_t*>(digest.data()), digest.data_size(), ed_pub));
 
    // (c) a mismatched digest must not recover
    auto wrong_digest = sha256::hash(std::string("some other payload"));
-   BOOST_CHECK_THROW(public_key::recover(sig, wrong_digest), fc::exception);
+   BOOST_CHECK_THROW(public_key::recover(sig, wrong_digest, signing_purpose::transaction), fc::exception);
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(test_bls_pub_str) try {
@@ -810,7 +813,7 @@ signature_provider_t make_provider(const private_key& key, chain_key_type_t key_
    p.key_type    = key_type;
    p.public_key  = key.get_public_key();
    p.private_key = key;
-   p.sign        = [key](const sha256& d) { return key.sign(d); };
+   p.sign        = make_local_sign_fn(key);
    return p;
 }
 
@@ -859,7 +862,7 @@ BOOST_AUTO_TEST_CASE(test_wire_eth_signer_matches_sign_sha256) try {
       auto signer_sig = s.sign(digest);
 
       // shim-level path (the ground truth)
-      auto shim_sig = signature(signature::storage_type(em_key.sign_sha256(digest)));
+      auto shim_sig = signature(signature::storage_type(em_key.sign_sha256(digest, signing_purpose::transaction)));
 
       BOOST_CHECK_EQUAL(signer_sig.to_string({}), shim_sig.to_string({}));
    }
@@ -938,10 +941,10 @@ BOOST_AUTO_TEST_CASE(test_wire_signer_k1) try {
    wire_signer s(provider);
 
    auto digest = sha256::hash("wire k1 transaction");
-   auto sig    = s.sign(digest);
+   auto sig    = s.sign(digest, signing_purpose::transaction);
 
    // K1 signatures are recoverable via the standard path
-   auto recovered = public_key::recover(sig, digest);
+   auto recovered = public_key::recover(sig, digest, signing_purpose::transaction);
    BOOST_CHECK_EQUAL(recovered.to_string({}), pub.to_string({}));
 } FC_LOG_AND_RETHROW();
 
@@ -953,12 +956,12 @@ BOOST_AUTO_TEST_CASE(test_wire_signer_ed) try {
    wire_signer s(provider);
 
    auto digest = sha256::hash("wire ed transaction");
-   auto sig    = s.sign(digest);
+   auto sig    = s.sign(digest, signing_purpose::transaction);
 
    // ED signatures use verify (not recover)
    auto& ed_sig = sig.get<ed::signature_shim>();
    auto& ed_pub = pub.get<ed::public_key_shim>();
-   BOOST_TEST(ed_sig.verify(digest, ed_pub));
+   BOOST_TEST(ed_sig.verify(digest, ed_pub, signing_purpose::transaction));
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(test_wire_signer_sol) try {
@@ -969,20 +972,19 @@ BOOST_AUTO_TEST_CASE(test_wire_signer_sol) try {
    wire_signer s(provider);
 
    auto digest = sha256::hash("wire sol transaction");
-   auto sig    = s.sign(digest);
+   auto sig    = s.sign(digest, signing_purpose::transaction);
 
-   // wire_signer with ED key signs hex-encoded sha256 via sign(sha256).
-   // Verify using shim-level verify_solana with the same hex-encoded bytes.
+   // wire_signer with an ED key signs the digest's signing_text: verify those bytes with verify_solana.
    auto& ed_sig = sig.get<ed::signature_shim>();
    auto& ed_pub = pub.get<ed::public_key_shim>();
-   auto hex   = digest.str();
-   auto bytes = ethereum::to_uint8_span(hex);
+   auto text  = signing_text(signing_purpose::transaction, digest);
+   auto bytes = ethereum::to_uint8_span(text);
    BOOST_TEST(ed_sig.verify_solana(bytes.data(), bytes.size(), ed_pub));
 
    // Tampered digest should fail
    auto bad_digest = sha256::hash("tampered");
-   auto bad_hex    = bad_digest.str();
-   auto bad_bytes  = ethereum::to_uint8_span(bad_hex);
+   auto bad_text   = signing_text(signing_purpose::transaction, bad_digest);
+   auto bad_bytes  = ethereum::to_uint8_span(bad_text);
    BOOST_TEST(!ed_sig.verify_solana(bad_bytes.data(), bad_bytes.size(), ed_pub));
 } FC_LOG_AND_RETHROW();
 
@@ -997,27 +999,24 @@ BOOST_AUTO_TEST_CASE(test_signer_rejects_wrong_key_type) try {
 // ===========================================================================
 // Remote-signer support — eth_client_signer / wire_eth_signer driving a
 // signature_provider_t that has no local private key (e.g. an AWS KMS key),
-// where the `sign` closure is the signer.
+// where the `sign_keccak` closure is the signer.
 // ===========================================================================
 
 BOOST_AUTO_TEST_CASE(test_eth_client_signer_signs_via_closure_without_private_key) try {
-   // A provider with no local private key — its `sign` closure does the
+   // A provider with no local private key — its `sign_keccak` closure does the
    // signing, mirroring an AWS KMS-backed provider.
    auto key    = private_key::generate(private_key::key_type::em);
    auto pub    = key.get_public_key();
    auto em_key = key.get<em::private_key_shim>();
 
    auto payload = ethereum::to_uint8_span("eth transaction bytes");
-   auto kc      = keccak256::hash(payload);
 
    signature_provider_t remote;
    remote.key_type   = chain_key_type_ethereum;
    remote.public_key = pub;
    // remote.private_key intentionally left empty.
-   remote.sign = [em_key, kc](const sha256&) {
-      // A KMS-style raw signer: a recoverable signature over the 32-byte
-      // digest it is handed (here the known keccak digest of `payload`).
-      return signature(signature::storage_type(em_key.sign_keccak256(kc)));
+   remote.sign_keccak = [em_key](const keccak256& digest) {
+      return signature(signature::storage_type(em_key.sign_keccak256(digest)));
    };
    BOOST_REQUIRE(!remote.private_key.has_value());
 
@@ -1034,15 +1033,14 @@ BOOST_AUTO_TEST_CASE(test_eth_client_signer_closure_matches_local_key) try {
    auto em_key = key.get<em::private_key_shim>();
 
    auto payload = ethereum::to_uint8_span("eth transaction bytes");
-   auto kc      = keccak256::hash(payload);
 
    auto local = make_provider(key, chain_key_type_ethereum); // has private_key
 
    signature_provider_t remote;
    remote.key_type   = chain_key_type_ethereum;
    remote.public_key = key.get_public_key();
-   remote.sign = [em_key, kc](const sha256&) {
-      return signature(signature::storage_type(em_key.sign_keccak256(kc)));
+   remote.sign_keccak = [em_key](const keccak256& digest) {
+      return signature(signature::storage_type(em_key.sign_keccak256(digest)));
    };
 
    auto local_sig  = eth_client_signer(local).sign(payload);
@@ -1059,13 +1057,12 @@ BOOST_AUTO_TEST_CASE(test_eth_client_signer_rejects_remote_signature_for_wrong_k
    auto em_b  = key_b.get<em::private_key_shim>();
 
    auto payload = ethereum::to_uint8_span("eth transaction bytes");
-   auto kc      = keccak256::hash(payload);
 
    signature_provider_t bad;
-   bad.key_type   = chain_key_type_ethereum;
-   bad.public_key = key_a.get_public_key();   // provider advertises key A
-   bad.sign = [em_b, kc](const sha256&) {     // but the closure signs with key B
-      return signature(signature::storage_type(em_b.sign_keccak256(kc)));
+   bad.key_type    = chain_key_type_ethereum;
+   bad.public_key  = key_a.get_public_key();           // provider advertises key A
+   bad.sign_keccak = [em_b](const keccak256& digest) { // but the closure signs with key B
+      return signature(signature::storage_type(em_b.sign_keccak256(digest)));
    };
 
    eth_client_signer s(bad);
@@ -1079,13 +1076,12 @@ BOOST_AUTO_TEST_CASE(test_wire_eth_signer_signs_via_closure_without_private_key)
    auto pub    = key.get_public_key();
    auto em_key = key.get<em::private_key_shim>();
 
-   auto digest   = sha256::hash("wire transaction digest");
-   auto prepared = ethereum::hash_user_message(digest.to_uint8_span());
+   auto digest = sha256::hash("wire transaction digest");
 
    signature_provider_t remote;
    remote.key_type   = chain_key_type_ethereum;
    remote.public_key = pub;
-   remote.sign = [em_key, prepared](const sha256&) {
+   remote.sign_keccak = [em_key](const keccak256& prepared) {
       return signature(signature::storage_type(em_key.sign_keccak256(prepared)));
    };
 
@@ -1093,48 +1089,23 @@ BOOST_AUTO_TEST_CASE(test_wire_eth_signer_signs_via_closure_without_private_key)
    auto sig       = s.sign(digest);
    auto recovered = s.recover(sig, digest);
    BOOST_CHECK_EQUAL(recovered.to_string({}), pub.to_string({}));
+   BOOST_CHECK_EQUAL(sig.to_string({}), key.sign(digest, signing_purpose::transaction).to_string({}));
 } FC_LOG_AND_RETHROW();
 
-BOOST_AUTO_TEST_CASE(test_eth_client_signer_passes_keccak_bytes_to_closure) try {
-   // Offline guard for the remote-signer path: em_sign_keccak must hand the
-   // closure the exact 32 keccak bytes it is meant to sign. The other
-   // remote-signer cases sign a digest they captured themselves and ignore the
-   // closure's argument, so without this only the env-gated live KMS test ever
-   // exercises the real argument. Capture the sha256 the closure receives and
-   // assert it is byte-for-byte the keccak digest of the payload.
-   auto key    = private_key::generate(private_key::key_type::em);
-   auto pub    = key.get_public_key();
-   auto em_key = key.get<em::private_key_shim>();
-
-   auto payload = ethereum::to_uint8_span("eth transaction bytes");
-   auto kc      = keccak256::hash(payload);
-
-   bool   closure_called = false;
-   sha256 received;
+BOOST_AUTO_TEST_CASE(test_eth_client_signer_requires_private_key_or_sign_keccak) try {
+   // `sign` labels the text it signs, so it never stands in for `sign_keccak`.
+   const private_key    key = private_key::generate(private_key::key_type::em);
    signature_provider_t remote;
    remote.key_type   = chain_key_type_ethereum;
-   remote.public_key = pub;
-   remote.sign = [&closure_called, &received, em_key, kc](const sha256& d) {
-      closure_called = true;
-      received       = d;
-      return signature(signature::storage_type(em_key.sign_keccak256(kc)));
-   };
+   remote.public_key = key.get_public_key();
+   remote.sign       = make_local_sign_fn(key);
 
-   eth_client_signer s(remote);
-   auto sig = s.sign(payload);
-
-   BOOST_TEST(closure_called);
-   const auto kc_bytes  = kc.to_uint8_span();
-   const auto got_bytes = received.to_uint8_span();
-   BOOST_TEST(std::equal(kc_bytes.begin(), kc_bytes.end(), got_bytes.begin()));
-
-   // The self-verifying path still returns a signature that recovers correctly.
-   BOOST_CHECK_EQUAL(s.recover(sig, payload).to_string({}), pub.to_string({}));
+   BOOST_CHECK_THROW(eth_client_signer(remote).sign(ethereum::to_uint8_span("bytes")), fc::assert_exception);
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_CASE(test_eth_client_signer_self_verify_runs_once_per_provider) try {
    // The remote-signer self-verify (recover + compare to the provider's key) is
-   // gated to the first sign per provider via signature_provider_t::self_verify_once:
+   // gated to the first sign per provider via signature_provider_t::self_verified:
    // a closure's key and digest framing are fixed for the provider's lifetime, so
    // re-checking every signature is unnecessary. Pin that behavior here -- sign
    // correctly on the first call (passes the check and latches the once-flag), then
@@ -1147,17 +1118,16 @@ BOOST_AUTO_TEST_CASE(test_eth_client_signer_self_verify_runs_once_per_provider) 
    auto em_bad  = bad.get<em::private_key_shim>();
 
    auto payload = ethereum::to_uint8_span("eth transaction bytes");
-   auto kc      = keccak256::hash(payload);
 
    int calls = 0;
    signature_provider_t provider;
    provider.key_type   = chain_key_type_ethereum;
    provider.public_key = good.get_public_key();   // provider advertises `good`
-   provider.sign = [&calls, em_good, em_bad, kc](const sha256&) {
+   provider.sign_keccak = [&calls, em_good, em_bad](const keccak256& digest) {
       // First call signs with the advertised key; later calls sign with the
       // wrong key. Only the first signature is self-verified.
       const auto& key = (calls++ == 0) ? em_good : em_bad;
-      return signature(signature::storage_type(key.sign_keccak256(kc)));
+      return signature(signature::storage_type(key.sign_keccak256(digest)));
    };
 
    eth_client_signer s(provider);

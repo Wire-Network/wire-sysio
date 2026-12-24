@@ -52,10 +52,10 @@ BOOST_AUTO_TEST_CASE(attached_probes_run_at_manager_startup) {
    auto& manager = app->_register_plugin<signature_provider_manager_plugin>();
    int   probe_calls = 0;
    manager.register_spec_handler(
-      "PROBE", [&probe_calls](chain_key_type_t, const fc::crypto::public_key&,
-                              std::string_view) -> sysio::provider_spec_result {
-         return {.signer        = [](const fc::sha256&) { return fc::crypto::signature{}; },
-                 .private_key   = std::nullopt,
+      "PROBE",
+      [&probe_calls](chain_key_type_t, const fc::crypto::public_key&, std::string_view) -> sysio::provider_spec_result {
+         return {.signer = [](const fc::sha256&, fc::crypto::signing_purpose) { return fc::crypto::signature{}; },
+                 .private_key = std::nullopt,
                  .startup_probe = [&probe_calls] { ++probe_calls; }};
       });
 

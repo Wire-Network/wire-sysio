@@ -136,7 +136,8 @@ inline std::vector<char> high_s_form(const std::vector<char>& packed, sig_type t
 ///         or an empty string when a key recovers
 inline std::string recovery_error(const std::vector<char>& packed, const fc::sha256& digest) {
    try {
-      fc::crypto::public_key::recover(fc::raw::unpack<fc::crypto::signature>(packed), digest);
+      fc::crypto::public_key::recover(fc::raw::unpack<fc::crypto::signature>(packed), digest,
+                                      fc::crypto::signing_purpose::message);
       return {};
    } catch (const fc::exception& e) {
       return e.to_detail_string();

@@ -1207,7 +1207,8 @@ BOOST_FIXTURE_TEST_CASE( block_with_wrong_receipt_entry_count_is_rejected, recei
       for( const auto& r : copy->transactions )
          digests.emplace_back( r.digest() );
       copy->transaction_mroot   = calculate_merkle( std::move( digests ) );
-      copy->producer_signatures = { get_private_key( copy->producer, "active" ).sign( copy->calculate_id() ) };
+      copy->producer_signatures = {
+         get_private_key(copy->producer, "active").sign(copy->calculate_id(), fc::crypto::signing_purpose::message)};
       return signed_block::create_signed_block( std::move( copy ) );
    };
    // A node at the block before `block` rejects `bad`.

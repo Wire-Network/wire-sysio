@@ -296,7 +296,8 @@ wallet_manager::sign_transaction(const chain::signed_transaction& txn, const fla
       bool found = false;
       for (const auto& i : wallets) {
          if (!i.second->is_locked()) {
-            std::optional<signature_type> sig = i.second->try_sign_digest(stxn.sig_digest(id, stxn.context_free_data), pk);
+            std::optional<signature_type> sig = i.second->try_sign_digest(
+               stxn.sig_digest(id, stxn.context_free_data), pk, fc::crypto::signing_purpose::transaction);
             if (sig) {
                stxn.signatures.push_back(*sig);
                found = true;
@@ -315,13 +316,14 @@ wallet_manager::sign_transaction(const chain::signed_transaction& txn, const fla
 }
 
 chain::signature_type
-wallet_manager::sign_digest(const chain::digest_type& digest, const public_key_type& key) {
+wallet_manager::sign_digest(const chain::digest_type& digest, const public_key_type& key,
+                            fc::crypto::signing_purpose purpose) {
    check_timeout();
 
    try {
       for (const auto& i : wallets) {
          if (!i.second->is_locked()) {
-            std::optional<signature_type> sig = i.second->try_sign_digest(digest, key);
+            std::optional<signature_type> sig = i.second->try_sign_digest(digest, key, purpose);
             if (sig)
                return *sig;
          }

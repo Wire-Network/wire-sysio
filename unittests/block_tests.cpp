@@ -8,6 +8,7 @@
 using namespace sysio;
 using namespace testing;
 using namespace chain;
+using fc::crypto::signing_purpose;
 
 // Accessor reaches into block_handle's private internal() for tests that need
 // the underlying block_state_ptr. block_handle declares friend block_handle_accessor.
@@ -52,7 +53,8 @@ BOOST_AUTO_TEST_CASE( block_with_invalid_tx_test )
    copy_b->transaction_mroot = calculate_merkle( std::move(trx_digests) );
 
    // Re-sign the block
-   copy_b->producer_signatures = {main.get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id())};
+   copy_b->producer_signatures = {main.get_private_key(config::system_account_name, "active")
+                                     .sign(copy_b->calculate_id(), signing_purpose::message)};
 
    // Push block with invalid transaction to other chain
    savanna_tester validator;
@@ -87,7 +89,8 @@ BOOST_AUTO_TEST_CASE( block_with_invalid_tx_mroot_test )
    copy_b->transactions.back().trx = std::move(invalid_packed_tx);
 
    // Re-sign the block
-   copy_b->producer_signatures = {main.get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id())};
+   copy_b->producer_signatures = {main.get_private_key(config::system_account_name, "active")
+                                     .sign(copy_b->calculate_id(), signing_purpose::message)};
 
    // Push block with invalid transaction to other chain
    savanna_tester validator;
@@ -124,7 +127,8 @@ std::pair<signed_block_ptr, signed_block_ptr> corrupt_trx_in_block(T& main, acco
    copy_b->transaction_mroot = calculate_merkle( std::move(trx_digests) );
 
    // Re-sign the block
-   copy_b->producer_signatures = {main.get_private_key(b->producer, "active").sign(copy_b->calculate_id())};
+   copy_b->producer_signatures = {
+      main.get_private_key(b->producer, "active").sign(copy_b->calculate_id(), signing_purpose::message)};
 
    return std::pair<signed_block_ptr, signed_block_ptr>(b, signed_block::create_signed_block(std::move(copy_b)));
 }
@@ -370,7 +374,8 @@ BOOST_FIXTURE_TEST_CASE( invalid_qc_claim_block_num_test, validating_tester ) {
    copy_b->qc_claim.block_num = copy_b->block_num(); // copy_b->block_num() is 1 greater than previous block number
 
    // Re-sign the block
-   copy_b->producer_signatures = {get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id())};
+   copy_b->producer_signatures = {
+      get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id(), signing_purpose::message)};
 
    // Push the corrupted block. It must be rejected.
    BOOST_REQUIRE_EXCEPTION(validate_push_block(signed_block::create_signed_block(std::move(copy_b))), invalid_qc_claim,
@@ -393,7 +398,8 @@ BOOST_FIXTURE_TEST_CASE( invalid_finality_mroot_test, tester )
    copy_b->finality_mroot = digest_type::hash("corrupted");
 
    // Re-sign the block
-   copy_b->producer_signatures = {get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id())};
+   copy_b->producer_signatures = {
+      get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id(), signing_purpose::message)};
 
    // Push the block containing corrupted finality mroot. It should fail
    BOOST_REQUIRE_EXCEPTION(push_block(signed_block::create_signed_block(std::move(copy_b))),
@@ -417,7 +423,8 @@ BOOST_FIXTURE_TEST_CASE( no_block_extensions_allowed_test, validating_tester ) {
    copy_b->block_extensions.emplace_back(0xFFFF, std::vector<char>{0x00});
 
    // Re-sign the block
-   copy_b->producer_signatures = {get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id())};
+   copy_b->producer_signatures = {
+      get_private_key(config::system_account_name, "active").sign(copy_b->calculate_id(), signing_purpose::message)};
 
    // Push the block with extensions. It must be rejected.
    BOOST_REQUIRE_EXCEPTION(validate_push_block(signed_block::create_signed_block(std::move(copy_b))), invalid_block_extension,
@@ -434,7 +441,7 @@ signed_block_ptr resigned_copy(const signed_block_ptr& b, Tamper&& tamper) {
    mutable_block_ptr copy_b = b->clone();
    std::forward<Tamper>(tamper)(*copy_b);
    const private_key_type key = base_tester::get_private_key(copy_b->producer, "active");
-   copy_b->producer_signatures = {key.sign(copy_b->calculate_id())};
+   copy_b->producer_signatures = {key.sign(copy_b->calculate_id(), signing_purpose::message)};
    return signed_block::create_signed_block(std::move(copy_b));
 }
 

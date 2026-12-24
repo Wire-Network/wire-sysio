@@ -1347,7 +1347,7 @@ BOOST_AUTO_TEST_CASE_TEMPLATE(crypto_tests, T, validating_testers) { try {
       const auto priv_key = chain.get_private_key("testapi"_n, "active" );
       const auto pub_key = priv_key.get_public_key();
       auto hash = trx.sig_digest( chain.get_chain_id() );
-      auto sig = priv_key.sign(hash);
+      auto sig = priv_key.sign(hash, fc::crypto::signing_purpose::message);
 
       auto pk     = fc::raw::pack( pub_key );
       auto sigs   = fc::raw::pack( sig );

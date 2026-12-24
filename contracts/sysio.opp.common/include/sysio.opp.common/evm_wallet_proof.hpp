@@ -17,7 +17,8 @@ inline std::string wallet_proof_wire_chain_id() {
    return identity->chain_id;
 }
 
-/// Bind a proof to one WIRE deployment, account, outpost and purpose. The surrounding WIRE
+/// Bind a proof to one WIRE deployment, account, outpost and purpose. The wallet signs the keccak256
+/// of the proof message as the WIRE message text of docs/key-formats.md. The surrounding WIRE
 /// action separately authenticates the account and enforces nonce monotonicity.
 inline ecc_public_key verify_evm_wallet(const name contract, const name purpose,
                                        const name account, const slug_name chain,

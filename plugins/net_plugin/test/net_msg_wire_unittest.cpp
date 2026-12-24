@@ -28,7 +28,8 @@ packed_transaction make_packed_trx(packed_transaction::compression_type compress
 
    for (unsigned i = 0; i < num_sigs; ++i) {
       auto priv = fc::crypto::private_key::generate();
-      strx.signatures.push_back( priv.sign( fc::sha256::hash( std::to_string(i) ) ) );
+      strx.signatures.push_back(
+         priv.sign( fc::sha256::hash( std::to_string(i) ), fc::crypto::signing_purpose::transaction ) );
    }
    return packed_transaction{ strx, compression };
 }

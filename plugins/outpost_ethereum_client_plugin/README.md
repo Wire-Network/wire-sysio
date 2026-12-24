@@ -373,9 +373,11 @@ desyndication stored while the pool was paused is the operator playbook's step.
 
 ```ini
 plugin = sysio::outpost_ethereum_client_plugin
+plugin = sysio::signature_provider_kms_plugin
 
 # The signer this node's EVM writes are authenticated with. Must be chain=ethereum, key-type=ethereum.
-signature-provider = eth-signer,ethereum,ethereum,<public-key>,KIOD:<kiod-url>
+# KEY:, SSM: and KMS: providers sign Ethereum transactions; KIOD: cannot.
+signature-provider = eth-signer,ethereum,ethereum,<public-key>,KMS:<key-ref>
 
 # One client per EVM outpost. For an OPP outpost the client-id MUST be that chain's sysio.chains code.
 # Four fields pin the signing chain id locally; three fields discover it asynchronously.
@@ -393,7 +395,8 @@ outpost-ethereum-proxy = http://proxy.example.com:3128
 
 ```bash
 nodeop --plugin sysio::outpost_ethereum_client_plugin \
-       --signature-provider eth-signer,ethereum,ethereum,<public-key>,KIOD:<kiod-url> \
+       --plugin sysio::signature_provider_kms_plugin \
+       --signature-provider eth-signer,ethereum,ethereum,<public-key>,KMS:<key-ref> \
        --outpost-ethereum-client ETHEREUM,eth-signer,https://evm-rpc.example.com,31337 \
        --ethereum-abi-file /etc/wire/abi/outpost-contracts.json
 ```

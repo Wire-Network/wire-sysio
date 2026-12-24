@@ -305,6 +305,35 @@ BOOST_AUTO_TEST_CASE(wallet_manager_test)
 
 } FC_LOG_AND_RETHROW() }
 
+/// sign_transaction signs with EM and ED keys as signing_purpose::transaction; sign_digest as the purpose it is given.
+BOOST_AUTO_TEST_CASE(wallet_manager_signing_purpose_test) { try {
+   using fc::crypto::signing_purpose;
+   using namespace sysio::wallet;
+
+   fc::temp_directory  temp_dir;
+   appbase::scoped_app app;
+   wallet_manager      wm;
+   wm.set_dir(temp_dir.path());
+   wm.create("test");
+   const chain_id_type chain_id = genesis_state{}.compute_chain_id();
+
+   for (const auto type : {private_key_type::key_type::em, private_key_type::key_type::ed}) {
+      const private_key_type key = private_key_type::generate(type);
+      const public_key_type  pub = key.get_public_key();
+      wm.import_key("test", key.to_string({}, true));
+
+      const signed_transaction  signed_trx = wm.sign_transaction(signed_transaction{}, {pub}, chain_id);
+      flat_set<public_key_type> recovered;
+      signed_trx.get_signature_keys(chain_id, fc::time_point::maximum(), recovered);
+      BOOST_CHECK(recovered == flat_set<public_key_type>{pub});
+
+      const digest_type digest = digest_type::hash(std::string("wallet digest"));
+      for (const signing_purpose purpose : {signing_purpose::transaction, signing_purpose::message}) {
+         BOOST_CHECK(public_key_type::recover(wm.sign_digest(digest, pub, purpose), digest, purpose) == pub);
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
 /// Test wallet manager
 BOOST_AUTO_TEST_CASE(wallet_manager_create_test) {
    try {

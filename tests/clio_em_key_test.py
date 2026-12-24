@@ -7,27 +7,32 @@ Exercises, with no running node:
   * ``clio create key --em``  -> PVT_EM_/PUB_EM_ keypair, round-tripped through
     ``clio convert em_private_key`` / ``clio sign em_digest`` / ``em_digest_recover``.
   * ``clio create key --sol`` -> PVT_ED_/PUB_ED_ (Solana ed25519) keypair.
-  * A frozen known-answer vector proving libfc's EM path is byte-for-byte
-    identical to the Ethereum ecosystem reference (eth_account / MetaMask
+  * Frozen known-answer vectors proving libfc's EM path is byte-for-byte
+    identical to the Ethereum ecosystem reference (ethers / MetaMask
     ``personal_sign``). This is the cross-implementation anchor: a regression in
-    Wire's EIP-191 envelope, low-s normalization, or recovery-id handling fails
-    here, hermetically, with no pip/apt/browser dependency.
+    Wire's signing text, EIP-191 envelope, low-s normalization, or recovery-id
+    handling fails here, hermetically, with no pip/apt/browser dependency.
+  * A signature made for one ``--purpose`` does not recover the key for the other.
   * Flag mutual-exclusion and input-validation error paths.
   * ``clio wallet import`` of every key form (raw Ethereum secret with or without
     0x, WIF, PVT_K1_/PVT_R1_/PVT_EM_/PVT_ED_/PVT_BLS_) into a private kiod on a
     unix socket, and the refusal of malformed or out-of-range secrets.
+  * kiod's ``/v1/wallet/sign_digest``: it signs for the purpose it is given, and
+    refuses a request without one.
 
-Known-answer vector provenance (regenerate only by a deliberate, reviewed act):
+Known-answer vector provenance, shared with libfc's test_signing_text.cpp (regenerate
+only by a deliberate, reviewed act):
 
-    Reference implementation : eth_account 0.13.7 (eth-keys/eth-utils stack),
-                               byte-identical to MetaMask personal_sign for the
-                               same key and message.
+    Reference implementation : ethers 6.15 ``Wallet.signMessage``, byte-identical
+                               to MetaMask personal_sign for the same key and
+                               message.
     Ethereum private key     : 0x46 * 32   (the well-known EIP-155 example key)
     Message / digest         : sha256(b"wire-sysio metamask external-signer KAT v1")
                                = 7358248b67726c147e6b100d188dec3b5be0bdc08735378b6146ec0207cf58c4
-    Recipe                   : personal_sign over the 32 raw digest bytes
-                               (EIP-191: keccak256("\\x19Ethereum Signed Message:\\n32" + digest)),
-                               deterministic RFC-6979 secp256k1, low-s.
+    Recipe                   : personal_sign over the text "WIRE transaction" or
+                               "WIRE message", a line feed and the digest as 64
+                               lowercase hex characters (EIP-191), deterministic
+                               RFC-6979 secp256k1, low-s.
 
 The expected PUB_EM_/SIG_EM_ below were produced by that reference and MUST NOT
 be edited to match a code change -- a mismatch means clio/libfc diverged from
@@ -35,9 +40,11 @@ the Ethereum ecosystem, which is a bug in libfc, not in this vector.
 """
 
 import contextlib
+import http.client
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import tempfile
@@ -47,14 +54,19 @@ from TestHarness import Utils
 
 Print = Utils.Print
 
-# --- frozen known-answer vector (see module docstring for provenance) ---
+# --- frozen known-answer vectors (see module docstring for provenance) ---
 KAT_ETH_SECRET = "0x4646464646464646464646464646464646464646464646464646464646464646"
 KAT_PVT_EM     = "PVT_EM_0x4646464646464646464646464646464646464646464646464646464646464646"
 KAT_DIGEST     = "7358248b67726c147e6b100d188dec3b5be0bdc08735378b6146ec0207cf58c4"
 KAT_PUB_EM     = ("PUB_EM_044bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb629742"
                   "47bb493382ce28cab79ad7119ee1ad3ebcdb98a16805211530ecc6cfefa1b88e6dff99232a")
-KAT_SIG_EM     = ("SIG_EM_0xea0847dc6f2c9a189b85f01e9a1d51931ac92ee381b67641384b523"
-                  "14a803fd5064a69f67b5967f2cac3fa3b9cf3f4f0be9f08e282e0e71ed0ce13d202a892b71b")
+# The reference signature for each value of --purpose.
+KAT_SIG_EM = {
+    "transaction": ("SIG_EM_0xd962b9cf1af63191b44224bb555cd6d973361648e247ebf2a9bdcad4170dc45e"
+                    "5d6958e0ecc6cc790ee54dbd57afbf26ccf9a99eb8580460669dfce61ff6122f1c"),
+    "message": ("SIG_EM_0xef4e7f26570668c7d6fd922c877b7047bcc7f485d9b4a0e75056a01739dc2992"
+                "1e92eca8cf378b35cda2b775f715c6325de003bb38bcdf8ed06cad17faad97181c"),
+}
 # KAT_DIGEST with the last hex nibble flipped: a valid but different 32-byte
 # digest. Recovering KAT_SIG_EM against this must yield a *different* key --
 # proving recovery is digest-bound (the property the stale-signature pre-flight
@@ -138,6 +150,16 @@ def clio(*args, expect_fail=False, raw=False, timeout=None):
     return dict(LABELLED_LINE_PATTERN.findall(res.stdout))
 
 
+def sign_em_digest(digest, private_key, purpose):
+    """``clio sign em_digest``: the SIG_EM_ over `digest` for `purpose`."""
+    return clio("sign", "em_digest", digest, "--purpose", purpose, "--private-key", private_key)["Signature"]
+
+
+def recover_em_digest(signature, digest, purpose):
+    """``clio sign em_digest_recover``: the PUB_EM_ that made `signature` over `digest` for `purpose`."""
+    return clio("sign", "em_digest_recover", signature, digest, "--purpose", purpose)["Public key"]
+
+
 def create_bls_key():
     """A new BLS key from ``sys-util bls create key``, as a dict of the ``Label: value`` lines it prints."""
     res = subprocess.run([Utils.SysioClientPath, "bls", "create", "key", "--to-console"], capture_output=True,
@@ -157,9 +179,10 @@ def test_create_key_em_roundtrip():
     assert clio("convert", "em_private_key", "--private-key", priv, "--to-console")["Public key"] == pub
 
     # sign an arbitrary digest with it, then recover -> must yield the same PUB_EM_
-    sig = clio("sign", "em_digest", KAT_DIGEST, "--private-key", priv)["Signature"]
-    assert sig.startswith("SIG_EM_"), sig
-    assert clio("sign", "em_digest_recover", sig, KAT_DIGEST)["Public key"] == pub
+    for purpose in KAT_SIG_EM:
+        sig = sign_em_digest(KAT_DIGEST, priv, purpose)
+        assert sig.startswith("SIG_EM_"), sig
+        assert recover_em_digest(sig, KAT_DIGEST, purpose) == pub
 
     # two fresh keys must differ (sanity that generation is not fixed)
     assert clio("create", "key", "--em", "--to-console")["Private key"] != priv
@@ -201,11 +224,12 @@ def test_secret_key_output_files_are_owner_only():
 
 
 def test_known_answer_vector():
-    """libfc's EM path is byte-for-byte identical to eth_account / MetaMask.
+    """libfc's EM path is byte-for-byte identical to ethers / MetaMask.
 
     Both the raw-Ethereum-secret import path and the PVT_EM_ path must derive
     the reference public key; em_digest must reproduce the reference signature
-    (RFC-6979 deterministic, so this is exact); em_digest_recover must invert it.
+    of each purpose (RFC-6979 deterministic, so this is exact); em_digest_recover
+    must invert it.
     """
     # raw Ethereum secret import -> reference PUB_EM_
     assert clio("convert", "em_private_key", "--private-key", KAT_ETH_SECRET,
@@ -214,14 +238,25 @@ def test_known_answer_vector():
     assert clio("convert", "em_private_key", "--private-key", KAT_PVT_EM,
                 "--to-console")["Public key"] == KAT_PUB_EM
 
-    # signature is deterministic and must match the reference, from either key form
-    assert clio("sign", "em_digest", KAT_DIGEST, "--private-key", KAT_ETH_SECRET)["Signature"] == KAT_SIG_EM
-    assert clio("sign", "em_digest", KAT_DIGEST, "--private-key", KAT_PVT_EM)["Signature"] == KAT_SIG_EM
-    # 0x-prefixed digest is accepted and equivalent
-    assert clio("sign", "em_digest", "0x" + KAT_DIGEST, "--private-key", KAT_PVT_EM)["Signature"] == KAT_SIG_EM
+    for purpose, signature in KAT_SIG_EM.items():
+        # signature is deterministic and must match the reference, from either key form
+        assert sign_em_digest(KAT_DIGEST, KAT_ETH_SECRET, purpose) == signature
+        assert sign_em_digest(KAT_DIGEST, KAT_PVT_EM, purpose) == signature
+        # 0x-prefixed digest is accepted and equivalent
+        assert sign_em_digest("0x" + KAT_DIGEST, KAT_PVT_EM, purpose) == signature
 
-    # recover the reference signature back to the reference public key
-    assert clio("sign", "em_digest_recover", KAT_SIG_EM, KAT_DIGEST)["Public key"] == KAT_PUB_EM
+        # recover the reference signature back to the reference public key
+        assert recover_em_digest(signature, KAT_DIGEST, purpose) == KAT_PUB_EM
+
+
+def test_purposes_are_separate():
+    """A signature recovers the key only for the purpose it was made for, and --purpose is required."""
+    assert recover_em_digest(KAT_SIG_EM["message"], KAT_DIGEST, "transaction") != KAT_PUB_EM
+    assert recover_em_digest(KAT_SIG_EM["transaction"], KAT_DIGEST, "message") != KAT_PUB_EM
+
+    clio("sign", "em_digest", KAT_DIGEST, "--private-key", KAT_PVT_EM, expect_fail=True)
+    clio("sign", "em_digest_recover", KAT_SIG_EM["message"], KAT_DIGEST, expect_fail=True)
+    clio("sign", "em_digest", KAT_DIGEST, "--purpose", "block", "--private-key", KAT_PVT_EM, expect_fail=True)
 
 
 def test_recover_is_digest_bound():
@@ -233,7 +268,7 @@ def test_recover_is_digest_bound():
     This is precisely what lets the metamask harness reject a stale or
     wrong-digest paste offline instead of as an opaque unsatisfied_authorization.
     """
-    recovered = clio("sign", "em_digest_recover", KAT_SIG_EM, KAT_WRONG_DIGEST)["Public key"]
+    recovered = recover_em_digest(KAT_SIG_EM["transaction"], KAT_WRONG_DIGEST, "transaction")
     assert recovered.startswith("PUB_EM_"), recovered
     assert recovered != KAT_PUB_EM, "recovery is not digest-bound: wrong digest recovered the reference key"
 
@@ -259,9 +294,10 @@ def test_error_handling():
     assert "PVT_EM_" not in res.stdout, res.stdout
 
     # malformed crypto inputs throw in libfc -> non-zero
-    clio("sign", "em_digest", "deadbeef", "--private-key", KAT_PVT_EM, expect_fail=True)   # 8 hex != 64
-    clio("sign", "em_digest", "z" * 64, "--private-key", KAT_PVT_EM, expect_fail=True)     # 64 chars, not hex
-    clio("sign", "em_digest_recover", "SIG_EM_0xdeadbeef", KAT_DIGEST, expect_fail=True)   # malformed sig
+    purpose = ("--purpose", "message")
+    clio("sign", "em_digest", "deadbeef", *purpose, "--private-key", KAT_PVT_EM, expect_fail=True)  # 8 hex != 64
+    clio("sign", "em_digest", "z" * 64, *purpose, "--private-key", KAT_PVT_EM, expect_fail=True)    # not hex
+    clio("sign", "em_digest_recover", "SIG_EM_0xdeadbeef", KAT_DIGEST, *purpose, expect_fail=True)  # malformed sig
 
     # a secret outside [1, n-1] decodes but is no key: refused as an invalid key, not an internal assertion
     for secret in (ZERO_ETH_SECRET, SECP256K1_ORDER_ETH_SECRET):
@@ -356,6 +392,18 @@ def running_kiod(data_dir):
         stop_kiod(process)
 
 
+def kiod_sign_digest(data_dir, *params):
+    """POST ``params`` to ``/v1/wallet/sign_digest`` of the kiod in ``data_dir``; return its status and reply."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix_socket:
+        unix_socket.settimeout(KIOD_COMMAND_TIMEOUT_SEC)
+        unix_socket.connect(os.path.join(data_dir, KIOD_SOCKET_NAME))
+        connection = http.client.HTTPConnection("localhost")
+        connection.sock = unix_socket
+        connection.request("POST", "/v1/wallet/sign_digest", json.dumps(params))
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+
+
 def wallet_import(wallet_url, wallet_name, private_key, from_prompt):
     """Import ``private_key`` into a new wallet ``wallet_name``; return the ``CompletedProcess`` of the import.
 
@@ -375,6 +423,19 @@ def wallet_public_keys(wallet_url):
                timeout=KIOD_COMMAND_TIMEOUT_SEC)
     assert res.returncode == 0, "wallet keys failed: %s" % res.stderr
     return json.loads(res.stdout)
+
+
+def test_kiod_sign_digest():
+    """kiod signs a digest for the purpose it is given, and refuses a request without a valid one."""
+    with tempfile.TemporaryDirectory(prefix=KIOD_DIRECTORY_PREFIX) as data_dir, running_kiod(data_dir) as wallet_url:
+        res = wallet_import(wallet_url, "signer", KAT_PVT_EM, False)
+        assert res.returncode == 0, res.stderr
+        for purpose, signature in KAT_SIG_EM.items():
+            status, reply = kiod_sign_digest(data_dir, KAT_DIGEST, KAT_PUB_EM, purpose)
+            assert status == http.HTTPStatus.CREATED and reply == signature, (status, reply)
+        for purpose in ((), ("block",), (None,), (False,), (0,)):
+            status, reply = kiod_sign_digest(data_dir, KAT_DIGEST, KAT_PUB_EM, *purpose)
+            assert status >= http.HTTPStatus.BAD_REQUEST, (purpose, status, reply)
 
 
 def test_wallet_import_key_forms():
@@ -427,10 +488,12 @@ try:
     test_create_key_sol()
     test_secret_key_output_files_are_owner_only()
     test_known_answer_vector()
+    test_purposes_are_separate()
     test_recover_is_digest_bound()
     test_error_handling()
     test_eth_to_k1()
     test_wallet_import_key_forms()
+    test_kiod_sign_digest()
     testSuccessful = True
 except Exception as e:
     Print(e)

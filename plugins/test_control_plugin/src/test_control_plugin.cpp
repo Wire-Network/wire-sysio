@@ -145,7 +145,8 @@ void test_control_plugin_impl::swap_action_in_block(const chain::signed_block_pt
       trx_digests.emplace_back( tr.digest() );
    copy_b->transaction_mroot = chain::calculate_merkle( std::move(trx_digests) );
    // Re-sign the block
-   copy_b->producer_signatures = {_swap_on_options.blk_priv_key.sign(copy_b->calculate_id())};
+   copy_b->producer_signatures = {_swap_on_options.blk_priv_key.sign(copy_b->calculate_id(),
+                                                                       fc::crypto::signing_purpose::message)};
    auto copy_b_signed = signed_block::create_signed_block(std::move(copy_b));
 
    // will be processed on the next start_block if is_new_best_head

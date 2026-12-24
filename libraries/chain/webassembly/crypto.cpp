@@ -137,9 +137,9 @@ namespace sysio::chain::webassembly {
 
       // Every signature type, including ed25519, takes the same recover-then-compare path that recover_key and
       // transaction authorization use. ed25519 signatures embed the signer's public key, and
-      // ed::signature_shim::recover verifies the signature (over the hex-encoded digest, matching sign_sha256)
-      // before returning that embedded key, so the comparison below still proves possession.
-      auto check = fc::crypto::public_key::recover( s, digest );
+      // ed::signature_shim::recover verifies the signature before returning that embedded key, so the comparison below
+      // still proves possession.
+      auto check = fc::crypto::public_key::recover( s, digest, fc::crypto::signing_purpose::message );
       SYS_ASSERT( check == p,
                   crypto_api_exception,
                   "Error expected key different than recovered key" );
@@ -179,7 +179,7 @@ namespace sysio::chain::webassembly {
 
       fc::crypto::public_key recovered;
       try {
-         recovered = fc::crypto::public_key::recover( s, digest );
+         recovered = fc::crypto::public_key::recover( s, digest, fc::crypto::signing_purpose::message );
       } catch ( const std::bad_alloc& ) {
          throw;
       } catch ( const std::exception& ) {
