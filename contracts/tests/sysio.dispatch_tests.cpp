@@ -973,6 +973,65 @@ public:
 
 BOOST_AUTO_TEST_SUITE(sysio_dispatch_tests)
 
+/// Holder edits cannot consume queued origin deltas; cancellation beats either counter.
+BOOST_FIXTURE_TEST_CASE(holder_updates_accumulate_with_queued_origin_deltas, swap_order_dispatch_tester) try {
+   setup_swap_order();
+   const auto local_update = [&](name signer, uint64_t return_delta, uint64_t native_delta) {
+      return push(SWAP_ACCOUNT, order_abi, signer, "updateorder"_n,
+         mvo()("holder", UWRIT_OP)("id", ORDER_ID)
+              ("min_return_delta", return_delta)("min_native_delta", native_delta));
+   };
+   BOOST_REQUIRE_EQUAL(error("missing authority of " + UWRIT_OP.to_string() + "/active"),
+                       local_update(KEEPER, LIQ_UNIT / 10, 1));
+   BOOST_REQUIRE_EQUAL(success(), local_update(UWRIT_OP, LIQ_UNIT / 10, 1));
+   produce_block();
+   BOOST_REQUIRE_EQUAL(success(), local_update(UWRIT_OP, LIQ_UNIT / 10, 1));
+   BOOST_CHECK_EQUAL(order()["revision"].as_uint64(), 2u);
+   BOOST_CHECK_EQUAL(order()["source_revision"].as_uint64(), 0u);
+
+   auto messages = swap_messages();
+   sysio::opp::attestations::SwapOrderUpdate update;
+   BOOST_REQUIRE(update.ParseFromString(messages.front().second));
+   update.set_revision(2);
+   update.set_min_return_delta(LIQ_UNIT / 10);
+   update.set_min_native_delta(1);
+   messages.emplace_back(ATTESTATION_TYPE_SWAP_ORDER_UPDATE, update.SerializeAsString());
+   messages.emplace_back(messages.back()); // A repeated delivery is not a second delta.
+   const auto trace = deliver_trace(dispatch_chain,
+      encode_envelope_with_mixed_attestations(current_epoch(), messages));
+   BOOST_REQUIRE(trace && !trace->except);
+   BOOST_CHECK_EQUAL(order()["status"].as_string(), "pending");
+   BOOST_CHECK_EQUAL(order()["revision"].as_uint64(), 4u);
+   BOOST_CHECK_EQUAL(order()["source_revision"].as_uint64(), 2u);
+   BOOST_CHECK_EQUAL(order()["min_return"].as<asset>().get_amount(), LIQ_UNIT / 5);
+   BOOST_CHECK_EQUAL(order()["destination"]["min_native"].as_uint64(), 7u);
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: revision does not lower an applicable minimum"),
+                       local_update(UWRIT_OP, 0, 0));
+} FC_LOG_AND_RETHROW()
+
+/// A matching cancellation is terminal even after a newer source revision was accepted.
+BOOST_FIXTURE_TEST_CASE(delayed_origin_cancel_wins_over_newer_updates, swap_order_dispatch_tester) try {
+   setup_swap_order();
+   auto messages = swap_messages();
+   sysio::opp::attestations::SwapOrderUpdate update;
+   BOOST_REQUIRE(update.ParseFromString(messages.front().second));
+   update.set_revision(2);
+   messages.front().second = update.SerializeAsString();
+   update.set_revision(1);
+   update.set_cancelled(true);
+   messages.emplace_back(ATTESTATION_TYPE_SWAP_ORDER_UPDATE, update.SerializeAsString());
+   update.set_revision(3);
+   update.set_cancelled(false);
+   messages.emplace_back(ATTESTATION_TYPE_SWAP_ORDER_UPDATE, update.SerializeAsString());
+   const auto cancellation_trace = deliver_trace(dispatch_chain,
+      encode_envelope_with_mixed_attestations(current_epoch(), messages));
+   BOOST_REQUIRE(cancellation_trace && !cancellation_trace->except);
+   BOOST_CHECK_EQUAL(order()["status"].as_string(), "cancelled");
+   BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: terminal order"),
+      push(SWAP_ACCOUNT, order_abi, UWRIT_OP, "updateorder"_n,
+         mvo()("holder", UWRIT_OP)("id", ORDER_ID)("min_return_delta", 1)("min_native_delta", 1)));
+} FC_LOG_AND_RETHROW()
+
 BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio_dispatch_tester) try {
    constexpr auto swap = "sysio.swap"_n;
    constexpr auto holder = "orders.alice"_n;
@@ -1135,21 +1194,21 @@ BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio
    for (const auto reason : {"invalid swap payload", "wrong source key family",
                               "keeper grant revoked", "order expired", "credit below order input",
                               "wrong source chain or token", "unlinked source key", "no matching order",
-                              "stale revision", "no matching proposed order", "revision does not lower an applicable minimum",
-                              "threshold reduction would exhaust a minimum"}) {
+                              "stale revision", "no matching proposed order", "revision does not lower an applicable minimum"}) {
       BOOST_CHECK_MESSAGE(console.find(reason) != std::string::npos, reason << " missing from " << console);
    }
    BOOST_CHECK_EQUAL(order(1)["status"].as_string(), "proposed");
    BOOST_CHECK_EQUAL(order(2)["status"].as_string(), "proposed");
    BOOST_CHECK_EQUAL(order(3)["status"].as_string(), "pending");
    BOOST_CHECK_EQUAL(order(3)["revision"].as_uint64(), 2u);
-   BOOST_CHECK_EQUAL(order(3)["min_return"].as<asset>().get_amount(), LIQ_UNIT / 2);
+   BOOST_CHECK_EQUAL(order(3)["source_revision"].as_uint64(), 10u);
+   BOOST_CHECK_EQUAL(order(3)["min_return"].as<asset>().get_amount(), 1);
    BOOST_CHECK_EQUAL(order(4)["revision"].as_uint64(), 0u);
    BOOST_CHECK(order(4)["conversion_queued"].as_bool());
    BOOST_CHECK_EQUAL(order(5)["revision"].as_uint64(), 1u);
    BOOST_CHECK_EQUAL(order(5)["destination"]["min_native"].as_uint64(), 8u);
    BOOST_CHECK(!order(5)["conversion_queued"].as_bool());
-   BOOST_CHECK_EQUAL(order(6)["revision"].as_uint64(), 2u);
+   BOOST_CHECK_EQUAL(order(6)["revision"].as_uint64(), 1u);
    BOOST_CHECK(order(6)["conversion_cancelled"].as_bool());
    BOOST_CHECK(!order(6)["conversion_queued"].as_bool());
    for (const uint64_t id : {7, 8}) {
@@ -1159,11 +1218,9 @@ BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio
    }
    BOOST_CHECK_EQUAL(order(9)["revision"].as_uint64(), 2u);
    BOOST_CHECK_EQUAL(order(9)["min_return"].as<asset>().get_amount(), LIQ_UNIT * 8 / 10);
-   BOOST_CHECK_EQUAL(order(10)["revision"].as_uint64(), 2u);
+   BOOST_CHECK_EQUAL(order(10)["revision"].as_uint64(), 3u);
    BOOST_CHECK_EQUAL(order(10)["min_return"].as<asset>().get_amount(), LIQ_UNIT);
-   BOOST_CHECK_EQUAL(order(10)["destination"]["min_native"].as_uint64(), 8u);
-   BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: order is not pending"),
-      push(swap, swap_abi, holder, "cancelorder"_n, mvo()("holder", holder)("id", 5)));
+   BOOST_CHECK_EQUAL(order(10)["destination"]["min_native"].as_uint64(), 1u);
    const auto emit = [&](uint64_t id) {
       return push(swap, swap_abi, secondary, "emitconv"_n, mvo()("holder", holder)("id", id));
    };
@@ -1180,6 +1237,12 @@ BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio
    BOOST_CHECK(!converted.cancelled());
    produce_block();
    BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), emit(5));
+   // The holder can cancel the remaining conversion of an origin-authorized order.
+   BOOST_REQUIRE_EQUAL(success(), push(swap, swap_abi, holder, "cancelorder"_n,
+      mvo()("holder", holder)("id", 5)));
+   BOOST_CHECK(order(5)["conversion_cancelled"].as_bool());
+   BOOST_CHECK_EQUAL(order(5)["revision"].as_uint64(), 2u);
+   BOOST_REQUIRE_EQUAL(success(), emit(5));
    BOOST_REQUIRE_EQUAL(success(), emit(6));
    BOOST_CHECK(order(6)["conversion_queued"].as_bool());
    BOOST_CHECK_EQUAL(liq_balance(holder), 0); // Approval authorizes the order and never mints.

@@ -3347,7 +3347,7 @@ BOOST_FIXTURE_TEST_CASE( abi_surface_is_pinned, sysio_swap_tester ) try {
         "accrueyield", "addliquidity", "allowswap", "authorder", "cancelorder", "cancelyield", "changefee", "close",
         "closeext", "doneorder", "emitconv", "exchange", "execorder", "finishorder", "fundyield", "inittoken",
         "onsrcorder", "onsrcupdate", "proposeord", "remliquidity", "setconfig", "setyield", "sync", "tickyield", "transfer",
-        "withdraw" };
+        "updateorder", "withdraw" };
     BOOST_REQUIRE( actions == expected_actions );
 
     using field_list = std::vector<std::pair<std::string, std::string>>;
@@ -3406,6 +3406,10 @@ BOOST_FIXTURE_TEST_CASE( abi_surface_is_pinned, sysio_swap_tester ) try {
     BOOST_REQUIRE( fields("proposeord") == proposeord_fields );
     BOOST_REQUIRE( fields("authorder") == authorder_fields );
     BOOST_REQUIRE( fields("cancelorder") == order_id_fields );
+    auto updateorder_fields = order_id_fields;
+    updateorder_fields.emplace_back("min_return_delta", "uint64");
+    updateorder_fields.emplace_back("min_native_delta", "uint64");
+    BOOST_REQUIRE( fields("updateorder") == updateorder_fields );
     BOOST_REQUIRE( fields("execorder") == order_id_fields );
     BOOST_REQUIRE( fields("finishorder") == finishorder_fields );
     auto doneorder_fields = order_id_fields;

@@ -228,6 +228,44 @@ namespace {
         check(chains::outpost_kind_of(liq::CHAINS_ACCOUNT, target->chain_code) == expected_target,
               "swap order: return token does not match the destination chain family");
     }
+
+    /// Shared validation for holder-signed changes and finalized origin attestations.
+    const char* order_update_error(const opp::swap_order::order_record& order, uint64_t return_delta,
+                                   uint64_t native_delta, bool cancelled) {
+        using namespace opp::swap_order;
+        if (order.status == state::cancelled || order.conversion_cancelled) return "terminal order";
+        if (order.status != state::proposed && order.status != state::pending && order.status != state::executed)
+            return "settlement in progress";
+        if (order.destination.deadline <= current_time_point().sec_since_epoch()) return "order expired";
+        if (order.revision == std::numeric_limits<uint64_t>::max()) return "revision exhausted";
+        if (cancelled) return nullptr;
+        const bool executed = order.status == state::executed;
+        if ((native_delta == 0 || order.destination.min_native == 1) &&
+            (executed || return_delta == 0 || order.min_return.amount == 1))
+            return "revision does not lower an applicable minimum";
+        return nullptr;
+    }
+
+    /// Independent positive reductions commute, including at the least positive base unit.
+    uint64_t relaxed_minimum(uint64_t minimum, uint64_t delta) {
+        return delta < minimum ? minimum - delta : 1;
+    }
+
+    /// Advance the WIRE snapshot revision while preserving independent origin replay state.
+    void apply_order_update(opp::swap_order::order_record& order, uint64_t return_delta,
+                            uint64_t native_delta, bool cancelled) {
+        using namespace opp::swap_order;
+        ++order.revision;
+        order.conversion_queued = false;
+        if (cancelled) {
+            if (order.status == state::executed) order.conversion_cancelled = true;
+            else order.status = state::cancelled;
+        } else {
+            if (order.status != state::executed)
+                order.min_return.amount = static_cast<int64_t>(relaxed_minimum(order.min_return.amount, return_delta));
+            order.destination.min_native = relaxed_minimum(order.destination.min_native, native_delta);
+        }
+    }
 }
 
 void swap::authorder(name holder, uint64_t id, asset input, asset min_return,
@@ -321,31 +359,33 @@ void swap::onsrcupdate(name holder, uint64_t id, uint64_t chain_code, std::vecto
     const auto order = book.try_get(order_key{id});
     if (!order || order->destination.terms_id != terms_id || order->source_key != source_key)
         return drop("wrong order or source wallet");
-    if (order->status == state::cancelled || order->conversion_cancelled || revision <= order->revision)
+    if (order->status == state::cancelled || order->conversion_cancelled ||
+        (!cancelled && revision <= order->source_revision))
         return drop("terminal order or stale revision");
     if (order->destination.deadline <= current_time_point().sec_since_epoch()) return drop("order expired");
     const auto input = liq::stats(synd::LIQ_ACCOUNT).try_get(liq::symbol_key{order->input.symbol.code().raw()});
     if (!input || input->chain_code.value != chain_code) return drop("wrong source chain");
 
-    const bool executed = order->status == state::executed;
-    if (!cancelled && ((!executed && min_return_delta >= static_cast<uint64_t>(order->min_return.amount)) ||
-        min_native_delta >= order->destination.min_native))
-        return drop("threshold reduction would exhaust a minimum");
-    if (!cancelled && min_native_delta == 0 && (executed || min_return_delta == 0))
-        return drop("revision does not lower an applicable minimum");
+    if (const auto reason = order_update_error(*order, min_return_delta, min_native_delta, cancelled))
+        return drop(reason);
 
     // Updating depot state must not depend on outbound queue capacity. The keeper emits
     // the latest snapshot in a separate action once it sees the accepted revision.
     book.modify(name{}, order_key{id}, [&](auto& current) {
-        current.revision = revision;
-        current.conversion_queued = false;
-        if (cancelled) {
-            if (executed) current.conversion_cancelled = true;
-            else current.status = state::cancelled;
-        } else {
-            if (!executed) current.min_return.amount -= static_cast<int64_t>(min_return_delta);
-            current.destination.min_native -= min_native_delta;
-        }
+        apply_order_update(current, min_return_delta, min_native_delta, cancelled);
+        if (revision > current.source_revision) current.source_revision = revision;
+    });
+}
+
+void swap::updateorder(name holder, uint64_t id, uint64_t min_return_delta, uint64_t min_native_delta) {
+    require_auth(permission_level{holder, "active"_n});
+    using namespace opp::swap_order;
+    orders book(get_self(), holder.value);
+    const auto order = book.get(order_key{id}, "swap order: order not found");
+    if (const auto reason = order_update_error(order, min_return_delta, min_native_delta, false))
+        check(false, std::string{"swap order: "} + reason);
+    book.modify(name{}, order_key{id}, [&](auto& current) {
+        apply_order_update(current, min_return_delta, min_native_delta, false);
     });
 }
 
@@ -394,8 +434,9 @@ void swap::cancelorder(name holder, uint64_t id) {
         return;
     }
     require_auth(permission_level{holder, "active"_n});
-    if (order.status == state::executed && order.grant_version == 0) {
+    if (order.status == state::executed) {
         check(!order.conversion_cancelled, "swap order: conversion already cancelled");
+        check(order.revision < std::numeric_limits<uint64_t>::max(), "swap order: revision exhausted");
         book.modify(name{}, order_key{id}, [](auto& row) {
             ++row.revision;
             row.conversion_cancelled = true;

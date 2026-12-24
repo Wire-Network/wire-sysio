@@ -89,17 +89,29 @@ terms ID from the order identity and immutable terms for both entry paths. The s
 executes and schedules the ordinary destination return atomically.
 
 Before expiry, `holder@active` can use `cancelorder` to cancel an unexecuted
-order or the conversion of an executed direct WIRE order. After expiry, any
+order or the remaining conversion of any executed order. After expiry, any
 caller can use that action to release the row's RAM. An origin approval
 binds its original deadline in the terms hash, so it cannot activate a later proposal
 that reuses the order ID.
 
 A source wallet can lower a floor or cancel by emitting `SWAP_ORDER_UPDATE`.
-The depot accepts a newer revision that cancels or lowers a floor that still
-applies. Once the depot trade executes, only the native payout floor can
-change. Anyone can call `emitconv` to queue the latest conversion revision
+The holder can also call `updateorder(holder, id, min_return_delta, min_native_delta)`
+under `holder@active`. Positive deltas reduce the existing minima, stopping at one
+base unit. A non-cancel update must lower at least one applicable minimum. Source
+replay revisions are tracked independently from the WIRE snapshot revision, so
+queued source deltas add to intervening holder edits. A matching cancellation
+is terminal even when its source revision is older than an accepted reduction.
+Once the depot trade executes, only the native payout floor can change.
+Anyone can call `emitconv` to queue the latest conversion revision
 once. The resulting `AUTO_CONVERT_LIQ` carries the stored terms or cancellation.
 A cancellation takes effect when the destination applies it. An earlier
 revision may settle before then. The ordinary `DESYNDICATE_LIQ` return is independent. For Solana, the
 outpost chooses the ordinary payout from the linked wallet's preferences and checks
 that the conversion source is a token account derived from and owned by that wallet.
+
+The recorded destination wallet can reduce or cancel its pending LIQ-to-native
+conversion directly. Destinations track the last WIRE minimum separately from
+the effective minimum: a new WIRE snapshot contributes only its additional
+reduction, preserving wallet-local reductions. Cancellation from either path
+is terminal and takes precedence over revision ordering. These optional controls
+do not add a signature to the initial swap transaction.

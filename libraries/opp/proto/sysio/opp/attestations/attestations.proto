@@ -255,6 +255,8 @@ message SwapOrderApproval {
 // Deltas are unsigned magnitudes subtracted from the corresponding minimum,
 // in nine-decimal depot units. A non-cancel update reduces at least one floor.
 // Source revisions follow the committed OPP stream and prevent replay.
+// Reductions saturate at one base unit and add to holder-local reductions.
+// An authenticated matching cancellation is terminal regardless of revision order.
 message SwapOrderUpdate {
   uint64                       order_id    = 1;
   bytes                        terms_id    = 2;
@@ -269,6 +271,8 @@ message SwapOrderUpdate {
 // Each snapshot is independently deliverable and identifies its order by
 // the initial commitment. It does not create a payout or a custody claim.
 // min_native uses nine-decimal depot units (lamports on Solana).
+// Destinations merge differences between WIRE minima with wallet-local deltas.
+// Cancellation is terminal even if this snapshot has an older revision.
 message AutoConvertLIQ {
   bytes                        terms_id      = 1;
   uint64                       revision      = 2;
