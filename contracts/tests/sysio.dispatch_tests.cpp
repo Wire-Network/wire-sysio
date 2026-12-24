@@ -1093,14 +1093,14 @@ BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio
    // Seed the outcome of the depot trade here. The syndication fixture executes the actual trade.
    auto& store = const_cast<kv_store&>(control->kv());
    const auto table = compute_table_id("swaporders"_n.to_uint64_t());
-   for (const uint64_t id : {4, 5, 6}) {
+   for (const uint64_t id : {4, 5, 6, 11}) {
       BOOST_REQUIRE_EQUAL(success(), propose(id, deadline + 600));
       const auto key = make_kv_scoped_key(holder.to_uint64_t(), id);
       const auto stored = store.find_row(swap, table, key.to_string_view());
       BOOST_REQUIRE(stored.has_value());
       auto settled = mvo(order(id).get_object());
       settled("status", "executed")("output", asset(LIQ_UNIT, sol))
-             ("conversion_amount", LIQ_UNIT)("conversion_queued", true);
+             ("conversion_amount", LIQ_UNIT)("conversion_queued", id != 11);
       const auto bytes = swap_abi.variant_to_binary("order_record", settled, fixture_abi_yield_function());
       store.update_row(*stored, stored->payer, {bytes.data(), bytes.size()});
    }
@@ -1237,12 +1237,56 @@ BOOST_FIXTURE_TEST_CASE(origin_approval_activates_only_its_matching_order, sysio
    BOOST_CHECK(!converted.cancelled());
    produce_block();
    BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), emit(5));
+   // A direct holder edit of an executed order changes only its remaining native minimum.
+   const auto return_minimum = order(5)["min_return"].as<asset>();
+   const auto source_revision = order(5)["source_revision"].as_uint64();
+   BOOST_REQUIRE_EQUAL(success(), push(swap, swap_abi, holder, "updateorder"_n,
+      mvo()("holder", holder)("id", 5)("min_return_delta", LIQ_UNIT)("min_native_delta", 1)));
+   BOOST_CHECK_EQUAL(order(5)["min_return"].as<asset>(), return_minimum);
+   BOOST_CHECK_EQUAL(order(5)["destination"]["min_native"].as_uint64(), 7u);
+   BOOST_CHECK_EQUAL(order(5)["source_revision"].as_uint64(), source_revision);
+   BOOST_CHECK_EQUAL(order(5)["revision"].as_uint64(), 2u);
+   BOOST_REQUIRE_EQUAL(success(), emit(5));
+
+   // Revised snapshots must leave the same 10% headroom as origin updates.
+   constexpr uint32_t outbound_capacity = 512;
+   constexpr uint32_t update_headroom_percent = 10;
+   constexpr uint32_t update_limit = outbound_capacity * (100 - update_headroom_percent) / 100;
+   const auto destination_chain = fc::slug_name{"SOLANA"}.value;
+   const auto queued = [&] {
+      const auto bytes = get_row_by_id(MSGCH_ACCOUNT, MSGCH_ACCOUNT, "outqueue"_n, destination_chain);
+      return msgch_abi.binary_to_variant("outbound_queue_entry", bytes,
+         fixture_abi_yield_function())["queued"].as_uint64();
+   };
+   const auto queue_return = [&](uint64_t request_id) {
+      DesyndicateLIQ request;
+      request.set_request_id(request_id);
+      const auto payload = request.SerializeAsString();
+      return push(MSGCH_ACCOUNT, msgch_abi, MSGCH_ACCOUNT, "queueout"_n,
+         mvo()("chain_code", destination_chain)("attest_type", ATTESTATION_TYPE_DESYNDICATE_LIQ)
+              ("data", std::vector<char>(payload.begin(), payload.end())));
+   };
+   for (uint32_t i = queued(); i < update_limit; ++i) {
+      BOOST_REQUIRE_EQUAL(success(), queue_return(i));
+      if (i % 20 == 0) produce_block();
+   }
+   BOOST_REQUIRE_EQUAL(update_limit, queued());
+   BOOST_REQUIRE_EQUAL(success(), push(swap, swap_abi, holder, "updateorder"_n,
+      mvo()("holder", holder)("id", 5)("min_return_delta", 0)("min_native_delta", 1)));
+   BOOST_CHECK_EQUAL(wasm_assert_msg("sysio.msgch::queueout: conversion updates must leave outbound headroom"),
+                     emit(5));
+   BOOST_CHECK_EQUAL(order(5)["destination"]["min_native"].as_uint64(), 6u);
+   BOOST_CHECK(!order(5)["conversion_queued"].as_bool());
+   BOOST_CHECK_EQUAL(update_limit, queued());
+   BOOST_REQUIRE_EQUAL(success(), emit(11)); // Initial revision-zero request retains normal admission.
+   BOOST_REQUIRE_EQUAL(success(), queue_return(update_limit)); // Ordinary returns retain headroom.
+
    // The holder can cancel the remaining conversion of an origin-authorized order.
    BOOST_REQUIRE_EQUAL(success(), push(swap, swap_abi, holder, "cancelorder"_n,
       mvo()("holder", holder)("id", 5)));
    BOOST_CHECK(order(5)["conversion_cancelled"].as_bool());
-   BOOST_CHECK_EQUAL(order(5)["revision"].as_uint64(), 2u);
-   BOOST_REQUIRE_EQUAL(success(), emit(5));
+   BOOST_CHECK_EQUAL(order(5)["revision"].as_uint64(), 4u);
+   BOOST_REQUIRE_EQUAL(success(), emit(5)); // Cancellation also retains normal admission.
    BOOST_REQUIRE_EQUAL(success(), emit(6));
    BOOST_CHECK(order(6)["conversion_queued"].as_bool());
    BOOST_CHECK_EQUAL(liq_balance(holder), 0); // Approval authorizes the order and never mints.

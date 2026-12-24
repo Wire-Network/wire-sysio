@@ -71,8 +71,12 @@ account. Neither relay plugin changes.
 Non-cancel origin updates use low-priority admission with 10% headroom on both
 outposts. Cancellation keeps normal admission. Solana reserves slots and bytes
 for the approval and update message types alongside syndication and yield.
-These rules bound contention without per-wallet quotas or source-side copies
-of the initial terms.
+Revised non-cancel `AUTO_CONVERT_LIQ` snapshots also leave 10% of the depot's
+outbound queue available for ordinary traffic. Revision-zero initial requests
+and cancellation snapshots retain normal admission. If admission refuses an
+updated snapshot, the holder's amendment remains recorded and the keeper can
+retry `emitconv` after capacity is available. These rules bound contention
+without per-wallet quotas or source-side copies of the initial terms.
 
 Build the OPP packages from this schema before building the outposts and Tools.
 Deploy the matching `sysio.msgch` and `sysio.swap` contracts as a coupled set:

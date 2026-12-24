@@ -57,6 +57,12 @@ namespace sysio {
       /// without bound. Schedule-lane rows are exempt: `sysio.epoch` queues them inside `advance`.
       static constexpr uint32_t MAX_QUEUED_ATTESTATIONS = 512;
 
+      /// Revised non-cancel conversion snapshots leave 10% capacity for ordinary traffic.
+      static constexpr uint32_t CONVERSION_UPDATE_HEADROOM_PERCENT = 10;
+      static constexpr uint32_t MAX_QUEUED_CONVERSION_UPDATES =
+         MAX_QUEUED_ATTESTATIONS * (100 - CONVERSION_UPDATE_HEADROOM_PERCENT) / 100;
+
+
       /// Lane of an outbound attestation. `buildenv` ships the schedule lane first, so a backlog never
       /// delays the rosters an outpost needs to admit the next epoch's deliveries.
       enum class queue_lane : uint8_t {
@@ -224,6 +230,8 @@ namespace sysio {
       ///     from the destination's syndicated LIQ custody.
       ///   * `sysio.swap::emitconv` — `AUTO_CONVERT_LIQ` carries an authorized conversion snapshot.
       ///
+      /// Non-cancel AUTO_CONVERT_LIQ revisions above zero retain CONVERSION_UPDATE_HEADROOM_PERCENT
+      /// of general capacity; initial revision-zero requests and cancellations use ordinary admission.
       /// AUTO_CONVERT_LIQ requires an inline sysio.swap sender and its active authorization.
       /// Other types require authorization from sysio.epoch, sysio.opreg, sysio.synd or msgch itself.
       /// Each producer sends under its own {self, active} authority. The gate is required because a forged
