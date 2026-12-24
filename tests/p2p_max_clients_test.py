@@ -33,6 +33,7 @@ import shutil
 import socket
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import TestHarness
@@ -137,6 +138,16 @@ def dial(p2p_port, chain_id, label, peers, source_address=None):
     peers.append(peer)
     peer.send_handshake(chain_id)
     return peer
+
+
+def connect_together(p2p_port, labels):
+    """Dial the node once for each label, all at the same time, without handshaking; return the peers in that order.
+
+    A dial can take a second on a busy host. One after another, they could outlast the heartbeat timeout, in which a
+    newcomer has to handshake and the open sessions, not served meanwhile, have to be heard from.
+    """
+    with ThreadPoolExecutor(len(labels)) as pool:
+        return list(pool.map(lambda label: connect(p2p_port, label), labels))
 
 
 def admit(p2p_port, chain_id, label, peers, source_address=None):
@@ -392,7 +403,8 @@ def run_handshake_burst(case_index, args):
         for burst_round in range(BURST_ROUNDS):
             lower_score(node, victim, peers)
             # The node accepts every newcomer first, so that their handshakes then arrive back to back.
-            newcomers = [connect(p2p_port, f"newcomer {burst_round}.{index}") for index in range(BURST_NEWCOMERS)]
+            newcomers = connect_together(p2p_port, [f"newcomer {burst_round}.{index}"
+                                                    for index in range(BURST_NEWCOMERS)])
             peers.extend(newcomers)
             run_peers_until(peers, lambda: False, time.monotonic() + ACCEPT_SECONDS)
             for newcomer in newcomers:
@@ -470,8 +482,9 @@ def run_handshake_rejections(case_index, args):
         # Newcomers rejected for their chain id are never counted, so the valid newcomer among them gets the place the
         # keeper leaves free.
         for burst_round in range(REJECTION_ROUNDS):
-            rejected = [connect(p2p_port, f"wrong chain {burst_round}.{index}") for index in range(REJECTED_PER_BURST)]
-            valid = connect(p2p_port, f"valid newcomer {burst_round}")
+            *rejected, valid = connect_together(p2p_port, [f"wrong chain {burst_round}.{index}"
+                                                           for index in range(REJECTED_PER_BURST)] +
+                                                [f"valid newcomer {burst_round}"])
             peers.extend([*rejected, valid])
             run_peers_until(peers, lambda: False, time.monotonic() + ACCEPT_SECONDS)
             for peer in rejected:
