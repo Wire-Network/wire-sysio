@@ -47,6 +47,10 @@ constexpr uint32_t F32_NEG_ONE_PT_5 = 0xBFC00000u; // -1.5f
 constexpr uint32_t F32_POS_INF  =  0x7F800000u;
 constexpr uint32_t F32_NEG_INF  =  0xFF800000u;
 constexpr uint32_t F32_QNAN     =  0x7FC00000u;
+// The NaN an invalid operation returns on every architecture: the x86 default NaN, with the sign bit set.
+constexpr uint32_t F32_DEFAULT_NAN = 0xFFC00000u;
+// A negative quiet NaN with a payload.
+constexpr uint32_t F32_NEG_PAYLOAD_NAN = 0xFFC00005u;
 
 // --- float64 ---
 constexpr uint64_t F64_POS_ZERO =  0x0000000000000000ULL;
@@ -66,6 +70,10 @@ constexpr uint64_t F64_NEG_ONE_PT_5 = 0xBFF8000000000000ULL;
 constexpr uint64_t F64_POS_INF  =  0x7FF0000000000000ULL;
 constexpr uint64_t F64_NEG_INF  =  0xFFF0000000000000ULL;
 constexpr uint64_t F64_QNAN     =  0x7FF8000000000000ULL;
+// The NaN an invalid operation returns on every architecture: the x86 default NaN, with the sign bit set.
+constexpr uint64_t F64_DEFAULT_NAN = 0xFFF8000000000000ULL;
+// F32_NEG_PAYLOAD_NAN as a float64.
+constexpr uint64_t F64_NEG_PAYLOAD_NAN = 0xFFF80000A0000000ULL;
 
 // ============================================================================
 // Helpers - type-pun float/double to/from bit patterns
@@ -75,9 +83,6 @@ uint32_t fb(float f)    { uint32_t b; std::memcpy(&b, &f, 4); return b; }
 uint64_t db(double d)   { uint64_t b; std::memcpy(&b, &d, 8); return b; }
 float    bf(uint32_t b) { float f;    std::memcpy(&f, &b, 4); return f; }
 double   bd(uint64_t b) { double d;   std::memcpy(&d, &b, 8); return d; }
-
-bool is_f32_nan(uint32_t b) { return (b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu) != 0; }
-bool is_f64_nan(uint64_t b) { return (b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL && (b & 0x000FFFFFFFFFFFFFULL) != 0; }
 
 // ============================================================================
 // Minimal test harness
@@ -106,9 +111,9 @@ BOOST_AUTO_TEST_CASE(f32_add_golden) {
    BOOST_CHECK_EQUAL(add(bf(F32_POS_ZERO), bf(F32_POS_ZERO)), F32_POS_ZERO);
    // Inf
    BOOST_CHECK_EQUAL(add(bf(F32_POS_INF), bf(F32_ONE)), F32_POS_INF);
-   BOOST_CHECK(is_f32_nan(add(bf(F32_POS_INF), bf(F32_NEG_INF))));
+   BOOST_CHECK_EQUAL(add(bf(F32_POS_INF), bf(F32_NEG_INF)), F32_DEFAULT_NAN);
    // NaN propagation
-   BOOST_CHECK(is_f32_nan(add(bf(F32_QNAN), bf(F32_ONE))));
+   BOOST_CHECK_EQUAL(add(bf(F32_QNAN), bf(F32_ONE)), F32_QNAN);
 }
 
 BOOST_AUTO_TEST_CASE(f32_sub_golden) {
@@ -117,7 +122,7 @@ BOOST_AUTO_TEST_CASE(f32_sub_golden) {
    BOOST_CHECK_EQUAL(sub(bf(F32_THREE), bf(F32_TWO)), F32_ONE);
    BOOST_CHECK_EQUAL(sub(bf(F32_ONE), bf(F32_TWO)), F32_NEG_ONE);
    BOOST_CHECK_EQUAL(sub(bf(F32_ONE), bf(F32_ONE)), F32_POS_ZERO);
-   BOOST_CHECK(is_f32_nan(sub(bf(F32_POS_INF), bf(F32_POS_INF))));
+   BOOST_CHECK_EQUAL(sub(bf(F32_POS_INF), bf(F32_POS_INF)), F32_DEFAULT_NAN);
 }
 
 BOOST_AUTO_TEST_CASE(f32_mul_golden) {
@@ -127,7 +132,7 @@ BOOST_AUTO_TEST_CASE(f32_mul_golden) {
    BOOST_CHECK_EQUAL(mul(bf(F32_TWO), bf(F32_HALF)), F32_ONE);
    BOOST_CHECK_EQUAL(mul(bf(F32_NEG_ONE), bf(F32_NEG_ONE)), F32_ONE);
    BOOST_CHECK_EQUAL(mul(bf(F32_TWO), bf(F32_POS_ZERO)), F32_POS_ZERO);
-   BOOST_CHECK(is_f32_nan(mul(bf(F32_POS_INF), bf(F32_POS_ZERO))));
+   BOOST_CHECK_EQUAL(mul(bf(F32_POS_INF), bf(F32_POS_ZERO)), F32_DEFAULT_NAN);
 }
 
 BOOST_AUTO_TEST_CASE(f32_div_golden) {
@@ -138,7 +143,7 @@ BOOST_AUTO_TEST_CASE(f32_div_golden) {
    BOOST_CHECK_EQUAL(div(bf(F32_ONE), bf(F32_ONE)), F32_ONE);
    BOOST_CHECK_EQUAL(div(bf(F32_ONE), bf(F32_POS_ZERO)), F32_POS_INF);
    BOOST_CHECK_EQUAL(div(bf(F32_NEG_ONE), bf(F32_POS_ZERO)), F32_NEG_INF);
-   BOOST_CHECK(is_f32_nan(div(bf(F32_POS_ZERO), bf(F32_POS_ZERO))));
+   BOOST_CHECK_EQUAL(div(bf(F32_POS_ZERO), bf(F32_POS_ZERO)), F32_DEFAULT_NAN);
 }
 
 // ============================================================================
@@ -152,9 +157,9 @@ BOOST_AUTO_TEST_CASE(f32_sqrt_golden) {
    BOOST_CHECK_EQUAL(sq(bf(F32_ONE)), F32_ONE);
    BOOST_CHECK_EQUAL(sq(bf(F32_POS_ZERO)), F32_POS_ZERO);
    BOOST_CHECK_EQUAL(sq(bf(F32_POS_INF)), F32_POS_INF);
-   // sqrt(negative) = NaN
-   BOOST_CHECK(is_f32_nan(sq(bf(F32_NEG_ONE))));
-   BOOST_CHECK(is_f32_nan(sq(bf(F32_QNAN))));
+   // sqrt(negative) = the default NaN
+   BOOST_CHECK_EQUAL(sq(bf(F32_NEG_ONE)), F32_DEFAULT_NAN);
+   BOOST_CHECK_EQUAL(sq(bf(F32_QNAN)), F32_QNAN);
 }
 
 BOOST_AUTO_TEST_CASE(f32_abs_golden) {
@@ -191,8 +196,8 @@ BOOST_AUTO_TEST_CASE(f32_min_golden) {
    BOOST_CHECK_EQUAL(mn(bf(F32_POS_ZERO), bf(F32_NEG_ZERO)), F32_NEG_ZERO);
    BOOST_CHECK_EQUAL(mn(bf(F32_NEG_ZERO), bf(F32_POS_ZERO)), F32_NEG_ZERO);
    // NaN propagation
-   BOOST_CHECK(is_f32_nan(mn(bf(F32_QNAN), bf(F32_ONE))));
-   BOOST_CHECK(is_f32_nan(mn(bf(F32_ONE), bf(F32_QNAN))));
+   BOOST_CHECK_EQUAL(mn(bf(F32_QNAN), bf(F32_ONE)), F32_QNAN);
+   BOOST_CHECK_EQUAL(mn(bf(F32_ONE), bf(F32_QNAN)), F32_QNAN);
 }
 
 BOOST_AUTO_TEST_CASE(f32_max_golden) {
@@ -204,7 +209,7 @@ BOOST_AUTO_TEST_CASE(f32_max_golden) {
    // max(+0, -0) = +0
    BOOST_CHECK_EQUAL(mx(bf(F32_POS_ZERO), bf(F32_NEG_ZERO)), F32_POS_ZERO);
    BOOST_CHECK_EQUAL(mx(bf(F32_NEG_ZERO), bf(F32_POS_ZERO)), F32_POS_ZERO);
-   BOOST_CHECK(is_f32_nan(mx(bf(F32_QNAN), bf(F32_ONE))));
+   BOOST_CHECK_EQUAL(mx(bf(F32_QNAN), bf(F32_ONE)), F32_QNAN);
 }
 
 BOOST_AUTO_TEST_CASE(f32_copysign_golden) {
@@ -325,8 +330,8 @@ BOOST_AUTO_TEST_CASE(f64_add_golden) {
    BOOST_CHECK_EQUAL(add(bd(F64_ONE), bd(F64_NEG_ONE)), F64_POS_ZERO);
    BOOST_CHECK_EQUAL(add(bd(F64_HALF), bd(F64_HALF)), F64_ONE);
    BOOST_CHECK_EQUAL(add(bd(F64_POS_INF), bd(F64_ONE)), F64_POS_INF);
-   BOOST_CHECK(is_f64_nan(add(bd(F64_POS_INF), bd(F64_NEG_INF))));
-   BOOST_CHECK(is_f64_nan(add(bd(F64_QNAN), bd(F64_ONE))));
+   BOOST_CHECK_EQUAL(add(bd(F64_POS_INF), bd(F64_NEG_INF)), F64_DEFAULT_NAN);
+   BOOST_CHECK_EQUAL(add(bd(F64_QNAN), bd(F64_ONE)), F64_QNAN);
 }
 
 BOOST_AUTO_TEST_CASE(f64_sub_golden) {
@@ -335,7 +340,7 @@ BOOST_AUTO_TEST_CASE(f64_sub_golden) {
    BOOST_CHECK_EQUAL(sub(bd(F64_THREE), bd(F64_TWO)), F64_ONE);
    BOOST_CHECK_EQUAL(sub(bd(F64_ONE), bd(F64_TWO)), F64_NEG_ONE);
    BOOST_CHECK_EQUAL(sub(bd(F64_ONE), bd(F64_ONE)), F64_POS_ZERO);
-   BOOST_CHECK(is_f64_nan(sub(bd(F64_POS_INF), bd(F64_POS_INF))));
+   BOOST_CHECK_EQUAL(sub(bd(F64_POS_INF), bd(F64_POS_INF)), F64_DEFAULT_NAN);
 }
 
 BOOST_AUTO_TEST_CASE(f64_mul_golden) {
@@ -345,7 +350,7 @@ BOOST_AUTO_TEST_CASE(f64_mul_golden) {
    BOOST_CHECK_EQUAL(mul(bd(F64_TWO), bd(F64_HALF)), F64_ONE);
    BOOST_CHECK_EQUAL(mul(bd(F64_NEG_ONE), bd(F64_NEG_ONE)), F64_ONE);
    BOOST_CHECK_EQUAL(mul(bd(F64_TWO), bd(F64_POS_ZERO)), F64_POS_ZERO);
-   BOOST_CHECK(is_f64_nan(mul(bd(F64_POS_INF), bd(F64_POS_ZERO))));
+   BOOST_CHECK_EQUAL(mul(bd(F64_POS_INF), bd(F64_POS_ZERO)), F64_DEFAULT_NAN);
 }
 
 BOOST_AUTO_TEST_CASE(f64_div_golden) {
@@ -356,7 +361,7 @@ BOOST_AUTO_TEST_CASE(f64_div_golden) {
    BOOST_CHECK_EQUAL(div(bd(F64_ONE), bd(F64_ONE)), F64_ONE);
    BOOST_CHECK_EQUAL(div(bd(F64_ONE), bd(F64_POS_ZERO)), F64_POS_INF);
    BOOST_CHECK_EQUAL(div(bd(F64_NEG_ONE), bd(F64_POS_ZERO)), F64_NEG_INF);
-   BOOST_CHECK(is_f64_nan(div(bd(F64_POS_ZERO), bd(F64_POS_ZERO))));
+   BOOST_CHECK_EQUAL(div(bd(F64_POS_ZERO), bd(F64_POS_ZERO)), F64_DEFAULT_NAN);
 }
 
 // ============================================================================
@@ -370,7 +375,7 @@ BOOST_AUTO_TEST_CASE(f64_sqrt_golden) {
    BOOST_CHECK_EQUAL(sq(bd(F64_ONE)), F64_ONE);
    BOOST_CHECK_EQUAL(sq(bd(F64_POS_ZERO)), F64_POS_ZERO);
    BOOST_CHECK_EQUAL(sq(bd(F64_POS_INF)), F64_POS_INF);
-   BOOST_CHECK(is_f64_nan(sq(bd(F64_NEG_ONE))));
+   BOOST_CHECK_EQUAL(sq(bd(F64_NEG_ONE)), F64_DEFAULT_NAN);
 }
 
 BOOST_AUTO_TEST_CASE(f64_abs_golden) {
@@ -405,8 +410,8 @@ BOOST_AUTO_TEST_CASE(f64_min_golden) {
    BOOST_CHECK_EQUAL(mn(bd(F64_NEG_ONE), bd(F64_ONE)), F64_NEG_ONE);
    BOOST_CHECK_EQUAL(mn(bd(F64_POS_ZERO), bd(F64_NEG_ZERO)), F64_NEG_ZERO);
    BOOST_CHECK_EQUAL(mn(bd(F64_NEG_ZERO), bd(F64_POS_ZERO)), F64_NEG_ZERO);
-   BOOST_CHECK(is_f64_nan(mn(bd(F64_QNAN), bd(F64_ONE))));
-   BOOST_CHECK(is_f64_nan(mn(bd(F64_ONE), bd(F64_QNAN))));
+   BOOST_CHECK_EQUAL(mn(bd(F64_QNAN), bd(F64_ONE)), F64_QNAN);
+   BOOST_CHECK_EQUAL(mn(bd(F64_ONE), bd(F64_QNAN)), F64_QNAN);
 }
 
 BOOST_AUTO_TEST_CASE(f64_max_golden) {
@@ -417,7 +422,7 @@ BOOST_AUTO_TEST_CASE(f64_max_golden) {
    BOOST_CHECK_EQUAL(mx(bd(F64_NEG_ONE), bd(F64_ONE)), F64_ONE);
    BOOST_CHECK_EQUAL(mx(bd(F64_POS_ZERO), bd(F64_NEG_ZERO)), F64_POS_ZERO);
    BOOST_CHECK_EQUAL(mx(bd(F64_NEG_ZERO), bd(F64_POS_ZERO)), F64_POS_ZERO);
-   BOOST_CHECK(is_f64_nan(mx(bd(F64_QNAN), bd(F64_ONE))));
+   BOOST_CHECK_EQUAL(mx(bd(F64_QNAN), bd(F64_ONE)), F64_QNAN);
 }
 
 BOOST_AUTO_TEST_CASE(f64_copysign_golden) {
@@ -532,7 +537,8 @@ BOOST_AUTO_TEST_CASE(f32_promote_golden) {
    BOOST_CHECK_EQUAL(promo(bf(F32_NEG_ZERO)), F64_NEG_ZERO);
    BOOST_CHECK_EQUAL(promo(bf(F32_TWO)), F64_TWO);
    BOOST_CHECK_EQUAL(promo(bf(F32_POS_INF)), F64_POS_INF);
-   BOOST_CHECK(is_f64_nan(promo(bf(F32_QNAN))));
+   BOOST_CHECK_EQUAL(promo(bf(F32_QNAN)), F64_QNAN);
+   BOOST_CHECK_EQUAL(promo(bf(F32_NEG_PAYLOAD_NAN)), F64_NEG_PAYLOAD_NAN);
 }
 
 BOOST_AUTO_TEST_CASE(f64_demote_golden) {
@@ -544,7 +550,8 @@ BOOST_AUTO_TEST_CASE(f64_demote_golden) {
    BOOST_CHECK_EQUAL(demo(bd(F64_NEG_ZERO)), F32_NEG_ZERO);
    BOOST_CHECK_EQUAL(demo(bd(F64_TWO)), F32_TWO);
    BOOST_CHECK_EQUAL(demo(bd(F64_POS_INF)), F32_POS_INF);
-   BOOST_CHECK(is_f32_nan(demo(bd(F64_QNAN))));
+   BOOST_CHECK_EQUAL(demo(bd(F64_QNAN)), F32_QNAN);
+   BOOST_CHECK_EQUAL(demo(bd(F64_NEG_PAYLOAD_NAN)), F32_NEG_PAYLOAD_NAN);
 }
 
 // Round-trip: f32 → f64 → f32 preserves all f32 values exactly
