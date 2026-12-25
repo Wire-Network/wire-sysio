@@ -5,6 +5,7 @@
 #include <sysio/kv_table.hpp>
 #include <sysio/name.hpp>
 
+#include <cstddef>
 #include <string>
 #include <optional>
 
@@ -12,6 +13,10 @@ namespace sysiosystem {
 
 using sysio::name;
 using sysio::public_key;
+
+/// Position of the K1 key in `sysio::public_key`. K1, R1 and EM keys share one C++ type there, so only the
+/// position tells them apart. This is not `fc::crypto::key_type_k1`, whose value is 1, the position of R1.
+inline constexpr std::size_t k1_key_index = 0;
 
 struct peerkey_key {
    uint64_t account;
@@ -63,6 +68,8 @@ struct [[sysio::contract("sysio.system")]] peer_keys : public sysio::contract {
     * A proposer or finalizer can only have have one public key registered at a time.
     * If a key is already registered for `proposer_finalizer_name`, and `regpeerkey` is
     * called with a different key, the new key replaces the previous one in `peer_keys_table`
+    *
+    * Only a K1 key is accepted, the one type BP gossip signs with.
     */
    [[sysio::action]]
    void regpeerkey(const name& proposer_finalizer_name, const public_key& key);
