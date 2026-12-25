@@ -60,22 +60,31 @@ attested tuple from the trace of the vote that finalized it.
 
 Attestation only works if independent providers produce byte-identical snapshots (and
 therefore identical hashes) for the same block. Wire's binary snapshot format guarantees
-this: section data is written in a fixed canonical order, and a BLAKE3 root hash is computed
-inline over the per-section hashes.
+this: section data is written in a fixed canonical order, and a BLAKE3 root hash covers the
+name, row count and data hash of every section.
 
 File layout (version 1):
 
 ```
 [Header]   magic "WIRE" (0x57495245), version
 [Section data]   raw packed rows, one block per section, canonical order
-[Section index]  per section: name, data offset, data size, row count, BLAKE3 hash
+[Section index]  per section, in ascending name order: name, data offset, data size, row count, BLAKE3 hash
 [Footer]   section count, BLAKE3 root hash, index offset
 ```
 
 Key points:
 
-- The root hash is BLAKE3 over the concatenation of the per-section hashes in canonical
-  order. Two providers that snapshot the same finalized block compute the same root hash.
+- The root hash is BLAKE3 over one record per section, concatenated in ascending name order. Two
+  providers that snapshot the same finalized block compute the same root hash. A record holds:
+  - the section name: its length as a varuint32, then its bytes,
+  - the row count: `uint64_t`, little-endian,
+  - the BLAKE3 hash of the section's data: 32 bytes.
+- The reader requires the section index to be in strictly ascending name order, so a name appears
+  once and the order of the records is fixed.
+- The remaining fields are not part of the root hash because they cannot change what is loaded. The
+  magic and version must equal the reader's own. A data offset and size only locate the bytes that
+  the section's hash covers. The section count and index offset only locate the index entries that
+  the root hash covers. Bytes outside the header, sections, index entries and footer are never read.
 - Within the KV sections, rows are in key order: `kv_object` by (code, table_id, key) and
   `kv_index_object` by (code, table_id, sec_key, pri_key), comparing keys as unsigned bytes
   with a shorter prefix first. Row order is therefore part of the hash but does not depend on
@@ -85,7 +94,7 @@ Key points:
   for direct section lookup.
 - An "integrity hash" path computes the same root hash with no file I/O, for cheap periodic
   self-checks.
-- BLAKE3 is provided by the LLVM build already linked into the tree; no new dependency.
+- BLAKE3 is provided by the standalone `blake3` library from vcpkg.
 
 The format, its design rationale, the rejected alternatives, and benchmark results are
 documented in `docs/snapshot-benchmarks.md`.

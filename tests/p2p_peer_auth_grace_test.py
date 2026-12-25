@@ -555,7 +555,7 @@ def run_replay(case_index, args):
             wait_for_log(node, AUTHENTICATED_LOG)
         finally:
             first.close()
-        # Closing, the first session no longer counts as a duplicate of the next, which claims its node id.
+        # The node admits one session per host, so the next one, which claims the same node id, waits for this close.
         wait_for_session_log(node, first, SESSION_CLOSED_LOG)
 
         replayed = open_incoming(p2p_port, chain_id, "replayed session", node_id=first.node_id)

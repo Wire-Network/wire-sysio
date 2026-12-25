@@ -174,7 +174,8 @@ struct transport_options {
    std::optional<std::string> proxy;
    /// Resolver cache lifetime. nullopt retains entries for the client lifetime; zero disables caching.
    std::optional<microseconds> dns_cache_timeout = seconds(60);
-   /// Invalidate a cached resolver result after connection establishment fails.
+   /// Drop a cached resolver result when a request that used it fails to establish a connection for any reason but
+   /// the caller's cancellation. With a proxy, the cached result is the proxy's address.
    bool refresh_dns_on_connection_failure = true;
    /// Maximum total number of idle persistent connections retained by one client.
    size_t max_idle_connections = 32;
@@ -368,6 +369,7 @@ public:
 
 private:
    friend class transport_impl;
+   friend struct transport_test_access;
    friend boost::asio::awaitable<void> async_download_atomic(client&, request, request_options, std::filesystem::path,
                                                              download_options, boost::asio::cancellation_slot);
 
