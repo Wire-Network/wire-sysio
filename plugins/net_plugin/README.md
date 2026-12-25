@@ -42,10 +42,12 @@ violation is a hard failure rather than silent corruption.
   It normally holds two chunks: once the newest chunk's last block has arrived and less than a chunk is left to
   apply, it requests the next, so a chunk stays buffered while the next one is fetched. Blocks that other peers
   deliver out of order can take it a little further ahead, and in irreversible read mode it may fetch further ahead
-  while finality pauses. Outside sync, blocks are propagated as they are accepted. Block notices and block nacks let
-  a peer say it already has a block instead of receiving it again; `p2p-disable-block-nack` turns that off, and it
-  defaults to on for a producing node — when `producer-name` is configured and the option was not given explicitly,
-  block notice and nack are disabled and the choice is logged, so a producer always exchanges full blocks.
+  while finality pauses. Blocks are propagated as they are accepted, during sync only those less than 30 seconds old,
+  which includes the node's own. A peer that claims a head block number the chain cannot have reached yet, allowing
+  15 seconds of clock skew, is disconnected and may reconnect. Block notices and block nacks let a peer say it
+  already has a block instead of receiving it again; `p2p-disable-block-nack` turns that off, and it defaults to on
+  for a producing node — when `producer-name` is configured and the option was not given explicitly, block notice and
+  nack are disabled and the choice is logged, so a producer always exchanges full blocks.
 - **Transactions.** Accepted from peers only when `p2p-accept-transactions` is true, which also enables
   transaction acceptance in `chain_plugin`. Relay decisions come from the `transaction_ack` channel that
   `producer_plugin` publishes. `p2p-dedup-cache-expire-time-sec` bounds how long a transaction is remembered
@@ -56,6 +58,8 @@ violation is a hard failure rather than silent corruption.
   `producer-name` or `vote-threads` is present. On a node with `producer-name`, an unset value and an explicit
   0 are both replaced by 4; without `producer-name`, unset leaves the pool at 0, so a plain relay drops
   incoming votes unless `vote-threads` is set explicitly.
+- **While syncing**, a node whose head block is 30 seconds old or older drops transactions from peers and sends no
+  votes but its own.
 
 ### Listen endpoints
 
@@ -288,6 +292,8 @@ Lines an operator should recognize:
 - `block notice and block nack disabled by default, this node is configured to produce blocks` — the
   producer-node default described above took effect.
 - `Removed <n> duplicate p2p-listen-endpoint entries`.
+- `peer claims block <n>, above <m>, the highest the chain can have reached; closing. If this happens with every peer,
+  check this node's clock` — the peer's block number is not possible by this node's clock.
 - `Exception in net thread, exiting` — quits the node. So does `wrong strand: <func> : line <n>, exiting`,
   which means a connection callback ran off its strand.
 - Startup configuration failures name the option: an over-long or malformed `p2p-listen-endpoint`,

@@ -8,6 +8,7 @@ add_executable( test_net_plugin
         block_notice_unittest.cpp
         connection_type_unittest.cpp
         handshake_repeat_unittest.cpp
+        highest_reachable_block_unittest.cpp
         local_txn_cache_unittest.cpp
         message_rate_limiter_unittest.cpp
         rate_limit_parse_unittest.cpp
