@@ -24,6 +24,7 @@
 #include <fc/int256_fwd.hpp>
 #include <fc/string.hpp>
 #include <fc/time.hpp>
+#include <fc/utility.hpp>
 
 namespace fc
 {
@@ -49,6 +50,12 @@ namespace fc
    template<typename T> struct safe;
 
    struct blob { std::vector<char> data; };
+
+   namespace detail {
+      /// If set, conversions to variant on this thread call it before each value they convert with a to_variant
+      /// overload, nested values included. An exception from it ends the conversion.
+      inline constinit thread_local const fc::yield_function_t* variant_yield = nullptr;
+   }
 
    void to_variant( const blob& var,  fc::variant& vo );
    void from_variant( const fc::variant& var,  blob& vo );
@@ -757,6 +764,13 @@ namespace fc
    template<typename T>
    variant::variant( const T& val )
    {
+      if( const fc::yield_function_t* yield = detail::variant_yield ) {
+         (*yield)();
+         if constexpr( requires { to_variant( val, *this, *yield ); } ) {
+            to_variant( val, *this, *yield );
+            return;
+         }
+      }
       to_variant( val, *this );
    }
 

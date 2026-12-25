@@ -52,6 +52,12 @@ void validate_authority_precondition( const apply_context& context, const author
    }
 }
 
+/// An authority as JSON for error messages, its lists limited as to_limited_log_string does.
+static std::string to_limited_string( const authority& auth ) {
+   return fmt::format( R"({{"threshold":{},"keys":{},"accounts":{}}})", auth.threshold,
+                       fc::json::to_limited_log_string(auth.keys), fc::json::to_limited_log_string(auth.accounts) );
+}
+
 /**
  *  This method is called assuming precondition_system_newaccount succeeds a
  */
@@ -107,7 +113,8 @@ void apply_sysio_newaccount(apply_context& context) {
 
       context.add_ram_usage(create.name, ram_delta);
 
-} FC_CAPTURE_AND_RETHROW( "create {}", fc::json::to_log_string(create) ) }
+} FC_CAPTURE_AND_RETHROW( R"(create {{"creator":"{}","name":"{}","owner":{},"active":{}}})", create.creator,
+                          create.name, to_limited_string(create.owner), to_limited_string(create.active) ) }
 
 void apply_sysio_setcode(apply_context& context) {
    SYS_ASSERT( !context.trx_context.is_read_only(), action_validate_exception, "setcode not allowed in read-only transaction" );
@@ -269,7 +276,7 @@ void apply_sysio_updateauth(apply_context& context) {
    SYS_ASSERT(update.permission != update.parent, action_validate_exception, "Cannot set an authority as its own parent");
    db.get<account_object, by_name>(update.account);
    SYS_ASSERT(validate(update.auth), action_validate_exception,
-              "Invalid authority: {}", fc::json::to_log_string(update.auth));
+              "Invalid authority: {}", to_limited_string(update.auth));
    if( update.permission == sysio::chain::config::active_name )
       SYS_ASSERT(update.parent == config::owner_name, action_validate_exception,
                  "Cannot change active authority's parent from owner, update: {}", update.parent );

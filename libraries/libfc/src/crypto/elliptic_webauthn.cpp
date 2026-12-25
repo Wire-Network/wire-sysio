@@ -234,6 +234,7 @@ public_key public_key::recover(const signature& c, const fc::sha256& digest) {
    size_t https_len = strlen(required_origin_scheme);
    FC_ASSERT(handler.found_origin.compare(0, https_len, required_origin_scheme) == 0, "webauthn origin must begin with https://");
    result.rpid = handler.found_origin.substr(https_len, handler.found_origin.rfind(':')-https_len);
+   result.post_init();
 
    constexpr static size_t min_auth_data_size = 37;
    FC_ASSERT(c.auth_data.size() >= min_auth_data_size, "auth_data not as large as required");
@@ -278,6 +279,8 @@ public_key public_key::recover(const signature& c, const fc::sha256& digest) {
 
 void public_key::post_init() {
    FC_ASSERT(rpid.length(), "webauthn pubkey must have non empty rpid");
+   FC_ASSERT(rpid.size() <= max_rpid_size, "webauthn pubkey rpid has {} bytes, the maximum is {}", rpid.size(),
+             max_rpid_size);
 }
 
 }}}
