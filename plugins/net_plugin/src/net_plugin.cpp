@@ -752,6 +752,8 @@ namespace sysio {
    public:
       boost::asio::strand<tcp::socket::executor_type> strand;
       std::shared_ptr<tcp::socket>     socket; // only accessed through strand after construction
+      /// True once a dial has started on the current socket, which is dialed at most once. Strand only.
+      bool                             socket_dialed{false};
 
       fc::message_buffer<1024*1024>    pending_message_buffer;
       std::size_t                      outstanding_read_bytes{0}; // accessed only from strand threads
@@ -814,6 +816,12 @@ namespace sysio {
       /// bounds the bp gossip messages this session handles; only accessed from the connection strand
       message_rate_limiter    bp_gossip_rate_limiter{net_plugin_impl::bp_gossip_msg_burst,
                                                      net_plugin_impl::bp_gossip_msg_refill_interval};
+      /// Bounds the blocks this session may send during LIB catch-up that do not link and were not asked of it. A peer
+      /// that does not know this node is behind sends those less than block_state::recent_block_max_age old, then each
+      /// new one. Only accessed from the connection strand.
+      message_rate_limiter    unreached_block_limiter{
+         uint32_t(block_state::recent_block_max_age.count() / config::block_interval_us),
+         std::chrono::milliseconds(config::block_interval_ms)};
       std::atomic<time_point> last_vote_received;
       /// True once this peer may send ordinary frames to normal handlers.
       std::atomic<bool>       peer_authenticated{false};
@@ -908,6 +916,14 @@ namespace sysio {
       /// Sends our peer_auth_message, signed over the peer's auth_nonce, then the initial bp gossip, which the peer's
       /// session gate accepts once our peer_auth_message has authenticated us.
       void send_peer_auth();
+
+      /// Thread safe.
+      /// @return true when this is an open session whose peer states node_id. Not a proof of its identity: a node sends
+      ///         its id to every peer.
+      bool states_node_id( const fc::sha256& node_id ) const;
+      /// Called when this session is ready. When this node dialed it, turn away the inbound sessions that state the
+      /// same node id, unless the peer is the one to decide, see handle_message(handshake_message).
+      void close_inbound_duplicates();
    public:
       static void send_gossip_bp_peers_message_to_bp_peers();
 
@@ -1421,7 +1437,8 @@ namespace sysio {
    }
 
    void connection::clear_benign_no_retry() {
-      if( no_retry == go_away_reason::benign_other )
+      const go_away_reason reason = no_retry;
+      if( reason == go_away_reason::benign_other || reason == go_away_reason::duplicate )
          no_retry = go_away_reason::no_reason;
    }
 
@@ -1521,7 +1538,8 @@ namespace sysio {
 
    // called from connection strand
    void connection::_close( bool reconnect, bool shutdown ) {
-      if (socket_open)
+      const bool was_open = socket_is_open();
+      if (was_open)
          peer_ilog(p2p_conn_log, this, "closing");
       else
          peer_dlog(p2p_conn_log, this, "close called on already closed socket");
@@ -1530,10 +1548,12 @@ namespace sysio {
       socket->shutdown( tcp::socket::shutdown_both, ec );
       socket->close( ec );
       socket.reset( new tcp::socket( my_impl->thread_pool.get_executor() ) );
+      socket_dialed = false;
       flush_queues();
       peer_syncing_from_us = false;
       block_status_monitor_.reset();
       bp_gossip_rate_limiter.reset();
+      unreached_block_limiter.reset();
       ++consecutive_immediate_connection_close;
       {
          fc::lock_guard g_conn( conn_mtx );
@@ -1570,8 +1590,8 @@ namespace sysio {
       bp_connection = bp_connection_type::non_bp;
       go_away_queued = false;
 
-      // if recently received a block from the connection then reset all connection block nacks
-      if (last_received_block_time.load() >= my_impl->last_block_received_time.load() - fc::seconds(3)) {
+      // if this connection recently received a block, or none has been received yet, reset all connection block nacks
+      if (was_open && last_received_block_time.load() >= my_impl->last_block_received_time.load() - fc::seconds(3)) {
          sync_manager::send_block_nack_resets();
       }
 
@@ -2715,9 +2735,9 @@ namespace sysio {
       }
       if( source ) {
          // closing the sync source requests the next range, from the fork database root, of another peer
-         peer_ilog( p2p_blk_log, source, "blocks staged from connection {} failed their checks; closing to "
-                                         "reconnect and sync again from block {}",
-                    sender, my_impl->get_fork_db_root_num() + 1 );
+         fc_ilog( p2p_blk_log, "blocks staged from connection {} failed their checks; closing connection {} to "
+                               "reconnect and sync again from block {}",
+                  sender, source->connection_id, my_impl->get_fork_db_root_num() + 1 );
          source->close( true );
       }
       return source;
@@ -3820,6 +3840,31 @@ namespace sysio {
       return valid;
    }
 
+   // thread safe
+   bool connection::states_node_id( const fc::sha256& node_id ) const {
+      if( !connected() || go_away_queued )
+         return false;
+      fc::lock_guard g( conn_mtx );
+      return last_handshake_recv.node_id == node_id;
+   }
+
+   // called from connection strand
+   void connection::close_inbound_duplicates() {
+      if( incoming() || my_impl->node_id < conn_node_id )
+         return;
+      my_impl->connections.for_each_connection( [this]( const connection_ptr& c ) {
+         if( !c->incoming() || !c->states_node_id( conn_node_id ) )
+            return;
+         boost::asio::post( c->strand, [c]() {
+            if( c->closed() || c->go_away_queued )
+               return;
+            peer_dlog( p2p_conn_log, c, "sending go_away duplicate, this node dialed the same node" );
+            c->no_retry = go_away_reason::duplicate;
+            c->enqueue( go_away_message{ go_away_reason::duplicate, c->conn_node_id } );
+         } );
+      } );
+   }
+
    // called from connection strand
    bool connection::accept_claimed_head( uint32_t head_num ) {
       const net_plugin_impl::chain_info_t chain_info = my_impl->get_chain_info();
@@ -3859,6 +3904,13 @@ namespace sysio {
          peer_ilog( p2p_conn_log, this, "Peer on a different chain. Closing connection" );
          no_retry = go_away_reason::wrong_chain;
          enqueue( go_away_message(go_away_reason::wrong_chain) );
+         return;
+      }
+      if( !first_handshake && msg.node_id != conn_node_id ) {
+         peer_wlog( p2p_msg_log, this, "handshake states another node id than the first of the session" );
+         adjust_peer_score(peer_scoring::fatal_violation);
+         no_retry = go_away_reason::fatal_other;
+         enqueue( go_away_message{ go_away_reason::fatal_other } );
          return;
       }
 
@@ -3906,26 +3958,15 @@ namespace sysio {
             set_peer_connection_type(msg.p2p_address);
          }
 
+         // When two nodes dial each other, the one with the higher node id keeps the session it dialed and turns the
+         // other away, here or in close_inbound_duplicates(). The other node does neither, so they never close both.
+         // A node id is only stated, so sessions that peers dialed are never held against one another, nor are those this
+         // node dialed; and one it dialed does not count before the peer has authenticated, when it has to.
          peer_dlog( p2p_conn_log, this, "checking for duplicate" );
          auto is_duplicate = [&](const connection_ptr& check) {
-            if(check.get() == this)
-               return false;
-            fc::unique_lock g_check_conn( check->conn_mtx );
-            fc_dlog( p2p_conn_log, "dup check: connected {}, {} =? {}",
-                     check->connected(), check->last_handshake_recv.node_id, msg.node_id );
-            if(check->connected() && check->last_handshake_recv.node_id == msg.node_id) {
-               if (my_impl->node_id < msg.node_id) {
-                  fc_dlog( p2p_conn_log, "not duplicate, my_impl->node_id '{}' < msg.node_id '{}'",
-                           my_impl->node_id, msg.node_id );
-                  // only the connection from lower node_id to higher node_id will be considered as a duplicate,
-                  // so there is no chance for both connections to be closed
-                  return false;
-               }
-               return true;
-            }
-            return false;
+            return !check->incoming() && check->peer_authenticated && check->states_node_id( msg.node_id );
          };
-         if (my_impl->connections.any_of_connections(is_duplicate)) {
+         if (incoming() && my_impl->node_id > msg.node_id && my_impl->connections.any_of_connections(is_duplicate)) {
             peer_dlog( p2p_conn_log, this, "sending go_away duplicate, msg.p2p_address: {}", msg.p2p_address );
             no_retry = go_away_reason::duplicate;
             enqueue(go_away_message{go_away_reason::duplicate, conn_node_id});
@@ -3998,6 +4039,7 @@ namespace sysio {
                });
             }
          } else {
+            close_inbound_duplicates();
             clear_benign_no_retry(); // with authentication, handle_message(peer_auth_message) clears it
             // Queue initial gossip behind the handshake posted above so the peer's session gate can accept it.
             boost::asio::post(strand, [c = shared_from_this()]() {
@@ -4052,7 +4094,8 @@ namespace sysio {
       // the dialer authenticated, which lets broadcasts reach the dialer, so the dialer gets it first.
       if( incoming() )
          send_peer_auth();
-      peer_authenticated.store(true, std::memory_order_relaxed);
+      peer_authenticated = true; // not relaxed: an inbound session that this scan misses then finds this one
+      close_inbound_duplicates();
       clear_benign_no_retry();
       // Re-process peer's handshake now that auth is complete; initial
       // handshake handling deferred sync negotiation while the peer was gated.
@@ -4423,6 +4466,10 @@ namespace sysio {
       assert(my_impl->bp_gossip_enabled());
       gossip_buffer_factory factory;
       const send_buffer_type& sb = my_impl->get_gossip_bp_send_buffer(factory);
+      if (!sb) {
+         peer_dlog(p2p_msg_log, this, "no gossip_bp_peers_message to send");
+         return;
+      }
       peer_dlog(p2p_msg_log, this, "sending gossip_bp_peers_message");
       enqueue_buffer(msg_type_t::gossip_bp_peers_message, {}, queued_buffer::queue_t::general, sb, go_away_reason::no_reason);
    }
@@ -4434,6 +4481,8 @@ namespace sysio {
          if (c->socket_is_open()) {
             if (c->bp_connection == bp_connection_type::bp_gossip) {
                const send_buffer_type& sb = my_impl->get_gossip_bp_send_buffer(factory);
+               if (!sb)
+                  return;
                boost::asio::post(c->strand, [sb, c]() {
                   peer_dlog(p2p_msg_log, c, "sending gossip_bp_peers_message");
                   c->enqueue_buffer(msg_type_t::gossip_bp_peers_message, {}, queued_buffer::queue_t::general, sb, go_away_reason::no_reason);
@@ -4558,8 +4607,9 @@ namespace sysio {
             boost::asio::post(c->strand, [c, id, blk_num=ptr->block_num(), close_mode, unlinkable, requested]() {
                peer_dlog( p2p_blk_log, c, "rejected block {} {}", blk_num, id );
                // while catching up, a block not asked of the peer is likely one we have not reached: tell the peer where
-               // we are, without a penalty
-               if( unlinkable && !requested && my_impl->sync_master->is_lib_catchup() ) {
+               // we are, without a penalty up to the limit
+               if( unlinkable && !requested && my_impl->sync_master->is_lib_catchup() &&
+                   c->unreached_block_limiter.try_consume( std::chrono::steady_clock::now() ) ) {
                   c->send_handshake();
                   return;
                }
@@ -4647,8 +4697,9 @@ namespace sysio {
       uint32_t fork_db_root_num = get_fork_db_root_num();
       dispatcher.expire_blocks( fork_db_root_num );
       dispatcher.expire_txns();
-      if (expire_gossip_bp_peers()) {
-         update_bp_producer_peers();
+      const name_set_t due_accounts = expire_gossip_bp_peers();
+      // an account that cannot be signed for stays due, so send only a change
+      if (!due_accounts.empty() && update_bp_producer_peers(due_accounts)) {
          connection::send_gossip_bp_peers_message_to_bp_peers();
       }
       fc_dlog( p2p_log, "expire run time {}us", time_point::now() - now );
@@ -4689,12 +4740,9 @@ namespace sysio {
       chain::controller& cc = chain_plug->chain();
       if (cc.configured_peer_keys_updated()) {
          boost::asio::post(thread_pool.get_executor(), [this]() {
-            try {
-               update_bp_producer_peers();
+            if (update_bp_producer_peers(my_bp_gossip_accounts())) {
                my_impl->connect_to_active_bp_peers();
                connection::send_gossip_bp_peers_message_to_bp_peers();
-            } catch (fc::exception& e) {
-               fc_elog( p2p_log, "Unable to update bp producer peers, error: {}", e.to_detail_string());
             }
          });
       }
@@ -5514,6 +5562,13 @@ namespace sysio {
       }
 
       boost::asio::post(strand, [c, host, port]() {
+         // the connection monitor redials a closed connection on every pass, even one whose last dial still resolves
+         if( c->socket_dialed ) {
+            fc_dlog( p2p_conn_log, "Skipping connect to {}:{}, connection - {} is being dialed",
+                     host, port, c->connection_id );
+            return;
+         }
+         c->socket_dialed = true;
          auto resolver = std::make_shared<tcp::resolver>( my_impl->thread_pool.get_executor() );
          resolver->async_resolve(host, port, boost::asio::bind_executor(c->strand,
             [resolver, c, socket=c->socket, host, port]
@@ -5530,8 +5585,7 @@ namespace sysio {
                } else {
                   fc_wlog( p2p_conn_log, "Unable to resolve {}:{} {}",
                            host, port, err.message() );
-                  c->set_state(connection::connection_state::closed);
-                  ++c->consecutive_immediate_connection_close;
+                  c->close( false );
                }
          } ) );
       } );

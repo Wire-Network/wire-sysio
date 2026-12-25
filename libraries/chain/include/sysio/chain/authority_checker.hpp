@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -144,6 +145,14 @@ namespace detail {
          flat_set<public_key_type> unused_keys() const {
             auto range = filter_data_by_marker(provided_keys, _used_keys, false);
             return {range.begin(), range.end()};
+         }
+
+         /// The unused keys as a view of this checker, without copying them.
+         auto unused_keys_view() const {
+            const auto is_unused = [this]( std::size_t i ) { return !_used_keys[i]; };
+            const auto to_key    = [this]( std::size_t i ) -> const public_key_type& { return provided_keys[i]; };
+            return std::views::iota( std::size_t{0}, provided_keys.size() ) | std::views::filter( is_unused ) |
+                   std::views::transform( to_key );
          }
 
          static std::optional<permission_cache_status>

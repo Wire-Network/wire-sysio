@@ -113,6 +113,7 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_sync_claims_test.py ${CMAKE_CURRE
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_sync_source_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_sync_source_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_peer_scoring_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_peer_scoring_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_max_clients_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_max_clients_test.py COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/p2p_duplicate_node_id_test.py ${CMAKE_CURRENT_BINARY_DIR}/p2p_duplicate_node_id_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/compute_transaction_test.py ${CMAKE_CURRENT_BINARY_DIR}/compute_transaction_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/subjective_billing_test.py ${CMAKE_CURRENT_BINARY_DIR}/subjective_billing_test.py COPYONLY)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/get_account_test.py ${CMAKE_CURRENT_BINARY_DIR}/get_account_test.py COPYONLY)
@@ -285,6 +286,7 @@ add_np_test(NAME p2p_sync_claims_test COMMAND tests/p2p_sync_claims_test.py -v)
 add_np_test(NAME p2p_sync_source_test COMMAND tests/p2p_sync_source_test.py -v)
 add_np_test(NAME p2p_peer_scoring_test COMMAND tests/p2p_peer_scoring_test.py -v)
 add_np_test(NAME p2p_max_clients_test COMMAND tests/p2p_max_clients_test.py -v)
+add_np_test(NAME p2p_duplicate_node_id_test COMMAND tests/p2p_duplicate_node_id_test.py -v)
 
 # needs iproute-tc or iproute2 depending on platform
 #add_np_test(NAME p2p_high_latency_test COMMAND tests/p2p_high_latency_test.py -v)
@@ -367,6 +369,7 @@ add_np_test(NAME light_validation_sync_test COMMAND tests/light_validation_sync_
 add_np_test(NAME sync_staged_qc_test COMMAND tests/sync_staged_qc_test.py -v)
 add_np_test(NAME sync_staged_qc_forged_peer_test COMMAND tests/sync_staged_qc_forged_peer_test.py -v)
 add_np_test(NAME sync_staged_qc_handoff_test COMMAND tests/sync_staged_qc_forged_peer_test.py -v --handoff)
+add_np_test(NAME sync_staged_qc_third_peer_test COMMAND tests/sync_staged_qc_forged_peer_test.py -v --third-peer)
 add_np_test(NAME proto_abi_test COMMAND tests/proto_abi_test.py -v)
 add_np_test(NAME nodeownreg_test COMMAND tests/nodeownreg_test.py -v)
 add_np_test(NAME clio_system_createlink_test COMMAND tests/clio_system_createlink_test.py -v)

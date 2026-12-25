@@ -4,10 +4,12 @@ import re
 import shutil
 import signal
 import struct
+import time
 from pathlib import Path
 
 from TestHarness import Cluster, TestHelper, Utils, WalletMgr
 from TestHarness.TestHelper import AppArgs
+from TestHarness.raw_p2p import RESPONSE_TIMEOUT_SECONDS, open_incoming, run_peers_until, wait_for_chain_id
 
 ###############################################################################################################
 # sync_staged_qc_forged_peer_test
@@ -39,6 +41,14 @@ from TestHarness.TestHelper import AppArgs
 # its failure not yet acted on. Node 3 asks node 1 for the blocks after the staged ones, and node 1's first block has
 # the staged blocks checked and added: the forged QC fails with its sender gone, and node 3 must still start sync over
 # and finish it from node 1, rejecting none of the history node 1 serves.
+#
+# With --third-peer, node 2 stays down and three raw sessions serve node 3 its doctored block log, so the block that has
+# the staged blocks checked comes from a peer that is not the sync source:
+#   the first serves the range before the forged block's;
+#   the second serves the range with the forged QC, which waits staged;
+#   the third is asked for the next range, making it the sync source, and serves nothing.
+# The first then sends another version of a block it served. The forged QC fails, node 3 closes the second and third
+# sessions, and it finishes syncing from node 1.
 ###############################################################################################################
 
 Print = Utils.Print
@@ -47,11 +57,15 @@ errorExit = Utils.errorExit
 appArgs = AppArgs()
 appArgs.add_bool(flag="--handoff", help="stop the dishonest peer before the forged QC fails, so a block from the "
                                          "honest peer finds the failure with its sender gone")
+appArgs.add_bool(flag="--third-peer", help="have a peer that is not the sync source send the block that finds the "
+                                             "forged QC")
 args = TestHelper.parse_args({"-v", "--dump-error-details", "--leave-running", "--keep-logs", "--unshared"},
                              applicationSpecificArgs=appArgs)
 Utils.Debug = args.v
 dumpErrorDetails = args.dump_error_details
 handoff = args.handoff
+thirdPeer = args.third_peer
+assert not (handoff and thirdPeer), "--handoff and --third-peer are separate variants"
 
 relayNodeId = 1
 dishonestNodeId = 2
@@ -59,6 +73,8 @@ totalNodes = 4
 producerNodes = 1
 # blocks the chain produces before node 1 stops; the forged block lies in the middle
 historyBlocks = 240
+# --third-peer: blocks on either side of the forged one in its range, too few to fill a batch, so that they wait staged
+thirdPeerMargin = 5
 syncTimeout = 180
 # --handoff: node 2's sync rate cap, about a block a second, so node 2 can be stopped with the forged block staged
 handoffRateCap = "500B/s"
@@ -106,10 +122,22 @@ def p2pEndpoint(node):
     return "localhost:" + listen.rsplit(":", 1)[1]
 
 
+def readBlockLog(blocksDir):
+    """The block log in blocksDir, the position of each block in it, and its first block's number."""
+    log = (blocksDir / "blocks.log").read_bytes()
+    index = (blocksDir / "blocks.index").read_bytes()
+    _, firstBlockNum = struct.unpack_from(blockLogPreambleFormat, log)
+    return log, struct.unpack(f"<{len(index) // positionBytes}Q", index), firstBlockNum
+
+
+def blockRange(positions, firstBlockNum, blockNum):
+    """Byte range of packed block blockNum, which is not the last, in a block log."""
+    return positions[blockNum - firstBlockNum], positions[blockNum + 1 - firstBlockNum] - positionBytes
+
+
 def signatureRange(log, positions, firstBlockNum, blockNum):
     """Byte range of the QC signature of block blockNum in a block log, after checking the bytes around it."""
-    end = positions[blockNum + 1 - firstBlockNum] - positionBytes
-    start = positions[blockNum - firstBlockNum]
+    start, end = blockRange(positions, firstBlockNum, blockNum)
     previousNum = int.from_bytes(log[start + previousIdOffset:start + previousIdOffset + 4], "big")
     assert previousNum == blockNum - 1, f"block log entry at {start} is not block {blockNum}"
     sigEnd = end - qcTrailerBytes
@@ -122,16 +150,63 @@ def signatureRange(log, positions, firstBlockNum, blockNum):
 
 def forgeQc(blocksDir, blockNum):
     """Swaps the QC signature of block blockNum in the block log in blocksDir for that of block blockNum + 1."""
-    logPath = blocksDir / "blocks.log"
-    log = bytearray(logPath.read_bytes())
-    index = (blocksDir / "blocks.index").read_bytes()
-    positions = struct.unpack(f"<{len(index) // positionBytes}Q", index)
-    _, firstBlockNum = struct.unpack_from(blockLogPreambleFormat, log)
+    contents, positions, firstBlockNum = readBlockLog(blocksDir)
+    log = bytearray(contents)
     forgedStart, forgedEnd = signatureRange(log, positions, firstBlockNum, blockNum)
     donorStart, donorEnd = signatureRange(log, positions, firstBlockNum, blockNum + 1)
     assert log[forgedStart:forgedEnd] != log[donorStart:donorEnd]
     log[forgedStart:forgedEnd] = log[donorStart:donorEnd]
-    logPath.write_bytes(log)
+    (blocksDir / "blocks.log").write_bytes(log)
+
+
+def serveFromThirdPeer(syncing, blocksDir, forgedBlockNum, lastBlockNum, blockId):
+    """Serves the syncing node the block log in blocksDir over raw sessions, up to past the block with the forged QC,
+    and has a block of a session that is not the sync source follow the staged ones. Returns once the node closes the
+    sync source.
+
+    blockId maps a block number to its id; lastBlockNum is the head the sync source claims.
+    """
+    log, positions, firstBlockNum = readBlockLog(blocksDir)
+    def packedBlock(blockNum):
+        start, end = blockRange(positions, firstBlockNum, blockNum)
+        return log[start:end]
+
+    chainId = wait_for_chain_id(syncing)
+    p2pPort = int(p2pEndpoint(syncing).rsplit(":", 1)[1])
+    peers = []
+    def openPeer(label, headNum):
+        peers.append(open_incoming(p2pPort, chainId, label, fork_db_root_id=blockId(headNum)))
+        return peers[-1]
+    def waitFor(predicate, message):
+        assert run_peers_until(peers, predicate, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), message
+    def serve(peer):
+        first, last = peer.sync_requests[-1]
+        for blockNum in range(first, last + 1):
+            peer.send_block(packedBlock(blockNum))
+
+    # each peer connects once the one before it is asked for blocks, so each range ends at its peer's head
+    firstHead = forgedBlockNum - thirdPeerMargin - 1
+    first = openPeer("first peer", firstHead)
+    first.send_lib_sync_notice(blockId(firstHead))
+    waitFor(lambda: first.sync_requests, "node 3 did not sync from the first peer")
+    second = openPeer("second peer", forgedBlockNum + thirdPeerMargin)
+    serve(first)
+    waitFor(lambda: second.sync_requests, "node 3 did not sync from the second peer")
+    source = openPeer("sync source", lastBlockNum)
+    serve(second)
+    waitFor(lambda: source.sync_requests, "node 3 did not make the third peer its sync source")
+    assert syncing.findInLog(forgedQcFailedLog.format(forgedBlockNum)) is None, "the forged QC was checked too early"
+
+    # a block above node 3's root and inside the range the first peer was asked for, with another timestamp: node 3 does
+    # not have it, and leaves the sync source in place when it arrives
+    otherBlock = bytearray(packedBlock(firstHead - 1))
+    slot, = struct.unpack_from("<I", otherBlock)
+    struct.pack_into("<I", otherBlock, 0, slot + 1)
+    first.send_block(bytes(otherBlock))
+    waitFor(lambda: source.closed, "node 3 did not close its sync source")
+    for peer in peers:
+        if not peer.closed:
+            peer.close()
 
 
 walletMgr = WalletMgr(True)
@@ -165,7 +240,7 @@ try:
         shutil.copyfile(Path(Utils.getNodeDataDir(relayNodeId, "blocks")) / name, dishonestBlocks / name)
     forgeQc(dishonestBlocks, forgedBlockNum)
 
-    Print("Start node 2, which replays the doctored block log, and node 3, which syncs from it")
+    Print("Start node 3, which syncs the doctored block log, and node 2, which replays it, unless --third-peer")
     dishonest = cluster.unstartedNodes[0]
     syncing = cluster.unstartedNodes[1]
     # node 2 takes its genesis from the block log it replays
@@ -179,8 +254,10 @@ try:
         dishonest.cmd[listen] = f"{dishonest.cmd[listen]}:{handoffRateCap}"
         # net_api_plugin lets the test remove node 2's connection once node 2 stops
         syncing.cmd += ["--p2p-peer-address", dishonestEndpoint, "--plugin", "sysio::net_api_plugin"]
-    # otherwise node 2 connects to node 3; nothing else does
-    cluster.launchUnstarted(numToLaunch=2)
+    # otherwise node 2, if started, connects to node 3; nothing else does
+    if thirdPeer:
+        cluster.unstartedNodes.remove(dishonest)
+    cluster.launchUnstarted(numToLaunch=len(cluster.unstartedNodes))
 
     forgedQcFailed = forgedQcFailedLog.format(forgedBlockNum)
     # the cluster sets connection-cleanup-period already: replace its value
@@ -204,6 +281,9 @@ try:
         # node 3 dialled node 2, so it keeps node 2's connection to reconnect: remove it, as for a peer that left
         syncing.processUrllibRequest("net", "disconnect", payload=dishonestEndpoint, exitOnError=True)
         Print("Stopped node 2 with the forged block staged on node 3, and removed its connection")
+    elif thirdPeer:
+        serveFromThirdPeer(syncing, dishonestBlocks, forgedBlockNum, relayLib,
+                           lambda blockNum: bytes.fromhex(node0.getBlock(blockNum, exitOnError=True)["id"]))
     else:
         def forgedQcRejected():
             return syncing.findInLog(forgedQcFailed) is not None and \
@@ -223,9 +303,10 @@ try:
         return syncing.getIrreversibleBlockNum() >= target
     assert Utils.waitForBool(syncedPastForgedBlock, timeout=syncTimeout), "node 3 did not sync from the honest peer"
 
-    if handoff:
+    if handoff or thirdPeer:
         assert syncing.findInLog(handoffFailedLog) is not None, \
-            "the forged QC did not fail as node 1's first block arrived"
+            "the forged QC did not fail as another peer's block arrived"
+    if handoff:
         # node 2's connection was gone before the forgery failed, and node 1 serves no block of the history (up to
         # relayLib) that node 3 should reject. A newer block node 1 relays as it catches up from node 0 can reach node 3
         # before node 3 syncs from node 1; it does not link, and node 3 rejects it.

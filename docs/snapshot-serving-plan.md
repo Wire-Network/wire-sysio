@@ -45,17 +45,17 @@ A new binary snapshot format (`v1`) with **sequential writes** and **buffered in
 
 [Footer]  (44 bytes)
   num_sections: uint32_t
-  root_hash:    char[32]  (BLAKE3 of concatenated section hashes in canonical order)
+  root_hash:    char[32]  (BLAKE3 of each section's name, row count and hash, in name order)
   index_offset: uint64_t
 ```
 
 **Key implementation details:**
 
-- **Writer (`threaded_snapshot_writer`):** Sequential single-threaded writes through a custom `hashing_streambuf` (1 MB buffer) that computes per-section BLAKE3 hashes inline. Section index written at end of file, enabling single-pass writes. Root hash computed by hashing concatenated per-section hashes in sorted order.
+- **Writer (`threaded_snapshot_writer`):** Sequential single-threaded writes through a custom `hashing_streambuf` (1 MB buffer) that computes per-section BLAKE3 hashes inline. Section index written at end of file, enabling single-pass writes. Root hash computed over each section's name, row count and hash, in name order.
 - **Reader (`threaded_snapshot_reader`):** Memory-mapped file. Reads footer to locate section index, then uses indexed lookup for O(num_sections) section access. Supports concurrent reads from multiple threads via thread-local datastream state. `madvise(MADV_DONTNEED)` releases pages after reading each section.
 - **Integrity hash writer (`integrity_hash_snapshot_writer`):** Computes the same root hash as a full snapshot write but with no file I/O. Used for periodic verification.
-- **BLAKE3 via LLVM:** Uses `llvm-c/blake3.h` bundled with LLVM (already linked). No new dependency. Internal 64 KB buffer in `blake3_encoder` coalesces small writes.
-- **`load_index()` / `validate()` separation:** Lightweight `load_index()` parses header, footer, and section index without hash verification — used for quick metadata access (e.g. chain_id extraction). Full `validate()` re-hashes all sections from the memory map.
+- **BLAKE3 library:** Uses the standalone `blake3` library from vcpkg. Internal 64 KB buffer in `blake3_encoder` coalesces small writes.
+- **Opening / `validate()` separation:** Opening a snapshot parses the header, footer, and section index, and checks the index against the root hash. `validate()` re-hashes the data of all sections from the memory map, once per reader.
 
 **Design decisions (explored and rejected alternatives):**
 
@@ -233,7 +233,7 @@ All endpoints use `api_category::snapshot_ro` and are registered during `plugin_
 ### Implementation Details
 
 - **Snapshot catalog:** `std::shared_mutex`-protected `std::map<uint32_t, snapshot_entry>` mapping block_num → metadata (block_num, block_id, block_time, root_hash, file_path, file_size).
-- **Catalog init:** On startup, scans `snapshots_dir` for `snapshot-*.bin` files. Uses `threaded_snapshot_reader::load_index()` (fast — reads footer only) + `snapshot_info()` to extract block metadata.
+- **Catalog init:** On startup, scans `snapshots_dir` for `snapshot-*.bin` files. Opens each file with `threaded_snapshot_reader` (checks the section index against the root hash, does not hash the section data) and uses `snapshot_info()` to extract block metadata. A file that cannot be opened or read is skipped.
 - **Catalog update:** Registers callback via `producer_plugin::add_snapshot_finalized_callback()`. New snapshots are automatically added to the catalog when finalized.
 - **File serving:** The download endpoint uses `conn->send_file_response()` which delegates to Beast's `http::file_body` for zero-copy file transfer. Range headers are parsed for resumable downloads.
 - **Raw handler pattern:** `add_raw_handler()` receives the `abstract_conn_ptr` directly (bypassing the `url_response_callback` layer) to support binary/file responses.
@@ -289,7 +289,7 @@ The block number is encoded as a trailing path component of the URL. If the last
 4. **Download snapshot:** Uses bounded `fc::http_client::post_to_file()` streaming to POST to
    `/v1/snapshot/download`, enforce size and disk-headroom bounds, and atomically save the response to the local
    snapshots directory.
-5. **Snapshot identity and root verification:** Uses `threaded_snapshot_reader::load_index()` to read the footer and compare the stored root hash against the advertised `root_hash`. This is a fast metadata-only check that catches download corruption. Full integrity verification (re-hashing all sections) happens during snapshot loading. The loaded head must equal the advertised block.
+5. **Snapshot identity and root verification:** Opening the file checks its section index against the root hash in the footer, which must equal the advertised `root_hash`. These checks read only metadata. It then validates the section data (re-hashing all sections) before any state is created, and startup loads it through the same reader, so the file is hashed once. A file that fails any of these checks is deleted. The loaded head must equal the advertised block.
 6. **Configuration and cadence check:** Before replay, validate table schemas, read `{ min_providers, block_spacing }` directly from KV, require enabled state and positive spacing, and classify the loaded height against that snapshot's value. After replay, read the resulting running-node startup value once. Catch up any deferred irreversible attestation verification before startup completes; continue verification while syncing if needed.
 7. **Continue normal loading:** Sets `snapshot_path` to downloaded file and `snapshot_auto_fetched = true`. No `--genesis-json` needed — snapshot contains genesis.
 
@@ -304,6 +304,7 @@ Manual `--snapshot` is the operator-trusted escape hatch and bypasses attestatio
 |-----------|--------|
 | Manual `--snapshot` | Trusted load; no attestation checks |
 | Specifically requested block differs from returned metadata | **FATAL** — rejected before download |
+| Downloaded file does not match its hashes or the advertised root hash | **FATAL** — rejected before any state is created; the file is deleted |
 | Loaded snapshot height outside its own cadence | **FATAL** — rejected before replay with state-deletion guidance |
 | Loaded snapshot head differs from endpoint metadata | **FATAL** — rejected before replay |
 | Retained reversible blocks (`reversible/fork_db.dat`) | **FATAL** — rejected before download |
@@ -402,7 +403,7 @@ replay, using the loaded snapshot's own configuration.
 ## Open Questions
 
 **Resolved:**
-- **Hash algorithm:** BLAKE3 — faster than SHA-256, uses LLVM's bundled implementation
+- **Hash algorithm:** BLAKE3 — faster than SHA-256, uses the standalone `blake3` library
 - **Snapshot format:** Single-file binary with section index at end (not tar.zst — simpler, deterministic, already 10% faster than Spring)
 - **Signing mechanism:** On-chain voting contract in `sysio.system`, not BLS aggregate signatures
   (no P2P changes; trust rests on producers that held a top-30 rank position when they voted)

@@ -30,6 +30,7 @@
 #include <future>
 #include <iomanip>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -59,6 +60,12 @@ struct transport_test_access {
    /** Construct a transport with @p resolver_start replacing the platform resolver. */
    static transport create(transport_options options, detail::resolver_start_fn resolver_start) {
       return transport(std::move(options), std::move(resolver_start));
+   }
+
+   /** Construct an asynchronous client with @p resolver_start replacing the platform resolver. */
+   static client create_client(boost::asio::any_io_executor executor, transport_options options,
+                               detail::resolver_start_fn resolver_start) {
+      return client(std::move(executor), std::move(options), std::move(resolver_start));
    }
 };
 
@@ -526,6 +533,78 @@ bool wait_until_refused(uint16_t port) {
       std::this_thread::sleep_for(1ms);
    }
    return false;
+}
+
+/**
+ * A loopback listener that accepts nothing and whose queue is full. The kernel drops every further handshake, so a
+ * connect to it waits until the caller gives up.
+ */
+class saturated_listener {
+public:
+   saturated_listener()
+      : _acceptor(_io) {
+      _acceptor.open(tcp::v4());
+      _acceptor.bind(tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+      _acceptor.listen(1);
+      constexpr size_t max_queued = 1'000;
+      while (_queued.size() < max_queued && queue_connection()) {}
+   }
+
+   saturated_listener(const saturated_listener&) = delete;
+   saturated_listener& operator=(const saturated_listener&) = delete;
+
+   /** Return the ephemeral loopback port of this listener. */
+   uint16_t port() const { return _acceptor.local_endpoint().port(); }
+
+private:
+   /** Open one more connection; false when it does not complete, because the queue is full. */
+   bool queue_connection() {
+      tcp::socket& socket = _queued.emplace_back(_io);
+      bool connected = false;
+      socket.async_connect(_acceptor.local_endpoint(),
+                           [&connected](const boost::system::error_code& error) { connected = !error; });
+      _io.restart();
+      _io.run_for(200ms);
+      if (!connected) {
+         socket.close();
+         _io.restart();
+         _io.run();
+      }
+      return connected;
+   }
+
+   boost::asio::io_context _io;
+   tcp::acceptor _acceptor;
+   std::list<tcp::socket> _queued;
+};
+
+/** Return a resolver that counts @p lookups: the first answers loopback @p first_port, later ones @p next_port. */
+fc::http::detail::resolver_start_fn moving_resolver(uint32_t& lookups, uint16_t first_port, uint16_t next_port) {
+   return [&lookups, first_port, next_port](const std::string&, const std::string&, fc::time_point,
+                                            fc::http::detail::resolver_complete_fn complete) {
+      const uint16_t port = lookups++ == 0 ? first_port : next_port;
+      const fc::http::detail::resolved_endpoint endpoint{.address = "127.0.0.1", .port = port};
+      complete(std::nullopt, {endpoint});
+      return [] {};
+   };
+}
+
+/** Return a GET request for @p target. */
+fc::http::request get_request(const std::string& target) {
+   return fc::http::request{.method = fc::http::request_method::get, .target = fc::url(target)};
+}
+
+/** Return a check that an exception carries failure kind @p kind. */
+std::function<bool(const fc::exception&)> failed_with(fc::http::failure_kind kind) {
+   return [kind](const fc::exception& error) {
+      const std::optional<fc::http::request_failure> failure = fc::http::request_failure_of(error);
+      return failure && failure->kind == kind;
+   };
+}
+
+/** Answer one request with an empty JSON object and close the connection. */
+void answer_empty_object(tcp::socket& socket, const std::atomic_bool&) {
+   write_bytes(socket, fixed_length_header(2) + "{}");
 }
 
 /** Return the URL for @p server. */
@@ -1768,6 +1847,121 @@ BOOST_AUTO_TEST_CASE(dns_cache_refresh_policy_is_preserved) {
                      fc::exception);
 }
 
+/// A connect that times out drops the address, whichever deadline ends it, unless the policy is to keep it.
+BOOST_AUTO_TEST_CASE(dns_cache_drops_an_address_that_times_out) {
+   saturated_listener hung;
+   scripted_http_server server(answer_empty_object, true, 2);
+   const fc::http::request request = get_request("http://moved.invalid/");
+   fc::http::request_options connect_bound = tls_request_options();
+   connect_bound.timeouts.connect = fc::milliseconds(200);
+   fc::http::request_options total_bound = tls_request_options();
+   total_bound.timeouts.total = fc::milliseconds(200);
+
+   const auto exercise = [&](const fc::http::request_options& first_options, fc::http::failure_kind expected) {
+      uint32_t lookups = 0;
+      fc::http::transport transport = fc::http::transport_test_access::create(
+         {.dns_cache_timeout = std::nullopt}, moving_resolver(lookups, hung.port(), server.port()));
+      BOOST_CHECK_EXCEPTION(transport.perform(request, first_options), fc::timeout_exception, failed_with(expected));
+      BOOST_CHECK_EQUAL(transport.perform(request, tls_request_options()).status, 200U);
+      BOOST_CHECK_EQUAL(lookups, 2U);
+   };
+   exercise(connect_bound, fc::http::failure_kind::timeout_connect);
+   exercise(total_bound, fc::http::failure_kind::timeout_total);
+
+   uint32_t lookups = 0;
+   fc::http::transport keeping = fc::http::transport_test_access::create(
+      {.dns_cache_timeout = std::nullopt, .refresh_dns_on_connection_failure = false},
+      moving_resolver(lookups, hung.port(), server.port()));
+   // The first request also looks the host up, so it gets the longer connect timeout.
+   BOOST_CHECK_EXCEPTION(keeping.perform(request, tls_request_options()), fc::timeout_exception,
+                         failed_with(fc::http::failure_kind::timeout_connect));
+   BOOST_CHECK_EXCEPTION(keeping.perform(request, connect_bound), fc::timeout_exception,
+                         failed_with(fc::http::failure_kind::timeout_connect));
+   BOOST_CHECK_EQUAL(lookups, 1U);
+}
+
+/// An address whose peer fails the TLS handshake or the certificate check is dropped, unless the policy is to keep it.
+BOOST_AUTO_TEST_CASE(dns_cache_drops_an_address_that_fails_tls) {
+   const fc::http::request request = get_request("https://localhost/");
+
+   const auto exercise = [&](uint16_t first_port, fc::http::failure_kind expected) {
+      https_response_server moved(tls_fixture("dns.pem"), tls_fixture("dns.key"));
+      uint32_t lookups = 0;
+      fc::http::transport transport = fc::http::transport_test_access::create(
+         {.additional_ca_file = tls_fixture("ca.pem"), .dns_cache_timeout = std::nullopt},
+         moving_resolver(lookups, first_port, moved.port()));
+      BOOST_CHECK_EXCEPTION(transport.perform(request, tls_request_options()), fc::exception, failed_with(expected));
+      BOOST_CHECK_EQUAL(transport.perform(request, tls_request_options()).status, 200U);
+      BOOST_CHECK_EQUAL(lookups, 2U);
+   };
+   https_response_server other_host(tls_fixture("ip.pem"), tls_fixture("ip.key"));
+   exercise(other_host.port(), fc::http::failure_kind::tls_hostname);
+   https_response_server expired(tls_fixture("expired.pem"), tls_fixture("expired.key"));
+   exercise(expired.port(), fc::http::failure_kind::tls_verification);
+   scripted_http_server not_tls([](tcp::socket& socket, const std::atomic_bool&) { write_bytes(socket, "not TLS"); },
+                                false);
+   exercise(not_tls.port(), fc::http::failure_kind::tls_handshake);
+   scripted_http_server silent(
+      [](tcp::socket&, const std::atomic_bool& stop) {
+         while (!stop.load())
+            std::this_thread::sleep_for(10ms);
+      },
+      false);
+   exercise(silent.port(), fc::http::failure_kind::timeout_connect);
+
+   https_response_server kept(tls_fixture("ip.pem"), tls_fixture("ip.key"));
+   https_response_server unused(tls_fixture("dns.pem"), tls_fixture("dns.key"));
+   uint32_t lookups = 0;
+   fc::http::transport keeping =
+      fc::http::transport_test_access::create({.additional_ca_file = tls_fixture("ca.pem"),
+                                               .dns_cache_timeout = std::nullopt,
+                                               .refresh_dns_on_connection_failure = false},
+                                              moving_resolver(lookups, kept.port(), unused.port()));
+   BOOST_CHECK_EXCEPTION(keeping.perform(request, tls_request_options()), fc::exception,
+                         failed_with(fc::http::failure_kind::tls_hostname));
+   // The server handles one connection, so the second request to it gets no TLS answer.
+   fc::http::request_options short_connect = tls_request_options();
+   short_connect.timeouts.connect = fc::milliseconds(200);
+   BOOST_CHECK_THROW(keeping.perform(request, short_connect), fc::timeout_exception);
+   BOOST_CHECK_EQUAL(lookups, 1U);
+}
+
+/// The caller's own cancellation is no evidence against the address, so the next request uses the same one.
+BOOST_AUTO_TEST_CASE(dns_cache_keeps_an_address_when_the_caller_cancels) {
+   saturated_listener hung;
+   uint32_t lookups = 0;
+   fc::http::transport transport =
+      fc::http::transport_test_access::create({}, moving_resolver(lookups, hung.port(), hung.port()));
+   const fc::http::request request = get_request("http://cancelled.invalid/");
+
+   // Counting polls rather than time lets the lookup finish first even on a stalled machine.
+   uint32_t polls = 0;
+   fc::http::request_options cancelled = tls_request_options();
+   cancelled.cancel_check = [&polls] { return ++polls == 3; };
+   BOOST_CHECK_THROW(transport.perform(request, cancelled), fc::canceled_exception);
+
+   fc::http::request_options short_connect = tls_request_options();
+   short_connect.timeouts.connect = fc::milliseconds(200);
+   BOOST_CHECK_THROW(transport.perform(request, short_connect), fc::timeout_exception);
+   BOOST_CHECK_EQUAL(lookups, 1U);
+}
+
+/// With a proxy the cached address is the proxy's, and a proxy that opens no tunnel is looked up again.
+BOOST_AUTO_TEST_CASE(dns_cache_drops_a_proxy_address_that_opens_no_tunnel) {
+   scripted_http_server old_proxy([](tcp::socket& socket, const std::atomic_bool&) {
+      write_bytes(socket, fixed_length_header(0, "502 Bad Gateway"));
+   });
+   scripted_http_server new_proxy(answer_empty_object);
+   uint32_t lookups = 0;
+   fc::http::transport transport = fc::http::transport_test_access::create(
+      {.proxy = "http://proxy.invalid:8080"}, moving_resolver(lookups, old_proxy.port(), new_proxy.port()));
+
+   BOOST_CHECK_EXCEPTION(transport.perform(get_request("https://origin.invalid/"), tls_request_options()),
+                         fc::exception, failed_with(fc::http::failure_kind::connect));
+   BOOST_CHECK_EQUAL(transport.perform(get_request("http://origin.invalid/"), tls_request_options()).status, 200U);
+   BOOST_CHECK_EQUAL(lookups, 2U);
+}
+
 /// Non-idempotent requests cannot opt into automatic replay.
 BOOST_AUTO_TEST_CASE(retries_require_explicit_idempotency) {
    fc::http::transport transport;
@@ -2228,6 +2422,59 @@ BOOST_AUTO_TEST_CASE(abandoned_body_is_never_reused) {
    if (failure)
       std::rethrow_exception(failure);
    BOOST_CHECK_EQUAL(connection_index.load(), 2U);
+}
+
+/// A request that fails late drops only the address it used, not the newer answer another request has stored.
+BOOST_AUTO_TEST_CASE(late_connection_failure_keeps_a_newer_dns_answer) {
+   saturated_listener hung;
+   scripted_http_server server(answer_empty_object, true, 2);
+   const fc::http::request request = get_request("http://moved.invalid/");
+   fc::http::request_options late_options = tls_request_options();
+   late_options.timeouts.connect = fc::milliseconds(800);
+   fc::http::request_options early_options = tls_request_options();
+   early_options.timeouts.connect = fc::milliseconds(200);
+
+   uint32_t lookups = 0;
+   boost::asio::io_context io;
+   fc::http::client client = fc::http::transport_test_access::create_client(
+      io.get_executor(), {}, moving_resolver(lookups, hung.port(), server.port()));
+   std::exception_ptr late_failure;
+   boost::asio::steady_timer late_done(io, std::chrono::steady_clock::time_point::max());
+   boost::asio::co_spawn(io, client.async_request(request, late_options),
+                         [&](std::exception_ptr operation_failure, fc::http::response) {
+                            late_failure = std::move(operation_failure);
+                            late_done.expires_at(std::chrono::steady_clock::time_point::min());
+                         });
+
+   std::exception_ptr failure;
+   boost::asio::co_spawn(
+      io,
+      [&]() -> boost::asio::awaitable<void> {
+         boost::asio::steady_timer late_connecting(io, 100ms);
+         co_await late_connecting.async_wait(boost::asio::use_awaitable);
+         BOOST_REQUIRE_EQUAL(lookups, 1U);
+
+         bool early_timed_out = false;
+         try {
+            (void)co_await client.async_request(request, early_options);
+         } catch (const fc::timeout_exception&) {
+            early_timed_out = true;
+         }
+         BOOST_CHECK(early_timed_out);
+         BOOST_CHECK_EQUAL((co_await client.async_request(request, tls_request_options())).status, 200U);
+         BOOST_CHECK_EQUAL(lookups, 2U);
+         BOOST_CHECK(!late_failure);
+
+         boost::system::error_code ignored;
+         co_await late_done.async_wait(boost::asio::redirect_error(boost::asio::use_awaitable, ignored));
+         BOOST_CHECK(late_failure);
+         BOOST_CHECK_EQUAL((co_await client.async_request(request, tls_request_options())).status, 200U);
+         BOOST_CHECK_EQUAL(lookups, 2U);
+      },
+      [&](std::exception_ptr operation_failure) { failure = std::move(operation_failure); });
+   io.run();
+   if (failure)
+      std::rethrow_exception(failure);
 }
 
 /// A failed header attempt must not finalize metrics before a retry succeeds.

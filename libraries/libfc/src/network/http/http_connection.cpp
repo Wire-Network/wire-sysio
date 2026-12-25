@@ -166,18 +166,15 @@ client_impl::target_info client_impl::normalize_target(const url& target) {
 
 asio::awaitable<void> client_impl::connect_tcp(const std::shared_ptr<connection_state>& connection,
                                                connection_state::tcp_stream& stream,
-                                               const std::vector<tcp::endpoint>& endpoints, const std::string& host,
-                                               const std::string& service, std::optional<operation_deadline> deadline,
+                                               const std::vector<tcp::endpoint>& endpoints,
+                                               std::optional<operation_deadline> deadline,
                                                const std::shared_ptr<request_control>& control) {
    auto cancel_guard = begin_operation(connection, stream, deadline, control);
    error_code error;
    (void)co_await stream.async_connect(endpoints, asio::redirect_error(asio::use_awaitable, error));
    throw_if_operation_failed(error, deadline, control);
-   if (error) {
-      if (options.refresh_dns_on_connection_failure)
-         dns_cache.erase(host + "|" + service);
+   if (error)
       throw transport_failure(failure_kind::connect, "Failed to connect: " + error.message(), true);
-   }
 }
 
 asio::awaitable<void> client_impl::establish_proxy_tunnel(const std::shared_ptr<connection_state>& connection,
@@ -227,21 +224,33 @@ client_impl::create_connection(const target_info& target, const request_options&
 
    const auto connect_host = proxy_host.value_or(target.host);
    const auto connect_service = proxy_service.value_or(target.service);
-   const auto endpoints = co_await resolve(connect_host, connect_service, connect_deadline, control);
+   const dns_answer endpoints = co_await resolve(connect_host, connect_service, connect_deadline, control);
+   try {
+      co_return co_await connect_network(target, policy, *endpoints, connect_deadline, control);
+   } catch (const transport_failure& failure) {
+      // A cancelled attempt is no evidence against the address. Matching the answer keeps a newer one that another
+      // request stored while this one was failing.
+      if (options.refresh_dns_on_connection_failure && failure.kind != failure_kind::cancelled)
+         std::erase_if(dns_cache, [&endpoints](const auto& entry) { return entry.second.endpoints == endpoints; });
+      throw;
+   }
+}
 
+asio::awaitable<std::shared_ptr<connection_state>> client_impl::connect_network(
+   const target_info& target, const request_options& policy, const std::vector<tcp::endpoint>& endpoints,
+   std::optional<operation_deadline> connect_deadline, const std::shared_ptr<request_control>& control) {
    if (!target.tls) {
       auto connection = std::make_shared<connection_state>(
          connection_state::stream_variant{std::make_unique<connection_state::tcp_stream>(strand)});
       auto& stream = *std::get<std::unique_ptr<connection_state::tcp_stream>>(connection->stream);
-      co_await connect_tcp(connection, stream, endpoints, connect_host, connect_service, connect_deadline, control);
+      co_await connect_tcp(connection, stream, endpoints, connect_deadline, control);
       co_return connection;
    }
 
    auto connection = std::make_shared<connection_state>(
       connection_state::stream_variant{std::make_unique<connection_state::tls_stream>(strand, tls_context)});
    auto& stream = *std::get<std::unique_ptr<connection_state::tls_stream>>(connection->stream);
-   co_await connect_tcp(connection, stream.next_layer(), endpoints, connect_host, connect_service, connect_deadline,
-                        control);
+   co_await connect_tcp(connection, stream.next_layer(), endpoints, connect_deadline, control);
    if (proxy_host) {
       co_await establish_proxy_tunnel(connection, stream.next_layer(), target, policy, connect_deadline, control);
    }

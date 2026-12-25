@@ -1,9 +1,12 @@
 #pragma once
 #include <fc/variant.hpp>
 #include <fc/filesystem.hpp>
+#include <fc/scoped_exit.hpp>
 #include <fc/time.hpp>
 #include <fc/utility.hpp>
 #include <fc/exception/exception.hpp>
+
+#include <ranges>
 
 #define DEFAULT_MAX_RECURSION_DEPTH 200
 
@@ -61,6 +64,8 @@ namespace fc
             return to_string( variant(v), yield );
          }
 
+         /// `v` as JSON, or a text naming its type if that fails or passes `deadline`. The deadline is checked before
+         /// each value converted to a variant with a to_variant overload, and while the JSON is written.
          template<typename T>
          static std::string to_log_string( const T& v, const fc::time_point& deadline = fc::time_point::now() + fc::exception::format_time_limit, const uint64_t max_len = max_length_limit )
          {
@@ -69,10 +74,34 @@ namespace fc
                   FC_CHECK_DEADLINE(deadline);
                   FC_ASSERT(s <= max_len);
                };
+               const fc::yield_function_t conversion_yield = [&]() { FC_CHECK_DEADLINE(deadline); };
+               const fc::scoped_set_value scope( detail::variant_yield, &conversion_yield );
                return to_string( variant(v), yield );
             } catch (...) {
                return std::string("Unable to convert ") + typeid(T).name() + " to JSON";
             }
+         }
+
+         /// Characters of a list that to_limited_log_string gives before it only counts the elements left.
+         static constexpr size_t max_log_list_size = 1024;
+
+         /// The elements of `list` as to_log_string gives them, in brackets. Elements that start past max_log_list_size
+         /// characters are counted instead, as in `["a","b"] and 3 more`.
+         template<std::ranges::forward_range List>
+         static std::string to_limited_log_string( List&& list )
+         {
+            std::string text = "[";
+            auto item = std::ranges::begin( list );
+            const auto end = std::ranges::end( list );
+            for( ; item != end && text.size() < max_log_list_size; ++item ) {
+               if( text.size() > 1 )
+                  text += ',';
+               text += to_log_string( *item, fc::time_point::maximum() );
+            }
+            text += ']';
+            if( const auto left = std::ranges::distance( item, end ); left > 0 )
+               text += fmt::format( " and {} more", left );
+            return text;
          }
 
          template<typename T>

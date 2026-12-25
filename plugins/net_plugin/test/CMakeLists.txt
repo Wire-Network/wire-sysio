@@ -21,6 +21,6 @@ add_executable( test_net_plugin
         sync_ahead_unittest.cpp
         main.cpp
 )
-target_link_libraries( test_net_plugin net_plugin sysio_testing sysio_chain_wrap )
+target_link_libraries( test_net_plugin net_plugin sysio_testing sysio_chain_wrap ${CMAKE_DL_LIBS} )
 target_include_directories( test_net_plugin PRIVATE ${CMAKE_SOURCE_DIR}/tests )
 add_p_test(NAME test_net_plugin PORT_LEASE COMMAND plugins/net_plugin/test/test_net_plugin)

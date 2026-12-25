@@ -8,7 +8,7 @@ the claims, and a raw session in good standing, the witness, records what the no
   witness only the blocks that were less than 30 seconds old when it synced them.
 
 * ``unasked_blocks``: a node catching up to LIB keeps a peer that sends it blocks it did not ask for and cannot link
-  yet.
+  yet, as many as the peer's limit, and closes it when it goes on past the limit.
 
 Then, on the producer and on the relay:
 
@@ -48,8 +48,9 @@ RECENT_BLOCK_SECONDS = 30
 # Age of the chain when the relay joins: blocks on both sides of RECENT_BLOCK_SECONDS.
 LATE_RELAY_BLOCKS = (RECENT_BLOCK_SECONDS + 10) * SLOTS_PER_SECOND
 PRODUCTION_TIMEOUT_SECONDS = 90
-# Blocks a peer sends unasked, and the time between them: more than block_status_monitor's 13 windows of 2 ms.
-UNASKED_BLOCKS = 30
+# Blocks a peer may send unasked: those of RECENT_BLOCK_SECONDS. As many again are more than the 13 rejected blocks,
+# 2 ms or more apart, that block_status_monitor allows.
+UNASKED_BLOCKS = RECENT_BLOCK_SECONDS * SLOTS_PER_SECOND
 UNASKED_BLOCK_GAP_SECONDS = 0.005
 # Long enough for the node to act on a session it was going to close.
 SETTLE_SECONDS = 2
@@ -179,7 +180,8 @@ def run_sends_while_syncing(name, node, p2p_port, chain_id):
 
 
 def run_unasked_blocks(node, p2p_port, chain_id, blocks):
-    """The node, waiting for the peer it syncs from, keeps another peer that sends it blocks, the last of blocks."""
+    """The node, waiting for the peer it syncs from, keeps another peer that sends it blocks, the last of blocks, up to
+    the limit, and closes it past the limit."""
     root_id = irreversible_id(node)
     source = open_incoming(p2p_port, chain_id, "behind: sync source", fork_db_root_id=root_id)
     sender = open_incoming(p2p_port, chain_id, "behind: block sender", fork_db_root_id=root_id)
@@ -187,11 +189,17 @@ def run_unasked_blocks(node, p2p_port, chain_id, blocks):
     source.send_lib_sync_notice(claimed_id(blocks[-1][0]))
     assert run_peers_until(peers, lambda: source.sync_requests, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
         "behind: node did not start syncing"
-    for _, _, packed_block in blocks[-UNASKED_BLOCKS:]:
-        sender.send_block(packed_block)
-        time.sleep(UNASKED_BLOCK_GAP_SECONDS)
-    run_peers_until(peers, lambda: sender.closed, time.monotonic() + SETTLE_SECONDS)
-    assert not sender.closed, "behind: node closed a peer that sent blocks it did not ask for"
+
+    def send_blocks():
+        for _, _, packed_block in blocks[-UNASKED_BLOCKS:]:
+            sender.send_block(packed_block)
+            time.sleep(UNASKED_BLOCK_GAP_SECONDS)
+        run_peers_until(peers, lambda: sender.closed, time.monotonic() + SETTLE_SECONDS)
+
+    send_blocks()
+    assert not sender.closed, "behind: node closed a peer within the limit of blocks it did not ask for"
+    send_blocks()
+    assert sender.closed, "behind: node kept a peer past the limit of blocks it did not ask for"
     for peer in peers:
         if not peer.closed:
             peer.close()
