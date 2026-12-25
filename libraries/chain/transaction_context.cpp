@@ -55,7 +55,7 @@ namespace sysio::chain {
                                              const fc::microseconds& max_transaction_time_subjective,
                                              bool explicit_billed_cpu_time,
                                              const accounts_billing_t& prev_accounts_billing,
-                                             const cpu_usage_t& billed_cpu_us
+                                             const cpu_usage_t& billed_cpu
                                              )
    :control(c)
    ,packed_trx(t)
@@ -72,50 +72,9 @@ namespace sysio::chain {
    ,max_transaction_time_subjective(max_transaction_time_subjective)
    ,explicit_billed_cpu_time(explicit_billed_cpu_time)
    ,prev_accounts_billing(prev_accounts_billing)
-   ,billed_cpu_us(billed_cpu_us)
+   ,billed_cpu_us(billed_cpu)
    ,pseudo_start(s)
    {
-      initialize();
-
-      if(auto dm_logger = control.get_deep_mind_logger(is_transient())) {
-         dm_logger->on_start_transaction();
-      }
-   }
-
-   void transaction_context::reset() {
-      undo();
-      auto net_usage = trace->net_usage; // doesn't change during execution
-      *trace = transaction_trace{}; // reset trace
-      trace->net_usage = net_usage;
-      initialize();
-      // reset() runs only on the sys-vm-oc tier-up interrupt retry, which re-runs exec() but NOT
-      // init_for_input_trx. The undo() above reverted the dedup record made in init_for_input_trx,
-      // so it must be re-issued here under the freshly-initialized undo session -- otherwise an
-      // interrupting validator silently drops this transaction from its dedup set (diverging the
-      // integrity hash from non-interrupting nodes, and letting a still-unexpired resubmission
-      // double-execute). Gated exactly as the original record: input and non-transient.
-      if (is_input && !is_transient())
-         record_transaction(packed_trx.id(), packed_trx.get_transaction().expiration);
-      if (!explicit_billed_cpu_time)
-         billed_cpu_us.clear();
-      trx_blk_context = trx_block_context{};
-      transaction_timer.stop();
-      if (paused_timer) {
-         resume_billing_timer();
-      } else {
-         transaction_timer.start(active_deadline);
-      }
-
-      executed_action_receipts = action_digests_t{};
-      // accounts_billing should only be updated in init(), not updated during transaction execution. Receiver
-      // entries are billed after execution, so the retry starts them over.
-      validate_ram_usage.clear();
-      frames.clear();
-      receiver_entries.clear();
-      inline_bytes = 0;
-   }
-
-   void transaction_context::initialize() {
       if (!control.skip_db_sessions() && !is_read_only()) {
          undo_session.emplace(control.mutable_db());
       }
@@ -135,6 +94,11 @@ namespace sysio::chain {
          trace->total_cpu_usage_us = billed_cpu_sum();
       } else {
          billed_cpu_us.reserve(trx.total_actions());
+      }
+
+      // Logged once per transaction: has_undo() is false with a deep-mind logger, so no interrupt causes a second run.
+      if(auto dm_logger = control.get_deep_mind_logger(is_transient())) {
+         dm_logger->on_start_transaction();
       }
    }
 
@@ -356,62 +320,50 @@ namespace sysio::chain {
 
       trace->action_traces.reserve(trx.actions.size());
 
-      for (int oc_retry = 0; oc_retry < 2; ++oc_retry) { // interrupt_oc_exception can only happen once
+      size_t idx = 0;
+
+      for (const auto& act : trx.actions) {
+         schedule_action(act, act.account, 0, 0);
+         add_trace_net(idx);
+         ++idx;
+      }
+
+      auto& action_traces = trace->action_traces;
+      const uint32_t num_original_actions_to_execute = action_traces.size();
+      assert(num_original_actions_to_execute == idx);
+      for (uint32_t i = 1; i <= num_original_actions_to_execute; ++i) {
+         action_start = fc::time_point::now();
+         const auto& act = action_traces[i - 1].act;
+         auto _ = fc::make_scoped_exit(
+            [this, org_code=billing_timer_exception_code, org_reason=tx_cpu_usage_reason]() {
+               billing_timer_exception_code = org_code;
+               tx_cpu_usage_reason = org_reason;
+            });
+         const account_name payer = act.payer();
+         const auto& b = accounts_billing[payer];
+         set_billing_deadline(payer, b.cpu_limit_us, b.cpu_greylisted, action_start);
+         if (enforce_deadline)
+            checktime(); // Fail early if deadline already exceeded
          try {
-            size_t idx = 0;
-
-            for (const auto& act : trx.actions) {
-               schedule_action(act, act.account, 0, 0);
-               add_trace_net(idx);
-               ++idx;
-            }
-
-            auto& action_traces = trace->action_traces;
-            const uint32_t num_original_actions_to_execute = action_traces.size();
-            assert(num_original_actions_to_execute == idx);
-            for (uint32_t i = 1; i <= num_original_actions_to_execute; ++i) {
-               action_start = fc::time_point::now();
-               const auto& act = action_traces[i - 1].act;
-               auto _ = fc::make_scoped_exit(
-                  [this, org_code=billing_timer_exception_code, org_reason=tx_cpu_usage_reason]() {
-                     billing_timer_exception_code = org_code;
-                     tx_cpu_usage_reason = org_reason;
-                  });
-               const account_name payer = act.payer();
-               const auto& b = accounts_billing[payer];
-               set_billing_deadline(payer, b.cpu_limit_us, b.cpu_greylisted, action_start);
-               if (enforce_deadline)
-                  checktime(); // Fail early if deadline already exceeded
-               try {
-                  execute_action(i, 0);
-               } catch (const fc::exception& e) {
-                  if (!explicit_billed_cpu_time && e.code() != interrupt_oc_exception::code_value) {
-                     // clamp to 0 due to possible clock skew
-                     auto billed_time = std::max(fc::time_point::now() - action_start, fc::microseconds(0));
-                     assert(billed_cpu_us.size() == i-1);
-                     billed_cpu_us.emplace_back(billed_time.count());
-                  }
-                  throw;
-               }
-               if (enforce_deadline)
-                  transaction_timer.stop();
+            execute_action(i, 0);
+         } catch (const fc::exception& e) {
+            if (!explicit_billed_cpu_time) {
                // clamp to 0 due to possible clock skew
                auto billed_time = std::max(fc::time_point::now() - action_start, fc::microseconds(0));
-               if (explicit_billed_cpu_time) {
-                  action_traces[i - 1].cpu_usage_us = billed_cpu_us[i - 1];
-               } else {
-                  assert(billed_cpu_us.size() == i-1);
-                  billed_cpu_us.emplace_back(billed_time.count()); // will be updated to include trx time in finalize
-               }
-            }
-
-            break; // only loop on interrupt_oc_exception
-         } catch(const fc::exception& e) {
-            if (oc_retry == 0 && e.code() == interrupt_oc_exception::code_value) {
-               reset();
-               continue;
+               assert(billed_cpu_us.size() == i-1);
+               billed_cpu_us.emplace_back(billed_time.count());
             }
             throw;
+         }
+         if (enforce_deadline)
+            transaction_timer.stop();
+         // clamp to 0 due to possible clock skew
+         auto billed_time = std::max(fc::time_point::now() - action_start, fc::microseconds(0));
+         if (explicit_billed_cpu_time) {
+            action_traces[i - 1].cpu_usage_us = billed_cpu_us[i - 1];
+         } else {
+            assert(billed_cpu_us.size() == i-1);
+            billed_cpu_us.emplace_back(billed_time.count()); // will be updated to include trx time in finalize
          }
       }
 
