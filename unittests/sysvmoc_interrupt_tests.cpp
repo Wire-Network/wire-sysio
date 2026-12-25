@@ -1,3 +1,4 @@
+#include <sysio/chain/wast_to_wasm.hpp>
 #include <sysio/testing/tester.hpp>
 #include <test_contracts.hpp>
 #include <test_utils.hpp>
@@ -249,6 +250,124 @@ BOOST_AUTO_TEST_CASE( oc_compile_failure_does_not_interrupt ) { try {
 
    const auto post_count = t.control->get_wasm_interface().get_sys_vm_oc_compile_interrupt_count();
    BOOST_TEST( post_count == pre_count );
+
+   t.produce_block();
+   BOOST_REQUIRE_EQUAL( t.validate(), true );
+#endif
+} FC_LOG_AND_RETHROW() }
+
+#ifdef SYSIO_SYS_VM_OC_RUNTIME_ENABLED
+namespace {
+
+// Counts the action name down to zero.
+const char countdown_wast[] = R"=====(
+(module
+ (func (export "apply") (param i64 i64 i64)
+  (local i64)
+  (set_local 3 (get_local 2))
+  (block
+   (loop
+    (br_if 1 (i64.eqz (get_local 3)))
+    (set_local 3 (i64.sub (get_local 3) (i64.const 1)))
+    (br 0)
+   )
+  )
+ )
+)
+)=====";
+
+/// The countdown contract with a one byte custom section `tag`: the same behavior under a code hash of its own.
+std::vector<uint8_t> countdown_wasm(char tag) {
+   std::vector<uint8_t> wasm = wast_to_wasm(countdown_wast);
+   const uint8_t custom_section[] = { 0x00, 0x02, 0x01, static_cast<uint8_t>(tag) };
+   wasm.insert(wasm.end(), std::begin(custom_section), std::end(custom_section));
+   return wasm;
+}
+
+/// Pushes `trx` with its CPU billed explicitly, as a node applying a block does: the path on which a completed
+/// sys-vm-oc compile interrupts the action still running the code on the base runtime.
+void push_explicitly_billed(base_tester& t, signed_transaction&& trx) {
+   const auto total_actions = trx.total_actions();
+   auto ptrx = std::make_shared<packed_transaction>(std::move(trx));
+   auto fut = transaction_metadata::start_recover_keys(std::move(ptrx), t.control->get_thread_pool(), t.get_chain_id(),
+                                                       fc::microseconds::maximum(),
+                                                       transaction_metadata::trx_type::input);
+   cpu_usage_t billed_cpu_us;
+   billed_cpu_us.insert(billed_cpu_us.end(), total_actions, 1000u);
+   auto res = t.control->test_push_transaction(fut.get(), fc::time_point::now() + fc::seconds(60), fc::seconds(60),
+                                               billed_cpu_us, /*explicit_bill*/ true);
+   if(res->except_ptr)
+      std::rethrow_exception(res->except_ptr);
+   if(res->except)
+      throw *res->except;
+}
+
+/// Countdown length that keeps the base runtime busy for about `target`, measured without tier-up.
+uint64_t countdown_for(fc::microseconds target) {
+   savanna_tester t;
+   t.create_account("calibrate"_n);
+   t.set_code("calibrate"_n, countdown_wasm('C'));
+   t.produce_block();
+   for(uint64_t count = 1 << 16;; count *= 2) {
+      signed_transaction trx;
+      trx.actions.push_back({{{"calibrate"_n, config::active_name}}, "calibrate"_n, name(count), {}});
+      t.set_transaction_headers(trx);
+      trx.sign(t.get_private_key("calibrate"_n, "active"), t.get_chain_id());
+      const fc::time_point start = fc::time_point::now();
+      push_explicitly_billed(t, std::move(trx));
+      const fc::microseconds elapsed = fc::time_point::now() - start;
+      if(elapsed >= fc::milliseconds(100))
+         return count * static_cast<uint64_t>(target.count()) / static_cast<uint64_t>(elapsed.count());
+      t.produce_block();
+   }
+}
+
+} // namespace
+#endif
+
+// One transaction runs two contracts that have no sys-vm-oc code yet. The first contract's compile completes while its
+// action runs and restarts the transaction; the second one's completes during the restart and must not interrupt it
+// again. The block applies on the producing node and on the validator.
+BOOST_AUTO_TEST_CASE( oc_interrupt_two_contracts_in_one_trx ) { try {
+#ifdef SYSIO_SYS_VM_OC_RUNTIME_ENABLED
+   fc::temp_directory tempdir;
+   constexpr bool use_genesis = true;
+   savanna_validating_tester t(
+      tempdir,
+      [&](controller::config& cfg) {
+         if (cfg.wasm_runtime != wasm_interface::vm_type::sys_vm_oc)
+            cfg.sysvmoc_tierup = chain::wasm_interface::vm_oc_enable::oc_all;
+      },
+      use_genesis
+   );
+   if( t.get_config().wasm_runtime == wasm_interface::vm_type::sys_vm_oc ) {
+      return; // sys-vm-oc does not tier up; no interrupt path (see wasm_interrupt_test)
+   }
+   t.execute_setup_policy( setup_policy::full );
+   t.produce_block();
+
+   // Long enough on the base runtime for a compile of this small module to complete, which interrupts no earlier
+   // than 500 ms after the compile is queued.
+   const uint64_t count = countdown_for(fc::seconds(2));
+
+   t.create_accounts({"counta"_n, "countb"_n});
+   t.set_code("counta"_n, countdown_wasm('A'));
+   t.set_code("countb"_n, countdown_wasm('B'));
+   t.produce_block();
+
+   const auto pre_count = t.control->get_wasm_interface().get_sys_vm_oc_compile_interrupt_count();
+
+   signed_transaction trx;
+   trx.actions.push_back({{{"counta"_n, config::active_name}}, "counta"_n, name(count), {}});
+   trx.actions.push_back({{{"countb"_n, config::active_name}}, "countb"_n, name(count), {}});
+   t.set_transaction_headers(trx);
+   trx.sign(t.get_private_key("counta"_n, "active"), t.get_chain_id());
+   trx.sign(t.get_private_key("countb"_n, "active"), t.get_chain_id());
+   push_explicitly_billed(t, std::move(trx));
+
+   // The first compile interrupted the transaction; the second did not.
+   const auto post_count = t.control->get_wasm_interface().get_sys_vm_oc_compile_interrupt_count();
+   BOOST_TEST(post_count == pre_count + 1);
 
    t.produce_block();
    BOOST_REQUIRE_EQUAL( t.validate(), true );

@@ -38,6 +38,8 @@ struct code_compilation_result_message {
    unsigned apply_offset;
    int starting_memory_pages;
    unsigned initdata_prologue_size;
+   uint64_t max_frame_bytes;        // largest native stack frame of the module's functions
+   uint64_t data_end;               // end in linear memory of the data segment that ends last
    fc::time_point queued_time;      // when compilation was queued to begin
    //Two sent fds: 1) wasm code, 2) initial memory snapshot
 };
@@ -70,7 +72,7 @@ FC_REFLECT(sysio::chain::sysvmoc::initalize_response_message, (error_message))
 FC_REFLECT(sysio::chain::sysvmoc::code_tuple, (code_id)(vm_version))
 FC_REFLECT(sysio::chain::sysvmoc::compile_wasm_message, (log_level)(receiver)(code)(queued_time)(limits))
 FC_REFLECT(sysio::chain::sysvmoc::evict_wasms_message, (codes))
-FC_REFLECT(sysio::chain::sysvmoc::code_compilation_result_message, (start)(apply_offset)(starting_memory_pages)(initdata_prologue_size)(queued_time))
+FC_REFLECT(sysio::chain::sysvmoc::code_compilation_result_message, (start)(apply_offset)(starting_memory_pages)(initdata_prologue_size)(max_frame_bytes)(data_end)(queued_time))
 FC_REFLECT(sysio::chain::sysvmoc::compilation_result_unknownfailure, )
 FC_REFLECT(sysio::chain::sysvmoc::compilation_result_toofull, )
 FC_REFLECT(sysio::chain::sysvmoc::wasm_compilation_result_message, (code)(result)(cache_free_bytes)(queued_time))

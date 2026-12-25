@@ -1,8 +1,11 @@
 #include <array>
+#include <chrono>
 #include <map>
+#include <thread>
 #include <utility>
 
 #include <sysio/chain/abi_serializer.hpp>
+#include <sysio/chain/account_object.hpp>
 #include <sysio/chain/code_object.hpp>
 #include <sysio/chain/exceptions.hpp>
 #include <sysio/chain/global_property_object.hpp>
@@ -2806,6 +2809,336 @@ BOOST_AUTO_TEST_CASE_TEMPLATE( setcode_replacement_evicts_cached_code, T, valida
    }
    BOOST_REQUIRE_GE(chain.last_irreversible_block_num(), replacing_block);
    BOOST_TEST(!is_cached(replaced_hash));
+} FC_LOG_AND_RETHROW()
+
+BOOST_AUTO_TEST_SUITE_END()
+
+// Every runtime gives a transaction the same outcome.
+BOOST_AUTO_TEST_SUITE(wasm_runtime_parity_tests)
+
+namespace {
+
+// Data segments that end past the module's initial memory: instantiation traps on every apply.
+const char data_past_initial_memory_wast[] = R"=====(
+(module
+ (memory 0)
+ (data (i32.const 0) "x")
+ (func (export "apply") (param i64 i64 i64))
+)
+)=====";
+
+const char data_past_initial_memory_then_grow_wast[] = R"=====(
+(module
+ (memory 0)
+ (data (i32.const 0) "x")
+ (func (export "apply") (param i64 i64 i64)
+  (drop (grow_memory (i32.const 1)))
+  (drop (i32.load8_u (i32.const 0)))
+ )
+)
+)=====";
+
+const char empty_data_past_initial_memory_wast[] = R"=====(
+(module
+ (memory 0)
+ (data (i32.const 1) "")
+ (func (export "apply") (param i64 i64 i64))
+)
+)=====";
+
+// Data segments that end at the initial memory's end.
+const char empty_data_at_initial_memory_end_wast[] = R"=====(
+(module
+ (memory 1)
+ (data (i32.const 65536) "")
+ (func (export "apply") (param i64 i64 i64))
+)
+)=====";
+
+const char data_at_initial_memory_end_wast[] = R"=====(
+(module
+ (memory 1)
+ (data (i32.const 65535) "x")
+ (func (export "apply") (param i64 i64 i64)
+  (if (i32.ne (i32.load8_u (i32.const 65535)) (i32.const 120)) (then (unreachable)))
+ )
+)
+)=====";
+
+// (module (global $g (mut i32) (i32.const 0)) (export "g" (global $g))
+//         (func (export "apply") (param i64 i64 i64) (set_global $g (i32.const 1))))
+// As binary: the WAST parser refuses to export a mutable global.
+const std::vector<uint8_t> export_mutable_global_wasm = {
+   0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00,
+   0x01, 0x07, 0x01, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00,                            // type: (i64, i64, i64) -> ()
+   0x03, 0x02, 0x01, 0x00,                                                          // one function of type 0
+   0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b,                                  // global: mut i32 = 0
+   0x07, 0x0d, 0x02, 0x05, 'a', 'p', 'p', 'l', 'y', 0x00, 0x00, 0x01, 'g', 0x03, 0x00, // export "apply" and "g"
+   0x0a, 0x08, 0x01, 0x06, 0x00, 0x41, 0x01, 0x24, 0x00, 0x0b                       // set_global 0 (i32.const 1)
+};
+
+/// Appends `value` to `out` as an unsigned LEB128 of `width` bytes, padded as the binary format allows.
+void append_leb128(std::vector<uint8_t>& out, uint32_t value, size_t width = 0) {
+   size_t written = 0;
+   do {
+      uint8_t byte = value & 0x7f;
+      value >>= 7;
+      ++written;
+      if(value || written < width)
+         byte |= 0x80;
+      out.push_back(byte);
+   } while(value || written < width);
+}
+
+/// Appends a section with `id` and `payload` to `wasm`.
+void append_section(std::vector<uint8_t>& wasm, uint8_t id, const std::vector<uint8_t>& payload) {
+   wasm.push_back(id);
+   append_leb128(wasm, payload.size());
+   wasm.insert(wasm.end(), payload.begin(), payload.end());
+}
+
+/// Appends `name` to `out` as a length-prefixed byte string.
+void append_name(std::vector<uint8_t>& out, std::string_view name) {
+   append_leb128(out, name.size());
+   out.insert(out.end(), name.begin(), name.end());
+}
+
+/// A module whose function 0 is apply with `body` (no locals, without the final end), with one memory page,
+/// `extra_exports` after apply, `data` as its data section payload if any, and a custom section named `custom_name` if
+/// not empty.
+std::vector<uint8_t> make_apply_module(const std::vector<uint8_t>& body,
+                                       const std::vector<std::string>& extra_exports = {},
+                                       const std::vector<uint8_t>& data = {}, std::string_view custom_name = {}) {
+   std::vector<uint8_t> wasm = { 0x00, 'a', 's', 'm', 0x01, 0x00, 0x00, 0x00 };
+   append_section(wasm, 1, { 0x01, 0x60, 0x03, 0x7e, 0x7e, 0x7e, 0x00 }); // (i64, i64, i64) -> ()
+   append_section(wasm, 3, { 0x01, 0x00 });
+   append_section(wasm, 5, { 0x01, 0x00, 0x01 });
+   std::vector<uint8_t> exports;
+   append_leb128(exports, 1 + extra_exports.size());
+   append_name(exports, "apply");
+   exports.insert(exports.end(), { 0x00, 0x00 });
+   for(const std::string& name : extra_exports) {
+      append_name(exports, name);
+      exports.insert(exports.end(), { 0x00, 0x00 });
+   }
+   append_section(wasm, 7, exports);
+   std::vector<uint8_t> function = { 0x00 };
+   function.insert(function.end(), body.begin(), body.end());
+   function.push_back(0x0b);
+   std::vector<uint8_t> code = { 0x01 };
+   append_leb128(code, function.size());
+   code.insert(code.end(), function.begin(), function.end());
+   append_section(wasm, 10, code);
+   if(!data.empty())
+      append_section(wasm, 11, data);
+   if(!custom_name.empty()) {
+      std::vector<uint8_t> custom;
+      append_name(custom, custom_name);
+      custom.push_back(0x2a);
+      append_section(wasm, 0, custom);
+   }
+   return wasm;
+}
+
+/// Traps unless the i32 on the stack is 42: i32.const 42, i32.ne, if, unreachable, end.
+constexpr std::array<uint8_t, 7> trap_unless_42 = { 0x41, 0x2a, 0x47, 0x04, 0x40, 0x00, 0x0b };
+
+/// Pushes an action with no data and no name to `account`, in a block of its own.
+template<typename T>
+void push_empty_action(T& chain, account_name account) {
+   chain.produce_block();
+   signed_transaction trx;
+   trx.actions.push_back({{{account, config::active_name}}, account, name(), {}});
+   chain.set_transaction_headers(trx);
+   trx.sign(chain.get_private_key(account, "active"), chain.get_chain_id());
+   chain.push_transaction(trx);
+}
+
+#ifdef SYSIO_SYS_VM_OC_RUNTIME_ENABLED
+/// A validating tester that tiers every account's code up to sys-vm-oc, unless sys-vm-oc is the base runtime.
+struct oc_tierup_tester {
+   fc::temp_directory tempdir;
+   savanna_validating_tester chain{tempdir,
+                                   [](controller::config& cfg) {
+                                      if(cfg.wasm_runtime != wasm_interface::vm_type::sys_vm_oc)
+                                         cfg.sysvmoc_tierup = wasm_interface::vm_oc_enable::oc_all;
+                                   },
+                                   true};
+   oc_tierup_tester() {
+      chain.execute_setup_policy(setup_policy::full);
+      chain.produce_block();
+   }
+};
+
+/// Calls `push`, which runs code of `account`, until tier-up has compiled that code, then once more: the call that
+/// finds the compiled code and the last one run it on sys-vm-oc. On sys-vm-oc as the base runtime every call does.
+template<typename F>
+void push_across_oc_tierup(validating_tester& chain, account_name account, F&& push) {
+   push();
+   if(chain.get_config().wasm_runtime != wasm_interface::vm_type::sys_vm_oc) {
+      const digest_type code_hash = chain.control->db().get<account_metadata_object, by_name>(account).code_hash;
+      const fc::time_point deadline = fc::time_point::now() + fc::seconds(60);
+      while(!chain.control->get_wasm_interface().is_sys_vm_oc_tierup_compiled(code_hash)) {
+         BOOST_REQUIRE_MESSAGE(fc::time_point::now() < deadline, "sys-vm-oc did not compile the code");
+         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+         push();
+      }
+   }
+   push();
+}
+#endif
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE_TEMPLATE( data_beyond_initial_memory, T, validating_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"datainit"_n});
+   chain.produce_block();
+
+   for(const char* wast : {data_past_initial_memory_wast, data_past_initial_memory_then_grow_wast,
+                           empty_data_past_initial_memory_wast}) {
+      chain.set_code("datainit"_n, wast);
+      BOOST_CHECK_THROW(push_empty_action(chain, "datainit"_n), wasm_execution_error);
+      BOOST_CHECK_THROW(push_empty_action(chain, "datainit"_n), wasm_execution_error);
+   }
+   for(const char* wast : {empty_data_at_initial_memory_end_wast, data_at_initial_memory_end_wast}) {
+      chain.set_code("datainit"_n, wast);
+      push_empty_action(chain, "datainit"_n);
+      push_empty_action(chain, "datainit"_n);
+   }
+} FC_LOG_AND_RETHROW()
+
+#ifdef SYSIO_SYS_VM_OC_RUNTIME_ENABLED
+BOOST_AUTO_TEST_CASE( data_beyond_initial_memory_oc_tierup ) try {
+   oc_tierup_tester t;
+   t.chain.create_accounts({"datainit"_n});
+   t.chain.set_code("datainit"_n, data_past_initial_memory_wast);
+   push_across_oc_tierup(t.chain, "datainit"_n, [&] {
+      BOOST_CHECK_THROW(push_empty_action(t.chain, "datainit"_n), wasm_execution_error);
+   });
+} FC_LOG_AND_RETHROW()
+#endif
+
+// call_indirect through a table entry whose function type differs from the expected one only in its result.
+BOOST_AUTO_TEST_CASE_TEMPLATE( call_indirect_result_type_mismatch, T, validating_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"indirect"_n});
+   chain.produce_block();
+
+   const std::vector<std::string> results = { "", "(result i32)", "(result i64)", "(result f32)", "(result f64)" };
+   const std::vector<std::string> values  = { "", "(i32.const 7)", "(i64.const 7)", "(f32.const 7)", "(f64.const 7)" };
+   auto make_code = [&](size_t callee, size_t expected) {
+      std::stringstream ss;
+      ss << "(module"
+         << " (type $expected (func " << results[expected] << "))"
+         << " (table 1 anyfunc)"
+         << " (elem (i32.const 0) $callee)"
+         << " (func $callee " << results[callee] << " " << values[callee] << ")"
+         << " (func (export \"apply\") (param i64 i64 i64)"
+         << "  (call_indirect $expected (i32.const 0))"
+         << (results[expected].empty() ? "" : "  (drop)")
+         << " )"
+         << ")";
+      return ss.str();
+   };
+
+   for(size_t callee = 0; callee < results.size(); ++callee) {
+      for(size_t expected = 0; expected < results.size(); ++expected) {
+         BOOST_TEST_CONTEXT("callee " << results[callee] << ", expected " << results[expected]) {
+            chain.set_code("indirect"_n, make_code(callee, expected).c_str());
+            if(callee == expected)
+               push_empty_action(chain, "indirect"_n);
+            else
+               BOOST_CHECK_THROW(push_empty_action(chain, "indirect"_n), wasm_execution_error);
+         }
+      }
+   }
+} FC_LOG_AND_RETHROW()
+
+// A module may export a mutable global.
+BOOST_AUTO_TEST_CASE_TEMPLATE( export_mutable_global, T, validating_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"mutglobal"_n});
+   chain.produce_block();
+
+   chain.set_code("mutglobal"_n, export_mutable_global_wasm);
+   push_empty_action(chain, "mutglobal"_n);
+   push_empty_action(chain, "mutglobal"_n);
+} FC_LOG_AND_RETHROW()
+
+#ifdef SYSIO_SYS_VM_OC_RUNTIME_ENABLED
+// Tier-up runs the module on sys-vm-oc once it is compiled.
+BOOST_AUTO_TEST_CASE( export_mutable_global_oc_tierup ) try {
+   oc_tierup_tester t;
+   t.chain.create_accounts({"mutglobal"_n});
+   t.chain.set_code("mutglobal"_n, export_mutable_global_wasm);
+   push_across_oc_tierup(t.chain, "mutglobal"_n, [&] {
+      push_empty_action(t.chain, "mutglobal"_n);
+   });
+} FC_LOG_AND_RETHROW()
+#endif
+
+// A memory immediate whose alignment is encoded in more bytes than it needs.
+BOOST_AUTO_TEST_CASE_TEMPLATE( padded_alignment_encoding, T, validating_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"padalign"_n});
+   chain.produce_block();
+
+   auto make_body = [](uint32_t load_alignment) {
+      std::vector<uint8_t> body = { 0x41, 0x00, 0x41, 0x2a, 0x36 }; // i32.const 0, i32.const 42, i32.store
+      append_leb128(body, 2, 5);
+      body.push_back(0x00);
+      body.insert(body.end(), { 0x41, 0x00, 0x28 });                 // i32.const 0, i32.load
+      append_leb128(body, load_alignment, 5);
+      body.push_back(0x00);
+      body.insert(body.end(), trap_unless_42.begin(), trap_unless_42.end());
+      return body;
+   };
+   chain.set_code("padalign"_n, make_apply_module(make_body(2)));
+   push_empty_action(chain, "padalign"_n);
+   push_empty_action(chain, "padalign"_n);
+
+   // Still no more than the natural alignment.
+   BOOST_CHECK_THROW(chain.set_code("padalign"_n, make_apply_module(make_body(3))), wasm_exception);
+} FC_LOG_AND_RETHROW()
+
+// A data segment naming memory 1 initializes the module's one memory.
+BOOST_AUTO_TEST_CASE_TEMPLATE( data_segment_memory_index, T, validating_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"dataindex"_n});
+   chain.produce_block();
+
+   std::vector<uint8_t> body = { 0x41, 0x00, 0x2d, 0x00, 0x00 };                   // i32.load8_u of byte 0
+   body.insert(body.end(), trap_unless_42.begin(), trap_unless_42.end());
+   const std::vector<uint8_t> data = { 0x01, 0x01, 0x41, 0x00, 0x0b, 0x01, 0x2a }; // memory 1, offset 0: 42
+   chain.set_code("dataindex"_n, make_apply_module(body, {}, data));
+   push_empty_action(chain, "dataindex"_n);
+   push_empty_action(chain, "dataindex"_n);
+} FC_LOG_AND_RETHROW()
+
+// Names may hold the code points U+D000 to U+D7FF, encoded with the lead byte 0xED; U+D800 and up are surrogates.
+BOOST_AUTO_TEST_CASE_TEMPLATE( names_below_surrogates, T, validating_testers ) try {
+   T chain;
+
+   chain.produce_block();
+   chain.create_accounts({"utfnames"_n});
+   chain.produce_block();
+
+   chain.set_code("utfnames"_n, make_apply_module({}, { "\xED\x9F\xBF" }, {}, "\xED\x80\x80"));
+   push_empty_action(chain, "utfnames"_n);
+   push_empty_action(chain, "utfnames"_n);
+
+   BOOST_CHECK_THROW(chain.set_code("utfnames"_n, make_apply_module({}, { "\xED\xA0\x80" })), wasm_exception);
 } FC_LOG_AND_RETHROW()
 
 BOOST_AUTO_TEST_SUITE_END()

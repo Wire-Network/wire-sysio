@@ -19,6 +19,8 @@
 
 #include <boost/hana/equal.hpp>
 
+#include <algorithm>
+#include <limits>
 #include <optional>
 
 #include "IR/Types.h"
@@ -198,13 +200,18 @@ void executor::execute(const code_descriptor& code, memory& mem, apply_context& 
       mapping_is_executable = true;
    }
 
-   uint64_t max_call_depth = sysio::chain::wasm_constraints::maximum_call_depth+1;
-   uint64_t max_pages = sysio::chain::wasm_constraints::maximum_linear_memory/sysio::chain::wasm_constraints::wasm_page_size;
    const wasm_config& config = context.control.get_global_properties().wasm_configuration;
-   max_call_depth = config.max_call_depth;
-   max_pages = config.max_pages;
-   stack.reset(max_call_depth);
+   const uint64_t max_call_depth = config.max_call_depth;
+   // Clamped like sys-vm clamps it.
+   const uint64_t max_pages =
+      std::min<uint64_t>(config.max_pages, sysio::chain::wasm_constraints::max_addressable_pages);
+   SYS_ASSERT(stack.reserve(max_call_depth, code.max_frame_bytes), wasm_execution_error,
+              "failed to map a wasm stack for max_call_depth {}", max_call_depth);
    SYS_ASSERT(code.starting_memory_pages <= (int)max_pages, wasm_execution_error, "Initial memory out of range");
+   // Every data segment must end within the initial memory, which a module without memory does not have.
+   const uint64_t initial_memory_bytes =
+      static_cast<uint64_t>(std::max(code.starting_memory_pages, 0)) * sysio::chain::wasm_constraints::wasm_page_size;
+   SYS_ASSERT(code.data_end <= initial_memory_bytes, wasm_execution_error, "data segment out of range");
 
    //prepare initial memory, mutable globals, and table data
    if(code.starting_memory_pages > 0 ) {
@@ -214,7 +221,8 @@ void executor::execute(const code_descriptor& code, memory& mem, apply_context& 
                   (code.starting_memory_pages - initial_page_offset) * sysio::chain::wasm_constraints::wasm_page_size, PROT_READ | PROT_WRITE);
       }
       sys_vm_oc_setgs((uint64_t)mem.zero_page_memory_base()+initial_page_offset*memory::stride);
-      memset(mem.full_page_memory_base(), 0, 64u*1024u*code.starting_memory_pages);
+      memset(mem.full_page_memory_base(), 0,
+             static_cast<size_t>(code.starting_memory_pages) * sysio::chain::wasm_constraints::wasm_page_size);
    }
    else
       sys_vm_oc_setgs((uint64_t)mem.zero_page_memory_base());
@@ -241,10 +249,13 @@ void executor::execute(const code_descriptor& code, memory& mem, apply_context& 
    cb->ctx = &context;
    executors_exception_ptr = nullptr;
    cb->eptr = &executors_exception_ptr;
-   cb->current_call_depth_remaining = max_call_depth + 1;
+   // The counter is 32 bits wide: the largest limit saturates it, one call short.
+   cb->current_call_depth_remaining = static_cast<unsigned>(
+      std::min<uint64_t>(max_call_depth + 1, std::numeric_limits<unsigned>::max()));
    cb->current_linear_memory_pages = code.starting_memory_pages;
    cb->max_linear_memory_pages = max_pages;
-   cb->first_invalid_memory_address = code.starting_memory_pages*64*1024;
+   cb->first_invalid_memory_address =
+      static_cast<int64_t>(code.starting_memory_pages) * sysio::chain::wasm_constraints::wasm_page_size;
    cb->full_linear_memory_start = (char*)mem.full_page_memory_base();
    cb->jmp = &executors_sigjmp_buf;
    cb->bounce_buffers = &executors_bounce_buffers;
@@ -325,6 +336,10 @@ void executor::execute(const code_descriptor& code, memory& mem, apply_context& 
             break;
       }
    }
+}
+
+bool executor::reserve_stack(const code_descriptor& code, uint64_t max_call_depth) {
+   return stack.reserve(max_call_depth, code.max_frame_bytes);
 }
 
 executor::~executor() {

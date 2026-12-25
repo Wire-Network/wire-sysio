@@ -15,9 +15,10 @@ struct code_cache_header {
    /**
     * Cache magic for the current intrinsic table and generated-code layout.
     * Bump this together with current_codegen_version whenever intrinsic ordinals or the GS-region layout change:
-    * persisted machine code embeds ordinal-derived dispatch offsets and cannot be reused across those changes.
+    * persisted machine code embeds ordinal-derived dispatch offsets and cannot be reused across those changes. Bump it
+    * as well when code_descriptor changes: the persisted descriptor index is read with the current layout.
     */
-   static constexpr uint64_t magic = 0x33434f4d56535953ULL; // "SYSVMOC3" little endian
+   static constexpr uint64_t magic = 0x31434f4d56535953ULL; // "SYSVMOC1" little endian
 
    uint64_t id = magic;
    bool dirty = false;

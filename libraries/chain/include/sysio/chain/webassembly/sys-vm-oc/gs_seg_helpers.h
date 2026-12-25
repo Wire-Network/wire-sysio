@@ -17,6 +17,8 @@
 //time.
 #define SYS_VM_OC_CONTROL_BLOCK_OFFSET (-18944)
 #define SYS_VM_OC_MEMORY_STRIDE (UINT64_C(8589959168))
+/// Bytes in a wasm page, as 64 bits so that page counts up to 65536 multiply without overflow.
+#define SYS_VM_OC_WASM_PAGE_SIZE (UINT64_C(65536))
 
 #ifdef __cplusplus
 extern "C" {

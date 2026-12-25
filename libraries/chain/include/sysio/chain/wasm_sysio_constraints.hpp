@@ -19,6 +19,10 @@ namespace sysio { namespace chain { namespace wasm_constraints {
 
    static constexpr unsigned wasm_page_size      = 64*1024;
 
+   /// The most pages a module's memory can have on any runtime: the 4 GiB a 32-bit address reaches. A larger
+   /// wasm_config::max_pages is clamped to it.
+   constexpr unsigned max_addressable_pages = (1ull << 32) / wasm_page_size;
+
    static_assert(maximum_linear_memory%wasm_page_size      == 0, "maximum_linear_memory must be mulitple of wasm page size");
    static_assert(maximum_mutable_globals%4                 == 0, "maximum_mutable_globals must be mulitple of 4");
    static_assert(maximum_table_elements*8%4096             == 0, "maximum_table_elements*8 must be mulitple of 4096");

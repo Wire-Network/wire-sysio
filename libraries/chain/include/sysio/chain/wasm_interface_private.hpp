@@ -144,6 +144,9 @@ struct sysvmoc_tier {
 #endif
 
       void apply( const digest_type& code_hash, const uint8_t& vm_type, const uint8_t& vm_version, apply_context& context ) {
+         // A compile interrupt can land on an action after the one it was meant for; either way it is spent when the
+         // action it landed on ends.
+         auto clear_interrupt = fc::make_scoped_exit([this]() { sys_vm_oc_compile_interrupt = false; });
          bool attempt_tierup = false;
 #ifdef SYSIO_SYS_VM_OC_RUNTIME_ENABLED
          attempt_tierup = sysvmoc && (sysvmoc_tierup == wasm_interface::vm_oc_enable::oc_all || context.should_use_sys_vm_oc());
@@ -169,10 +172,17 @@ struct sysvmoc_tier {
                once_is_enough = true;
             }
             if (cd) {
-               if (!context.is_applying_block()) // read_only_trx_test.py looks for this log statement
-                  tlog("{} speculatively executing {} with sys vm oc", context.get_receiver(), code_hash);
-               sysvmoc->exec_mem.get_executor().execute(*cd, sysvmoc->exec_mem.get_memory(), context);
-               return;
+               // A stack this node cannot map runs the action on the base runtime instead, as none of it has run yet.
+               const uint32_t max_call_depth =
+                  context.control.get_global_properties().wasm_configuration.max_call_depth;
+               if (sysvmoc->exec_mem.get_executor().reserve_stack(*cd, max_call_depth)) {
+                  if (!context.is_applying_block()) // read_only_trx_test.py looks for this log statement
+                     tlog("{} speculatively executing {} with sys vm oc", context.get_receiver(), code_hash);
+                  sysvmoc->exec_mem.get_executor().execute(*cd, sysvmoc->exec_mem.get_memory(), context);
+                  return;
+               }
+               dlog("SYS VM OC cannot map a stack for code {} under max_call_depth {}; running {} on the base runtime",
+                    code_hash, max_call_depth, context.get_receiver());
             }
          }
 #endif
@@ -182,15 +192,15 @@ struct sysvmoc_tier {
          //   they capture all exceptions, explicitly handle undo stack, and directly call trx_context.execute_action.
          //   Not allowing interrupt for onblock seems rather harmless, so instead of distinguishing between onerror and
          //   onblock, just disallow for all implicit.
+         // Do not allow oc interrupt once the transaction has been restarted for one: it is not restarted again.
          const bool allow_oc_interrupt = attempt_tierup && context.is_applying_block() &&
                                          context.trx_context.has_undo() &&
                                          !context.trx_context.is_implicit() &&
+                                         !context.trx_context.has_restarted_for_oc() &&
                                          !context.control.is_replaying();
          auto ex = fc::make_scoped_exit([&]() {
-            if (allow_oc_interrupt) {
-               sys_vm_oc_compile_interrupt = false;
+            if (allow_oc_interrupt)
                executing_code_hash.store({}); // indicate no longer executing
-            }
          });
          if (allow_oc_interrupt)
             executing_code_hash.store(code_hash);
@@ -212,6 +222,13 @@ struct sysvmoc_tier {
 
       // used for testing
       uint64_t get_sys_vm_oc_compile_interrupt_count() const { return sys_vm_oc_compile_interrupt_count; }
+
+#ifdef SYSIO_SYS_VM_OC_RUNTIME_ENABLED
+      // used for testing
+      bool is_sys_vm_oc_tierup_compiled(const digest_type& code_hash) const {
+         return sysvmoc && sysvmoc->cc.is_cached(code_hash);
+      }
+#endif
 
       bool is_code_cached(const digest_type& code_hash, const uint8_t& vm_type, const uint8_t& vm_version) const {
          // This method is only called from tests; performance is not critical.

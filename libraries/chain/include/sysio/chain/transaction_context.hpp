@@ -150,6 +150,9 @@ namespace sysio::chain {
          bool is_transient()const { return trx_type == transaction_metadata::trx_type::read_only || trx_type == transaction_metadata::trx_type::dry_run; };
          bool is_implicit()const { return trx_type == transaction_metadata::trx_type::implicit; };
          bool has_undo()const;
+         /// Whether exec() has restarted the transaction for a sys-vm-oc compile interrupt. It restarts it once at
+         /// most, so no action of the restarted transaction may be interrupted for one.
+         bool has_restarted_for_oc()const { return restarted_for_oc; }
 
          /// Records a validated producer schedule (see proposer_policy::validate()) to propose with this block.
          void set_proposed_producers(vector<producer_authority> producers);
@@ -307,6 +310,7 @@ namespace sysio::chain {
          fc::time_point                pseudo_start;
          fc::time_point                action_start; // adjusted for paused timer
          bool                          paused_timer = false;
+         bool                          restarted_for_oc = false; ///< see has_restarted_for_oc()
          trx_block_context             trx_blk_context;
 
          enum class tx_cpu_usage_exceeded_reason {

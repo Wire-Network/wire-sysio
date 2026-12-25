@@ -151,8 +151,10 @@ struct compile_monitor_session {
                      result.apply_offset,
                      result.starting_memory_pages,
                      (uintptr_t)mem_ptr - (uintptr_t)_code_mapping,
-                     (unsigned)get_size_of_fd(fds[1]),
-                     result.initdata_prologue_size
+                     static_cast<uint64_t>(get_size_of_fd(fds[1])),
+                     result.initdata_prologue_size,
+                     result.max_frame_bytes,
+                     result.data_end
                   };
                }
             }

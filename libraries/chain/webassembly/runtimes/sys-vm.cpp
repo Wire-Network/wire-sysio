@@ -20,6 +20,9 @@
 static_assert(sysio::vm::use_softfloat, "Sysio requires VM software floating-point operations");
 /// Preserve the VM memory-alignment behavior independently of caller cache or toolchain settings.
 static_assert(!sysio::vm::should_align_memory_ops, "Sysio requires VM memory-alignment hints to be disabled");
+/// sys-vm clamps max_pages at its own limit; sys-vm-oc clamps it at max_addressable_pages, which must be the same.
+static_assert(sysio::chain::wasm_constraints::max_addressable_pages == sysio::vm::max_pages,
+              "sys-vm-oc must clamp max_pages where sys-vm does");
 
 namespace sysio { namespace chain { namespace webassembly { namespace sys_vm_runtime {
 
@@ -227,7 +230,7 @@ std::unique_ptr<wasm_instantiated_module_interface> sys_vm_runtime<Impl>::instan
    using backend_t = sys_vm_backend_t<Impl>;
    try {
       wasm_code_ptr code((uint8_t*)code_bytes, code_size);
-      apply_options options = { .max_pages = 65536,
+      apply_options options = { .max_pages = wasm_constraints::max_addressable_pages,
                                 .max_call_depth = 0 };
       std::unique_ptr<backend_t> bkend = nullptr;
 #ifdef SYSIO_SYS_VM_JIT_RUNTIME_ENABLED
@@ -257,7 +260,7 @@ std::unique_ptr<wasm_instantiated_module_interface> sys_vm_profile_runtime::inst
    using backend_t = sysio::vm::backend<sys_vm_host_functions_t, sysio::vm::jit_profile, webassembly::sys_vm_runtime::apply_options, vm::profile_instr_map>;
    try {
       wasm_code_ptr code((uint8_t*)code_bytes, code_size);
-      apply_options options = { .max_pages = 65536,
+      apply_options options = { .max_pages = wasm_constraints::max_addressable_pages,
                                 .max_call_depth = 0 };
       std::unique_ptr<backend_t> bkend = std::make_unique<backend_t>(code, code_size, nullptr, options, true, false); // true, false <--> single parsing, backend does not own execution context (execution context is reused per thread)
       sys_vm_host_functions_t::resolve(bkend->get_module());

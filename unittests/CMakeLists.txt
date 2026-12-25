@@ -98,6 +98,9 @@ string(CONCAT UNIT_TEST_NO_RUNTIME_SUITES
 set(UNIT_TEST_NO_RUNTIME_TIMED_SUITES "^(authority_checker|platform_timer)_tests$")
 set(UNIT_TEST_TIMED_SUITES
     "^(abi|bls_primitives|checktime|crypto_primitives|ed25519_intrinsic|receiver_cpu_billing|sysvmoc_interrupt)_tests$")
+# Suites that map gigabytes of memory, or limit the process's address space. They run alone, so that they neither
+# exhaust the host's memory alongside others nor run short of it.
+set(UNIT_TEST_LARGE_MEMORY_SUITES "^(wasm_max_pages|wasm_oc_stack_fallback)_tests$")
 boost_test_discover_tests(unit_test
         NAME @NAME@_unit_test
         NAME_STRIP "s$" "_test$"
@@ -114,7 +117,7 @@ boost_test_discover_tests(unit_test
 # To run unit_test with all log from blockchain displayed, put "--verbose" after "--", i.e. "unit_test -- --verbose".
 # COST starts the longest suites first, even on a fresh run before ctest has measured them.
 set(UNIT_TEST_RUNTIME_EXCLUDE
-    "${UNIT_TEST_NO_RUNTIME_SUITES}|${UNIT_TEST_NO_RUNTIME_TIMED_SUITES}|${UNIT_TEST_TIMED_SUITES}")
+    "${UNIT_TEST_NO_RUNTIME_SUITES}|${UNIT_TEST_NO_RUNTIME_TIMED_SUITES}|${UNIT_TEST_TIMED_SUITES}|${UNIT_TEST_LARGE_MEMORY_SUITES}")
 if("native-module" IN_LIST SYSIO_WASM_RUNTIMES AND NOT BUILD_SYSTEM_CONTRACTS)
   # native_overlay_tests loads the native contract .so files, which only a system contract build produces.
   string(APPEND UNIT_TEST_RUNTIME_EXCLUDE "|^native_overlay_tests$")
@@ -128,12 +131,12 @@ boost_test_discover_tests(unit_test
         COST_BY_NAME "^(api_part[1-3]|wasm_part[1-3]|wasm_config_part[1-5])$" 5000
              "^(snapshot_part[12]|finality)$" 4000
              "^delay$" 3000)
-# The timed suites that run WASM, once per runtime, each alone.
+# The timed suites that run WASM, and the large memory suites, once per runtime, each alone.
 boost_test_discover_tests(unit_test
         NAME @NAME@_unit_test_@RUNTIME@
         NAME_STRIP "s$" "_test$"
         RUNTIMES ${UNIT_TEST_RUNTIMES}
-        INCLUDE "${UNIT_TEST_TIMED_SUITES}"
+        INCLUDE "${UNIT_TEST_TIMED_SUITES}|${UNIT_TEST_LARGE_MEMORY_SUITES}"
         ARGS ${UNIT_TEST_ARGS}
         PROPERTIES RUN_SERIAL TRUE)
 if("sys-vm-oc" IN_LIST UNIT_TEST_RUNTIMES)

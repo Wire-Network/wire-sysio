@@ -86,6 +86,10 @@ namespace sysio { namespace chain {
    uint64_t wasm_interface::get_sys_vm_oc_compile_interrupt_count() const {
       return my->get_sys_vm_oc_compile_interrupt_count();
    }
+
+   bool wasm_interface::is_sys_vm_oc_tierup_compiled(const digest_type& code_hash) const {
+      return my->is_sys_vm_oc_tierup_compiled(code_hash);
+   }
 #endif
 
    wasm_instantiated_module_interface::~wasm_instantiated_module_interface() = default;

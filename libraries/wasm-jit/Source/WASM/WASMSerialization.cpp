@@ -274,7 +274,15 @@ namespace WASM
 	template<typename Stream,Uptr naturalAlignmentLog2>
 	void serialize(Stream& stream,LoadOrStoreImm<naturalAlignmentLog2>& imm,const FunctionDef&)
 	{
-		serializeVarUInt7(stream,imm.alignmentLog2);
+		// A u32, which may be encoded in up to 5 bytes as sys-vm accepts.
+		U32 alignmentLog2 = Stream::isInput ? 0 : imm.alignmentLog2;
+		serializeVarUInt32(stream,alignmentLog2);
+		if(Stream::isInput)
+		{
+			if(alignmentLog2 > naturalAlignmentLog2)
+			{ throw FatalSerializationException("load or store alignment greater than natural alignment"); }
+			imm.alignmentLog2 = U8(alignmentLog2);
+		}
 		serializeVarUInt32(stream,imm.offset);
 	}
 	template<typename Stream>

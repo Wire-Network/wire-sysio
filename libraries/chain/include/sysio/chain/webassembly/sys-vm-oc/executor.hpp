@@ -34,6 +34,10 @@ class executor {
 
       void execute(const code_descriptor& code, memory& mem, apply_context& context);
 
+      /// Maps the stack `code` needs under `max_call_depth`, as execute() does first.
+      /// @return false when this node cannot map it; execute() would then fail before running any wasm
+      bool reserve_stack(const code_descriptor& code, uint64_t max_call_depth);
+
    private:
       uint8_t* code_mapping;
       size_t code_mapping_size;

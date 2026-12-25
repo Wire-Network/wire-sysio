@@ -43,11 +43,14 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 #include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Transforms/Scalar.h"
 #include "llvm/IR/DIBuilder.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Utils.h"
+#include <algorithm>
 #include <memory>
 #include <unistd.h>
 #include <iostream>
+#include <iterator>
 
 #include "llvm/Support/LEB128.h"
 
@@ -270,6 +273,10 @@ namespace LLVMJIT
 			llvm::InitializeNativeTargetDisassembler();
 			llvm::sys::DynamicLibrary::LoadLibraryPermanently(nullptr);
 
+			// Keeps the stack arguments of calls in the caller's frame, so that its reported stack size includes them.
+			const char* const llvm_args[] = {"sys-vm-oc", "-no-x86-call-frame-opt"};
+			llvm::cl::ParseCommandLineOptions(std::size(llvm_args), llvm_args);
+
 			auto targetTriple = llvm::sys::getProcessTriple();
 
 			llvm::TargetOptions to;
@@ -289,6 +296,7 @@ namespace LLVMJIT
 		jitModule->compile(llvmModule);
 
 		unsigned num_functions_stack_size_found = 0;
+		uint64_t max_frame_bytes = 0;
 		for(const auto& stacksizes : jitModule->unitmemorymanager->stack_sizes) {
 			llvm::DataExtractor ds(llvm::StringRef(reinterpret_cast<const char*>(stacksizes.data()), stacksizes.size()), true, 8);
 			uint64_t offset = 0;
@@ -302,6 +310,7 @@ namespace LLVMJIT
 				++num_functions_stack_size_found;
 				if(stack_size > stack_size_limit)
 					_exit(1);
+				max_frame_bytes = std::max(max_frame_bytes, stack_size);
 			}
 		}
 		if(num_functions_stack_size_found != module.functions.defs.size())
@@ -316,6 +325,7 @@ namespace LLVMJIT
 		ret.code = jitModule->final_pic_code;
 		ret.function_offsets = jitModule->function_to_offsets;
 		ret.table_offset = jitModule->table_offset;
+		ret.max_frame_bytes = max_frame_bytes;
 		return ret;
 	}
 }
