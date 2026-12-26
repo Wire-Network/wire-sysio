@@ -550,11 +550,11 @@
                     "type": "uint64"
                 },
                 {
-                    "name": "min_return",
+                    "name": "min_return_delta",
                     "type": "uint64"
                 },
                 {
-                    "name": "min_native",
+                    "name": "min_native_delta",
                     "type": "uint64"
                 },
                 {
@@ -607,6 +607,10 @@
                 },
                 {
                     "name": "revision",
+                    "type": "uint64"
+                },
+                {
+                    "name": "source_revision",
                     "type": "uint64"
                 },
                 {
@@ -890,6 +894,28 @@
             ]
         },
         {
+            "name": "updateorder",
+            "base": "",
+            "fields": [
+                {
+                    "name": "holder",
+                    "type": "name"
+                },
+                {
+                    "name": "id",
+                    "type": "uint64"
+                },
+                {
+                    "name": "min_return_delta",
+                    "type": "uint64"
+                },
+                {
+                    "name": "min_native_delta",
+                    "type": "uint64"
+                }
+            ]
+        },
+        {
             "name": "withdraw",
             "base": "",
             "fields": [
@@ -1036,6 +1062,11 @@
         {
             "name": "transfer",
             "type": "transfer",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "updateorder",
+            "type": "updateorder",
             "ricardian_contract": ""
         },
         {

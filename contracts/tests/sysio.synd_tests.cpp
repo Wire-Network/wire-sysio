@@ -1862,7 +1862,7 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
          ("destination", mvo()
             ("linked_key", key)
             ("token_account", std::string(64, 'b'))("pool", std::string(64, 'c'))
-            ("terms_id", std::vector<char>{})("min_native", uint64_t{1})("deadline", uint64_t{4'000'000'000})));
+            ("terms_id", std::vector<char>{})("min_native", uint64_t{10})("deadline", uint64_t{4'000'000'000})));
    };
    const auto execute = [&](uint64_t id) {
       return push(holder, holder_abi, holder, "execswap"_n, mvo()("id", id));
@@ -1896,6 +1896,12 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
    BOOST_REQUIRE(mentions(execute(4), "swap order: net return below minimum"));
    assert_unsettled();
 
+   // A pending-term relaxation must not turn the first conversion into an update.
+   BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, holder, "updateorder"_n,
+      mvo()("holder", holder)("id", 2)("min_return_delta", 1)("min_native_delta", 2)));
+   const auto amended = decode(swap_abi_ser, "order_record",
+      get_row_by_id(SWAP_ACCOUNT, holder, "swaporders"_n, 2));
+   BOOST_CHECK_EQUAL(amended["revision"].as_uint64(), 0u);
    BOOST_REQUIRE_EQUAL(success(), execute(2));
    BOOST_REQUIRE(executed(SWAP_ACCOUNT, "finishorder"_n));
    BOOST_REQUIRE(executed(SYND_ACCOUNT, "desyndorder"_n));
@@ -1923,6 +1929,9 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
       get_row_by_id(SWAP_ACCOUNT, holder, "swaporders"_n, 2));
    BOOST_REQUIRE(!settled.is_null());
    BOOST_CHECK_EQUAL(settled["status"].as_string(), "executed");
+   BOOST_CHECK_EQUAL(settled["revision"].as_uint64(), 0u);
+   BOOST_CHECK_EQUAL(settled["source_revision"].as_uint64(), amended["source_revision"].as_uint64());
+   BOOST_CHECK_EQUAL(settled["min_return"].as<asset>().get_amount(), UNIT - 1);
    BOOST_CHECK_EQUAL(settled["conversion_amount"].as_uint64(), net);
    BOOST_CHECK_EQUAL(liq_balance(SYND_ACCOUNT, LIQSOL_SYM), fee);
    BOOST_CHECK_EQUAL(pool_liq(destination_pair), destination_before - net - fee);
@@ -1965,8 +1974,23 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
       BOOST_REQUIRE(request.ParseFromArray(bytes.data(), static_cast<int>(bytes.size())));
       return request;
    };
+   // A relaxation after execution must also leave the first conversion on the normal lane.
+   BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, holder, "updateorder"_n,
+      mvo()("holder", holder)("id", 2)("min_return_delta", 0)("min_native_delta", 1)));
+   // Fill the update lane, then admit the amended order's first conversion normally.
+   constexpr uint32_t outbound_capacity = 512;
+   constexpr uint32_t headroom_percent = 10;
+   constexpr uint32_t update_limit = outbound_capacity * (100 - headroom_percent) / 100;
+   for (uint32_t i = 0; i < update_limit; ++i) {
+      const auto data = std::to_string(i);
+      BOOST_REQUIRE_EQUAL(success(), push(MSGCH_ACCOUNT, msgch_abi_ser, MSGCH_ACCOUNT, "queueout"_n,
+         mvo()("chain_code", slug_value(SOLANA))("attest_type", ATTESTATION_TYPE_OPERATOR_ACTION)
+              ("data", std::vector<char>(data.begin(), data.end()))));
+      if (i % 20 == 0) produce_block();
+   }
+   constexpr uint64_t conversion_id = 2 + update_limit;
    BOOST_REQUIRE_EQUAL(success(), call_order("bob"_n, "emitconv"_n));
-   const auto request = read_conversion(2);
+   const auto request = read_conversion(conversion_id);
    const auto terms = settled["destination"]["terms_id"].as<std::vector<char>>();
    BOOST_CHECK_EQUAL(request.terms_id(), std::string(terms.begin(), terms.end()));
    BOOST_CHECK_EQUAL(request.revision(), 0u);
@@ -1976,7 +2000,7 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
    BOOST_CHECK_EQUAL(request.user().address(), message.user().address());
    BOOST_CHECK_EQUAL(request.token_account(), std::string(32, '\xbb'));
    BOOST_CHECK_EQUAL(request.pool(), std::string(32, '\xcc'));
-   BOOST_CHECK_EQUAL(request.min_native(), 1u);
+   BOOST_CHECK_EQUAL(request.min_native(), 7u);
    BOOST_CHECK_EQUAL(request.deadline(), 4'000'000'000u);
    BOOST_CHECK(!request.cancelled());
    BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
@@ -1985,17 +2009,20 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
    BOOST_REQUIRE_EQUAL(success(), call_order(holder, "cancelorder"_n));
    BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: conversion already cancelled"), call_order(holder, "cancelorder"_n));
    BOOST_REQUIRE_EQUAL(success(), call_order("bob"_n, "emitconv"_n));
-   BOOST_CHECK(!read_conversion(2).cancelled());
-   const auto cancellation = read_conversion(3);
+   BOOST_CHECK(!read_conversion(conversion_id).cancelled());
+   const auto cancellation = read_conversion(conversion_id + 1);
    BOOST_CHECK_EQUAL(cancellation.terms_id(), request.terms_id());
    BOOST_CHECK_EQUAL(cancellation.revision(), 1u);
    BOOST_CHECK(cancellation.cancelled());
    BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
 
-   BOOST_REQUIRE_EQUAL(success(), set_epoch(5));
-   BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
-   BOOST_CHECK(attestation_row(2).is_null());
-   BOOST_CHECK(attestation_row(3).is_null());
+   // FIFO draining is bounded by the existing queue and envelope caps.
+   for (uint32_t epoch = 5; epoch < 13; ++epoch) {
+      BOOST_REQUIRE_EQUAL(success(), set_epoch(epoch));
+      BOOST_REQUIRE_EQUAL(success(), buildenv(SOLANA));
+   }
+   BOOST_CHECK(attestation_row(conversion_id).is_null());
+   BOOST_CHECK(attestation_row(conversion_id + 1).is_null());
    BOOST_CHECK_EQUAL(sent_epoch(1), 4u);
 } FC_LOG_AND_RETHROW()
 

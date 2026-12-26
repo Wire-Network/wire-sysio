@@ -36,7 +36,7 @@ struct order_settlement {
    SYSLIB_SERIALIZE(order_settlement, (linked_key)(token_account)(pool)(terms_id)(min_native)(deadline))
 };
 
-/// Immutable authorization and execution state for one exact-input order.
+/// Authorization, relaxable minima and execution state for one exact-input order.
 struct [[sysio::table("swaporders")]] order_record {
    asset input;
    asset min_return;
@@ -45,13 +45,16 @@ struct [[sysio::table("swaporders")]] order_record {
    state status;
    asset output;
    uint64_t grant_version;
+   /// Number of already queued conversion snapshots superseded by the current terms.
    uint64_t revision = 0;
+   /// Origin replay protection is independent of holder-signed WIRE changes.
+   uint64_t source_revision = 0;
    int64_t conversion_amount = 0;
    bool conversion_cancelled = false;
    bool conversion_queued = false;
    std::vector<char> source_key;
    SYSLIB_SERIALIZE(order_record, (input)(min_return)(max_fee)(destination)(status)(output)(grant_version)
-                                  (revision)(conversion_amount)(conversion_cancelled)(conversion_queued)(source_key))
+                                  (revision)(source_revision)(conversion_amount)(conversion_cancelled)(conversion_queued)(source_key))
 };
 
 using orders = kv::scoped_table<"swaporders"_n, order_key, order_record>;

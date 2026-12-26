@@ -62,18 +62,21 @@ namespace sysio {
          [[sysio::action]] void onsrcorder(name holder, uint64_t id, uint64_t chain_code,
                                           std::vector<char> terms_id, uint64_t credited, uint64_t token_code,
                                           std::vector<char> source_key);
-         /// Apply a monotonic revision authenticated by the original source adapter.
+         /// Apply authenticated, additive minimum reductions once in the committed source stream.
          [[sysio::action]] void onsrcupdate(name holder, uint64_t id, uint64_t chain_code,
                                            std::vector<char> terms_id, std::vector<char> source_key,
-                                           uint64_t revision, uint64_t min_return, uint64_t min_native,
+                                           uint64_t revision, uint64_t min_return_delta, uint64_t min_native_delta,
                                            bool cancelled);
          /// Queue the current conversion revision independently of the return.
          [[sysio::action]] void emitconv(name holder, uint64_t id);
+         /// Apply additive reductions under holder@active without consuming an origin replay revision.
+         [[sysio::action]] void updateorder(name holder, uint64_t id, uint64_t min_return_delta,
+                                           uint64_t min_native_delta);
 
          /// Approve immutable terms for a swap of the holder's available shadow LIQ.
          [[sysio::action]] void authorder(name holder, uint64_t id, asset input, asset min_return,
                                          uint64_t max_fee, opp::swap_order::order_settlement destination);
-         /// Cancel a pending order or the conversion of an executed direct order as its holder.
+         /// Cancel a pending order or an executed order's remaining conversion as its holder.
          /// Anyone can erase an expired order.
          [[sysio::action]] void cancelorder(name holder, uint64_t id);
          /// Execute an approved order with holder authority or, for an origin-approved order, keeper authority.

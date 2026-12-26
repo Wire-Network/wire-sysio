@@ -490,3 +490,14 @@ dispute keeps its existing vote/pause state and is retried through `sysio.chalg:
 Do not roll back to a contract that ignores `inpending` while this table contains a winner: the old
 code could re-tally a different envelope or consume a type without handling it. Inspect `inpending`
 and the dispatch diagnostic before coordinating source/destination upgrades.
+
+
+## Native swap order controls (pre-launch)
+
+Bootstrap fresh state with matching `sysio.swap`, `sysio.msgch`, `sysio.liq`
+and `sysio.synd` artifacts and their generated client types. `sysio.swap` owns
+`swaporders`; LIQ's `ordmove` and syndication's `desyndorder` decode its shared
+`order_record`, including the independent origin `source_revision`. The message
+channel dispatches delta updates and admits conversion snapshots. These four
+contracts form the deployment set for native swap controls. Both relay plugins
+remain unchanged.
