@@ -71,20 +71,24 @@ export PATH=/wire/wire-sysio/build/debug-docker/bin:$PATH
 
 #### Step 2: Build `wire-cdt` in Debug mode
 
-Go to the `wire-cdt` directory and build it in Debug mode.
+Build CDT with the system LLVM 23.1 toolchain included in the `platform-dev` image.
 
 ```shell
 cd /wire/wire-cdt
-mkdir -p build/debug-docker
-cmake -S . \
+git submodule update --init --recursive
+./vcpkg/bootstrap-vcpkg.sh
+env -u VCPKG_CHAINLOAD_TOOLCHAIN_FILE -u VCPKG_OVERLAY_TRIPLETS \
+  CC=/usr/bin/clang-23 CXX=/usr/bin/clang++-23 cmake -S . \
   -B build/debug-docker \
+  -G Ninja \
   -DCMAKE_BUILD_TYPE=Debug \
-  -DCMAKE_C_COMPILER=/opt/clang/clang-18/bin/clang-18 \
-  -DCMAKE_CXX_COMPILER=/opt/clang/clang-18/bin/clang++ \
-  -DCMAKE_INSTALL_PREFIX=/opt/wire \
-  -DCMAKE_PREFIX_PATH="/opt/wire;/opt/clang/clang-18"
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+  -DCMAKE_C_COMPILER=/usr/bin/clang-23 \
+  -DCMAKE_CXX_COMPILER=/usr/bin/clang++-23 \
+  -DCMAKE_INSTALL_PREFIX=/opt/wire
 
-cmake --build build/debug-docker -- -j"$(nproc)"
+env -u VCPKG_CHAINLOAD_TOOLCHAIN_FILE -u VCPKG_OVERLAY_TRIPLETS \
+  CC=/usr/bin/clang-23 CXX=/usr/bin/clang++-23 cmake --build build/debug-docker --parallel "$(nproc)"
 
 # Add the built CDT binaries to the PATH
 export PATH=/wire/wire-cdt/build/debug-docker/bin:$PATH
