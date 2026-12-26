@@ -846,7 +846,7 @@ namespace sysio {
       boost::asio::ip::address_v6::bytes_type remote_endpoint_ip_array GUARDED_BY(conn_mtx) {};
 
       std::atomic<std::chrono::nanoseconds>  connection_start_time;
-      /// Steady-clock start of the current session, min() while closed; times the peer-auth grace window.
+      /// Steady-clock start of the current session, min() while closed; times the session grace window.
       /// Strand only. connection_start_time is the wall-clock equivalent reported in metrics.
       std::chrono::steady_clock::time_point  session_start_time{std::chrono::steady_clock::time_point::min()};
 
@@ -1719,11 +1719,19 @@ namespace sysio {
 
    // called from connection strand
    void connection::check_heartbeat( std::chrono::steady_clock::time_point current_time ) {
-      // Close a peer still unauthenticated a heartbeat timeout into its session, whether or not it sent anything.
-      // benign_other lets it redial: a timeout says nothing about its key (bad keys are rejected on receipt).
-      if( !peer_authenticated.load(std::memory_order_relaxed) &&
-          peer_auth::auth_grace_expired(session_start_time, current_time, hb_timeout) ) {
-         peer_wlog( p2p_conn_log, this, "Peer did not authenticate in time ({}ms), closing", hb_timeout.count() );
+      // Close a peer that has not completed its handshake, and its authentication when required, a heartbeat timeout
+      // into its session, whether or not it sent anything. benign_other leaves it to be redialed: a timeout says
+      // nothing about its key (bad keys are rejected on receipt).
+      const bool handshake_done = peer_session_established.load(std::memory_order_relaxed);
+      if( !(handshake_done && peer_authenticated.load(std::memory_order_relaxed)) &&
+          peer_auth::session_grace_expired(session_start_time, current_time, hb_timeout) ) {
+         if( go_away_queued ) { // and still not written, as when the peer does not read
+            peer_wlog( p2p_conn_log, this, "go away not sent, closing" );
+            close( !incoming() );
+            return;
+         }
+         peer_wlog( p2p_conn_log, this, "Peer did not {} in time ({}ms), closing",
+                    handshake_done ? "authenticate" : "complete its handshake", hb_timeout.count() );
          no_retry = go_away_reason::benign_other;
          enqueue( go_away_message{go_away_reason::benign_other} );
          return;
@@ -4284,7 +4292,6 @@ namespace sysio {
                          consecutive_blocks_nacks + 1);
             }
             ++consecutive_blocks_nacks;
-            adjust_peer_score(peer_scoring::block_nack);
          } else {
             if (consecutive_blocks_nacks > consecutive_block_nacks_threshold) {
                peer_ilog(p2p_blk_log, this, "resuming full block broadcast (consecutive_nacks reset from {})",

@@ -98,7 +98,8 @@ Two mechanisms add peers beyond the static `p2p-peer-address` list:
   address is what peers use to allow this node through a firewall.
 
   The peer key must be a K1 key: a node takes only canonical K1 signatures (low-S, compressed-key header byte) on
-  gossip entries and closes a connection that sends any other. It keeps one entry per producer, inbound endpoint
+  gossip entries and closes a connection that sends any other, or a message with more entries than 8 for each producer
+  the `getpeerkeys` action can return. It keeps one entry per producer, inbound endpoint
   and outbound IP address, replaced only by one that expires later, so an entry signed again changes nothing and is
   not passed on. Each connection may send 64 gossip messages at once and one more every 5 seconds; the node drops
   the messages over that and lowers the sender's peer score.
@@ -113,6 +114,10 @@ is one of this node's own producer signing keys. Those producer keys are loaded 
 configured, so on a non-producing node `producers` admits nothing by itself. Authentication is mutual, so both
 require a `peer-private-key`, which the node signs with, and `specified` additionally requires at least one
 `peer-key`, or startup fails.
+
+Whatever the policy, a connection that has not completed its handshake, and its authentication when required, within
+the heartbeat timeout is closed at the next keepalive tick. The node logs `Peer did not complete its handshake in time`
+or `Peer did not authenticate in time`, and dials an outbound peer again.
 
 When two nodes dial each other, one session is enough: the node with the higher node id keeps the one it dialed and
 turns the other away with go-away `duplicate`. A node id is only stated in the handshake, so nothing else is decided by
