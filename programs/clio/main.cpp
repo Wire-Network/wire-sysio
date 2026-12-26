@@ -64,6 +64,7 @@ Options:
 */
 
 #include <pwd.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -1070,6 +1071,54 @@ inline asset to_asset( const string& s ) {
    return to_asset( "sysio.token"_n, s );
 }
 
+/// Prints to stderr the authority an `updateauth` is about to set on `level`. Entries it adds or removes, compared with
+/// `current`, are marked. `current` is the authority the node returned, null when the node lists no such permission.
+void print_authority_change(const permission_level& level, const name& parent, const authority* current,
+                            const authority& updated) {
+   std::cerr << (current ? localized("Authority to set on '${actor}@${permission}', with '+' and '-' marking changes "
+                                     "to the one returned by ${url}:",
+                                     ("actor", level.actor)("permission", level.permission)("url", default_url))
+                         : localized("Authority to set on '${actor}@${permission}', a permission not listed by ${url}:",
+                                     ("actor", level.actor)("permission", level.permission)("url", default_url)))
+             << '\n';
+   if( !parent.empty() ) // `owner` has none
+      std::cerr << "   parent: " << parent << '\n';
+   std::cerr << "   threshold: " << updated.threshold << '\n';
+
+   auto print_entries = [](std::string_view title, const auto& before, const auto& after, const auto& to_text) {
+      std::cerr << "   " << title << ":\n";
+      auto print_entry = [&](char mark, const auto& entry) {
+         std::cerr << "    " << mark << ' ' << entry.weight << ' ' << to_text(entry) << '\n';
+      };
+      for( const auto& entry : before ) {
+         if( !std::ranges::contains(after, entry) )
+            print_entry('-', entry);
+      }
+      for( const auto& entry : after ) {
+         print_entry(std::ranges::contains(before, entry) ? ' ' : '+', entry);
+      }
+   };
+   const authority none;
+   const authority& before = current ? *current : none;
+   print_entries("keys", before.keys, updated.keys, [](const key_weight& k) { return k.key.to_string({}); });
+   print_entries("accounts", before.accounts, updated.accounts, [](const permission_level_weight& a) {
+      return a.permission.actor.to_string() + '@' + a.permission.permission.to_string();
+   });
+   std::cerr << std::flush;
+}
+
+/// Asks on the terminal whether to continue, and throws unless the answer is yes. Returns without asking when
+/// `assume_yes` is set, or when stdin or stderr, where the question goes, is not a terminal.
+void confirm_on_terminal(bool assume_yes) {
+   if( assume_yes || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO) )
+      return;
+   std::cerr << localized("Continue? [y/N] ") << std::flush;
+   string answer;
+   std::getline( std::cin, answer, '\n' );
+   SYSC_ASSERT( boost::iequals(answer, "y") || boost::iequals(answer, "yes"),
+                "ERROR: Not confirmed, nothing was signed or sent" );
+}
+
 struct set_account_permission_subcommand {
    string account;
    string permission;
@@ -1077,6 +1126,7 @@ struct set_account_permission_subcommand {
    string parent;
    bool add_code = false;
    bool remove_code = false;
+   bool assume_yes = false;
 
    set_account_permission_subcommand(CLI::App* accountCmd) {
       auto permissions_cmd = accountCmd->add_subcommand("permission", localized("Set parameters dealing with account permissions"));
@@ -1086,6 +1136,9 @@ struct set_account_permission_subcommand {
       permissions_cmd->add_option("parent", parent, localized("[create] The permission name of this parents permission, defaults to 'active'"));
       permissions_cmd->add_flag("--add-code", add_code, localized("[code] add '${code}' permission to specified permission authority", ("code", name(config::sysio_code_name))));
       permissions_cmd->add_flag("--remove-code", remove_code, localized("[code] remove '${code}' permission from specified permission authority", ("code", name(config::sysio_code_name))));
+      permissions_cmd->add_flag("-y,--yes", assume_yes,
+                                localized("[code] Do not ask to confirm the resulting authority, as when stdin or "
+                                          "stderr is not a terminal"));
 
       add_standard_transaction_options(permissions_cmd, "account@active");
 
@@ -1126,7 +1179,7 @@ struct set_account_permission_subcommand {
 
                if ( itr != res.permissions.end() ) {
                   // fetch existing authority
-                  auth = std::move((*itr).required_auth);
+                  auth = (*itr).required_auth;
 
                   auto code_perm = permission_level { actor, code_name };
                   auto itr2 = std::lower_bound(auth.accounts.begin(), auth.accounts.end(), code_perm, [&](const auto& perm_level, const auto& value) {
@@ -1165,6 +1218,11 @@ struct set_account_permission_subcommand {
                         // remove code permission, if authority becomes empty by the removal of code permission, delete permission
                         auth.accounts.erase( itr2 );
                         if ( auth.keys.empty() && auth.accounts.empty() ) {
+                           std::cerr << localized("The authority of '${account}@${permission}' returned by ${url} "
+                                                  "holds only '${actor}@${code}'. The permission will be deleted.",
+                                                  ("account", account)("permission", permission)("url", default_url)
+                                                  ("actor", actor)("code", code_name)) << std::endl;
+                           confirm_on_terminal(assume_yes);
                            send_actions( { create_deleteauth(name(account), name(permission)) } );
                            return;
                         }
@@ -1189,6 +1247,10 @@ struct set_account_permission_subcommand {
                      return;
                   }
                }
+
+               print_authority_change( {name(account), name(permission)}, name(parent),
+                                       itr != res.permissions.end() ? &itr->required_auth : nullptr, auth );
+               confirm_on_terminal(assume_yes);
             }
          }
 
@@ -4435,19 +4497,27 @@ int main( int argc, char** argv ) {
          }
       }
 
-      auto trx_hex = proposal_object["packed_transaction"].as_string();
-      vector<char> trx_blob(trx_hex.size()/2);
-      fc::from_hex(trx_hex, trx_blob.data(), trx_blob.size());
-      transaction trx = fc::raw::unpack<transaction>(trx_blob);
+      const bytes trx_blob = proposal_object["packed_transaction"].as<bytes>();
+      const transaction trx = fc::raw::unpack<transaction>(trx_blob);
+      const transaction_id_type trx_id = trx.id();
+
+      // `approve` compares its proposal_hash with the sha256 of the stored bytes: computed from an inline proposal,
+      // stored as `trx_hash` for a chunked one.
+      SYSC_ASSERT( digest_type::hash(trx_blob.data(), trx_blob.size()) == trx_id &&
+                      proposal_object["trx_hash"].get_string() == trx_id.str(),
+                   "ERROR: The packed transaction of proposal ${proposal} does not match its transaction id ${id}",
+                   ("proposal", proposal_name)("id", trx_id) );
 
       fc::mutable_variant_object obj;
       obj["proposer"] = proposer;
-      obj["proposal_name"] = proposal_object["proposal_name"];
-      obj["transaction_id"] = trx.id();
+      obj["proposal_name"] = proposal_name;
+      obj["transaction_id"] = trx_id;
 
-      for( const auto& entry : proposal_object ) {
-         if( entry.key() == "proposal_name" ) continue;
-         obj.set( entry.key(), entry.value() );
+      // Of the row's fields only these are printed.
+      for( const char* field : {"packed_transaction", "earliest_exec_time", "chunk_count", "total_size", "trx_hash"} ) {
+         if( const auto entry = proposal_object.find(field); entry != proposal_object.end() ) {
+            obj.set( entry->key(), entry->value() );
+         }
       }
 
       fc::variant trx_var;
