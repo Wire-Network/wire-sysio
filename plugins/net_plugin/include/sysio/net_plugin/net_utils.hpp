@@ -8,6 +8,7 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/address_v6.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -287,6 +288,19 @@ namespace detail {
    inline bool rejects_block_from_the_future(bool producer_node, bool finalizer_node,
                                              const chain::block_header& header, fc::time_point now) {
       return (producer_node || finalizer_node) && header.is_from_the_future(now);
+   }
+
+   /// Highest block number a chain can have reached at `now`, judged from its block `root_num` timestamped `root_time`:
+   /// block numbers rise by at most one per slot, and up to config::allowed_clock_skew after `now` is tolerated
+   /// (block_header::is_from_the_future).
+   ///
+   /// @param root_num number of this node's irreversible block
+   /// @param root_time timestamp of that block
+   /// @param now this node's current time
+   inline uint64_t highest_reachable_block_num(chain::block_num_type root_num, fc::time_point root_time,
+                                               fc::time_point now) {
+      const int64_t elapsed_us = (now + chain::config::allowed_clock_skew - root_time).count();
+      return uint64_t{root_num} + std::max<int64_t>(elapsed_us, 0) / chain::config::block_interval_us;
    }
 
    /// De-duplicate listen endpoints while preserving first-seen order so positionally paired

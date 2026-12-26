@@ -22,6 +22,11 @@ const PROTO_DIR_NAME = "proto"
 const PROTO_FILE_EXTENSION = ".proto"
 const SHA256_ALGORITHM = "sha256"
 const UTF8_ENCODING = "utf-8"
+/**
+ * Skips package versions published less than three days ago. npm and npx do not
+ * read `minimumReleaseAge` from pnpm-workspace.yaml. npm before 11.10 ignores it.
+ */
+const MIN_RELEASE_AGE_ARG = "--min-release-age=3"
 
 export interface BundleArgs {
   repo: string
@@ -76,7 +81,7 @@ export async function bundleCommand(args: BundleArgs): Promise<void> {
           // Solana doesn't need npm i
           if (target !== Target.Solana) {
             log.info("Installing dependencies in %s", targetOutputDir)
-            execSync("npm i", {
+            execSync(`npm i ${MIN_RELEASE_AGE_ARG}`, {
               cwd: targetOutputDir,
               encoding: "utf-8",
               stdio: ["pipe", "pipe", "inherit"]
@@ -224,7 +229,7 @@ async function buildSolidityPackage(
 
 async function installAndCompile(stagingDir: string): Promise<void> {
   log.info("Installing dependencies in staging dir…")
-  execSync("npm i", {
+  execSync(`npm i ${MIN_RELEASE_AGE_ARG}`, {
     cwd: stagingDir,
     encoding: "utf-8",
     stdio: ["pipe", "pipe", "inherit"]
@@ -234,6 +239,7 @@ async function installAndCompile(stagingDir: string): Promise<void> {
   execFileSync(
     "npx",
     [
+      MIN_RELEASE_AGE_ARG,
       "-y",
       "-p",
       "typescript@4",
@@ -254,6 +260,7 @@ async function installAndCompile(stagingDir: string): Promise<void> {
       execFileSync(
         "npx",
         [
+          MIN_RELEASE_AGE_ARG,
           "-y",
           "-p",
           "tsc-alias",

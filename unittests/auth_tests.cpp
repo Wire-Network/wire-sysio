@@ -1107,4 +1107,110 @@ BOOST_FIXTURE_TEST_CASE( auth_verified_tracks_authorization, validating_tester )
    }
 } FC_LOG_AND_RETHROW() }
 
+namespace {
+/// Enough keys that an error message does not list them all.
+constexpr uint32_t many_keys = 64;
+
+/// Longest error text for a failure that involves two lists of many_keys keys, with everything a transaction push adds
+/// to it.
+constexpr size_t max_error_size = 6000;
+
+flat_set<public_key_type> make_key_set( uint32_t count ) {
+   flat_set<public_key_type> keys;
+   for( uint32_t i = 0; i < count; ++i )
+      keys.insert( base_tester::get_public_key( "manykeys"_n, std::to_string(i) ) );
+   return keys;
+}
+
+/// An authority that holds @p count keys of weight 1.
+authority make_key_authority( uint32_t threshold, uint32_t count ) {
+   authority auth( threshold, {} );
+   for( const public_key_type& key : make_key_set( count ) )
+      auth.keys.push_back( key_weight{key, 1} );
+   return auth;
+}
+
+/// Accepts an exception whose text has each of @p expected and at most max_error_size characters.
+auto has_text( std::vector<std::string> expected ) {
+   return [expected = std::move(expected)]( const fc::exception& e ) {
+      const std::string text = e.to_detail_string();
+      BOOST_TEST_CONTEXT( text ) {
+         for( const std::string& part : expected )
+            BOOST_TEST( text.find( part ) != std::string::npos, "missing: " << part );
+         BOOST_TEST( text.size() <= max_error_size );
+      }
+      return true;
+   };
+}
+} // anonymous namespace
+
+// A failed authorization check lists the keys and permissions provided, and counts those past the limit of a list.
+BOOST_FIXTURE_TEST_CASE( authorization_errors_limit_lists, validating_tester ) { try {
+   create_accounts( {"alice"_n, "bob"_n} );
+   produce_block();
+
+   const authorization_manager& manager = control->get_authorization_manager();
+   const vector<action> actions{ action( {{"alice"_n, config::active_name}}, "alice"_n, "act"_n, bytes{} ) };
+   const flat_set<permission_level> permissions{ {"bob"_n, config::active_name}, {"bob"_n, config::owner_name} };
+
+   for( const uint32_t count : {2u, many_keys} ) {
+      BOOST_TEST_CONTEXT( count << " keys" ) {
+         const flat_set<public_key_type> others = make_key_set( count );
+         flat_set<public_key_type> with_alice = others;
+         with_alice.insert( get_public_key( "alice"_n, "active" ) );
+
+         // Neither list of two has more than the message shows.
+         const std::string keys = fc::json::to_limited_log_string( others );
+         BOOST_TEST( keys.ends_with( " more" ) == ( count == many_keys ) );
+         const std::string provided = R"(provided permissions ["bob@active","bob@owner"], provided keys )" + keys;
+
+         BOOST_CHECK_EXCEPTION( manager.check_authorization( actions, others, permissions ), unsatisfied_authorization,
+                                has_text( {"but does not have signatures for it, " + provided} ) );
+         BOOST_CHECK_EXCEPTION( manager.check_authorization( actions, with_alice ), tx_irrelevant_sig,
+                                has_text( {"transaction bears irrelevant signatures from these keys: " + keys} ) );
+         BOOST_CHECK_EXCEPTION( manager.check_authorization( "alice"_n, config::active_name, others, permissions ),
+                                unsatisfied_authorization, has_text( {"was not satisfied, " + provided} ) );
+         BOOST_CHECK_EXCEPTION( manager.check_authorization( "alice"_n, config::active_name, with_alice ),
+                                tx_irrelevant_sig, has_text( {"irrelevant keys provided: " + keys} ) );
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
+// A rejected updateauth and a failed newaccount show the authorities as JSON, and count the keys past the limit of a
+// list.
+BOOST_FIXTURE_TEST_CASE( authority_errors_limit_lists, validating_tester ) { try {
+   create_account( "alice"_n );
+   produce_block();
+
+   for( const uint32_t count : {2u, many_keys} ) {
+      BOOST_TEST_CONTEXT( count << " keys" ) {
+         const authority reachable   = make_key_authority( 1, count );
+         const authority unreachable = make_key_authority( count + 1, count );
+         const auto shown = []( const authority& auth ) {
+            return fmt::format( R"({{"threshold":{},"keys":{},"accounts":[]}})", auth.threshold,
+                                fc::json::to_limited_log_string( auth.keys ) );
+         };
+         // An authority within the limit reads as its own JSON does.
+         if( count < many_keys )
+            BOOST_TEST( shown( reachable ) == fc::json::to_string( reachable, fc::time_point::maximum() ) );
+
+         BOOST_CHECK_EXCEPTION( set_authority( "alice"_n, config::active_name, unreachable, config::owner_name ),
+                                action_validate_exception, has_text( {"Invalid authority: " + shown( unreachable )} ) );
+
+         signed_transaction trx;
+         trx.actions.emplace_back( vector<permission_level>{{config::system_account_name, config::active_name}},
+                                   newaccount{ .creator = config::system_account_name,
+                                               .name    = "alice"_n,
+                                               .owner   = reachable,
+                                               .active  = reachable } );
+         set_transaction_headers( trx );
+         trx.sign( get_private_key( config::system_account_name, "active" ), control->get_chain_id() );
+         BOOST_CHECK_EXCEPTION( push_transaction( trx ), account_name_exists_exception,
+                                has_text( {R"(create {"creator":"sysio","name":"alice","owner":)" + shown( reachable ) +
+                                           R"(,"active":)" + shown( reachable ) + "}"} ) );
+         produce_block();
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
 BOOST_AUTO_TEST_SUITE_END()

@@ -25,6 +25,25 @@ using namespace sysio_rapidjson;
 
 namespace sysio { namespace chain {
 
+namespace {
+   /// Sorts sections into the order the section index and the root hash require.
+   void sort_by_name(std::vector<snapshot_section_entry>& sections) {
+      std::ranges::sort(sections, {}, &snapshot_section_entry::name);
+   }
+
+   /// Root hash over the name, row count and data hash of each section. `sections` must be in name order. The name is
+   /// packed with its length and the other fields have a fixed size, so different sections never give the same input.
+   fc::crypto::blake3 compute_root_hash(const std::vector<snapshot_section_entry>& sections) {
+      blake3_encoder root_hasher;
+      for(const snapshot_section_entry& section : sections) {
+         fc::raw::pack(root_hasher, section.name);
+         fc::raw::pack(root_hasher, section.row_count);
+         fc::raw::pack(root_hasher, section.hash);
+      }
+      return root_hasher.result();
+   }
+}
+
 // ---- variant_snapshot_writer ----
 
 variant_snapshot_writer::variant_snapshot_writer(fc::mutable_variant_object& snapshot)
@@ -279,23 +298,12 @@ void threaded_snapshot_writer::finalize() {
 
    const uint64_t index_offset = static_cast<uint64_t>(hash_os_.tellp());
 
-   // Sort sections by name for deterministic order
-   std::sort(sections_.begin(), sections_.end(),
-             [](const snapshot_section_entry& a, const snapshot_section_entry& b) { return a.name < b.name; });
-
-   // Compute root hash = BLAKE3(hash_0 || hash_1 || ... || hash_n)
-   // Section hashes were computed inline during writes.
-   {
-      blake3_encoder root_hasher;
-      for(const auto& s : sections_) {
-         root_hasher.write(s.hash.char_data(), s.hash.data_size());
-      }
-      root_hash_ = root_hasher.result();
-   }
+   sort_by_name(sections_);
+   root_hash_ = compute_root_hash(sections_);
 
    const uint32_t num_sections = static_cast<uint32_t>(sections_.size());
 
-   // Write section index directly to file (not hashed)
+   // Write section index directly to file
    for(const auto& s : sections_) {
       out_.write(s.name.data(), s.name.size());
       out_.put(0);
@@ -470,12 +478,10 @@ threaded_snapshot_reader::threaded_snapshot_reader(const std::filesystem::path& 
   mapped_snap(snapshot_file, boost::interprocess::read_only),
   mapped_snap_addr((char*)mapped_snap.get_address())
 {
-   validate();
+   load_index();
 }
 
 void threaded_snapshot_reader::load_index() {
-   if(index_loaded_)
-      return;
    try {
       const uint64_t file_size = mapped_snap.get_size();
       // header = magic(uint32) + version(uint32), footer = num_sections(uint32) + root_hash(blake3) + index_offset(uint64)
@@ -519,7 +525,6 @@ void threaded_snapshot_reader::load_index() {
       SYS_ASSERT(num_sections <= max_num_sections, snapshot_exception,
                  "Snapshot claims {} sections, maximum is {}", num_sections, max_num_sections);
 
-      section_index_.clear();
       section_index_.reserve(num_sections);
 
       for(uint32_t i = 0; i < num_sections; i++) {
@@ -543,16 +548,10 @@ void threaded_snapshot_reader::load_index() {
          SYS_ASSERT(entry.data_size <= index_offset && entry.data_offset <= index_offset - entry.data_size,
                     snapshot_exception,
                     "Section '{}' data extends beyond section index", entry.name);
+         SYS_ASSERT(section_index_.empty() || section_index_.back().name < entry.name, snapshot_exception,
+                    "Snapshot section '{}' is not in ascending name order", entry.name);
 
          section_index_.push_back(std::move(entry));
-      }
-
-      // Validate no duplicate section names
-      for (size_t i = 0; i < section_index_.size(); ++i) {
-         for (size_t j = i + 1; j < section_index_.size(); ++j) {
-            SYS_ASSERT(section_index_[i].name != section_index_[j].name, snapshot_exception,
-                       "Duplicate snapshot section name '{}'", section_index_[i].name);
-         }
       }
 
       // Validate no overlapping section data ranges
@@ -571,15 +570,14 @@ void threaded_snapshot_reader::load_index() {
          }
       }
 
-      index_loaded_ = true;
+      SYS_ASSERT(compute_root_hash(section_index_) == root_hash_, snapshot_exception,
+                 "Snapshot root hash mismatch. File may be corrupted.");
    } FC_LOG_AND_RETHROW()
 }
 
 void threaded_snapshot_reader::validate() {
    if(validated_)
       return;
-
-   load_index();
 
    try {
       // Verify per-section hashes by re-hashing each section's data from mmap
@@ -588,18 +586,6 @@ void threaded_snapshot_reader::validate() {
          SYS_ASSERT(computed == entry.hash, snapshot_exception,
                     "Section '{}' hash mismatch. Snapshot file may be corrupted.", entry.name);
       }
-
-      // Verify root hash = BLAKE3(section_hash_0 || section_hash_1 || ...)
-      fc::crypto::blake3 computed_root;
-      {
-         blake3_encoder root_hasher;
-         for(const auto& entry : section_index_) {
-            root_hasher.write(entry.hash.char_data(), entry.hash.data_size());
-         }
-         computed_root = root_hasher.result();
-      }
-      SYS_ASSERT(computed_root == root_hash_, snapshot_exception,
-                 "Snapshot root hash mismatch. File may be corrupted.");
 
       validated_ = true;
    } FC_LOG_AND_RETHROW()
@@ -615,14 +601,11 @@ bool threaded_snapshot_reader::has_section(const std::string& section_name) cons
 }
 
 void threaded_snapshot_reader::set_section(const string& section_name) {
-   SYS_ASSERT(index_loaded_, snapshot_exception, "Snapshot index must be loaded before reading sections");
-
    for(const auto& entry : section_index_) {
       if(entry.name == section_name) {
          cur_row = 0;
          num_rows = entry.row_count;
-         // An empty section carries no data bytes (writer invariant). Enforce it so a tampered
-         // row_count of 0 cannot hide a non-empty, hash-pinned data range from ever being read.
+         // An empty section carries no data bytes (writer invariant).
          SYS_ASSERT(num_rows != 0 || entry.data_size == 0, snapshot_exception,
                     "Snapshot section '{}' has row_count 0 but {} bytes of data; file may be tampered",
                     section_name, entry.data_size);
@@ -644,16 +627,11 @@ bool threaded_snapshot_reader::empty ( ) {
 }
 
 void threaded_snapshot_reader::clear_section() {
-   // A section's data_size is covered by the integrity/root hash but its row_count (in the section
-   // index) is not. Enforce exact consumption of every selected section here — the universal
-   // teardown reached after read_section's callback for both loop readers (read until read_row
-   // returns false) and singleton readers (one read_row, return value ignored). Requiring
-   // cur_row == num_rows AND a fully-consumed datastream pins row_count to the hashed data in all
-   // cases: a row_count tampered down drops trailing rows (caught here or by a datastream overrun),
-   // and one tampered up leaves a singleton reader with cur_row < num_rows (which a per-read check
-   // in read_row would miss). num_rows == 0 means no section is active (e.g. return_to_header
-   // before any read), so skip. Checked before the madvise seekp(0) below, while ds is at the
-   // read position.
+   // Every selected section must be consumed exactly: all of its rows and all of its bytes. This is
+   // checked here because it is reached for both loop readers (read until read_row returns false) and
+   // singleton readers (one read_row, return value ignored), which a check in read_row would miss.
+   // num_rows == 0 means the section is empty or none is active (return_to_header), so skip.
+   // Checked before the madvise seekp(0) below, while ds is at the read position.
    if(num_rows) {
       SYS_ASSERT(cur_row == num_rows && ds.remaining() == 0, snapshot_exception,
                  "Snapshot section not fully consumed (read {} of {} rows, {} bytes unread); "
@@ -681,8 +659,6 @@ size_t threaded_snapshot_reader::section_row_count() const {
 }
 
 size_t threaded_snapshot_reader::total_row_count() {
-   SYS_ASSERT(index_loaded_, snapshot_exception, "Snapshot index must be loaded before querying row count");
-
    size_t total = 0;
    for(const auto& entry : section_index_) {
       total += entry.row_count;
@@ -691,31 +667,25 @@ size_t threaded_snapshot_reader::total_row_count() {
 }
 
 // ---- integrity_hash_snapshot_writer ----
-// Produces the same root hash as threaded_snapshot_writer by hashing each
-// section independently with BLAKE3, sorting by name, then combining.
 
 void integrity_hash_snapshot_writer::write_start_section( const std::string& section_name ) {
-   current_section_name_ = section_name;
+   current_section_ = {.name = section_name};
    current_encoder_.reset();
 }
 
 void integrity_hash_snapshot_writer::write_row( const detail::abstract_snapshot_row_writer& row_writer ) {
    row_writer.write(current_encoder_);
+   ++current_section_.row_count;
 }
 
 void integrity_hash_snapshot_writer::write_end_section() {
-   section_hashes_.push_back({std::move(current_section_name_), current_encoder_.result()});
+   current_section_.hash = current_encoder_.result();
+   sections_.push_back(std::move(current_section_));
 }
 
 void integrity_hash_snapshot_writer::finalize() {
-   std::sort(section_hashes_.begin(), section_hashes_.end(),
-             [](const section_hash& a, const section_hash& b) { return a.name < b.name; });
-
-   blake3_encoder root_hasher;
-   for(const auto& s : section_hashes_) {
-      root_hasher.write(s.hash.char_data(), s.hash.data_size());
-   }
-   root_hash_ = root_hasher.result();
+   sort_by_name(sections_);
+   root_hash_ = compute_root_hash(sections_);
 }
 
 // ---- snapshot_info ----

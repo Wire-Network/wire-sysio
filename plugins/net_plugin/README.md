@@ -42,10 +42,12 @@ violation is a hard failure rather than silent corruption.
   It normally holds two chunks: once the newest chunk's last block has arrived and less than a chunk is left to
   apply, it requests the next, so a chunk stays buffered while the next one is fetched. Blocks that other peers
   deliver out of order can take it a little further ahead, and in irreversible read mode it may fetch further ahead
-  while finality pauses. Outside sync, blocks are propagated as they are accepted. Block notices and block nacks let
-  a peer say it already has a block instead of receiving it again; `p2p-disable-block-nack` turns that off, and it
-  defaults to on for a producing node — when `producer-name` is configured and the option was not given explicitly,
-  block notice and nack are disabled and the choice is logged, so a producer always exchanges full blocks.
+  while finality pauses. Blocks are propagated as they are accepted, during sync only those less than 30 seconds old,
+  which includes the node's own. A peer that claims a head block number the chain cannot have reached yet, allowing
+  15 seconds of clock skew, is disconnected and may reconnect. Block notices and block nacks let a peer say it
+  already has a block instead of receiving it again; `p2p-disable-block-nack` turns that off, and it defaults to on
+  for a producing node — when `producer-name` is configured and the option was not given explicitly, block notice and
+  nack are disabled and the choice is logged, so a producer always exchanges full blocks.
 - **Transactions.** Accepted from peers only when `p2p-accept-transactions` is true, which also enables
   transaction acceptance in `chain_plugin`. Relay decisions come from the `transaction_ack` channel that
   `producer_plugin` publishes. `p2p-dedup-cache-expire-time-sec` bounds how long a transaction is remembered
@@ -58,6 +60,8 @@ violation is a hard failure rather than silent corruption.
   `producer-name` or `vote-threads` is present. On a node with `producer-name`, an unset value and an explicit
   0 are both replaced by 4; without `producer-name`, unset leaves the pool at 0, so a plain relay drops
   incoming votes unless `vote-threads` is set explicitly.
+- **While syncing**, a node whose head block is 30 seconds old or older drops transactions from peers and sends no
+  votes but its own.
 
 ### Listen endpoints
 
@@ -90,12 +94,14 @@ Two mechanisms add peers beyond the static `p2p-peer-address` list:
   appears at runtime instead. The gossip key has to be reachable through `producer_plugin`'s signature-provider
   set, which is populated only when `producer-name` is configured; when it is missing there, signing the gossip
   message throws `producer_priv_key_not_found` — `Local producer has no private key in config.ini corresponding
-  to public key "<key>"` — which surfaces as `Unable to update bp producer peers, error: ...` on `p2p_log`, and
-  the endpoints are never advertised. The inbound endpoint is normally this node's listen endpoint, and the
-  outbound IP address is what peers use to allow this node through a firewall.
+  to public key "<key>"` — which surfaces as `Unable to sign gossip of configured BP <account>, error: ...` on
+  `p2p_log`. The account's entries already signed stay advertised until they expire, and other accounts configured
+  on the node are not affected. The inbound endpoint is normally this node's listen endpoint, and the outbound IP
+  address is what peers use to allow this node through a firewall.
 
   The peer key must be a K1 key: a node takes only canonical K1 signatures (low-S, compressed-key header byte) on
-  gossip entries and closes a connection that sends any other. It keeps one entry per producer, inbound endpoint
+  gossip entries and closes a connection that sends any other, or a message with more entries than 8 for each producer
+  the `getpeerkeys` action can return. It keeps one entry per producer, inbound endpoint
   and outbound IP address, replaced only by one that expires later, so an entry signed again changes nothing and is
   not passed on. Each connection may send 64 gossip messages at once and one more every 5 seconds; the node drops
   the messages over that and lowers the sender's peer score.
@@ -110,6 +116,15 @@ is one of this node's own producer signing keys. Those producer keys are loaded 
 configured, so on a non-producing node `producers` admits nothing by itself. Authentication is mutual, so both
 require a `peer-private-key`, which the node signs with, and `specified` additionally requires at least one
 `peer-key`, or startup fails.
+
+Whatever the policy, a connection that has not completed its handshake, and its authentication when required, within
+the heartbeat timeout is closed at the next keepalive tick. The node logs `Peer did not complete its handshake in time`
+or `Peer did not authenticate in time`, and dials an outbound peer again.
+
+When two nodes dial each other, one session is enough: the node with the higher node id keeps the one it dialed and
+turns the other away with go-away `duplicate`. A node id is only stated in the handshake, so nothing else is decided by
+it: sessions that peers dialed never exclude one another, whatever ids they state, and neither do those this node
+dialed. A session's node id cannot change; a later handshake that states another one closes the connection.
 
 `p2p-max-nodes-per-host` caps how many client nodes may connect from a single /24 (IPv4) or /48 (IPv6) subnet,
 and a connection over that cap is closed outright; it is checked on accept, before a BP peer can be recognized, so
@@ -284,6 +299,8 @@ Lines an operator should recognize:
 - `block notice and block nack disabled by default, this node is configured to produce blocks` — the
   producer-node default described above took effect.
 - `Removed <n> duplicate p2p-listen-endpoint entries`.
+- `peer claims block <n>, above <m>, the highest the chain can have reached; closing. If this happens with every peer,
+  check this node's clock` — the peer's block number is not possible by this node's clock.
 - `Exception in net thread, exiting` — quits the node. So does `wrong strand: <func> : line <n>, exiting`,
   which means a connection callback ran off its strand.
 - Startup configuration failures name the option: an over-long or malformed `p2p-listen-endpoint`,
@@ -291,13 +308,15 @@ Lines an operator should recognize:
   than listen endpoints, `net-threads` or the keepalive interval not greater than 0, an over-long
   `agent-name`, `At least one peer-key must accompany 'allowed-connection=specified'`, and
   `At least one peer-private-key must accompany 'allowed-connection=producers' or 'allowed-connection=specified'`.
-- `Unable to update bp producer peers, error: ...` on `p2p_log` — a configured `p2p-bp-gossip-endpoint` could
-  not be published because signing its gossip message failed. The gossip key must be reachable through
-  `producer_plugin`'s signature-provider set, which is populated only when `producer-name` is configured;
-  otherwise signing throws `producer_priv_key_not_found` — `Local producer has no private key in config.ini
-  corresponding to public key "<key>"`. A configured BP with no `peerkeys` row is a separate, non-throwing
-  case: it logs `On-chain K1 peer-key not found for configured BP <account>` and stops connecting to gossip
-  peers, so it never reaches this line. So does a configured BP whose `peerkeys` row holds a key that is not K1.
+- `Unable to sign gossip of configured BP <account>, error: ...` on `p2p_log` — the `p2p-bp-gossip-endpoint`
+  entries of the account could not be signed. Signing is tried again, and this logged again, every 3 seconds while
+  an endpoint of the account has no entry, or one that expires within 30 minutes or was signed with an earlier peer
+  key. The gossip key must be reachable through `producer_plugin`'s signature-provider set, which is populated only
+  when `producer-name` is configured; otherwise signing throws `producer_priv_key_not_found` — `Local producer has
+  no private key in config.ini corresponding to public key "<key>"`. A configured BP with no `peerkeys` row is a
+  separate, non-throwing case: it logs `On-chain K1 peer-key not found for configured BP <account>` and stops
+  connecting to gossip peers, so it never reaches this line. So does a configured BP whose `peerkeys` row holds a
+  key that is not K1.
 - Shutdown: `shutdown..` and `exit shutdown` at debug level on `p2p_log`.
 
 ## Tests

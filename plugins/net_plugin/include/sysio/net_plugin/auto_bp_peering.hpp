@@ -8,6 +8,7 @@
 #include <sysio/net_plugin/peer_scoring.hpp>
 #include <sysio/chain/controller.hpp>
 #include <sysio/chain/producer_schedule.hpp>
+#include <sysio.system/peer_keys_constants.hpp>
 
 #include <boost/unordered/unordered_flat_set.hpp>
 #include <boost/algorithm/string.hpp>
@@ -26,6 +27,8 @@ class bp_connection_manager {
 #endif
 
    static constexpr size_t           max_bp_gossip_peers_per_producer = 8;
+   static constexpr size_t           max_bp_gossip_peers =
+      sysiosystem::peer_key_list::max_producers * max_bp_gossip_peers_per_producer;
    static constexpr fc::microseconds bp_gossip_peer_expiration = fc::hours(1);
    static constexpr fc::microseconds my_bp_gossip_peer_expiration = fc::minutes(30); // resend my bp_peer info every 30 minutes
    static constexpr fc::microseconds bp_gossip_peer_expiration_variance = bp_gossip_peer_expiration + fc::minutes(15);
@@ -33,6 +36,8 @@ class bp_connection_manager {
    using address_set_t = boost::unordered_flat_set<std::string>;
 
    gossip_bp_index_t      gossip_bps;
+   /// on-chain peer key each p2p-bp-gossip-endpoint account was last signed for with
+   std::unordered_map<account_name, public_key_type>  last_signed_keys GUARDED_BY(gossip_bps.mtx);
 
    struct bp_gossip_endpoint_t {
       std::string server_endpoint;      // externally known inbound endpoint host:port
@@ -65,6 +70,9 @@ class bp_connection_manager {
    name_set_t                    pending_bps GUARDED_BY(mtx); // written on main thread, read by gossip_bp_addresses_to_drop() on net threads
    name_set_t                    active_bps GUARDED_BY(mtx);
    name_set_t                    active_schedule GUARDED_BY(mtx);
+
+   /// serializes update_bp_producer_peers(), locked before mtx and gossip_bps.mtx
+   fc::mutex                     bp_update_mtx;
 
    fc::mutex                     client_admission_mtx; // serializes admit_client() and set_bp_connection()
    /// connection ids of the clients admit_client() admitted; each count forgets those that are no longer clients
@@ -231,56 +239,91 @@ public:
       }
    }
 
+   /// @return the on-chain peer key of account when it is a K1 key, as peers accept only K1 signatures
+   std::optional<public_key_type> on_chain_peer_key(account_name account) const {
+      const std::optional<peer_info_t> peer_info = self()->chain_plug->chain().get_peer_info(account);
+      if (peer_info && peer_info->key && peer_info->key->contains<fc::ecc::public_key_shim>())
+         return peer_info->key;
+      return std::nullopt;
+   }
+
    // thread-safe
-   // Called when configured bp peer key changes
-   void update_bp_producer_peers() {
+   /// Sign the initial message and the entries of accounts anew. An account that cannot be signed for is left as it is,
+   /// and the others are still updated.
+   /// @param accounts the p2p-bp-gossip-endpoint accounts to update
+   /// @return true when an entry was stored
+   bool update_bp_producer_peers(const name_set_t& accounts) {
       assert(!config.my_bp_gossip_accounts.empty());
-      fc::lock_guard gm(mtx);
-      fc::lock_guard g(gossip_bps.mtx);
-      bool initial_updated = false;
+      // a signature provider can be slow, so neither mtx nor gossip_bps.mtx is held while signing
+      fc::lock_guard gu(bp_update_mtx);
+      bool changed = false;
       // normally only one bp peer account except in testing scenarios or test chains
-      const controller& cc = self()->chain_plug->chain();
       block_timestamp_type expire = self()->head_block_time.load() + bp_gossip_peer_expiration;
       fc_dlog(p2p_log, "Updating BP gossip_bp_peers_message with expiration {}", expire);
       for (const auto& my_bp_account : config.my_bp_gossip_accounts) { // my_bp_gossip_accounts not modified after plugin startup
          const auto& bp_account = my_bp_account.first;
-         std::optional<peer_info_t> peer_info = cc.get_peer_info(bp_account);
-         // peers accept only K1 signatures
-         if (peer_info && peer_info->key && peer_info->key->contains<fc::ecc::public_key_shim>()) {
-            for (const auto& le : my_bp_account.second) {
-               fc_dlog(p2p_log, "Updating BP gossip_bp_peers_message for {} address {}", bp_account, le.server_endpoint);
-               if (!initial_updated) {
-                  // update initial so always an active one
-                  gossip_bp_peers_message::signed_bp_peer signed_empty{{.producer_name = bp_account}}; // .server_endpoint not set for initial message
-                  sign_gossip_bp(*peer_info->key, signed_empty);
-                  initial_gossip_msg_factory.set_initial_send_buffer(signed_empty);
-                  initial_updated = true;
-               }
-               // update gossip_bps
-               auto& prod_idx = gossip_bps.index.get<by_producer>();
-               gossip_bp_peers_message::signed_bp_peer peer{{.producer_name = bp_account}};
-               peer.cached_bp_peer_info.emplace(le.server_endpoint, le.outbound_ip_address, expire);
-               peer.bp_peer_info = fc::raw::pack<gossip_bp_peers_message::bp_peer_info_v1>(*peer.cached_bp_peer_info);
-               sign_gossip_bp(*peer_info->key, peer);
-               store_gossip_bp(prod_idx.find(gossip_bp_key(peer)), peer);
-            }
-         } else {
+         if (!accounts.contains(bp_account))
+            continue;
+         const std::optional<public_key_type> key = on_chain_peer_key(bp_account);
+         if (!key) {
             connect_bp_gossip_peers = false;
             fc_wlog(p2p_log, "On-chain K1 peer-key not found for configured BP {}", bp_account);
+            continue;
          }
+
+         // .server_endpoint not set for initial message
+         gossip_bp_peers_message::signed_bp_peer signed_empty{{.producer_name = bp_account}};
+         bool all_signed = sign_gossip_bp(*key, signed_empty);
+         std::vector<gossip_bp_peers_message::signed_bp_peer> peers;
+         for (const auto& le : my_bp_account.second) {
+            fc_dlog(p2p_log, "Updating BP gossip_bp_peers_message for {} address {}", bp_account, le.server_endpoint);
+            gossip_bp_peers_message::signed_bp_peer peer{{.producer_name = bp_account}};
+            peer.cached_bp_peer_info.emplace(le.server_endpoint, le.outbound_ip_address, expire);
+            peer.bp_peer_info = fc::raw::pack<gossip_bp_peers_message::bp_peer_info_v1>(*peer.cached_bp_peer_info);
+            all_signed = all_signed && sign_gossip_bp(*key, peer);
+            peers.push_back(std::move(peer));
+         }
+         if (!all_signed)
+            continue;
+
+         {
+            // update initial so always an active one
+            fc::lock_guard gm(mtx);
+            initial_gossip_msg_factory.set_initial_send_buffer(signed_empty);
+         }
+         fc::lock_guard g(gossip_bps.mtx);
+         last_signed_keys[bp_account] = *key;
+         auto& prod_idx = gossip_bps.index.get<by_producer>();
+         for (const gossip_bp_peers_message::signed_bp_peer& peer : peers) {
+            if (store_gossip_bp(prod_idx.find(gossip_bp_key(peer)), peer))
+               changed = true;
+         }
+         // no more endpoints than that are configured, so there is an entry of another one to drop
+         while (prod_idx.count(bp_account) > max_bp_gossip_peers_per_producer)
+            prod_idx.erase(displaceable_gossip_bp(bp_account));
       }
+      return changed;
    }
 
    /// Sign peer with key, the on-chain peer key of its producer.
-   /// @throws plugin_config_exception when no signature provider holds key, or the signature is not the canonical K1
-   ///         signature peers require
-   void sign_gossip_bp(const public_key_type& key, gossip_bp_peers_message::signed_bp_peer& peer) const {
-      peer.sig = self()->sign_compact(key, peer.digest(self()->chain_id));
-      SYS_ASSERT(peer.sig != signature_type{}, chain::plugin_config_exception,
-                 "Unable to sign bp peer {}, private key not found for {}", peer.producer_name, key.to_string({}));
-      SYS_ASSERT(is_canonical_gossip_signature(peer.sig), chain::plugin_config_exception,
-                 "Signature of bp peer {} by {} is not a canonical K1 signature", peer.producer_name,
-                 key.to_string({}));
+   /// @return false, with the error logged, when no signature provider holds key, the provider fails, or the signature
+   ///         is not the canonical K1 signature peers require
+   bool sign_gossip_bp(const public_key_type& key, gossip_bp_peers_message::signed_bp_peer& peer) const {
+      try {
+         peer.sig = self()->sign_compact(key, peer.digest(self()->chain_id));
+         SYS_ASSERT(peer.sig != signature_type{}, chain::plugin_config_exception,
+                    "Unable to sign bp peer {}, private key not found for {}", peer.producer_name, key.to_string({}));
+         SYS_ASSERT(is_canonical_gossip_signature(peer.sig), chain::plugin_config_exception,
+                    "Signature of bp peer {} by {} is not a canonical K1 signature", peer.producer_name,
+                    key.to_string({}));
+         return true;
+      } catch (const fc::exception& e) {
+         fc_elog(p2p_log, "Unable to sign gossip of configured BP {}, error: {}", peer.producer_name,
+                 e.to_detail_string());
+      } catch (const std::exception& e) {
+         fc_elog(p2p_log, "Unable to sign gossip of configured BP {}, error: {}", peer.producer_name, e.what());
+      }
+      return false;
    }
 
    /// @return true when sig is a K1 signature in its canonical form, the one signature form bp gossip accepts
@@ -300,6 +343,29 @@ public:
          fc_dlog(p2p_msg_log, "bp peer {} {} collides with a held entry, not stored", peer.producer_name,
                  peer.server_endpoint());
       return stored;
+   }
+
+   /// @return true when peer is for an endpoint this node is configured with
+   bool is_configured_endpoint(const gossip_bp_peers_message::signed_bp_peer& peer) const {
+      const auto i = config.my_bp_gossip_accounts.find(peer.producer_name);
+      return i != config.my_bp_gossip_accounts.end() &&
+             std::ranges::any_of(i->second, [&peer](const bp_gossip_endpoint_t& e) {
+                return e.server_endpoint == peer.server_endpoint() &&
+                       e.outbound_ip_address == peer.outbound_ip_address();
+             });
+   }
+
+   /// @return the entry of producer that makes room for another: the earliest-expiring one that is not for an endpoint
+   ///         this node is configured with, or the end of the by_producer index when there is none
+   gossip_bp_index_t::by_producer_iterator displaceable_gossip_bp(account_name producer) REQUIRES(gossip_bps.mtx) {
+      auto& prod_idx = gossip_bps.index.get<by_producer>();
+      auto earliest = prod_idx.end();
+      const auto r = prod_idx.equal_range(producer);
+      for (auto i = r.first; i != r.second; ++i) {
+         if (!is_configured_endpoint(*i) && (earliest == prod_idx.end() || i->expiration() < earliest->expiration()))
+            earliest = i;
+      }
+      return earliest;
    }
 
    /// Evict the entries of gossip_bps that expire at or before now
@@ -367,6 +433,7 @@ public:
       return initial_gossip_msg_factory.get_initial_send_buffer();
    }
 
+   /// @return the message of every held entry, null when there is none
    const send_buffer_type& get_gossip_bp_send_buffer(gossip_buffer_factory& factory) {
       return factory.get_send_buffer(gossip_bps);
    }
@@ -462,11 +529,12 @@ public:
    /// gossip_bps holds it: an entry expiring at or before the head block time or no earlier than
    /// bp_gossip_peer_expiration_variance after it (except in an initial message, which has no expiration), or whose
    /// signature does not recover the on-chain peer key of its producer, is removed.
-   /// @return false when msg is invalid: an entry is malformed, the entries are not in strictly increasing
-   ///         gossip_bp_key() order, a producer has more than max_bp_gossip_peers_per_producer of them, or a signature
-   ///         is not a canonical K1 signature or recovers no key
+   /// @return false when msg is invalid: it has no entry or more than max_bp_gossip_peers, an entry is malformed, the
+   ///         entries are not in strictly increasing gossip_bp_key() order, a producer has more than
+   ///         max_bp_gossip_peers_per_producer of them, or a signature is not a canonical K1 signature or recovers no
+   ///         key
    bool validate_gossip_bp_peers_message( gossip_bp_peers_message& msg ) {
-      if (msg.peers.empty())
+      if (msg.peers.empty() || msg.peers.size() > max_bp_gossip_peers)
          return false;
       // initial case, no server_addresses to validate
       bool initial_msg = msg.peers.size() == 1 && msg.peers[0].bp_peer_info.empty();
@@ -540,21 +608,14 @@ public:
          return peer.expiration() > head_block_time && peer.expiration() < latest_acceptable_expiration_time;
       };
 
-      // the expiration first, as it recovers no key
-      for (auto i = msg.peers.begin(); i != msg.peers.end();) {
-         const auto& peer = *i;
-         if (!is_expiration_valid(peer) || !is_peer_key_valid(peer)) {
-            if (invalid_message)
-               return false;
-            // peer key may have changed or been removed on-chain, do not consider that a fatal error, just remove it
-            // may be expired, do not consider that fatal, just remove it
-            i = msg.peers.erase(i);
-         } else {
-            ++i;
-         }
-      }
+      // peer key may have changed or been removed on-chain, do not consider that a fatal error, just remove it
+      // may be expired, do not consider that fatal, just remove it
+      std::erase_if(msg.peers, [&](const gossip_bp_peers_message::signed_bp_peer& peer) {
+         // the expiration first, as it recovers no key; nothing more to check once the message is invalid
+         return !invalid_message && (!is_expiration_valid(peer) || !is_peer_key_valid(peer));
+      });
 
-      return true; // empty is checked by caller
+      return !invalid_message; // empty is checked by caller
    }
 
    // thread-safe
@@ -562,7 +623,8 @@ public:
    /// that have expired are evicted. An entry replaces the held entry of its gossip_bp_key() only when it expires
    /// later, so an entry that differs only in its signature changes nothing. A producer holds at most
    /// max_bp_gossip_peers_per_producer entries: an entry of a new key displaces its earliest-expiring entry when it
-   /// expires later than that one, and is not stored otherwise.
+   /// expires later than that one, and is not stored otherwise. An entry for an endpoint this node is configured with
+   /// is never displaced.
    /// @return true when an entry was stored
    bool update_gossip_bps(const gossip_bp_peers_message& msg) {
       // providing us with full set
@@ -580,18 +642,15 @@ public:
                changed = true;
             continue;
          }
-         auto r = idx.equal_range(peer.producer_name);
-         auto earliest = idx.end();
-         if (std::cmp_greater_equal(std::distance(r.first, r.second), max_bp_gossip_peers_per_producer)) {
-            earliest = std::min_element(r.first, r.second, [](const auto& a, const auto& b) {
-               return a.expiration() < b.expiration();
-            });
-            if (peer.expiration() <= earliest->expiration())
-               continue; // expires no later than every entry the producer holds
+         auto displaced = idx.end();
+         if (idx.count(peer.producer_name) >= max_bp_gossip_peers_per_producer) {
+            displaced = displaceable_gossip_bp(peer.producer_name);
+            if (displaced == idx.end() || peer.expiration() <= displaced->expiration())
+               continue; // expires no later than every entry it could displace
          }
          if (store_gossip_bp(idx.end(), peer)) {
-            if (earliest != idx.end())
-               idx.erase(earliest);
+            if (displaced != idx.end())
+               idx.erase(displaced);
             changed = true;
          }
       }
@@ -599,20 +658,35 @@ public:
    }
 
    // thread-safe
-   // return true if my bp accounts will expire "soon"
-   bool expire_gossip_bp_peers() {
+   /// Evict the entries that have expired.
+   /// @return my bp accounts to sign for: those with an on-chain peer key that were last signed for with another key,
+   ///         or have a configured endpoint whose entry is missing or will expire "soon"
+   name_set_t expire_gossip_bp_peers() {
       if (!bp_gossip_enabled())
-         return false;
+         return {};
 
       const fc::time_point head_block_time = self()->head_block_time.load();
 
       fc::lock_guard g(gossip_bps.mtx);
       erase_expired_gossip_bps(head_block_time);
-      const auto& idx = gossip_bps.index.get<by_expiry>();
+      const auto& idx = gossip_bps.index.get<by_producer>();
       const block_timestamp_type soon = head_block_time + my_bp_gossip_peer_expiration;
-      return std::any_of(idx.begin(), idx.upper_bound(soon), [&](const gossip_bp_peers_message::signed_bp_peer& peer) {
-         return config.my_bp_gossip_accounts.contains(peer.producer_name);
-      });
+      name_set_t due_accounts;
+      for (const auto& my_bp_account : config.my_bp_gossip_accounts) {
+         const account_name& account = my_bp_account.first;
+         const std::optional<public_key_type> key = on_chain_peer_key(account);
+         if (!key)
+            continue;
+         const auto last_signed = last_signed_keys.find(account);
+         if (last_signed == last_signed_keys.end() || last_signed->second != *key ||
+             std::ranges::any_of(my_bp_account.second, [&](const bp_gossip_endpoint_t& e) {
+                const auto i = idx.find(gossip_bp_key_t(account, e.server_endpoint, e.outbound_ip_address));
+                return i == idx.end() || i->expiration() <= soon;
+             })) {
+            due_accounts.insert(account);
+         }
+      }
+      return due_accounts;
    }
 
    // desc is a log label; pass nullptr to skip the per-address logging (periodic callers)

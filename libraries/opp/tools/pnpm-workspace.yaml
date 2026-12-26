@@ -2,6 +2,11 @@ packages:
   - "protobuf-bundler"
   - "protoc-gen-solana"
   - "protoc-gen-solidity"
+# Installs skip versions published less than three days (4320 minutes) ago, and fail if no older one fits.
+# To use a newer release at once, list it under minimumReleaseAgeExclude as name@version.
+minimumReleaseAge: 4320
+minimumReleaseAgeExclude:
+  - "@wireio/*"
 allowBuilds:
   esbuild: true
   protobufjs: true

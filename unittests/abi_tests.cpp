@@ -4822,6 +4822,127 @@ BOOST_AUTO_TEST_CASE(protobuf_known_bytes_format)
    BOOST_TEST( var2["note"].as_string() == "hello" );
 } FC_LOG_AND_RETHROW() }
 
+/// The JSON of an ABI whose `protobuf_types` are `files`, a JSON array of FileDescriptorProto, and whose action `act`
+/// has type `type`.
+static std::string pb_abi_with_files(const std::string& files, const std::string& type) {
+   return R"({"version":"sysio::abi/1.3","actions":[{"name":"act","type":"protobuf::)" + type +
+          R"(","ricardian_contract":""}],"protobuf_types":{"file":)" + files + "}}";
+}
+
+/// google.protobuf is reserved for protobuf's own types, whichever way a file names one there.
+BOOST_AUTO_TEST_CASE(protobuf_reserved_names_refused)
+{ try {
+   struct reserved_case {
+      std::string_view description;
+      std::string      files;
+      std::string      type;
+   };
+   const std::vector<reserved_case> cases{
+      {"another definition of a protobuf type",
+       R"([{"name":"a.proto","package":"google.protobuf","syntax":"proto3","messageType":[
+             {"name":"Timestamp","field":[
+                {"name":"seconds","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_INT64"},
+                {"name":"nanos","number":2,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"},
+                {"name":"zone","number":3,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"}]}]}])",
+       "google.protobuf.Timestamp"},
+      {"the standard definition of a protobuf type",
+       R"([{"name":"google/protobuf/timestamp.proto","package":"google.protobuf","syntax":"proto3","messageType":[
+             {"name":"Timestamp","field":[
+                {"name":"seconds","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_INT64"},
+                {"name":"nanos","number":2,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"}]}]}])",
+       "google.protobuf.Timestamp"},
+      {"a new name in the reserved package",
+       R"([{"name":"a.proto","package":"google.protobuf","syntax":"proto3","messageType":[{"name":"Mine"}]}])",
+       "google.protobuf.Mine"},
+      {"a package below the reserved one",
+       R"([{"name":"a.proto","package":"google.protobuf.sub","syntax":"proto3","messageType":[{"name":"Mine"}]}])",
+       "google.protobuf.sub.Mine"},
+      {"nested in a message of package google",
+       R"([{"name":"a.proto","package":"google","syntax":"proto3","messageType":[
+             {"name":"Other"},{"name":"protobuf","nestedType":[{"name":"Mine"}]}]}])",
+       "google.protobuf.Mine"},
+      {"nested in two messages, without a package",
+       R"([{"name":"a.proto","syntax":"proto3","messageType":[
+             {"name":"google","nestedType":[{"name":"Other"},{"name":"protobuf","nestedType":[{"name":"Mine"}]}]}]}])",
+       "google.protobuf.Mine"},
+      {"a field type, in a file after an ordinary one",
+       R"([{"name":"a.proto","package":"test","syntax":"proto3","messageType":[{"name":"First"}]},
+           {"name":"b.proto","package":"google.protobuf","syntax":"proto3","messageType":[{"name":"Mine"}]},
+           {"name":"c.proto","package":"test","syntax":"proto3","dependency":["b.proto"],"messageType":[
+             {"name":"ActData","field":[{"name":"s","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_MESSAGE",
+                                         "typeName":".google.protobuf.Mine"}]}]}])",
+       "test.ActData"},
+      {"a file protobuf would refuse for another reason",
+       R"([{"name":"a.proto","package":"google.protobuf","syntax":"proto3","dependency":["missing.proto"],
+            "messageType":[{"name":"Mine"}]}])",
+       "google.protobuf.Mine"},
+   };
+   for (const reserved_case& c : cases) {
+      BOOST_TEST_CONTEXT(c.description) {
+         const abi_def abi = fc::json::from_string(pb_abi_with_files(c.files, c.type)).as<abi_def>();
+         BOOST_CHECK_EXCEPTION(abi_serializer(abi, yield_fn()), invalid_type_inside_abi,
+                               testing::fc_exception_message_contains("which is reserved"));
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
+/// Names that only resemble the reserved package are ordinary names.
+BOOST_AUTO_TEST_CASE(protobuf_names_near_reserved_accepted)
+{ try {
+   const std::string body = R"("field":[{"name":"seconds","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"}])";
+   const std::string message = R"({"name":"Timestamp",)" + body + "}";
+   struct ordinary_case {
+      std::string file; ///< the package, when there is one, and the messages
+      std::string type;
+   };
+   const std::vector<ordinary_case> cases{
+      {R"("package":"google.protobufs","messageType":[)" + message + "]", "google.protobufs.Timestamp"},
+      {R"("package":"my.google.protobuf","messageType":[)" + message + "]", "my.google.protobuf.Timestamp"},
+      {R"("package":"google.type","messageType":[{"name":"protobuf","nestedType":[)" + message + "]}]",
+       "google.type.protobuf.Timestamp"},
+      {R"("package":"google","messageType":[)" + message + "]", "google.Timestamp"},
+      {R"("package":"protobuf","messageType":[)" + message + "]", "protobuf.Timestamp"},
+      {R"("messageType":[{"name":"google","nestedType":[)" + message + "]}]", "google.Timestamp"},
+      {R"("messageType":[)" + message + "]", "Timestamp"},
+   };
+   for (const ordinary_case& c : cases) {
+      BOOST_TEST_CONTEXT(c.type) {
+         const std::string files = R"([{"name":"a.proto","syntax":"proto3",)" + c.file + "}]";
+         const abi_serializer abis(fc::json::from_string(pb_abi_with_files(files, c.type)).as<abi_def>(), yield_fn());
+         const fc::variant decoded = verify_byte_round_trip_conversion(abis, "protobuf::" + c.type,
+                                                                       fc::mutable_variant_object()("seconds", 7));
+         BOOST_CHECK_EQUAL(decoded["seconds"].as_int64(), 7);
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
+/// An account may publish an ABI the serializer refuses. Building its serializer reports the error, and its action data
+/// is shown as hex.
+BOOST_AUTO_TEST_CASE(protobuf_reserved_names_in_account_abi)
+{ try {
+   testing::tester chain;
+   const account_name account = "pbreserved"_n;
+   chain.create_account(account);
+   chain.set_abi(account, pb_abi_with_files(
+      R"([{"name":"a.proto","package":"google.protobuf","syntax":"proto3","messageType":[{"name":"Mine"}]}])",
+      "google.protobuf.Mine"));
+   chain.produce_block();
+
+   const auto resolver = chain.get_resolver();
+   signed_transaction trx;
+   trx.actions.emplace_back(vector<permission_level>{{account, config::active_name}}, account, "act"_n,
+                            bytes{char(0x01), char(0x00)});
+   fc::variant decoded;
+   abi_serializer::to_variant(trx, decoded, resolver, yield_fn());
+   BOOST_CHECK_EQUAL(decoded["actions"][size_t{0}]["data"].as_string(), "0100");
+
+   BOOST_CHECK_EXCEPTION(resolver(account), invalid_type_inside_abi,
+                         testing::fc_exception_message_contains("which is reserved"));
+   BOOST_CHECK_EXCEPTION(chain.get_action(account, "act"_n, {{account, config::active_name}},
+                                          fc::mutable_variant_object()),
+                         invalid_type_inside_abi, testing::fc_exception_message_contains("which is reserved"));
+} FC_LOG_AND_RETHROW() }
+
 // Test table_def with table_id and secondary_indexes
 BOOST_AUTO_TEST_CASE(abi_table_def_secondary_indexes) { try {
    // Build an ABI with a table that has table_id and secondary_indexes

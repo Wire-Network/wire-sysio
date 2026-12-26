@@ -65,9 +65,9 @@ FROM node:24
 
 WORKDIR /app
 
-# Copy package files and install only deps
+# Copy package files and install only deps, skipping versions published less than three days ago
 COPY package.json package-lock.json* ./
-RUN npm install
+RUN npm install --min-release-age=3
 
 # Copy the rest of the project
 COPY . .

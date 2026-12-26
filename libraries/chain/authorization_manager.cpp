@@ -450,6 +450,12 @@ namespace sysio { namespace chain {
                   "retireacct action declares irrelevant authority '{}'; minimum authority is {}", auth, active );
    }
 
+   /// Permission levels for error messages, limited as to_limited_log_string does.
+   static std::string to_limited_string( const flat_set<permission_level>& permissions ) {
+      const auto to_text = []( const permission_level& level ) { return fmt::format( "{}", level ); };
+      return fc::json::to_limited_log_string( permissions | std::views::transform( to_text ) );
+   }
+
    void noop_checktime() {}
 
    std::function<void()> authorization_manager::_noop_checktime{&noop_checktime};
@@ -562,8 +568,8 @@ namespace sysio { namespace chain {
                      "but does not have signatures for it, "
                      "provided permissions {}, provided keys {}",
                      p,
-                     provided_permissions,
-                     fc::json::to_log_string(provided_keys)
+                     to_limited_string(provided_permissions),
+                     fc::json::to_limited_log_string(provided_keys)
                    );
 
       }
@@ -571,7 +577,7 @@ namespace sysio { namespace chain {
       if( !allow_unused_keys ) {
          SYS_ASSERT( checker.all_keys_used() || check_but_dont_fail, tx_irrelevant_sig,
                      "transaction bears irrelevant signatures from these keys: {}",
-                     fc::json::to_log_string(checker.unused_keys()) );
+                     fc::json::to_limited_log_string(checker.unused_keys_view()) );
       }
    }
 
@@ -602,14 +608,14 @@ namespace sysio { namespace chain {
                   "permission '{}' was not satisfied, "
                   "provided permissions {}, provided keys {}",
                   permission_level{account, permission},
-                  provided_permissions,
-                  fc::json::to_log_string(provided_keys)
+                  to_limited_string(provided_permissions),
+                  fc::json::to_limited_log_string(provided_keys)
                 );
 
       if( !allow_unused_keys ) {
          SYS_ASSERT( checker.all_keys_used(), tx_irrelevant_sig,
                      "irrelevant keys provided: {}",
-                     fc::json::to_log_string(checker.unused_keys()) );
+                     fc::json::to_limited_log_string(checker.unused_keys_view()) );
       }
    }
 

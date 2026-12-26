@@ -49,6 +49,11 @@
             "fields": []
         },
         {
+            "name": "throwinline",
+            "base": "",
+            "fields": []
+        },
+        {
             "name": "throwrvia1",
             "base": "",
             "fields": []
@@ -108,6 +113,11 @@
         {
             "name": "setthrow5",
             "type": "setthrow5",
+            "ricardian_contract": ""
+        },
+        {
+            "name": "throwinline",
+            "type": "throwinline",
             "ricardian_contract": ""
         },
         {

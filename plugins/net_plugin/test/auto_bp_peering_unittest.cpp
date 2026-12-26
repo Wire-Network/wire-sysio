@@ -8,7 +8,9 @@
 #include <secp256k1.h>
 #include <secp256k1_recovery.h>
 
+#include <functional>
 #include <map>
+#include <stdexcept>
 
 #include "test_ports.hpp"
 
@@ -91,6 +93,16 @@ struct mock_net_plugin : sysio::auto_bp_peering::bp_connection_manager<mock_net_
    sysio::chain_id_type         chain_id = sysio::chain_id_type::empty_chain_id();
    std::vector<std::string>     p2p_addresses{"0.0.0.0:9876"};
    const std::string&           get_first_p2p_address() const { return *p2p_addresses.begin(); }
+
+   using sign_fn = std::function<sysio::chain::signature_type(const fc::sha256&)>;
+   std::map<fc::crypto::public_key, sign_fn> signature_providers;
+
+   /// as net_plugin_impl::sign_compact(), throws when no provider holds signer
+   sysio::chain::signature_type sign_compact(const fc::crypto::public_key& signer, const fc::sha256& digest) const {
+      const auto i = signature_providers.find(signer);
+      SYS_ASSERT(i != signature_providers.end(), sysio::chain::producer_priv_key_not_found, "no private key");
+      return i->second(digest);
+   }
 
    bool is_lib_catchup() { return lib_catchup; }
 
@@ -855,12 +867,15 @@ struct gossip_fixture {
 
    /// @return the private key of producer's on-chain peer key, registering a new key of type on first use
    const fc::crypto::private_key& peer_key(sysio::name producer, key_type type = key_type::k1) {
-      if (!peer_keys.contains(producer)) {
-         const fc::crypto::private_key& key = peer_keys.emplace(producer, fc::crypto::private_key::generate(type))
-                                                 .first->second;
-         plugin.mock_chain.controller.peer_infos[producer] = { .rank = 1, .key = key.get_public_key() };
-      }
+      if (!peer_keys.contains(producer))
+         set_peer_key(producer, fc::crypto::private_key::generate(type));
       return peer_keys.at(producer);
+   }
+
+   /// Make key the on-chain peer key of producer
+   void set_peer_key(sysio::name producer, const fc::crypto::private_key& key) {
+      peer_keys.insert_or_assign(producer, key);
+      plugin.mock_chain.controller.peer_infos[producer] = { .rank = 1, .key = key.get_public_key() };
    }
 
    /// @return producer's entry for its server endpoint on host and outbound ip address, expiring at expiration and
@@ -879,6 +894,41 @@ struct gossip_fixture {
       signed_bp_peer peer{{ .producer_name = producer }};
       peer.sig = peer_key(producer).sign(peer.digest(plugin.chain_id));
       return peer;
+   }
+
+   /// Sign for producer with its peer key, or with sign when it is given
+   void provide_signature(sysio::name producer, mock_net_plugin::sign_fn sign = {}) {
+      const fc::crypto::private_key& key = peer_key(producer);
+      if (!sign)
+         sign = [key](const fc::sha256& digest) { return key.sign(digest); };
+      plugin.signature_providers[key.get_public_key()] = std::move(sign);
+   }
+
+   /// Update the accounts that are due, as the expire timer does
+   /// @return whether there is gossip to send
+   bool run_expire_timer() {
+      const sysio::name_set_t due = plugin.expire_gossip_bp_peers();
+      return !due.empty() && plugin.update_bp_producer_peers(due);
+   }
+
+   /// @return the message of the held entries that plugin sends its bp peers, null when it sends none
+   sysio::send_buffer_type send_buffer() {
+      sysio::gossip_buffer_factory factory;
+      return plugin.get_gossip_bp_send_buffer(factory);
+   }
+
+   /// @return the entries a peer keeps of the message in buffer, or nothing when it refuses the message
+   std::optional<std::vector<signed_bp_peer>> accepted(const sysio::send_buffer_type& buffer) {
+      BOOST_REQUIRE(buffer);
+      fc::datastream<const char*> ds(buffer->data() + sysio::message_header_size,
+                                     buffer->size() - sysio::message_header_size);
+      fc::unsigned_int which;
+      sysio::gossip_bp_peers_message msg;
+      fc::raw::unpack(ds, which);
+      fc::raw::unpack(ds, msg);
+      if (!plugin.validate_gossip_bp_peers_message(msg))
+         return std::nullopt;
+      return msg.peers;
    }
 
    /// @return true when plugin accepts a message of peers as valid
@@ -1052,6 +1102,232 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_expired_entries_rejected_and_evicted) {
    BOOST_CHECK(held_entries(f.plugin).empty());
 }
 
+/// An account that cannot be signed for keeps the entry it holds until it expires and is tried again until it can be,
+/// while the others are signed anew, once each time they are due.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_signing_failure) {
+   const fc::microseconds renew_after = mock_net_plugin::my_bp_gossip_peer_expiration;
+   const std::vector<sysio::name> accounts{ "proda"_n, "prodb"_n, "prodt"_n };
+   const auto expirations = [](gossip_fixture& f) {
+      std::map<std::string, uint32_t> result;
+      for (const held_entry& e : held_entries(f.plugin))
+         result[std::get<0>(e)] = std::get<3>(e);
+      return result;
+   };
+   const fc::crypto::private_key other_key = fc::crypto::private_key::generate(key_type::k1);
+   const std::vector<std::pair<std::string, mock_net_plugin::sign_fn>> failures{
+      { "no provider holds the key", {} },
+      { "the provider throws", [](const fc::sha256&) -> fc::crypto::signature { throw std::runtime_error("failed"); } },
+      { "no signature", [](const fc::sha256&) { return fc::crypto::signature{}; } },
+      { "not canonical", [&](const fc::sha256& digest) { return high_s_form(other_key.sign(digest)); } },
+   };
+   for (const auto& [failure, sign] : failures) {
+      for (const sysio::name failing : accounts) { // each in turn, as the order they are signed for is unspecified
+         BOOST_TEST_CONTEXT(failure << ", " << failing) {
+            gossip_fixture f;
+            f.plugin.set_bp_producer_peers({ "proda,127.0.0.1:" + f.port + ",127.0.0.1",
+                                             "prodb,127.0.0.1:" + f.port + ",127.0.0.1" });
+            BOOST_CHECK(!f.run_expire_timer()); // no peer key is known yet
+            for (const sysio::name account : accounts)
+               f.provide_signature(account);
+            BOOST_CHECK(f.run_expire_timer());
+            const uint32_t first_expiration = f.after(mock_net_plugin::bp_gossip_peer_expiration).slot;
+            std::map<std::string, uint32_t> expected;
+            for (const sysio::name account : accounts)
+               expected[account.to_string()] = first_expiration;
+            BOOST_CHECK(expirations(f) == expected);
+            BOOST_CHECK(!f.run_expire_timer());
+
+            if (sign)
+               f.provide_signature(failing, sign);
+            else
+               f.plugin.signature_providers.erase(f.peer_key(failing).get_public_key());
+
+            // the others are renewed once, whatever becomes of the failing account
+            f.set_head(f.after(renew_after));
+            BOOST_CHECK(f.run_expire_timer());
+            for (auto& [account, expiration] : expected)
+               expiration = account == failing.to_string() ? first_expiration
+                                                           : f.after(mock_net_plugin::bp_gossip_peer_expiration).slot;
+            BOOST_CHECK(expirations(f) == expected);
+            const std::vector<held_entry> held = held_entries(f.plugin);
+            BOOST_CHECK(f.plugin.expire_gossip_bp_peers() == sysio::name_set_t{ failing });
+            BOOST_CHECK(!f.run_expire_timer());
+            BOOST_CHECK(held_entries(f.plugin) == held);
+
+            // signed for again once it can be, although its entry has expired
+            f.set_head(f.after(renew_after));
+            BOOST_CHECK(f.run_expire_timer());
+            BOOST_CHECK_EQUAL(held_entries(f.plugin).size(), accounts.size() - 1);
+            BOOST_CHECK(!f.run_expire_timer());
+            f.provide_signature(failing);
+            BOOST_CHECK(f.run_expire_timer());
+            for (auto& [account, expiration] : expected)
+               expiration = f.after(mock_net_plugin::bp_gossip_peer_expiration).slot;
+            BOOST_CHECK(expirations(f) == expected);
+            BOOST_CHECK(!f.run_expire_timer());
+         }
+      }
+   }
+}
+
+/// The endpoints of an account are signed for together, and none is stored when one cannot be.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_signing_failure_of_one_endpoint) {
+   gossip_fixture f;
+   f.plugin.set_bp_producer_peers({ "prodt,127.0.0.2:" + f.port + ",127.0.0.2" });
+   const fc::crypto::private_key key = f.peer_key("prodt"_n);
+   size_t num_allowed = 0;
+   f.provide_signature("prodt"_n, [&](const fc::sha256& digest) {
+      FC_ASSERT(num_allowed > 0, "no more signatures");
+      --num_allowed;
+      return key.sign(digest);
+   });
+
+   // the initial message and two entries take three signatures
+   for (const size_t allowed : { 0, 1, 2 }) {
+      num_allowed = allowed;
+      BOOST_CHECK(!f.run_expire_timer());
+      BOOST_CHECK(!f.plugin.bp_gossip_initialized());
+      BOOST_CHECK(held_entries(f.plugin).empty());
+   }
+   num_allowed = 3;
+   BOOST_CHECK(f.run_expire_timer());
+   BOOST_CHECK(f.plugin.bp_gossip_initialized());
+   BOOST_CHECK_EQUAL(held_entries(f.plugin).size(), 2u);
+}
+
+/// An entry of a configured account for an endpoint this node is not configured with does not make the account due.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_unconfigured_endpoint_not_due) {
+   gossip_fixture f;
+   f.provide_signature("prodt"_n);
+   BOOST_CHECK(f.run_expire_timer());
+   BOOST_CHECK(f.deliver({ f.entry("prodt"_n, "p2p.prodt.example.com", "198.51.100.1", f.after(fc::minutes(10))) }) ==
+               true);
+   BOOST_CHECK(!f.run_expire_timer());
+}
+
+/// A node whose entries have all expired has nothing to answer a new peer with, until it can sign again.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_no_message_without_entries) {
+   gossip_fixture f;
+   BOOST_CHECK(!f.send_buffer());
+   f.provide_signature("prodt"_n);
+   BOOST_CHECK(f.run_expire_timer());
+
+   f.plugin.signature_providers.clear();
+   f.set_head(f.after(mock_net_plugin::bp_gossip_peer_expiration));
+   BOOST_CHECK(!f.run_expire_timer());
+   BOOST_CHECK(held_entries(f.plugin).empty());
+
+   // the initial message of a new peer is valid, and gossip is still initialized
+   BOOST_CHECK(f.valid({ f.initial_entry("proda"_n) }));
+   BOOST_CHECK(f.plugin.bp_gossip_initialized());
+   BOOST_CHECK(!f.send_buffer());
+
+   f.provide_signature("prodt"_n);
+   BOOST_CHECK(f.run_expire_timer());
+   const std::optional<std::vector<signed_bp_peer>> kept = f.accepted(f.send_buffer());
+   BOOST_REQUIRE(kept);
+   BOOST_CHECK_EQUAL(kept->size(), 1u);
+}
+
+/// Entries of other endpoints neither displace the entry of a configured one nor keep it out, and their producer holds
+/// no more entries than a peer accepts.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_entry_limit_with_configured_endpoint) {
+   const size_t max_per_producer = mock_net_plugin::max_bp_gossip_peers_per_producer;
+   for (const bool signed_first : { true, false }) {
+      BOOST_TEST_CONTEXT("signed for " << (signed_first ? "before" : "after") << " the other entries arrive") {
+         gossip_fixture f;
+         const std::string configured = "127.0.0.1:" + f.port;
+         const auto holds_configured = [&](const std::vector<signed_bp_peer>& peers) {
+            return std::ranges::any_of(peers,
+                                       [&](const signed_bp_peer& p) { return p.server_endpoint() == configured; });
+         };
+         f.peer_key("prodt"_n);
+         if (signed_first)
+            f.provide_signature("prodt"_n);
+         BOOST_CHECK_EQUAL(f.run_expire_timer(), signed_first);
+
+         std::vector<signed_bp_peer> others;
+         for (size_t n = 0; n < max_per_producer; ++n)
+            others.push_back(f.entry("prodt"_n, "p2p" + std::to_string(n) + ".prodt.example.com", "198.51.100.1",
+                                     sysio::block_timestamp_type(f.after(fc::hours(1)).slot + 1 + n)));
+         BOOST_CHECK(f.deliver(others) == true);
+         BOOST_CHECK_EQUAL(held_entries(f.plugin).size(), max_per_producer);
+
+         f.provide_signature("prodt"_n);
+         BOOST_CHECK_EQUAL(f.run_expire_timer(), !signed_first);
+         const std::optional<std::vector<signed_bp_peer>> kept = f.accepted(f.send_buffer());
+         BOOST_REQUIRE(kept);
+         BOOST_CHECK_EQUAL(kept->size(), max_per_producer);
+         BOOST_CHECK(holds_configured(*kept));
+         // the earliest-expiring of the others made room for it
+         BOOST_CHECK(std::ranges::none_of(*kept, [&](const signed_bp_peer& p) {
+            return p.server_endpoint() == others.front().server_endpoint();
+         }));
+         BOOST_CHECK(!f.run_expire_timer());
+      }
+   }
+}
+
+/// Two nodes of a producer with more endpoints between them than a producer may have entries settle, each holding its
+/// own, rather than displace each other's entries on every run of the expire timer.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_entry_limit_across_nodes) {
+   // the nodes run their expire timers in turn, each every 3 seconds, for an hour
+   constexpr uint32_t slots_per_run = 3;
+   constexpr uint32_t num_runs = 2400;
+   constexpr uint32_t second_node_start = 400; // ten minutes later
+   std::array<gossip_fixture, 2> nodes;
+   nodes[1].set_peer_key("prodt"_n, nodes[0].peer_key("prodt"_n));
+   for (size_t n = 0; n < nodes.size(); ++n) {
+      std::vector<std::string> endpoints; // beside the one the fixture configures both with
+      for (size_t i = 0; i < 4; ++i)
+         endpoints.push_back("prodt,p2p" + std::to_string(i) + ".node" + std::to_string(n) + ".example.com:" +
+                             nodes[n].port + ",198.51.100." + std::to_string(10 * n + i));
+      nodes[n].plugin.set_bp_producer_peers(endpoints);
+      nodes[n].provide_signature("prodt"_n);
+   }
+
+   size_t num_messages = 0;
+   for (uint32_t run = 0; run < num_runs; ++run) {
+      size_t from = run % nodes.size();
+      if (from == 0 || run >= second_node_start) {
+         // a change is sent on, as handle_message does
+         for (bool changed = nodes[from].run_expire_timer(); changed; from = 1 - from) {
+            BOOST_REQUIRE_LE(++num_messages, mock_net_plugin::bp_gossip_msg_burst);
+            const std::optional<std::vector<signed_bp_peer>> kept = nodes[1 - from].accepted(nodes[from].send_buffer());
+            BOOST_REQUIRE(kept);
+            changed = nodes[1 - from].deliver(*kept) == true;
+         }
+      }
+      for (gossip_fixture& f : nodes)
+         f.set_head(sysio::block_timestamp_type(f.head.slot + slots_per_run));
+   }
+   for (gossip_fixture& f : nodes)
+      BOOST_CHECK_EQUAL(held_entries(f.plugin).size(), mock_net_plugin::max_bp_gossip_peers_per_producer);
+}
+
+/// An account whose peer key changed is due until it is signed for with the new one, however fresh its entry is.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_signing_failure_at_key_change) {
+   gossip_fixture f;
+   f.provide_signature("prodt"_n);
+   BOOST_CHECK(f.run_expire_timer());
+
+   f.set_head(f.after(fc::minutes(1)));
+   f.set_peer_key("prodt"_n, fc::crypto::private_key::generate(key_type::k1));
+   const std::vector<held_entry> held = held_entries(f.plugin);
+   BOOST_CHECK(!f.plugin.update_bp_producer_peers(f.plugin.my_bp_gossip_accounts()));
+   BOOST_CHECK(!f.run_expire_timer());
+   BOOST_CHECK(held_entries(f.plugin) == held);
+
+   f.provide_signature("prodt"_n);
+   BOOST_CHECK(f.run_expire_timer());
+   for (const sysio::send_buffer_type& buffer : { f.plugin.get_gossip_bp_initial_send_buffer(), f.send_buffer() }) {
+      const std::optional<std::vector<signed_bp_peer>> kept = f.accepted(buffer);
+      BOOST_REQUIRE(kept);
+      BOOST_CHECK_EQUAL(kept->size(), 1u);
+   }
+   BOOST_CHECK(!f.run_expire_timer());
+}
+
 BOOST_AUTO_TEST_CASE(test_gossip_bp_message_order) {
    const size_t max_per_producer = mock_net_plugin::max_bp_gossip_peers_per_producer;
    gossip_fixture f;
@@ -1072,6 +1348,40 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_message_order) {
    BOOST_CHECK(f.valid(entries));
    entries.push_back(
       f.entry("prodb"_n, "p2p" + std::to_string(max_per_producer) + ".prodb.example.com", "198.51.100.2", expiration));
+   BOOST_CHECK(!f.valid(entries));
+}
+
+/// The largest message accepted, with expired entries throughout: validation keeps the others in order. A message with
+/// one more entry is refused.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_message_size) {
+   gossip_fixture f;
+   const sysio::block_timestamp_type expiration = f.after(fc::hours(1));
+   const auto producer = [](size_t n) { // in ascending order of n
+      return sysio::name(std::string("prod") + static_cast<char>('a' + n / 26) + static_cast<char>('a' + n % 26));
+   };
+
+   std::vector<signed_bp_peer> entries;
+   std::vector<std::string> unexpired;
+   for (size_t n = 0; n < sysiosystem::peer_key_list::max_producers; ++n) {
+      for (size_t i = 0; i < mock_net_plugin::max_bp_gossip_peers_per_producer; ++i) {
+         const bool expired = i % 2 == 0;
+         entries.push_back(f.entry(producer(n), "p2p" + std::to_string(i) + ".example.com", "198.51.100.1",
+                                   expired ? f.head : expiration));
+         if (!expired)
+            unexpired.push_back(producer(n).to_string() + " " + entries.back().server_endpoint());
+      }
+   }
+   sysio::gossip_bp_peers_message msg = received(entries);
+   BOOST_CHECK(f.plugin.validate_gossip_bp_peers_message(msg));
+   std::vector<std::string> kept;
+   for (const signed_bp_peer& peer : msg.peers)
+      kept.push_back(peer.producer_name.to_string() + " " + peer.server_endpoint());
+   BOOST_CHECK_EQUAL_COLLECTIONS(kept.begin(), kept.end(), unexpired.begin(), unexpired.end());
+
+   const signed_bp_peer extra =
+      f.entry(producer(sysiosystem::peer_key_list::max_producers), "p2p.example.com", "198.51.100.1", expiration);
+   BOOST_CHECK(f.valid({ extra }));
+   entries.push_back(extra);
    BOOST_CHECK(!f.valid(entries));
 }
 
