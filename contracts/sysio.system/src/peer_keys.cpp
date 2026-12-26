@@ -13,7 +13,7 @@ namespace sysiosystem {
 void peer_keys::regpeerkey(const name& proposer_finalizer_name, const public_key& key) {
    require_auth(proposer_finalizer_name);
    peer_keys_table pkt(get_self());
-   check(!std::holds_alternative<sysio::webauthn_public_key>(key), "webauthn keys not allowed in regpeerkey action");
+   check(key.index() == k1_key_index, "only K1 keys are allowed in regpeerkey action");
 
    auto pk = peerkey_key{proposer_finalizer_name.value};
    if( !pkt.contains(pk) ) {
