@@ -8,13 +8,16 @@
 
 #include <magic_enum/magic_enum.hpp>
 
+#include <bit>
+
 namespace fc { namespace crypto { namespace webauthn {
 
 class signature;
 
 class public_key {
    public:
-      using public_key_data_type = std::array<char, 33>;
+      /// The compressed point. Unsigned, so that keys sort by byte value.
+      using public_key_data_type = std::array<uint8_t, 33>;
 
       /// Most bytes a relying party ID may have. A DNS name has at most 253.
       static constexpr size_t max_rpid_size = 255;
@@ -34,8 +37,8 @@ class public_key {
       public_key() = default;
       public_key(const public_key&) = default;
       public_key(public_key&&) noexcept = default;
-      public_key(const public_key_data_type& p, const user_presence_t& t, const std::string& s) :
-         public_key_data(p), user_verification_type(t), rpid(s) {
+      public_key(const r1::public_key_data& p, const user_presence_t& t, const std::string& s) :
+         public_key_data(std::bit_cast<public_key_data_type>(p)), user_verification_type(t), rpid(s) {
             post_init();
          }
 

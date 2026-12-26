@@ -50,19 +50,8 @@ struct webauthn_json_handler : public rapidjson::BaseReaderHandler<rapidjson::UT
    bool Bool(bool) {
       return basic_stuff();
    }
-   bool Int(int) {
-      return basic_stuff();
-   }
-   bool Uint(unsigned) {
-      return basic_stuff();
-   }
-   bool Int64(int64_t) {
-      return basic_stuff();
-   }
-   bool Uint64(uint64_t) {
-      return basic_stuff();
-   }
-   bool Double(double) {
+   /// Takes every number, as its text. The base class would pass it on to String().
+   bool RawNumber(const char*, rapidjson::SizeType, bool) {
       return basic_stuff();
    }
 
@@ -223,7 +212,9 @@ public_key public_key::recover(const signature& c, const fc::sha256& digest) {
    detail::webauthn_json_handler handler;
    detail::rapidjson::Reader reader;
    detail::rapidjson::StringStream ss(c.client_json.c_str());
-   FC_ASSERT(reader.Parse<detail::rapidjson::kParseIterativeFlag>(ss, handler), "Failed to parse client data JSON");
+   constexpr unsigned parse_flags =
+      detail::rapidjson::kParseIterativeFlag | detail::rapidjson::kParseNumbersAsStringsFlag;
+   FC_ASSERT(reader.Parse<parse_flags>(ss, handler), "Failed to parse client data JSON");
 
    FC_ASSERT(handler.found_type == "webauthn.get", "webauthn signature type not an assertion");
 
@@ -270,7 +261,8 @@ public_key public_key::recover(const signature& c, const fc::sha256& digest) {
    if (r1::ECDSA_SIG_recover_key_GFp(key, sig, (uint8_t*)signed_digest.data(), signed_digest.data_size(), nV - 27, 0) == 1) {
       const EC_POINT* point = EC_KEY_get0_public_key(key);
       const EC_GROUP* group = EC_KEY_get0_group(key);
-      size_t sz = EC_POINT_point2oct(group, point, POINT_CONVERSION_COMPRESSED, (uint8_t*)result.public_key_data.data(), result.public_key_data.size(), NULL);
+      size_t sz = EC_POINT_point2oct(group, point, POINT_CONVERSION_COMPRESSED, result.public_key_data.data(),
+                                     result.public_key_data.size(), NULL);
       if(sz == result.public_key_data.size())
          return result;
    }
