@@ -5,6 +5,7 @@
 #include <sysio/net_plugin/gossip_bps_index.hpp>
 #include <sysio/net_plugin/net_utils.hpp>
 #include <sysio/net_plugin/buffer_factory.hpp>
+#include <sysio/net_plugin/message_rate_limiter.hpp>
 #include <sysio/net_plugin/peer_scoring.hpp>
 #include <sysio/chain/controller.hpp>
 #include <sysio/chain/producer_schedule.hpp>
@@ -67,6 +68,8 @@ class bp_connection_manager {
 
    fc::mutex                     mtx;
    gossip_buffer_initial_factory initial_gossip_msg_factory GUARDED_BY(mtx);
+   /// take_initial_gossip_announcement() has returned true
+   bool                          initial_gossip_msg_announced GUARDED_BY(mtx) = false;
    name_set_t                    pending_bps GUARDED_BY(mtx); // written on main thread, read by gossip_bp_addresses_to_drop() on net threads
    name_set_t                    active_bps GUARDED_BY(mtx);
    name_set_t                    active_schedule GUARDED_BY(mtx);
@@ -162,6 +165,14 @@ public:
       return result;
    }
    bool bp_gossip_initialized() { return !!get_gossip_bp_initial_send_buffer(); }
+
+   /// Thread safe
+   /// @return true for the first call made once this node has an initial message, which is then to go to every session
+   ///         ready for it: those sessions handshook while there was none to send
+   bool take_initial_gossip_announcement() {
+      fc::lock_guard g(mtx);
+      return initial_gossip_msg_factory.get_initial_send_buffer() && !std::exchange(initial_gossip_msg_announced, true);
+   }
 
    // Only called at plugin startup.
    // set manually configured [producer_account,endpoint] to use as proposer schedule changes.
@@ -374,38 +385,45 @@ public:
       idx.erase(idx.begin(), idx.upper_bound(now));
    }
 
-   // Only called from connection strand and the connection constructor
-   void mark_configured_bp_connection(Connection* conn) const {
-      /// mark an connection as a configured bp connection if it connects to an address in the bp peer list,
-      /// so that the connection won't be subject to the limit of max_client_count.
-      net_utils::endpoint e;
-      std::string type;
-      std::tie(e.host, e.port, type) = sysio::net_utils::split_host_port_type(conn->log_p2p_address);
-
-      if (config.auto_bp_accounts.contains(e)) {
-         conn->bp_connection = Connection::bp_connection_type::bp_config;
-      }
+   /// @return the host and port of address, without its connection type
+   static net_utils::endpoint to_endpoint(const std::string& address) {
+      const auto& [host, port, type] = net_utils::split_host_port_type(address);
+      return {host, port};
    }
 
-   /// Only called from connection strand, when the first handshake of an inbound connection is received.
-   /// Recognize the connection as a bp peer by its source address, which, unlike the p2p_address of its handshake, the
-   /// peer cannot choose, so that it neither counts against max_client_count nor is evicted to admit a client:
-   ///   bp_config            - the address is the host of a manually configured bp peer (--p2p-auto-bp-peer)
-   ///   bp_gossip_validating - a gossiped bp peer signed the address as its outbound ip address; the bp gossip
-   ///                          message following the handshake confirms the connection as bp_gossip
-   /// A connection already recognized, by the p2p_address of its handshake, is left as it is. A link-local source
-   /// address is never matched: the connection keeps no scope id to tell one link from another.
-   void mark_inbound_bp_connection(Connection* conn) const {
-      if (!auto_bp_peering_enabled() || conn->bp_connection != Connection::bp_connection_type::non_bp)
-         return;
-      const boost::asio::ip::address_v6 address = conn->remote_address();
-      if (address.is_unspecified() || address.is_link_local()) // remote endpoint unknown, or its link is
-         return;
-      if (config.auto_bp_ip_addresses.contains(address)) {
-         conn->bp_connection = Connection::bp_connection_type::bp_config;
-      } else if (bp_gossip_enabled() && is_gossip_bp_outbound_address(address)) {
-         conn->bp_connection = Connection::bp_connection_type::bp_gossip_validating;
+   /// Thread safe
+   /// @return the bp connection type of conn by its address, which, unlike the p2p_address of its handshake, the peer
+   ///         cannot choose: the address an outbound connection dials, or the source address of an inbound one
+   ///   bp_config            - a p2p-auto-bp-peer endpoint, or for an inbound connection the host of one written as an
+   ///                          IP address
+   ///   bp_gossip_validating - for an inbound connection on a node with bp gossip of its own, the outbound ip address a
+   ///                          gossiped bp signed
+   ///   non_bp               - any other address; also an unknown or link-local source address, as the connection
+   ///                          keeps no scope id to tell one link from another
+   auto bp_connection_type_by_address(const Connection& conn) const {
+      using bp_connection_type = typename Connection::bp_connection_type;
+      if (!auto_bp_peering_enabled())
+         return bp_connection_type::non_bp;
+      if (!conn.incoming()) {
+         return config.auto_bp_accounts.contains(to_endpoint(conn.peer_address())) ? bp_connection_type::bp_config
+                                                                                     : bp_connection_type::non_bp;
       }
+      const boost::asio::ip::address_v6 address = conn.remote_address();
+      if (address.is_unspecified() || address.is_link_local())
+         return bp_connection_type::non_bp;
+      if (config.auto_bp_ip_addresses.contains(address))
+         return bp_connection_type::bp_config;
+      if (bp_gossip_enabled() && is_gossip_bp_outbound_address(address))
+         return bp_connection_type::bp_gossip_validating;
+      return bp_connection_type::non_bp;
+   }
+
+   /// Only called from the connection constructor, and from connection strand at the first handshake, before
+   /// admit_client(). Give conn, when it is not a bp connection, the type bp_connection_type_by_address() finds, so
+   /// that a bp peer neither counts against max_client_count nor is evicted to admit a client.
+   void mark_bp_connection(Connection* conn) const {
+      if (conn->bp_connection == Connection::bp_connection_type::non_bp)
+         conn->bp_connection = bp_connection_type_by_address(*conn);
    }
 
    /// thread safe
@@ -522,6 +540,84 @@ public:
    void set_bp_connection(Connection* conn, BpConnectionType type) {
       fc::lock_guard g(client_admission_mtx);
       conn->bp_connection = type;
+   }
+
+   /// Only called from connection strand, when conn has sent a valid bp gossip message.
+   /// Make conn a bp_gossip connection, to which this node sends its bp gossip. An outbound connection, which never
+   /// counts against max_client_count, always becomes one. An inbound connection does only when its address ties it to
+   /// a bp: it is a bp connection already, or bp_connection_type_by_address() now finds its source address, which the
+   /// message may have just added to gossip_bps. The message alone never does: its entries are signed by their
+   /// producers, not by the peer that sends them.
+   void mark_gossip_bp_connection(Connection* conn) {
+      using bp_connection_type = typename Connection::bp_connection_type;
+      const bp_connection_type type = conn->bp_connection;
+      if (type == bp_connection_type::bp_gossip ||
+          (conn->incoming() && type == bp_connection_type::non_bp &&
+           bp_connection_type_by_address(*conn) == bp_connection_type::non_bp))
+         return;
+      fc_dlog(p2p_msg_log, "connection {} is a bp gossip connection", conn->connection_id);
+      set_bp_connection(conn, bp_connection_type::bp_gossip);
+   }
+
+   /// What the connection does with a bp gossip message, as on_gossip_bp_peers_message() decides
+   enum class gossip_bp_reply {
+      none,       ///< nothing more
+      over_limit, ///< the message is over the connection's rate limit and dropped: lower the peer's score
+      dropped,    ///< nothing more: this node's bp gossip is not initialized
+      deferred,   ///< nothing more: not initialized, and the message is kept for on_deferred_gossip_bp_peers_message()
+      close,      ///< the message is invalid: turn the connection away
+      send_all,   ///< an initial message on a bp_gossip connection: send the sender this node's entries
+      broadcast   ///< the entries held changed: connect to the active bps and send the change to the bp peers
+   };
+
+   /// Only called from connection strand.
+   /// @return true when conn can be sent this node's initial message: its session is established, is not being turned
+   ///         away and, where peers must authenticate, a dialer has. A session that is not ready is sent it as it
+   ///         becomes so.
+   static bool ready_for_initial_gossip(const Connection& conn) {
+      return !conn.closed() && !conn.go_away_queued && conn.peer_session_established &&
+             (!conn.incoming() || conn.peer_authenticated);
+   }
+
+   /// Only called from connection strand, for a bp gossip message received from conn at now, on a node with bp gossip
+   /// of its own. Charge msg to conn's rate limit, then handle_gossip_bp_peers_message().
+   gossip_bp_reply on_gossip_bp_peers_message(Connection* conn, gossip_bp_peers_message& msg,
+                                              message_rate_limiter::clock::time_point now) {
+      if (!conn->bp_gossip_rate_limiter.try_consume(now))
+         return gossip_bp_reply::over_limit;
+      return handle_gossip_bp_peers_message(conn, msg);
+   }
+
+   /// Only called from connection strand. Handle the message conn deferred, if any, which was charged to its rate limit
+   /// as it was received.
+   gossip_bp_reply on_deferred_gossip_bp_peers_message(Connection* conn) {
+      std::optional<gossip_bp_peers_message> msg = std::exchange(conn->deferred_initial_gossip, std::nullopt);
+      return msg ? handle_gossip_bp_peers_message(conn, *msg) : gossip_bp_reply::none;
+   }
+
+   /// Only called from connection strand. Before this node's bp gossip is initialized msg is dropped, except the
+   /// initial message of a peer this node dialed, the last of which conn keeps: the peer may recognize this node only
+   /// by the entries sent in answer to it. Otherwise validate msg, merge its entries unless it is an initial message,
+   /// then mark_gossip_bp_connection(). An initial message is answered with this node's entries only on a bp_gossip
+   /// connection.
+   gossip_bp_reply handle_gossip_bp_peers_message(Connection* conn, gossip_bp_peers_message& msg) {
+      const bool initial_msg = msg.peers.size() == 1 && msg.peers[0].bp_peer_info.empty();
+      if (!bp_gossip_initialized()) {
+         if (!initial_msg || conn->incoming())
+            return gossip_bp_reply::dropped;
+         conn->deferred_initial_gossip = std::move(msg);
+         return gossip_bp_reply::deferred;
+      }
+      if (!validate_gossip_bp_peers_message(msg))
+         return gossip_bp_reply::close;
+      if (msg.peers.empty())
+         return gossip_bp_reply::none; // no current top producers in msg
+      const bool changed = !initial_msg && update_gossip_bps(msg);
+      mark_gossip_bp_connection(conn); // after the merge, which may have added conn's address
+      if (initial_msg)
+         return conn->bp_connection == Connection::bp_connection_type::bp_gossip ? gossip_bp_reply::send_all
+                                                                                 : gossip_bp_reply::none;
+      return changed ? gossip_bp_reply::broadcast : gossip_bp_reply::none;
    }
 
    // thread safe

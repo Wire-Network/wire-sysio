@@ -135,7 +135,7 @@ BOOST_AUTO_TEST_CASE(parse_ip_literals) {
 
 BOOST_AUTO_TEST_CASE(scope_id_is_dropped) {
    // a connection's recorded remote address keeps no scope id, so a scoped literal compares without one; this is why a
-   // link-local source address is never matched as a bp (bp_connection_manager::mark_inbound_bp_connection)
+   // link-local source address is never matched as a bp (bp_connection_manager::bp_connection_type_by_address)
    const auto parsed = sysio::net_utils::parse_mapped_v6("fe80::1%1");
    BOOST_REQUIRE(parsed);
    BOOST_CHECK_EQUAL(parsed->scope_id(), 0u);

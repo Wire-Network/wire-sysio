@@ -1,12 +1,14 @@
 """Raw-socket P2P sessions with a standalone nodeop, for tests that need exact control of what crosses the wire.
 
 A RawPeer speaks just enough of the net_plugin protocol to hold a session open and serve blocks: framing, the handshake,
-time messages, status notices, blocks, transactions and their notices, block nacks and peer_auth_message. It records the
-node's handshakes, pings, sync requests, blocks, votes, transactions, peer_auth_messages and go-away. The module also
-launches a single nodeop on loopback, outside any Cluster, and waits on what that node logs and reports.
+time messages, status notices, blocks, transactions and their notices, block nacks, peer_auth_message and an unsigned bp
+gossip message. It records the node's handshakes, pings, sync requests, blocks, votes, transactions, peer_auth_messages,
+bp gossip and go-away. The module also launches a single nodeop on loopback, outside any Cluster, and waits on what that
+node logs and reports.
 """
 
 import collections
+import errno
 import hashlib
 import itertools
 import json
@@ -76,6 +78,9 @@ ZERO_BLOCK_ID = bytes(BLOCK_ID_BYTES)
 VARINT_CONTINUATION_BIT = 0x80
 # fc::crypto key and signature variants pack their index first; K1 is index 0.
 K1_VARIANT_INDEX = 0
+K1_COMPACT_SIGNATURE_BYTES = 65
+# gossip_bp_peers_message::bp_peer::version
+BP_PEER_VERSION = 1
 
 
 class MessageTag(IntEnum):
@@ -90,6 +95,7 @@ class MessageTag(IntEnum):
     transaction = 7
     vote = 8
     block_nack = 9
+    gossip_bp_peers = 12
     transaction_notice = 13
     peer_auth = 14
 
@@ -148,6 +154,8 @@ class RawPeer:
         # Bodies of the node's peer_auth_messages: its public key, then its signature.
         self.node_peer_auths = []
         self.node_pings = 0
+        # Every gossip_bp_peers_message frame the node sends, as it came: length prefix and payload.
+        self.gossip_frames = []
         # (first, last) block numbers of each range the node asked this session for.
         self.sync_requests = []
         # (block number, slot, packed block) of each block the node sent, and the block number of each vote it sent.
@@ -180,16 +188,20 @@ class RawPeer:
         """Return the name the node's log prefix gives this session once it has read the session's handshake."""
         return self.node_id[SHORT_ID_START:SHORT_ID_END].hex()
 
-    def handshake_frame(self, chain_id, generation=INITIAL_GENERATION, fork_db_root_id=ZERO_BLOCK_ID):
-        """Return a handshake frame for an empty chain, or for one whose root, and head, is fork_db_root_id."""
+    def handshake_frame(self, chain_id, generation=INITIAL_GENERATION, fork_db_root_id=ZERO_BLOCK_ID,
+                        p2p_address=None):
+        """Return a handshake frame for an empty chain, or for one whose root, and head, is fork_db_root_id.
+
+        The handshake names p2p_address, by default our own end of the session.
+        """
         fields = HANDSHAKE_FIELDS.pack(NETWORK_VERSION, chain_id, self.node_id, self.auth_nonce, fork_db_root_id,
                                        fork_db_root_id, ZERO_BLOCK_ID, generation)
-        address = f"{LOOPBACK}:{self.local_address[1]}{self.connection_type}"
+        address = p2p_address or f"{LOOPBACK}:{self.local_address[1]}{self.connection_type}"
         return frame(MessageTag.handshake, fields + pack_string(address) + pack_string(AGENT_NAME))
 
-    def send_handshake(self, chain_id, generation=INITIAL_GENERATION, fork_db_root_id=ZERO_BLOCK_ID):
+    def send_handshake(self, chain_id, generation=INITIAL_GENERATION, fork_db_root_id=ZERO_BLOCK_ID, p2p_address=None):
         """Send a handshake_frame(); a first one of generation 1 is what the node accepts."""
-        self.send(self.handshake_frame(chain_id, generation, fork_db_root_id))
+        self.send(self.handshake_frame(chain_id, generation, fork_db_root_id, p2p_address))
 
     def send_lib_sync_notice(self, block_id):
         """Tell the node to sync up to the block with this 32-byte id, our root and head, from a log starting at 1."""
@@ -224,6 +236,13 @@ class RawPeer:
         """Send a peer_auth_message claiming a K1 public key with a K1 signature."""
         self.send_peer_auth_body(self.peer_auth_body(public_key, signature))
 
+    def send_unsigned_initial_gossip(self):
+        """Send a gossip_bp_peers_message shaped as an initial one: one entry, of no producer, with no peer info and
+        an all-zero K1 signature, which a node with bp gossip of its own rejects once it validates it."""
+        entry = (bytes([BP_PEER_VERSION]) + struct.pack("<Q", 0) + bytes([0]) +
+                 bytes([K1_VARIANT_INDEX]) + bytes(K1_COMPACT_SIGNATURE_BYTES))
+        self.send(frame(MessageTag.gossip_bp_peers, bytes([1]) + entry))
+
     def send_block_nack(self, block_id):
         """Send a block_nack_message: tell the node we already have the block with this 32-byte id."""
         assert len(block_id) == BLOCK_ID_BYTES, f"Block id must be {BLOCK_ID_BYTES} bytes, got {len(block_id)}"
@@ -244,7 +263,7 @@ class RawPeer:
 
     def receive(self):
         """Drain available bytes and record the node's handshakes, pings, sync requests, blocks, votes, transactions,
-        peer_auth_messages and go-away."""
+        peer_auth_messages, bp gossip and go-away."""
         try:
             data = self.connection.recv(RECV_BYTES)
         except ConnectionResetError:
@@ -274,6 +293,8 @@ class RawPeer:
                 # An origin of zero marks a ping the node started, not a reply to ours.
                 if TIME_FIELDS.unpack_from(payload, 1)[0] == 0:
                     self.node_pings += 1
+            elif tag == MessageTag.gossip_bp_peers:
+                self.gossip_frames.append(FRAME_LENGTH.pack(length) + payload)
             elif tag == MessageTag.sync_request:
                 first, last = SYNC_REQUEST_FIELDS.unpack_from(payload, 1)
                 if last != 0:
@@ -470,6 +491,22 @@ def connect(p2p_port, label, source_address=None):
             connection.close()
             raise
         return RawPeer(connection, label, client_port_index)
+
+
+def can_bind(source_address):
+    """Whether a socket can bind source_address; macOS configures only 127.0.0.1 on its loopback interface.
+
+    Any other bind failure is raised rather than taken as a reason to skip.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(source_address)
+        return True
+    except OSError as error:
+        if error.errno == errno.EADDRNOTAVAIL:
+            return False
+        raise
 
 
 def listen(port):

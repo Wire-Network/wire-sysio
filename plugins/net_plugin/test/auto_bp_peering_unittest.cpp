@@ -27,8 +27,13 @@ struct mock_connection {
    static inline uint32_t last_connection_id = 0;
    uint32_t connection_id  = ++last_connection_id;
    bool go_away_queued     = false;
+   bool peer_session_established = false;
+   bool peer_authenticated       = false;
+   sysio::message_rate_limiter bp_gossip_rate_limiter{64, std::chrono::seconds(5)}; ///< as net_plugin's bp_gossip_msg_*
+   std::optional<sysio::gossip_bp_peers_message> deferred_initial_gossip;
    boost::asio::ip::address_v6 address;
-   std::string log_p2p_address; ///< as connection::log_p2p_address, the address mark_configured_bp_connection splits
+   std::string peer_addr;       ///< as connection::peer_addr, the address an outbound connection dials; empty inbound
+   std::string log_p2p_address; ///< as connection::log_p2p_address, the p2p_address of the handshake, peer chosen
    mock_connection(bool bp_connection, bool open, bool received)
      : bp_connection(bp_connection ? bp_connection_type::bp_config : bp_connection_type::non_bp)
      , is_open(open)
@@ -42,6 +47,8 @@ struct mock_connection {
    bool incoming_and_handshake_received() const { return handshake_received; }
    int32_t get_peer_score() const { return peer_score; }
    boost::asio::ip::address_v6 remote_address() const { return address; }
+   bool incoming() const { return peer_addr.empty(); }
+   const std::string& peer_address() const { return peer_addr; }
 };
 
 using namespace sysio::chain::literals;
@@ -446,10 +453,10 @@ std::shared_ptr<mock_connection> admitted_from(mock_net_plugin& plugin, const st
    return conn;
 }
 
-/// The bp connection type mark_inbound_bp_connection gives an inbound connection from address.
+/// The bp connection type mark_bp_connection gives an inbound connection from address.
 mock_connection::bp_connection_type marked_type(const mock_net_plugin& plugin, const std::string& address) {
    const auto conn = inbound_from(address);
-   plugin.mark_inbound_bp_connection(conn.get());
+   plugin.mark_bp_connection(conn.get());
    return conn->bp_connection;
 }
 
@@ -502,8 +509,8 @@ BOOST_AUTO_TEST_CASE(test_configured_bp_ipv6_peer_address) {
    for (const std::string& address : dialed) {
       // the outbound connection constructor marks the connection it dials by the address it was given
       mock_connection conn(false, true, false);
-      conn.log_p2p_address = address;
-      plugin.mark_configured_bp_connection(&conn);
+      conn.peer_addr = address;
+      plugin.mark_bp_connection(&conn);
       BOOST_CHECK_MESSAGE(conn.bp_connection == mock_connection::bp_connection_type::bp_config,
                           address << " is not recognized as a configured bp peer");
    }
@@ -561,7 +568,7 @@ BOOST_AUTO_TEST_CASE(test_mark_inbound_configured_bp_by_address) {
    // a connection already recognized is left as it is
    const auto gossip = inbound_from("192.0.2.1");
    gossip->bp_connection = bp_type::bp_gossip;
-   plugin.mark_inbound_bp_connection(gossip.get());
+   plugin.mark_bp_connection(gossip.get());
    BOOST_CHECK(gossip->bp_connection == bp_type::bp_gossip);
 }
 
@@ -639,10 +646,10 @@ BOOST_AUTO_TEST_CASE(test_configured_bp_address_never_counted_or_evicted) {
    plugin.connections.max_client_count = 1;
 
    const auto client = admitted_from(plugin, "192.0.2.9");
-   const auto bp     = inbound_from("192.0.2.1"); // its handshake p2p_address need not name the configured endpoint
+   const auto bp     = inbound_from("192.0.2.1"); // by its source address alone, whatever its handshake names
    bp->peer_score = sysio::peer_scoring::min_score;
    plugin.connections.connections = { client, bp };
-   plugin.mark_inbound_bp_connection(bp.get());
+   plugin.mark_bp_connection(bp.get());
    BOOST_CHECK(!exceeding(plugin, bp));
    BOOST_CHECK(plugin.admit_client(bp));
    BOOST_CHECK(!admitted(plugin, bp)); // only clients are recorded
@@ -653,6 +660,51 @@ BOOST_AUTO_TEST_CASE(test_configured_bp_address_never_counted_or_evicted) {
    plugin.connections.connections.push_back(newcomer);
    BOOST_CHECK(exceeding(plugin, newcomer));
    BOOST_CHECK(!victim_for(plugin, newcomer));
+}
+
+/// The p2p_address of a handshake, which the peer chooses, makes no connection a bp connection, even when it names a
+/// p2p-auto-bp-peer endpoint: an inbound connection is told by its source address, an outbound one by the address
+/// dialed.
+BOOST_AUTO_TEST_CASE(test_handshake_address_never_marks_bp) {
+   using bp_type = mock_connection::bp_connection_type;
+   mock_net_plugin plugin;
+   const std::string port = leased_port();
+   const std::string configured_ip = "192.0.2.1:" + port, configured_host = "p2p.example.com:" + port;
+   plugin.set_configured_bp_peers({ "proda," + configured_ip, "prodb," + configured_host }, {});
+   plugin.connections.max_client_count = 1;
+   const auto poor = admitted_from(plugin, "192.0.2.8");
+   poor->peer_score = sysio::peer_scoring::eviction_threshold - 1;
+
+   for (const std::string& claimed : { configured_ip, configured_host, configured_ip + ":blk" }) {
+      // an inbound client naming a configured endpoint is a client: counted against the limit and evictable
+      const auto client = inbound_from("192.0.2.9");
+      client->log_p2p_address = claimed;
+      plugin.mark_bp_connection(client.get());
+      BOOST_CHECK_MESSAGE(client->bp_connection == bp_type::non_bp, claimed << " made an inbound client a bp");
+      plugin.connections.connections = { poor, client };
+      BOOST_CHECK(exceeding(plugin, client));
+      BOOST_CHECK(plugin.admit_client(client));
+      BOOST_CHECK(poor->closing);
+      BOOST_CHECK(admitted(plugin, client));
+      client->peer_score = sysio::peer_scoring::eviction_threshold - 1;
+      const auto newcomer = inbound_from("192.0.2.10");
+      plugin.connections.connections.push_back(newcomer);
+      BOOST_CHECK(victim_for(plugin, newcomer) == client);
+      poor->closing = false;
+      record_admitted(plugin, poor);
+   }
+
+   // an outbound connection dialed elsewhere is no bp's, whatever its peer's handshake names
+   mock_connection dialed_elsewhere(false, true, false);
+   dialed_elsewhere.peer_addr = "192.0.2.7:" + port;
+   dialed_elsewhere.log_p2p_address = configured_ip;
+   plugin.mark_bp_connection(&dialed_elsewhere);
+   BOOST_CHECK(dialed_elsewhere.bp_connection == bp_type::non_bp);
+   mock_connection dialed_configured(false, true, false);
+   dialed_configured.peer_addr = configured_host;
+   dialed_configured.log_p2p_address = "192.0.2.7:" + port;
+   plugin.mark_bp_connection(&dialed_configured);
+   BOOST_CHECK(dialed_configured.bp_connection == bp_type::bp_config);
 }
 
 BOOST_AUTO_TEST_CASE(test_departing_clients_not_counted) {
@@ -894,6 +946,13 @@ struct gossip_fixture {
       signed_bp_peer peer{{ .producer_name = producer }};
       peer.sig = peer_key(producer).sign(peer.digest(plugin.chain_id));
       return peer;
+   }
+
+   /// Sign as prodt with its peer key, then initialize the plugin's bp gossip
+   /// @return what update_bp_producer_peers() returns
+   bool initialize() {
+      provide_signature("prodt"_n);
+      return plugin.update_bp_producer_peers(plugin.my_bp_gossip_accounts());
    }
 
    /// Sign for producer with its peer key, or with sign when it is given
@@ -1417,6 +1476,223 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_rate_limit) {
    BOOST_CHECK(!limiter.try_consume(now));
    BOOST_CHECK(limiter.try_consume(now + interval));
    BOOST_CHECK(!limiter.try_consume(now + interval));
+}
+
+using gossip_reply = mock_net_plugin::gossip_bp_reply;
+
+/// @return what plugin decides for a message of peers that conn sent, all of a test's messages arriving at one time
+gossip_reply on_message(mock_net_plugin& plugin, mock_connection& conn, std::vector<signed_bp_peer> peers) {
+   sysio::gossip_bp_peers_message msg = received(std::move(peers));
+   return plugin.on_gossip_bp_peers_message(&conn, msg, sysio::message_rate_limiter::clock::time_point{});
+}
+
+/// An open outbound connection that dials address
+std::shared_ptr<mock_connection> outbound_to(const std::string& address) {
+   auto conn = std::make_shared<mock_connection>(false, true, true);
+   conn->peer_addr = address;
+   return conn;
+}
+
+/// A valid bp gossip message makes a bp_gossip connection of an inbound connection only when its address is a bp's: its
+/// entries are signed by their producers, not by the peer that sends them. An outbound connection, which never counts
+/// against the limit, becomes one on any valid message. Only a bp_gossip connection is sent this node's entries in
+/// answer to an initial message.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_message_alone_never_marks_bp) {
+   using bp_type = mock_connection::bp_connection_type;
+   gossip_fixture f;
+   BOOST_REQUIRE(f.initialize());
+   const signed_bp_peer proda = f.entry("proda"_n, "p2p.proda.example.com", "198.51.100.1", f.after(fc::hours(1)));
+   BOOST_REQUIRE(f.deliver({ proda }) == true);
+   f.plugin.connections.max_client_count = 1;
+
+   // a client sending proda's initial message is sent no entries, and neither it nor proda's entry makes the client a
+   // bp: it stays counted against the limit and evictable
+   const auto sender = admitted_from(f.plugin, "192.0.2.9");
+   sender->peer_score = sysio::peer_scoring::eviction_threshold - 1;
+   const auto newcomer = inbound_from("192.0.2.10");
+   f.plugin.connections.connections = { sender, newcomer };
+   BOOST_CHECK(on_message(f.plugin, *sender, { f.initial_entry("proda"_n) }) == gossip_reply::none);
+   BOOST_CHECK(on_message(f.plugin, *sender, { proda }) == gossip_reply::none);
+   BOOST_CHECK(on_message(f.plugin, *sender, { f.initial_entry("proda"_n) }) == gossip_reply::none);
+   BOOST_CHECK(sender->bp_connection == bp_type::non_bp);
+   BOOST_CHECK_EQUAL(num_clients(f.plugin), 1u);
+   BOOST_CHECK(exceeding(f.plugin, newcomer));
+   BOOST_CHECK(victim_for(f.plugin, newcomer) == sender);
+
+   // the same message makes a bp_gossip connection of one from proda's outbound ip address, marked at its handshake or
+   // not, and of an outbound connection, wherever it dials
+   const auto from_proda = inbound_from("198.51.100.1");
+   f.plugin.mark_bp_connection(from_proda.get());
+   BOOST_CHECK(from_proda->bp_connection == bp_type::bp_gossip_validating);
+   const auto unmarked_from_proda = inbound_from("::ffff:198.51.100.1");
+   const auto outbound = outbound_to("p2p.other.example.com:" + f.port);
+   f.plugin.mark_bp_connection(outbound.get());
+   BOOST_CHECK(outbound->bp_connection == bp_type::non_bp);
+   for (const auto& conn : { from_proda, unmarked_from_proda, outbound }) {
+      BOOST_CHECK(on_message(f.plugin, *conn, { f.initial_entry("proda"_n) }) == gossip_reply::send_all);
+      BOOST_CHECK(conn->bp_connection == bp_type::bp_gossip);
+   }
+
+   // an invalid message marks nothing
+   const auto forger = inbound_from("192.0.2.11");
+   signed_bp_peer forged = f.initial_entry("proda"_n);
+   forged.sig = fc::crypto::private_key::generate().sign(forged.digest(f.plugin.chain_id));
+   BOOST_CHECK(on_message(f.plugin, *forger, { forged }) == gossip_reply::none); // not proda's key: entry removed
+   BOOST_CHECK(forger->bp_connection == bp_type::non_bp);
+}
+
+/// An inbound connection from an address no gossiped bp has signed yet becomes a bp_gossip connection once a message it
+/// sends brings the entry that signs its address, as the entries a gossiping peer sends in answer to an initial message
+/// do.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_marked_once_its_address_is_learned) {
+   using bp_type = mock_connection::bp_connection_type;
+   gossip_fixture f;
+   BOOST_REQUIRE(f.initialize());
+   const auto from_prodb = admitted_from(f.plugin, "198.51.100.2");
+   f.plugin.connections.connections = { from_prodb };
+   f.plugin.mark_bp_connection(from_prodb.get());
+   BOOST_CHECK(from_prodb->bp_connection == bp_type::non_bp);
+   BOOST_CHECK_EQUAL(num_clients(f.plugin), 1u);
+
+   // its initial message teaches nothing and is not answered; its entries, signed by prodb, do, after which its
+   // initial message is answered with this node's entries
+   BOOST_CHECK(on_message(f.plugin, *from_prodb, { f.initial_entry("prodb"_n) }) == gossip_reply::none);
+   BOOST_CHECK(from_prodb->bp_connection == bp_type::non_bp);
+   const signed_bp_peer prodb = f.entry("prodb"_n, "p2p.prodb.example.com", "198.51.100.2", f.after(fc::hours(1)));
+   BOOST_CHECK(on_message(f.plugin, *from_prodb, { prodb }) == gossip_reply::broadcast);
+   BOOST_CHECK(from_prodb->bp_connection == bp_type::bp_gossip);
+   BOOST_CHECK_EQUAL(num_clients(f.plugin), 0u);
+   BOOST_CHECK(on_message(f.plugin, *from_prodb, { f.initial_entry("prodb"_n) }) == gossip_reply::send_all);
+}
+
+/// Before this node's bp gossip is initialized a message is dropped, unvalidated, and marks no connection; the initial
+/// message of a peer this node dialed is instead handled once it is.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_before_initialization) {
+   using bp_type = mock_connection::bp_connection_type;
+   gossip_fixture f;
+   const auto client = admitted_from(f.plugin, "192.0.2.9");
+   f.plugin.connections.connections = { client };
+   signed_bp_peer unsigned_initial{{ .producer_name = "proda"_n }}; // never validated
+   BOOST_CHECK(!f.plugin.bp_gossip_initialized());
+   BOOST_CHECK(on_message(f.plugin, *client, { f.initial_entry("proda"_n) }) == gossip_reply::dropped);
+   BOOST_CHECK(on_message(f.plugin, *client, { unsigned_initial }) == gossip_reply::dropped);
+   BOOST_CHECK(client->bp_connection == bp_type::non_bp);
+   BOOST_CHECK_EQUAL(num_clients(f.plugin), 1u);
+   const auto outbound = outbound_to("p2p.proda.example.com:" + f.port);
+   const signed_bp_peer proda = f.entry("proda"_n, "p2p.proda.example.com", "198.51.100.1", f.after(fc::hours(1)));
+   BOOST_CHECK(on_message(f.plugin, *outbound, { proda }) == gossip_reply::dropped);
+   BOOST_CHECK(on_message(f.plugin, *outbound, { f.initial_entry("proda"_n) }) == gossip_reply::deferred);
+   BOOST_CHECK(outbound->bp_connection == bp_type::non_bp);
+
+   // without an on-chain peer key for prodt nothing is initialized
+   BOOST_CHECK(!f.plugin.update_bp_producer_peers(f.plugin.my_bp_gossip_accounts()));
+   BOOST_CHECK(!f.plugin.bp_gossip_initialized());
+   BOOST_CHECK(f.initialize());
+   BOOST_CHECK(f.plugin.bp_gossip_initialized());
+
+   // then a message is handled, and still marks no client
+   BOOST_CHECK(on_message(f.plugin, *client, { f.initial_entry("proda"_n) }) == gossip_reply::none);
+   BOOST_CHECK(on_message(f.plugin, *client, { unsigned_initial }) == gossip_reply::close);
+   BOOST_CHECK(client->bp_connection == bp_type::non_bp);
+
+   // the deferred message, handled now, is answered with this node's entries, once
+   BOOST_CHECK(f.plugin.on_deferred_gossip_bp_peers_message(outbound.get()) == gossip_reply::send_all);
+   BOOST_CHECK(outbound->bp_connection == bp_type::bp_gossip);
+   BOOST_CHECK(f.plugin.on_deferred_gossip_bp_peers_message(outbound.get()) == gossip_reply::none);
+}
+
+/// A deferred message is charged to its connection's rate limit once, as it is received: it is handled although the
+/// messages received before bp gossip was initialized used up the limit.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_deferred_message_charged_once) {
+   using bp_type = mock_connection::bp_connection_type;
+   constexpr uint32_t burst = mock_net_plugin::bp_gossip_msg_burst;
+   for (const uint32_t received_before : { burst - 1, burst }) {
+      gossip_fixture f;
+      const auto outbound = outbound_to("p2p.proda.example.com:" + f.port);
+      BOOST_REQUIRE_EQUAL(outbound->bp_gossip_rate_limiter.available(), burst);
+      for (uint32_t n = 0; n < received_before; ++n)
+         BOOST_REQUIRE(on_message(f.plugin, *outbound, { f.initial_entry("proda"_n) }) == gossip_reply::deferred);
+
+      BOOST_REQUIRE(f.initialize());
+      BOOST_CHECK(f.plugin.on_deferred_gossip_bp_peers_message(outbound.get()) == gossip_reply::send_all);
+      BOOST_CHECK(outbound->bp_connection == bp_type::bp_gossip);
+      BOOST_CHECK_EQUAL(outbound->bp_gossip_rate_limiter.available(), burst - received_before);
+
+      // a message received after it is charged as any other
+      const gossip_reply next = on_message(f.plugin, *outbound, { f.initial_entry("proda"_n) });
+      BOOST_CHECK(next == (received_before < burst ? gossip_reply::send_all : gossip_reply::over_limit));
+   }
+}
+
+/// A deferred message that proves invalid turns its connection away, as one handled when received does.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_deferred_message_invalid) {
+   gossip_fixture f;
+   const auto outbound = outbound_to("p2p.proda.example.com:" + f.port);
+   signed_bp_peer unsigned_initial{{ .producer_name = "proda"_n }};
+   BOOST_CHECK(on_message(f.plugin, *outbound, { unsigned_initial }) == gossip_reply::deferred);
+   BOOST_REQUIRE(f.initialize());
+   BOOST_CHECK(f.plugin.on_deferred_gossip_bp_peers_message(outbound.get()) == gossip_reply::close);
+   BOOST_CHECK(outbound->bp_connection == mock_connection::bp_connection_type::non_bp);
+}
+
+/// This node's initial message goes to every session once: with the first gossip sent after an update could sign for
+/// one of the node's producers, whatever updates failed before it or fail for another producer.
+BOOST_AUTO_TEST_CASE(test_initial_gossip_announced_once) {
+   gossip_fixture f;
+   f.plugin.set_bp_producer_peers({ "produ,127.0.0.1:" + leased_port(1) + ",127.0.0.1" });
+   f.peer_key("prodt"_n);
+   f.peer_key("produ"_n);
+   const auto update = [&f]() { return f.plugin.update_bp_producer_peers(f.plugin.my_bp_gossip_accounts()); };
+
+   // neither producer has a signature provider: there is no message to announce, however often it is asked
+   BOOST_CHECK(!update());
+   BOOST_CHECK(!f.plugin.take_initial_gossip_announcement());
+   BOOST_CHECK(!f.plugin.take_initial_gossip_announcement());
+
+   // one has: its gossip is to be sent, and the message with it
+   f.provide_signature("produ"_n);
+   BOOST_CHECK(update());
+   BOOST_CHECK(f.plugin.take_initial_gossip_announcement());
+   BOOST_CHECK(!f.plugin.take_initial_gossip_announcement());
+   BOOST_CHECK_EQUAL(held_entries(f.plugin).size(), 1u);
+
+   // the other has too: every session was sent the message already
+   f.provide_signature("prodt"_n);
+   BOOST_CHECK(update());
+   BOOST_CHECK(!f.plugin.take_initial_gossip_announcement());
+   BOOST_CHECK_EQUAL(held_entries(f.plugin).size(), 2u);
+}
+
+/// This node's initial message goes to a session once it is established and, where peers must authenticate, its dialer
+/// has authenticated, whether or not the dialer is a configured bp, unless the session is ending.
+BOOST_AUTO_TEST_CASE(test_ready_for_initial_gossip) {
+   using bp_type = mock_connection::bp_connection_type;
+   mock_net_plugin plugin;
+   plugin.set_configured_bp_peers({ "proda,192.0.2.1:" + leased_port() }, {});
+   const auto configured = inbound_from("192.0.2.1");
+   const auto client     = inbound_from("192.0.2.9");
+   plugin.mark_bp_connection(configured.get());
+   BOOST_CHECK(configured->bp_connection == bp_type::bp_config);
+   for (const auto& dialer : { configured, client }) {
+      dialer->peer_authenticated = true; // as where peers need not authenticate
+      BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
+      dialer->peer_session_established = true;
+      BOOST_CHECK(plugin.ready_for_initial_gossip(*dialer));
+      dialer->peer_authenticated = false; // handshook, its peer_auth_message still to come
+      BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
+      dialer->peer_authenticated = true;
+      dialer->go_away_queued = true;
+      BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
+      dialer->go_away_queued = false;
+      dialer->closing = true;
+      BOOST_CHECK(!plugin.ready_for_initial_gossip(*dialer));
+   }
+
+   // this node authenticates first to a peer it dialed, and is not kept waiting for the peer's answer
+   const auto outbound = outbound_to("192.0.2.1:" + leased_port());
+   BOOST_CHECK(!plugin.ready_for_initial_gossip(*outbound));
+   outbound->peer_session_established = true;
+   BOOST_CHECK(plugin.ready_for_initial_gossip(*outbound));
 }
 
 struct bp_peer_info_v2 : sysio::gossip_bp_peers_message::bp_peer_info_v1 {
