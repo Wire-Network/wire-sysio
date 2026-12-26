@@ -51,7 +51,9 @@ violation is a hard failure rather than silent corruption.
 - **Transactions.** Accepted from peers only when `p2p-accept-transactions` is true, which also enables
   transaction acceptance in `chain_plugin`. Relay decisions come from the `transaction_ack` channel that
   `producer_plugin` publishes. `p2p-dedup-cache-expire-time-sec` bounds how long a transaction is remembered
-  for duplicate suppression — `chain_plugin`'s transaction retry interval must be at least twice this value.
+  for duplicate suppression — `chain_plugin`'s transaction retry interval must be at least twice this value. A
+  transaction is remembered, and named in the relay messages, by a digest that covers its signatures, so copies with
+  different signatures are not duplicates of each other.
 - **Votes.** Finalizer votes are broadcast from the controller's `aggregated_vote` and `voted_block` signals.
   Vote handling is gated by `chain_plugin`'s `vote-threads`, read once at startup: at 0 an incoming vote is
   dropped and nothing is relayed. `vote-threads` has no option default — the pool size is resolved only when

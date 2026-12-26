@@ -1,9 +1,9 @@
 """Raw-socket P2P sessions with a standalone nodeop, for tests that need exact control of what crosses the wire.
 
 A RawPeer speaks just enough of the net_plugin protocol to hold a session open and serve blocks: framing, the handshake,
-time messages, status notices, blocks, block nacks and peer_auth_message. It records the node's handshakes, pings, sync
-requests, blocks, votes, peer_auth_messages and go-away. The module also launches a single nodeop on loopback, outside
-any Cluster, and waits on what that node logs and reports.
+time messages, status notices, blocks, transactions and their notices, block nacks and peer_auth_message. It records the
+node's handshakes, pings, sync requests, blocks, votes, transactions, peer_auth_messages and go-away. The module also
+launches a single nodeop on loopback, outside any Cluster, and waits on what that node logs and reports.
 """
 
 import collections
@@ -90,6 +90,7 @@ class MessageTag(IntEnum):
     transaction = 7
     vote = 8
     block_nack = 9
+    transaction_notice = 13
     peer_auth = 14
 
 
@@ -152,6 +153,8 @@ class RawPeer:
         # (block number, slot, packed block) of each block the node sent, and the block number of each vote it sent.
         self.blocks = []
         self.vote_block_nums = []
+        # Bodies of the node's transaction_messages: a transaction digest, then the packed_transaction.
+        self.node_transactions = []
         self.go_away = None
         self.go_away_time = None
 
@@ -226,13 +229,21 @@ class RawPeer:
         assert len(block_id) == BLOCK_ID_BYTES, f"Block id must be {BLOCK_ID_BYTES} bytes, got {len(block_id)}"
         self.send(frame(MessageTag.block_nack, block_id))
 
+    def send_transaction(self, digest, packed_transaction):
+        """Send a transaction_message: a packed_transaction and its digest, which covers its signatures."""
+        self.send(frame(MessageTag.transaction, digest + packed_transaction))
+
+    def send_transaction_notice(self, digest):
+        """Send a transaction_notice_message: tell the node we have the transaction of this digest."""
+        self.send(frame(MessageTag.transaction_notice, digest))
+
     def ping(self):
         """Send a time message, keeping the node's heartbeat timeout away from the session."""
         self.last_ping = time.monotonic()
         self.send(frame(MessageTag.time, TIME_FIELDS.pack(0, 0, time.time_ns(), 0)))
 
     def receive(self):
-        """Drain available bytes and record the node's handshakes, pings, sync requests, blocks, votes,
+        """Drain available bytes and record the node's handshakes, pings, sync requests, blocks, votes, transactions,
         peer_auth_messages and go-away."""
         try:
             data = self.connection.recv(RECV_BYTES)
@@ -257,6 +268,8 @@ class RawPeer:
                 self.handshake_generations.append(generation)
             elif tag == MessageTag.peer_auth:
                 self.node_peer_auths.append(payload[1:])
+            elif tag == MessageTag.transaction:
+                self.node_transactions.append(payload[1:])
             elif tag == MessageTag.time:
                 # An origin of zero marks a ping the node started, not a reply to ours.
                 if TIME_FIELDS.unpack_from(payload, 1)[0] == 0:
