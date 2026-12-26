@@ -16,6 +16,9 @@ class public_key {
    public:
       using public_key_data_type = std::array<char, 33>;
 
+      /// Most bytes a relying party ID may have. A DNS name has at most 253.
+      static constexpr size_t max_rpid_size = 255;
+
       //Used for base58 de/serialization
       using data_type = public_key;
       public_key serialize() const { return *this; }
@@ -76,6 +79,7 @@ class public_key {
       user_presence_t user_verification_type = user_presence_t::USER_PRESENCE_NONE;
       std::string rpid;
 
+      /// Throws unless the relying party ID has 1 to max_rpid_size bytes.
       void post_init();
 };
 

@@ -156,7 +156,6 @@ underlying file streambuf.
 - **Simplest implementation**: single-threaded, no temp files, no thread pool
 - Per-section hashes enable future BLS-signed snapshot verification
 - Fixes the UBSAN overflow (no more `sync_threaded_work`)
-- BLAKE3 via LLVM's bundled `llvm-c/blake3.h` (no new dependency)
 
 ### Other optimizations tested
 
@@ -188,7 +187,7 @@ underlying file streambuf.
 
 [Footer]  (44 bytes)
   num_sections: uint32_t
-  root_hash:    char[32]  (BLAKE3 of concatenated section hashes)
+  root_hash:    char[32]  (BLAKE3 of each section's name, row count and hash, in name order)
   index_offset: uint64_t  (byte offset where section index starts)
 ```
 
@@ -203,12 +202,13 @@ underlying file streambuf.
     `fc::raw::pack` and the file. Coalesces tiny writes into bulk hash + I/O
     operations. Used by the snapshot writer.
   - **`blake3_encoder` (64 KB):** Internal buffer that coalesces small writes
-    before calling the LLVM hasher. Writes ≥ 64 KB bypass the buffer to avoid
+    before calling the BLAKE3 library. Writes ≥ 64 KB bypass the buffer to avoid
     double-buffering when called from `hashing_streambuf`. Benefits all BLAKE3
     callers including the integrity hash writer.
 - **Inline BLAKE3 hashing:** Hash computed incrementally as data flows through
   the buffer — no post-write re-read pass needed.
-- **BLAKE3 via LLVM:** Uses `llvm-c/blake3.h` from LLVM's bundled implementation
-  (already linked via chain library). No new external dependency.
-- **Per-section hash verification on load:** Reader re-hashes each section from
-  the memory-mapped file and compares against stored hashes.
+- **BLAKE3 library:** Uses the standalone `blake3` library from vcpkg, so builds
+  without the `sys-vm-oc` runtime do not need LLVM.
+- **Per-section hash verification on load:** `validate()` re-hashes each section from
+  the memory-mapped file and compares against stored hashes. Opening a snapshot reads
+  its header, footer and section index, and checks the index against the root hash.

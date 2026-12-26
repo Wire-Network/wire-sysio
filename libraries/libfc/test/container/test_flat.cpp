@@ -244,4 +244,37 @@ BOOST_AUTO_TEST_CASE(failed_decode_leaves_empty) {
    BOOST_TEST(map.empty());
 }
 
+/// Unpacking with a yield gives the same set. The yield is called for each element decoded and while they are sorted,
+/// and throwing from it at either point leaves the set empty.
+BOOST_AUTO_TEST_CASE(unpack_flat_set_with_yield) {
+   struct stopped {};
+   const std::vector<counted> input  = descending_with_duplicates();
+   const std::vector<char>    packed = fc::raw::pack(input);
+
+   // Unpacks with a yield that throws at call `stop_at`, and returns the number of calls made.
+   const auto unpack = [&](fc::flat_set<counted>& set, size_t stop_at) {
+      size_t calls = 0;
+      fc::datastream<const char*> ds(packed.data(), packed.size());
+      fc::raw::unpack(ds, set, [&] {
+         if (++calls == stop_at)
+            throw stopped{};
+      });
+      return calls;
+   };
+
+   fc::flat_set<counted> set;
+   const size_t calls = unpack(set, 0);
+   check_unique(set);
+   // The sort makes at least one comparison for each element after the first.
+   BOOST_TEST(calls >= 2 * input.size() - 1);
+
+   for (const size_t stop_at : {size_t{1}, input.size(), input.size() + 1, calls}) {
+      BOOST_TEST_CONTEXT("stop at " << stop_at) {
+         fc::flat_set<counted> stopped_set{counted{1, 1}};
+         BOOST_CHECK_THROW(unpack(stopped_set, stop_at), stopped);
+         BOOST_TEST(stopped_set.empty());
+      }
+   }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

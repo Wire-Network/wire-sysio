@@ -1,9 +1,10 @@
 """Raw-socket P2P sessions with a standalone nodeop, for tests that need exact control of what crosses the wire.
 
 A RawPeer speaks just enough of the net_plugin protocol to hold a session open and serve blocks: framing, the handshake,
-time messages, status notices, blocks, block nacks, peer_auth_message and an unsigned bp gossip message. It records the
-node's handshakes, pings, sync requests, peer_auth_messages, bp gossip and go-away. The module also launches a single
-nodeop on loopback, outside any Cluster, and waits on what that node logs and reports.
+time messages, status notices, blocks, transactions and their notices, block nacks, peer_auth_message and an unsigned bp
+gossip message. It records the node's handshakes, pings, sync requests, blocks, votes, transactions, peer_auth_messages,
+bp gossip and go-away. The module also launches a single nodeop on loopback, outside any Cluster, and waits on what that
+node logs and reports.
 """
 
 import collections
@@ -55,6 +56,13 @@ GO_AWAY_REASON = struct.Struct("<i")
 STATUS_NOTICE_FIELDS = struct.Struct("<?32s32sI")
 # sync_request_message: start_block, end_block; both zero cancel the request before it.
 SYNC_REQUEST_FIELDS = struct.Struct("<II")
+# signed_block fields read here: timestamp (a slot number), producer, and the previous block's number, which its id
+# starts with, big-endian.
+BLOCK_TIMESTAMP = struct.Struct("<I")
+BLOCK_PREVIOUS_NUM_OFFSET = 4 + 8
+BLOCK_NUM = struct.Struct(">I")
+# A vote message is its vote id, then the vote, which starts with the id of the block voted on.
+VOTE_BLOCK_NUM_OFFSET = 32
 # handshake_message fields ahead of its two strings: network_version, chain_id, node_id, auth_nonce,
 # fork_db_root_id, fork_db_head_id, chain_head_id, generation.
 HANDSHAKE_FIELDS = struct.Struct("<H32s32s32s32s32s32sh")
@@ -84,8 +92,11 @@ class MessageTag(IntEnum):
     block_request = 4
     sync_request = 5
     signed_block = 6
+    transaction = 7
+    vote = 8
     block_nack = 9
     gossip_bp_peers = 12
+    transaction_notice = 13
     peer_auth = 14
 
 
@@ -127,6 +138,8 @@ class RawPeer:
         self.connection = connection
         self.label = label
         self.client_port_index = client_port_index
+        # Appended to the address our handshake gives: ":trx" or ":blk" limits what the session carries.
+        self.connection_type = ""
         # (host, port) of our end, which the node reports as the session's remote address; kept past a close.
         self.local_address = connection.getsockname()[:2]
         self.node_id = secrets.token_bytes(NODE_ID_BYTES)
@@ -145,6 +158,11 @@ class RawPeer:
         self.gossip_frames = []
         # (first, last) block numbers of each range the node asked this session for.
         self.sync_requests = []
+        # (block number, slot, packed block) of each block the node sent, and the block number of each vote it sent.
+        self.blocks = []
+        self.vote_block_nums = []
+        # Bodies of the node's transaction_messages: a transaction digest, then the packed_transaction.
+        self.node_transactions = []
         self.go_away = None
         self.go_away_time = None
 
@@ -178,7 +196,7 @@ class RawPeer:
         """
         fields = HANDSHAKE_FIELDS.pack(NETWORK_VERSION, chain_id, self.node_id, self.auth_nonce, fork_db_root_id,
                                        fork_db_root_id, ZERO_BLOCK_ID, generation)
-        address = p2p_address or f"{LOOPBACK}:{self.local_address[1]}"
+        address = p2p_address or f"{LOOPBACK}:{self.local_address[1]}{self.connection_type}"
         return frame(MessageTag.handshake, fields + pack_string(address) + pack_string(AGENT_NAME))
 
     def send_handshake(self, chain_id, generation=INITIAL_GENERATION, fork_db_root_id=ZERO_BLOCK_ID, p2p_address=None):
@@ -230,14 +248,22 @@ class RawPeer:
         assert len(block_id) == BLOCK_ID_BYTES, f"Block id must be {BLOCK_ID_BYTES} bytes, got {len(block_id)}"
         self.send(frame(MessageTag.block_nack, block_id))
 
+    def send_transaction(self, digest, packed_transaction):
+        """Send a transaction_message: a packed_transaction and its digest, which covers its signatures."""
+        self.send(frame(MessageTag.transaction, digest + packed_transaction))
+
+    def send_transaction_notice(self, digest):
+        """Send a transaction_notice_message: tell the node we have the transaction of this digest."""
+        self.send(frame(MessageTag.transaction_notice, digest))
+
     def ping(self):
         """Send a time message, keeping the node's heartbeat timeout away from the session."""
         self.last_ping = time.monotonic()
         self.send(frame(MessageTag.time, TIME_FIELDS.pack(0, 0, time.time_ns(), 0)))
 
     def receive(self):
-        """Drain available bytes and record the node's handshakes, pings, sync requests, peer_auth_messages, bp gossip
-        and go-away."""
+        """Drain available bytes and record the node's handshakes, pings, sync requests, blocks, votes, transactions,
+        peer_auth_messages, bp gossip and go-away."""
         try:
             data = self.connection.recv(RECV_BYTES)
         except ConnectionResetError:
@@ -261,6 +287,8 @@ class RawPeer:
                 self.handshake_generations.append(generation)
             elif tag == MessageTag.peer_auth:
                 self.node_peer_auths.append(payload[1:])
+            elif tag == MessageTag.transaction:
+                self.node_transactions.append(payload[1:])
             elif tag == MessageTag.time:
                 # An origin of zero marks a ping the node started, not a reply to ours.
                 if TIME_FIELDS.unpack_from(payload, 1)[0] == 0:
@@ -271,6 +299,12 @@ class RawPeer:
                 first, last = SYNC_REQUEST_FIELDS.unpack_from(payload, 1)
                 if last != 0:
                     self.sync_requests.append((first, last))
+            elif tag == MessageTag.signed_block:
+                slot, = BLOCK_TIMESTAMP.unpack_from(payload, 1)
+                previous_num, = BLOCK_NUM.unpack_from(payload, 1 + BLOCK_PREVIOUS_NUM_OFFSET)
+                self.blocks.append((previous_num + 1, slot, payload[1:]))
+            elif tag == MessageTag.vote:
+                self.vote_block_nums.append(BLOCK_NUM.unpack_from(payload, 1 + VOTE_BLOCK_NUM_OFFSET)[0])
             elif tag == MessageTag.go_away and self.go_away is None:
                 self.go_away = GoAwayReason(GO_AWAY_REASON.unpack_from(payload, 1)[0])
                 self.go_away_time = time.monotonic()

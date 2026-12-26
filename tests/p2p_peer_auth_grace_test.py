@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Exercise peer authentication, its grace window, and sync after a redial, on raw sockets against nodeop.
+"""Exercise peer authentication, the session grace window, and sync after a redial, on raw sockets against nodeop.
 
-Under ``allowed-connection specified`` a peer has one heartbeat timeout from the start of its
-session to send a valid peer_auth_message. An honest dialer can sign only after the acceptor's
-handshake reaches it, so a keepalive tick inside that round trip must not close it. The dialer
-signs first; the acceptor signs only once the dialer has authenticated.
+A peer has one heartbeat timeout from the start of its session to complete its handshake and, under
+``allowed-connection specified``, to send a valid peer_auth_message. An honest dialer can sign only
+after the acceptor's handshake reaches it, so a keepalive tick inside that round trip must not close
+it. The dialer signs first; the acceptor signs only once the dialer has authenticated.
 
 * ``late_auth``: an incoming peer that authenticates after the node's first keepalive tick stays
   connected, and the node signs for it only once it has authenticated.
 * ``auth_timeout``: an outgoing peer that never authenticates, whether silent or handshaking, is closed
   after the grace window with a retryable reason and redialed; a key rejected on receipt is never
   redialed. The node, dialing, signs once the acceptor's handshake arrives.
+* ``acceptor_timeout`` and ``dialer_timeout``: under the default ``allowed-connection any``, an outgoing and an incoming
+  peer that never handshakes, whether silent or sending time messages, is closed the same way. The outgoing one is
+  redialed, and stays connected once it handshakes. An incoming one that reads nothing is closed too, though the go-away
+  cannot reach it.
 * ``rejected_auth``: an unauthorized key, a mismatched key and an unrecoverable signature are each
   rejected as soon as they arrive.
 * ``redial_sync``: a node whose grace window closed its outgoing session redials, authenticates a
@@ -21,14 +25,10 @@ signs first; the acceptor signs only once the dialer has authenticated.
   same node id, which a signature over the new session's nonce authenticates.
 * ``missing_identity``: a node that requires peer authentication but has no peer-private-key to
   authenticate with refuses to start.
-
-The peer signs with a stdlib-only secp256k1 implementation, since the CI image has no Python crypto
-package.
 """
 
 import functools
 import json
-import secrets
 import select
 import shutil
 import threading
@@ -37,11 +37,12 @@ from pathlib import Path
 
 from TestHarness import TestHelper, Utils
 from TestHarness.TestHelper import AppArgs
+from TestHarness.k1_key import SCALAR_BYTES, K1Key
 from TestHarness.raw_p2p import (CONNECTION_CLEANUP_PERIOD_SECONDS, INITIAL_GENERATION, KEEPALIVE_SECONDS, LOOPBACK,
                                  POLL_SECONDS, RECV_BYTES, RESPONSE_TIMEOUT_SECONDS, STARTUP_TIMEOUT_SECONDS,
-                                 GoAwayReason, RawPeer, accept_connection, answer_handshake, connect, launch_nodeop,
-                                 listen, node_log, open_incoming, producer_args, stop_node, wait_for_block,
-                                 wait_for_chain_id, wait_for_log, write_genesis)
+                                 TIME_FIELDS, GoAwayReason, MessageTag, RawPeer, accept_connection, answer_handshake,
+                                 connect, frame, launch_nodeop, listen, node_log, open_incoming, producer_args,
+                                 stop_node, wait_for_block, wait_for_chain_id, wait_for_log, write_genesis)
 
 
 # An outgoing connection's heartbeat timeout, and so its authentication grace, is two keepalive intervals.
@@ -62,6 +63,7 @@ SYNC_TIMEOUT_SECONDS = 60
 
 AUTHENTICATED_LOG = "Peer authenticated successfully"
 GRACE_EXPIRED_LOG = "Peer did not authenticate in time"
+HANDSHAKE_EXPIRED_LOG = "Peer did not complete its handshake in time"
 UNAUTHORIZED_KEY_LOG = "Unauthorized peer key"
 KEY_MISMATCH_LOG = "Auth key mismatch"
 INVALID_SIGNATURE_LOG = "Invalid auth signature"
@@ -78,88 +80,8 @@ TRUSTED_KEY_TEXT = ("PUB_K1_83HCYssKBuwnT8KXTqKmz4nA9HoRHaKd6kJKYuWCXjg7T8eE9h",
 UNTRUSTED_KEY_TEXT = ("PUB_K1_5hxPfNud5RfR1sLVxSHnK4qPWkLh2wRZUJKsCa8rzCqkPHvgZR",
                       "PVT_K1_Cj7pBcRkPie6xAd1Y6gFumu289XfzhVLas4ckXBX5GLgqZc7w")
 
-K1_PUBLIC_PREFIX = "PUB_K1_"
-K1_PRIVATE_PREFIX = "PVT_K1_"
-BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-KEY_CHECKSUM_BYTES = 4
-SCALAR_BYTES = 32
-COMPRESSED_PUBLIC_KEY_BYTES = 33
-COMPRESSED_EVEN_Y_PREFIX = 2
-# fc compact signature header for a compressed public key: 27 + 4 + recovery id.
-COMPACT_SIGNATURE_HEADER = 27 + 4
-# Recovery id bits: the parity of the nonce point's y, and whether its x overflowed the group order.
-RECOVERY_ID_Y_ODD = 1
-RECOVERY_ID_X_OVERFLOW = 2
 # A header of 0 is outside fc's accepted 27..34 range, so recovering the signer throws.
 UNRECOVERABLE_SIGNATURE = bytes(1 + 2 * SCALAR_BYTES)
-
-SECP256K1_P = 2**256 - 2**32 - 977
-SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-SECP256K1_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
-               0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
-
-
-def decode_key_text(text, prefix, size):
-    """Return the key bytes of an fc key string, dropping its base58 checksum."""
-    assert text.startswith(prefix), f"Expected a {prefix} key, got {text}"
-    value = 0
-    for character in text[len(prefix):]:
-        value = value * len(BASE58_ALPHABET) + BASE58_ALPHABET.index(character)
-    return value.to_bytes(size + KEY_CHECKSUM_BYTES, "big")[:size]
-
-
-def point_add(left, right):
-    """Add two affine secp256k1 points; None is the point at infinity."""
-    if left is None:
-        return right
-    if right is None:
-        return left
-    if left[0] == right[0] and (left[1] + right[1]) % SECP256K1_P == 0:
-        return None
-    if left == right:
-        slope = 3 * left[0] * left[0] * pow(2 * left[1], -1, SECP256K1_P) % SECP256K1_P
-    else:
-        slope = (right[1] - left[1]) * pow(right[0] - left[0], -1, SECP256K1_P) % SECP256K1_P
-    x = (slope * slope - left[0] - right[0]) % SECP256K1_P
-    return x, (slope * (left[0] - x) - left[1]) % SECP256K1_P
-
-
-def point_multiply(scalar, point):
-    """Multiply an affine secp256k1 point by a scalar, double and add."""
-    result = None
-    while scalar:
-        if scalar & 1:
-            result = point_add(result, point)
-        point = point_add(point, point)
-        scalar >>= 1
-    return result
-
-
-class K1Key:
-    """K1 key pair from its fc key strings, producing signatures fc recovers."""
-
-    def __init__(self, key_text):
-        """Derive the compressed public key and check it matches the PUB_K1 string."""
-        self.public_text, private_text = key_text
-        self.secret = int.from_bytes(decode_key_text(private_text, K1_PRIVATE_PREFIX, SCALAR_BYTES), "big")
-        x, y = point_multiply(self.secret, SECP256K1_G)
-        self.public_key = bytes([COMPRESSED_EVEN_Y_PREFIX | (y & 1)]) + x.to_bytes(SCALAR_BYTES, "big")
-        expected = decode_key_text(self.public_text, K1_PUBLIC_PREFIX, COMPRESSED_PUBLIC_KEY_BYTES)
-        assert self.public_key == expected, f"{self.public_text} does not belong to its private key"
-
-    def sign(self, digest):
-        """Return an fc compact recoverable signature over a 32-byte digest."""
-        message = int.from_bytes(digest, "big")
-        while True:
-            nonce = secrets.randbelow(SECP256K1_N - 1) + 1
-            nonce_x, nonce_y = point_multiply(nonce, SECP256K1_G)
-            r = nonce_x % SECP256K1_N
-            s = pow(nonce, -1, SECP256K1_N) * (message + r * self.secret) % SECP256K1_N
-            if r and s:
-                recovery_id = ((RECOVERY_ID_Y_ODD if nonce_y & 1 else 0) |
-                               (RECOVERY_ID_X_OVERFLOW if nonce_x >= SECP256K1_N else 0))
-                return (bytes([COMPACT_SIGNATURE_HEADER + recovery_id]) +
-                        r.to_bytes(SCALAR_BYTES, "big") + s.to_bytes(SCALAR_BYTES, "big"))
 
 
 TRUSTED_KEY = K1Key(TRUSTED_KEY_TEXT)
@@ -257,6 +179,34 @@ def run_late_auth(case_index, args):
         stop_node(node, args)
 
 
+def assert_grace_close(node, peer, started, log_text, closes, keepalive):
+    """Check that the node closes peer, with a retryable go-away, as the grace window of its session ends.
+
+    The session started at `started`. The node logs log_text, for the closes-th time. The peer sends time messages if
+    keepalive is set.
+    """
+    close_deadline = started + OUTGOING_HEARTBEAT_TIMEOUT_SECONDS + KEEPALIVE_SECONDS + SCHEDULING_ALLOWANCE_SECONDS
+    assert peer.run_until(lambda: peer.go_away is not None, close_deadline, keepalive=keepalive), \
+        f"Node sent the {peer.label} no go_away by the end of its grace window (socket closed: {peer.closed})"
+    elapsed = peer.go_away_time - started
+    assert peer.go_away is GoAwayReason.benign_other, \
+        f"{peer.label}: grace-window close sent go_away {peer.describe_go_away()}, which is never redialed"
+    assert elapsed >= OUTGOING_HEARTBEAT_TIMEOUT_SECONDS - ACCEPT_ALLOWANCE_SECONDS, \
+        f"Node closed the {peer.label} {elapsed:.2f}s into a {OUTGOING_HEARTBEAT_TIMEOUT_SECONDS}s grace window"
+    assert peer.run_until(lambda: peer.closed, time.monotonic() + RESPONSE_TIMEOUT_SECONDS, keepalive=False), \
+        f"Node did not close the {peer.label} after its go_away"
+    wait_for_log(node, log_text, closes)
+
+
+def accept_redial(listener, node, peer):
+    """Wait for the node to redial after it closed peer; return the socket."""
+    redial_deadline = (peer.go_away_time + REDIAL_CLEANUP_PERIODS * CONNECTION_CLEANUP_PERIOD_SECONDS +
+                       SCHEDULING_ALLOWANCE_SECONDS)
+    connection = accept_connection(listener, node, redial_deadline)
+    assert connection is not None, f"Node did not redial after closing the {peer.label}"
+    return connection
+
+
 def run_auth_timeout(case_index, args):
     """Unauthenticated peers are closed after the grace window and redialed, with or without frames.
 
@@ -271,29 +221,18 @@ def run_auth_timeout(case_index, args):
             connection = accept_connection(listener, node, time.monotonic() + STARTUP_TIMEOUT_SECONDS)
             assert connection is not None, f"Node did not dial its peer; see {node.data_dir / 'stderr.txt'}"
             # A silent peer never sends a frame; a handshaking peer handshakes and pings but never authenticates.
-            unauthenticated_peers = (("silent acceptor", False), ("handshaking acceptor", True))
-            for closes, (label, handshakes) in enumerate(unauthenticated_peers, start=1):
+            unauthenticated_peers = (("silent acceptor", False, HANDSHAKE_EXPIRED_LOG),
+                                     ("handshaking acceptor", True, GRACE_EXPIRED_LOG))
+            for label, handshakes, log_text in unauthenticated_peers:
                 accepted = time.monotonic()
                 peer = RawPeer(connection, label)
                 peers.append(peer)
                 if handshakes:
                     answer_handshake(peer)
-                close_deadline = (accepted + OUTGOING_HEARTBEAT_TIMEOUT_SECONDS + KEEPALIVE_SECONDS +
-                                  SCHEDULING_ALLOWANCE_SECONDS)
-                assert peer.run_until(lambda: peer.go_away is not None, close_deadline, keepalive=handshakes), \
-                    f"Node sent the {label} no go_away by the end of its grace window (socket closed: {peer.closed})"
-                elapsed = peer.go_away_time - accepted
-                assert peer.go_away is GoAwayReason.benign_other, \
-                    f"{label}: grace-window close sent go_away {peer.describe_go_away()}, which is never redialed"
-                assert elapsed >= OUTGOING_HEARTBEAT_TIMEOUT_SECONDS - ACCEPT_ALLOWANCE_SECONDS, \
-                    f"Node closed the {label} {elapsed:.2f}s into a {OUTGOING_HEARTBEAT_TIMEOUT_SECONDS}s grace window"
-                wait_for_log(node, GRACE_EXPIRED_LOG, closes)
+                assert_grace_close(node, peer, accepted, log_text, 1, keepalive=handshakes)
                 if handshakes:
                     assert peer.node_peer_auths, "Node, dialing, did not sign once the acceptor's handshake arrived"
-                redial_deadline = (peer.go_away_time + REDIAL_CLEANUP_PERIODS * CONNECTION_CLEANUP_PERIOD_SECONDS +
-                                   SCHEDULING_ALLOWANCE_SECONDS)
-                connection = accept_connection(listener, node, redial_deadline)
-                assert connection is not None, f"Node did not redial after closing the {label}"
+                connection = accept_redial(listener, node, peer)
 
             peers.append(RawPeer(connection, "rejected acceptor"))
             rejected = peers[-1]
@@ -314,6 +253,88 @@ def run_auth_timeout(case_index, args):
             for peer in peers:
                 peer.close()
             stop_node(node, args)
+
+
+# Peers that never handshake: a silent one never sends a frame; a pinging one sends time messages, which need no
+# handshake.
+UNESTABLISHED_PEERS = (("silent", False), ("pinging", True))
+
+
+def run_acceptor_timeout(case_index, args):
+    """Under allowed-connection any, an outgoing peer that never handshakes is closed after the grace window.
+
+    The node redials it, and it stays connected once it handshakes.
+    """
+    peer_port = Utils.getPort(Utils.PortAlternateP2P, case_index)
+    node = None
+    peers = []
+    with listen(peer_port) as listener:
+        try:
+            node, _ = launch_nodeop("acceptor_timeout", ["--p2p-peer-address", f"{LOOPBACK}:{peer_port}"])
+            connection = accept_connection(listener, node, time.monotonic() + STARTUP_TIMEOUT_SECONDS)
+            assert connection is not None, f"Node did not dial its peer; see {node.data_dir / 'stderr.txt'}"
+            for closes, (label, pings) in enumerate(UNESTABLISHED_PEERS, start=1):
+                peers.append(RawPeer(connection, f"{label} acceptor"))
+                assert_grace_close(node, peers[-1], time.monotonic(), HANDSHAKE_EXPIRED_LOG, closes, keepalive=pings)
+                connection = accept_redial(listener, node, peers[-1])
+
+            peers.append(RawPeer(connection, "handshaking acceptor"))
+            established = peers[-1]
+            answer_handshake(established)
+            established.run_until(lambda: False, time.monotonic() + OUTGOING_HEARTBEAT_TIMEOUT_SECONDS +
+                                  KEEPALIVE_SECONDS + SCHEDULING_ALLOWANCE_SECONDS)
+            assert established.go_away is None and not established.closed, \
+                f"Node closed a peer that completed its handshake (go_away {established.describe_go_away()})"
+            Utils.Print("PASS: acceptor_timeout, an outgoing peer that never handshakes is closed and redialed")
+        finally:
+            for peer in peers:
+                peer.close()
+            stop_node(node, args)
+
+
+# Time messages whose replies, 37 bytes each and left unread, more than fill the peer's receive buffer and the node's
+# send buffer, which the node sets to 1 MiB and Linux doubles.
+UNREAD_PINGS = 80_000
+
+
+def open_connections(node):
+    """Return the node's /v1/net/connections records whose socket is open."""
+    return [record for record in node.processUrllibRequest("net", "connections")["payload"]
+            if record["is_socket_open"]]
+
+
+def check_unreading_dialer(node, p2p_port):
+    """Check that the node closes a peer that never handshakes and never reads, a keepalive tick after its go-away."""
+    peer = connect(p2p_port, "unreading dialer")
+    try:
+        started = time.monotonic()
+        peer.send(b"".join(frame(MessageTag.time, TIME_FIELDS.pack(0, 0, transmit_time, 0))
+                           for transmit_time in range(1, UNREAD_PINGS + 1)))
+        assert peer.closed or open_connections(node), "Node does not list the unreading dialer"
+        close_deadline = (started + OUTGOING_HEARTBEAT_TIMEOUT_SECONDS + 2 * KEEPALIVE_SECONDS +
+                          SCHEDULING_ALLOWANCE_SECONDS)
+        while open_connections(node):
+            assert time.monotonic() < close_deadline, "Node kept a peer that never handshakes and never reads"
+            time.sleep(POLL_SECONDS)
+    finally:
+        peer.close()
+
+
+def run_dialer_timeout(case_index, args):
+    """Under allowed-connection any, an incoming peer that never handshakes is closed after the grace window."""
+    node = None
+    try:
+        node, p2p_port = launch_nodeop("dialer_timeout", ["--plugin", "sysio::net_api_plugin"])
+        for closes, (label, pings) in enumerate(UNESTABLISHED_PEERS, start=1):
+            peer = connect(p2p_port, f"{label} dialer")
+            try:
+                assert_grace_close(node, peer, time.monotonic(), HANDSHAKE_EXPIRED_LOG, closes, keepalive=pings)
+            finally:
+                peer.close()
+        check_unreading_dialer(node, p2p_port)
+        Utils.Print("PASS: dialer_timeout, an incoming peer that never handshakes is closed")
+    finally:
+        stop_node(node, args)
 
 
 REJECTIONS = (
@@ -451,7 +472,7 @@ def run_replay(case_index, args):
             wait_for_log(node, AUTHENTICATED_LOG)
         finally:
             first.close()
-        # Closing, the first session no longer counts as a duplicate of the next, which claims its node id.
+        # The node admits one session per host, so the next one, which claims the same node id, waits for this close.
         wait_for_session_log(node, first, SESSION_CLOSED_LOG)
 
         replayed = open_incoming(p2p_port, chain_id, "replayed session", node_id=first.node_id)
@@ -500,6 +521,8 @@ def run_missing_identity(case_index, args):
 CASES = {
     "late_auth": run_late_auth,
     "auth_timeout": run_auth_timeout,
+    "acceptor_timeout": run_acceptor_timeout,
+    "dialer_timeout": run_dialer_timeout,
     "rejected_auth": run_rejected_auth,
     "redial_sync": run_redial_sync,
     "redial_sync_any": run_redial_sync_any,

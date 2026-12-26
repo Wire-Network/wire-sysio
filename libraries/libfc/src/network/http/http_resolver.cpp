@@ -333,9 +333,9 @@ bool detail::write_resolver_signal_for_testing(const std::function<int64_t()>& w
    return write_resolver_signal(write_once);
 }
 
-asio::awaitable<std::vector<tcp::endpoint>> client_impl::resolve(const std::string& host, const std::string& service,
-                                                                 std::optional<operation_deadline> deadline,
-                                                                 const std::shared_ptr<request_control>& control) {
+asio::awaitable<client_impl::dns_answer> client_impl::resolve(const std::string& host, const std::string& service,
+                                                              std::optional<operation_deadline> deadline,
+                                                              const std::shared_ptr<request_control>& control) {
    const auto cache_key = host + "|" + service;
    if (auto found = dns_cache.find(cache_key);
        found != dns_cache.end() &&
@@ -504,14 +504,15 @@ asio::awaitable<std::vector<tcp::endpoint>> client_impl::resolve(const std::stri
       }
       endpoints.emplace_back(address, entry.port);
    }
+   const dns_answer answer = std::make_shared<const std::vector<tcp::endpoint>>(std::move(endpoints));
    if (!options.dns_cache_timeout || options.dns_cache_timeout->count() != 0) {
       const auto expires =
          !options.dns_cache_timeout
             ? std::chrono::steady_clock::time_point::max()
             : std::chrono::steady_clock::now() + std::chrono::microseconds(options.dns_cache_timeout->count());
-      dns_cache.insert_or_assign(cache_key, dns_entry{endpoints, expires});
+      dns_cache.insert_or_assign(cache_key, dns_entry{answer, expires});
    }
-   co_return endpoints;
+   co_return answer;
 }
 
 } // namespace http

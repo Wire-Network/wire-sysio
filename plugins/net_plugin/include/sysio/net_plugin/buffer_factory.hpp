@@ -115,33 +115,34 @@ namespace sysio {
    struct trx_buffer_factory : public buffer_factory {
 
       /// caches result for subsequent calls, only provide same packed_transaction_ptr instance for each invocation.
-      const send_buffer_type& get_send_buffer( const packed_transaction_ptr& trx ) {
+      /// @param digest of trx
+      const send_buffer_type& get_send_buffer( const packed_transaction_ptr& trx, const trx_digest_type& digest ) {
          if( !send_buffer ) {
-            send_buffer = create_send_buffer( trx );
+            send_buffer = create_send_buffer( trx, digest );
          }
          return send_buffer;
       }
 
-      /// caches result for subsequent calls, only provide same packed_transaction_ptr instance for each invocation.
+      /// caches result for subsequent calls, only provide the same digest for each invocation.
       /// Do not use get_send_buffer() with get_notice_send_buffer(), only one valid per trx_buffer_factory instance.
-      const send_buffer_type& get_notice_send_buffer( const packed_transaction_ptr& trx ) {
+      const send_buffer_type& get_notice_send_buffer( const trx_digest_type& digest ) {
          if( !send_buffer ) {
-            send_buffer = buffer_factory::create_send_buffer( transaction_notice_message{trx->id()} );
+            send_buffer = buffer_factory::create_send_buffer( transaction_notice_message{digest} );
          }
          return send_buffer;
       }
 
    private:
 
-      static send_buffer_type create_send_buffer( const packed_transaction_ptr& trx ) {
+      static send_buffer_type create_send_buffer( const packed_transaction_ptr& trx, const trx_digest_type& digest ) {
          constexpr uint32_t transaction_message_which = to_index(msg_type_t::transaction_message);
 
-         // Build bytes as [size][which][trx_id][packed_transaction]
+         // Build bytes as [size][which][trx_digest][packed_transaction]
          // Avoids constructing a temporary net_transaction object.
          const uint32_t which_size = fc::raw::pack_size( unsigned_int( transaction_message_which ) );
-         const uint32_t id_size = fc::raw::pack_size( trx->id() );
+         const uint32_t digest_size = fc::raw::pack_size( digest );
          const uint32_t trx_size = fc::raw::pack_size( *trx );
-         const uint32_t payload_size = which_size + id_size + trx_size;
+         const uint32_t payload_size = which_size + digest_size + trx_size;
 
          const char* const header = reinterpret_cast<const char*>(&payload_size);
          const size_t buffer_size = message_header_size + payload_size;
@@ -150,7 +151,7 @@ namespace sysio {
          fc::datastream<char*> ds( send_buffer->data(), buffer_size );
          ds.write( header, message_header_size );
          fc::raw::pack( ds, unsigned_int( transaction_message_which ) );
-         fc::raw::pack( ds, trx->id() );
+         fc::raw::pack( ds, digest );
          fc::raw::pack( ds, *trx );
 
          return send_buffer;

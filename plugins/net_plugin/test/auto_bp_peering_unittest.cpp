@@ -1410,6 +1410,40 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_message_order) {
    BOOST_CHECK(!f.valid(entries));
 }
 
+/// The largest message accepted, with expired entries throughout: validation keeps the others in order. A message with
+/// one more entry is refused.
+BOOST_AUTO_TEST_CASE(test_gossip_bp_message_size) {
+   gossip_fixture f;
+   const sysio::block_timestamp_type expiration = f.after(fc::hours(1));
+   const auto producer = [](size_t n) { // in ascending order of n
+      return sysio::name(std::string("prod") + static_cast<char>('a' + n / 26) + static_cast<char>('a' + n % 26));
+   };
+
+   std::vector<signed_bp_peer> entries;
+   std::vector<std::string> unexpired;
+   for (size_t n = 0; n < sysiosystem::peer_key_list::max_producers; ++n) {
+      for (size_t i = 0; i < mock_net_plugin::max_bp_gossip_peers_per_producer; ++i) {
+         const bool expired = i % 2 == 0;
+         entries.push_back(f.entry(producer(n), "p2p" + std::to_string(i) + ".example.com", "198.51.100.1",
+                                   expired ? f.head : expiration));
+         if (!expired)
+            unexpired.push_back(producer(n).to_string() + " " + entries.back().server_endpoint());
+      }
+   }
+   sysio::gossip_bp_peers_message msg = received(entries);
+   BOOST_CHECK(f.plugin.validate_gossip_bp_peers_message(msg));
+   std::vector<std::string> kept;
+   for (const signed_bp_peer& peer : msg.peers)
+      kept.push_back(peer.producer_name.to_string() + " " + peer.server_endpoint());
+   BOOST_CHECK_EQUAL_COLLECTIONS(kept.begin(), kept.end(), unexpired.begin(), unexpired.end());
+
+   const signed_bp_peer extra =
+      f.entry(producer(sysiosystem::peer_key_list::max_producers), "p2p.example.com", "198.51.100.1", expiration);
+   BOOST_CHECK(f.valid({ extra }));
+   entries.push_back(extra);
+   BOOST_CHECK(!f.valid(entries));
+}
+
 BOOST_AUTO_TEST_CASE(test_gossip_bp_store_collision_keeps_entries) {
    gossip_fixture f;
    const signed_bp_peer a = f.entry("proda"_n, "p2p.proda.example.com", "198.51.100.1", f.after(fc::hours(1)));

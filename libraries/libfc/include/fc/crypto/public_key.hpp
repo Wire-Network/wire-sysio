@@ -75,7 +75,8 @@ namespace fc::crypto {
          key_type type()const { return static_cast<key_type>(which()); }
 
          /**
-          * If type is unknown, attempt to infer the key type from the string.
+          * If type is unknown, attempt to infer the key type from the string. Text longer than that of the largest
+          * key is refused.
           */
          static public_key from_string(const std::string& str, key_type type = key_type::unknown);
 
