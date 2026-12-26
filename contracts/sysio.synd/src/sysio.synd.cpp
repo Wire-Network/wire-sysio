@@ -551,9 +551,10 @@ std::optional<bond::request_row> find_request(name self, const synd::envelope_ro
    return bond::find_request(synd::BOND_ACCOUNT, self, opp::envelope_statement::schema, statement_of(row));
 }
 
-/// Snapshot a terminal outcome before acknowledging it. This function moves no funds and includes
+/// Snapshot a terminal outcome before acknowledging it. This function sends no funds and includes
 /// DONE envelopes whose release finished before challenge finality. A ruling on an envelope the release walk
 /// may be past -- finished before an INVALID ruling, or held -- rewinds the pair's `queue_epoch` to it.
+/// A ruling that does not uphold a challenge moves the extra held on the row into the fee pot.
 /// True when it changed `row`: a new request id, or a terminal outcome.
 bool synchronize(name self, synd::envelope_row& row) {
    if (row.state == synd::envelope_state::OPEN || row.state == synd::envelope_state::WAITING ||
@@ -571,6 +572,12 @@ bool synchronize(name self, synd::envelope_row& row) {
       row.forfeit = req->bonded;
       row.bounty_returned = req->hold_beneficiary == name{} ? req->bounty : 0;
    } else return identified;
+   if (row.outcome != outcome::INVALID && row.challenge_extra > 0) {
+      if (const auto st = liq::find_stat_by_token(synd::LIQ_ACCOUNT, row.token_code)) {
+         add_to_feepot(self, row.token_code, st->supply.symbol.code(), row.challenge_extra);
+         row.challenge_extra = 0;
+      }
+   }
    if (row.outcome == outcome::INVALID && row.state == synd::envelope_state::DONE) {
       row.state = synd::envelope_state::HELD;
    }
@@ -767,7 +774,8 @@ private:
                issue_request(*row, config);
             }
          }
-         // The outcome's snapshots (`forfeit`, `bounty_returned`) are only ever written with the outcome.
+         // The outcome's snapshots (`forfeit`, `bounty_returned`) are only ever written with the outcome, and
+         // `challenge_extra` is only ever cleared with the outcome or the state.
          if (row->state != before || row->outcome != outcome || row->request_id != request_id ||
              row->released != released || row->burned != burned) {
             envelopes.set(ram_payer, key, *row);
@@ -851,9 +859,10 @@ private:
    /// (a claim with nothing owed would throw; anyone may have claimed them for this contract already,
    /// and a request row pruned since the snapshot was fully paid, so its tokens sit in this contract's
    /// row). What the envelope released is burned out of the forfeit, and the rest, with the returned
-   /// bounty, goes to the fee pot. The envelope is INVALID and the pair moves on. The claimed tokens
-   /// arrive by the claim's inline transfer, which runs before the burn sent after it. A step `closeenv`
-   /// runs stops before a claim it would send, and the pair waits for a `crank` to send it.
+   /// bounty, goes to the fee pot. The challenger gets its extra back. The envelope is INVALID and the pair
+   /// moves on. The claimed tokens arrive by the claim's inline transfer, which runs before the burn sent
+   /// after it. A step `closeenv` runs stops before a claim it would send, and the pair waits for a `crank`
+   /// to send it.
    void invalidate(synd::envelope_row& row, const liq::currency_stats& st, bool& unbonded) {
       // Burns and the claim that pulls the forfeit wait for the cord to clear; the outcome and its snapshot
       // are already recorded, so nothing is lost if sysio.bond prunes the request meanwhile.
@@ -901,10 +910,21 @@ private:
       const uint64_t repaid = std::min(row.released, row.forfeit);
       burn(row, repaid);
       add_to_feepot(self_, row.token_code, code, opp::safe::add_sat_u64(row.forfeit - repaid, row.bounty_returned));
+      refund_extra(row, st.supply.symbol);
       row.state = synd::envelope_state::INVALID;
       mark_settled(row);
       log_burn(self_, row);
       note(row.chain_code, row.token_code, row.epoch_index, invalid_burned_reason);
+   }
+
+   /// Pay the extra held on `row` back to its challenger. `sysio.liq::settle` notifies no one, so the
+   /// challenger's code cannot fail the step. Nothing for zero.
+   void refund_extra(synd::envelope_row& row, symbol sym) {
+      if (row.challenge_extra == 0) return;
+      action(active_of(self_), synd::LIQ_ACCOUNT, settle_action,
+             std::make_tuple(self_, row.challenger, asset{static_cast<int64_t>(row.challenge_extra), sym}))
+         .send();
+      row.challenge_extra = 0;
    }
 
    /// Take INVALID envelope `row`, now settled, off its pair's `unsettled_invalid`.
@@ -1530,8 +1550,6 @@ void synd::challenge(name challenger, sysio::slug_name chain_code, sysio::slug_n
    const uint64_t charge = hold_bond + extra;
    check(charge > 0, zero_charge_message.data());
 
-   // The extra stays in the fee pot; its position settles before the charge that backs it arrives.
-   add_to_feepot(get_self(), token_code, st->supply.symbol.code(), extra);
    action(challenger_authority, LIQ_ACCOUNT, transfer_action,
           std::make_tuple(challenger, get_self(), asset{static_cast<int64_t>(charge), st->supply.symbol},
                           std::string{challenge_memo}))
@@ -1542,7 +1560,10 @@ void synd::challenge(name challenger, sysio::slug_name chain_code, sysio::slug_n
           std::make_tuple(req->id, challenger))
       .send();
 
-   row->state = envelope_state::HELD;
+   // The row keeps the extra out of the fee pot until the ruling: a bounty could spend it there.
+   row->state           = envelope_state::HELD;
+   row->challenger      = challenger;
+   row->challenge_extra = extra;
    envelopes.set(same_payer, key, *row);
 
    // The queue may already have moved past a DONE envelope: rewind it, so the next step refreshes the

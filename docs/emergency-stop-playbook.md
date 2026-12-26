@@ -64,7 +64,8 @@ propose the same action and data with `clio multisig propose` and execute it onc
 Fund each designated challenger with the relevant shadow LIQ token before a freeze, enough for
 the request hold bond plus the pair's `challenge_extra`. While frozen, `sysio.liq::transfer`
 refuses funding an ordinary challenger account; transfers from an already funded challenger
-into protocol custody remain allowed.
+into protocol custody remain allowed. Nothing a challenger is owed comes back before the clear, so fund
+each for every envelope it may have to hold.
 
 Each item is a deploy or upgrade step. An item not done is a freeze that cannot be pulled.
 
@@ -277,7 +278,9 @@ accepts only an envelope in state REQUESTED, RELEASABLE or DONE whose request is
 WAITING envelope has no request yet, so run `crank` first, and an OPEN request is ruled rather than held. `CHALLENGER` must not be `sysio.synd` or `sysio.bond`; contract accounts may challenge. The challenger pays the request's hold bond plus the pair's `challenge_extra`; both transfers go into
 custody, so the challenge runs while the depot is frozen. `rslvinvalid` rules a request bonded or not,
 so an unbonded envelope in doubt is ruled invalid directly. The queue records each ruling on its next
-step; while the cord is pulled the burn of an INVALID envelope waits for the clear.
+step; while the cord is pulled the burn of an INVALID envelope waits for the clear, and so does the refund of
+its challenger's `challenge_extra`, which the queue step that finishes the burn pays without a claim. The
+hold bond and the bounty are claimed from `sysio.bond` after the clear.
 
 ### Replacing the panic account
 
