@@ -16,7 +16,6 @@
 #include <sysio/chain/vote_message.hpp>
 #include <sysio/chain/finalizer.hpp>
 #include <sysio/chain/peer_keys_db.hpp>
-#include <sysio/chain/s_root_extension.hpp>
 
 
 namespace chainbase {
@@ -33,12 +32,6 @@ namespace savanna_cluster {
 namespace sysio::vm { class wasm_allocator; }
 
 namespace sysio::chain {
-
-   class contract_action_match;
-   using contract_action_matches = std::vector<contract_action_match>;
-
-   struct root_processor;
-   using root_processor_ptr = std::shared_ptr<root_processor>;
 
    /// Contents of a block this node produced, reported when the block is committed.
    struct produced_block_metrics {
@@ -584,7 +577,6 @@ namespace sysio::chain {
       /// Registers the callback that receives the contents of each block applied from another node.
       void register_update_incoming_block_metrics(std::function<void(incoming_block_metrics)>&&);
 
-      void initialize_root_extensions(contract_action_matches&& matches);
       private:
          const my_finalizers_t& get_node_finalizers() const;  // used for tests (purpose is inspecting fsi).
 
