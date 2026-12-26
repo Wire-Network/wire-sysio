@@ -1,5 +1,6 @@
 #pragma once
 
+#include <fc/crypto/base58.hpp>
 #include <fc/crypto/crypto_utils.hpp>
 #include <fc/crypto/hex.hpp>
 #include <fc/crypto/private_key.hpp>
@@ -8,6 +9,8 @@
 #include <fc/crypto/ethereum/ethereum_utils.hpp>
 #include <fc/crypto/bls_common.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -188,6 +191,24 @@ signature from_native_string_to_signature(const std::string& private_key_str) {
 }
 
 
+/// Characters of the longest base58 text of a KeyType, checksum included: that of its max_packed_size bytes if it has
+/// one, otherwise that of its fixed-size data.
+template <typename KeyType>
+constexpr size_t max_base58_text_size() {
+   size_t packed = sizeof(typename KeyType::data_type);
+   if constexpr (requires { KeyType::max_packed_size; })
+      packed = KeyType::max_packed_size;
+   return fc::max_base58_size(packed + sizeof(uint32_t));
+}
+
+/// Throws if @p text has more than @p max_size characters, not counting whitespace, which from_base58 skips around the
+/// digits.
+inline void assert_base58_text_size(std::string_view text, size_t max_size) {
+   const auto is_digit = [](char c) { return !std::isspace(static_cast<unsigned char>(c)); };
+   const size_t digits = std::ranges::count_if(text, is_digit);
+   FC_ASSERT(digits <= max_size, "Base58 text has {} digits, the maximum for its type is {}", digits, max_size);
+}
+
 template <typename, const char* const *, int, typename...>
 struct base58_str_parser_impl;
 
@@ -199,6 +220,7 @@ struct base58_str_parser_impl<Result, Prefixes, Position, KeyType, Rem...> {
       constexpr auto prefix = Prefixes[Position];
 
       if (prefix == prefix_str) {
+         assert_base58_text_size(data_str, max_base58_text_size<KeyType>());
          auto bin = fc::from_base58(data_str);
          fc::datastream<const char*> unpacker(bin.data(), bin.size());
          wrapper wrapped;
@@ -283,6 +305,8 @@ std::string to_wif( const Data& secret, const fc::yield_function_t& yield ) {
 
 template<typename Data>
 Data from_wif( const std::string& wif_key ) {
+   // the version byte, the key and the checksum
+   assert_base58_text_size(wif_key, fc::max_base58_size(1 + sizeof(typename Data::data_type) + sizeof(uint32_t)));
    auto wif_bytes = from_base58(wif_key);
    FC_ASSERT(wif_bytes.size() >= 5);
    auto key_bytes = std::vector<char>(wif_bytes.begin() + 1, wif_bytes.end() - 4);
@@ -350,6 +374,7 @@ inline public_key::storage_type parse_unknown_wire_public_key_str(const std::str
       using default_type = typename std::variant_alternative_t<0, public_key::storage_type>; //public_key::storage_type::template type_at<0>;
       using data_type = default_type::data_type;
       using wrapper = checksum_data<data_type>;
+      assert_base58_text_size(sub_str, max_base58_text_size<default_type>());
       auto bin = fc::from_base58(sub_str);
       FC_ASSERT(bin.size() == sizeof(data_type) + sizeof(uint32_t), "");
       auto wrapped = fc::raw::unpack<wrapper>(bin);
