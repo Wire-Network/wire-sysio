@@ -234,7 +234,9 @@ no receipt, and a request with a receipt is refused, so resubmitting a refund is
   that the request id was issued and has no receipt.
 
 A receipt is final. `sysio.liq::recredit` leaves none, so it never repairs a release; its one use here is to
-correct a refund submitted with the wrong holder or amount.
+add the shortfall of a refund submitted with too small an amount. A refund sent to the wrong holder is moved
+to the original one with `sysio.liq::transfer`, which adds no supply
+([Reconciling](emergency-stop-playbook.md#reconciling-a-desyndication-the-outpost-did-not-pay)).
 
 A refund is a trusted governance determination from external evidence. A queued or pending payout, a
 timeout, or an `already paid` / `already pending` response is not a rejection: the release may still pay.

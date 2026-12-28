@@ -508,12 +508,21 @@ clio -u "$DEPOT_URL" push action sysio.synd refundreturn \
 ```
 
 Never `sysio.liq::recredit` a return: it leaves no receipt, so a later refund of the same request would
-mint the amount again. A receipt is final, so check the arguments before submitting. If a refund named the
-wrong holder or too small an amount, `recredit` the difference to the original holder and record the request
-id with the incident; that is the only use of `recredit` here. The Ethereum drops
-`already paid` / `already pending` and Solana's `DesyndicateLIQAlreadyPending` are duplicate notices,
-never evidence of irreversible cancellation. Retain the incident's paid/cancelled transaction evidence
-externally; depot return rows are erased rather than archived, and only a refund leaves a receipt.
+mint the amount again. A receipt is final, so check the arguments before submitting, and record the request
+id of a wrong refund with the incident:
+
+- **Wrong holder:** move the mistaken credit to the original holder with `sysio.liq::transfer`, signed by the
+  account that received it, once the cord is clear. `transfer` notifies both accounts, so a contract on either
+  can refuse it. Even then never `recredit` the original holder: that adds LIQ no custody backs while the
+  mistaken credit stays spendable.
+- **Amount too small:** `recredit` the verified shortfall to the same holder. This is the only use of `recredit`
+  here.
+- **Amount too large:** the excess has no custody behind it and must be recovered from the holder.
+
+The Ethereum drops `already paid` / `already pending` and Solana's `DesyndicateLIQAlreadyPending` are
+duplicate notices, never evidence of irreversible cancellation. Retain the incident's paid/cancelled
+transaction evidence externally; depot return rows are erased rather than archived, and only a refund
+leaves a receipt.
 
 ### A shortfall-triggered pull
 
