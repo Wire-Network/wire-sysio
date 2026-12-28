@@ -39,22 +39,24 @@
  *
  * Challenge. Any account may `challenge` an envelope that is REQUESTED, RELEASABLE or DONE while its
  * request is BONDED: it pays the request's hold bond plus the pair's `challenge_extra` in the
- * envelope's token (a charge of zero is refused), the extra stays in `feepot`, and this contract, the
- * issuer, holds the request through `sysio.bond::hold` naming the challenger as the beneficiary, with
+ * envelope's token (a charge of zero is refused), the extra is held on the envelope row, and this contract,
+ * the issuer, holds the request through `sysio.bond::hold` naming the challenger as the beneficiary, with
  * the challenger's authority, so the hold-bond escrow bills the challenger's RAM. The envelope is HELD
  * and releases nothing more until a judge rules; later envelopes of the pair keep releasing, and the pair's
  * queue is rewound to it when the ruling is recorded. One challenge
  * per request. An OPEN request cannot be challenged: nothing has released, and a held
  * request takes no more bonds, so it would stop the pair until a judge rules. A VALID ruling pays the
- * hold bond to the request's bonds; an INVALID one pays it and the bounty to the challenger.
+ * hold bond to the request's bonds and the extra to `feepot`; an INVALID one pays the hold bond, the bounty
+ * and the extra to the challenger.
  *
  * An envelope ruled INVALID. The step that first sees the ruling snapshots the forfeit (the bonded
  * amount) and the bounty returned for want of a hold on the envelope. It burns every unreleased
  * syndication item of the envelope with `sysio.liq::burn` (the WIRE those items earned stays in the
  * pool as slack) and drops its yield items, within its budget; once none is left it pulls what
  * `sysio.bond` still owes it with `sysio.bond::claim`, burns out of the forfeit what the envelope
- * already released, puts the rest and the returned bounty into `feepot`, marks the envelope INVALID and
- * moves the queue on. Holders already paid keep what they received; supply is whole again.
+ * already released, puts the rest and the returned bounty into `feepot`, pays the challenger's extra back
+ * with `sysio.liq::settle`, which runs no recipient code, marks the envelope INVALID and moves the queue on.
+ * Holders already paid keep what they received; supply is whole again.
  *
  * An envelope that can never be requested (a shadow too coarse to bond) is dropped by `sysio` with
  * `dropenv`: its held syndications are burned, its yield reports dropped, and it is INVALID.
@@ -407,15 +409,14 @@ namespace sysio {
       /// Challenge the envelope of outpost `chain_code`, token `token_code` and depot epoch `epoch_index`,
       /// REQUESTED, RELEASABLE or DONE with its request BONDED: `challenger` pays the request's hold
       /// bond (`sysio.bond::hold_bond_of` at `sysio.bond`'s `hold_bps`) plus the pair's `challenge_extra` in
-      /// the envelope's token; the extra goes to `feepot`, and `sysio.bond::hold` holds the request,
-      /// pulling the hold bond back out of this contract and naming `challenger` as the beneficiary of an
-      /// INVALID ruling. The envelope becomes HELD and holds back only itself: the release walk moves on past
-      /// it, and recording the ruling rewinds the pair's `queue_epoch` to it. A charge of zero (a hold bond
-      /// that rounds to zero and no `challenge_extra`) is refused, and so is a request not yet fully
-      /// bonded. One challenge per request. `challenger` may not be this contract or `sysio.bond`.
-      /// `challenger@active`, which the `hold` carries too: the hold-bond escrow it creates on
-      /// `sysio.bond` bills the challenger's RAM. The token's fee pot row, shared by every pair of the
-      /// token, bills the `sysio` RAM pool.
+      /// the envelope's token. `sysio.bond::hold` holds the request, pulling the hold bond back out of this
+      /// contract and naming `challenger` as the beneficiary of an INVALID ruling. The extra is held on the
+      /// envelope row until the ruling: VALID moves it to `feepot`, INVALID returns it to `challenger`. The
+      /// envelope becomes HELD and holds back only itself: the release walk moves on past it, and recording the
+      /// ruling rewinds the pair's `queue_epoch` to it. A charge of zero (a hold bond that rounds to zero and no
+      /// `challenge_extra`) is refused, and so is a request not yet fully bonded. One challenge per request.
+      /// `challenger` may not be this contract or `sysio.bond`. `challenger@active`, which the `hold` carries
+      /// too: the hold-bond escrow it creates on `sysio.bond` bills the challenger's RAM.
       [[sysio::action]] void challenge(name challenger, sysio::slug_name chain_code, sysio::slug_name token_code,
                                        uint32_t epoch_index);
 
@@ -561,8 +562,14 @@ namespace sysio {
          /// Base units of bounty `sysio.bond` returns to this contract on that INVALID ruling -- the whole
          /// bounty when the request was never held -- snapshotted with `forfeit`; 0 otherwise.
          uint64_t         bounty_returned = 0;
+         name             challenger;            ///< who challenged the envelope; empty without a challenge
+         /// Base units `challenger` paid on top of the hold bond, held in this contract's `sysio.liq` row until
+         /// the ruling; 0 once they went to `feepot` (VALID) or back to `challenger` (INVALID). No position: the
+         /// WIRE they earn meanwhile stays in the pool as slack.
+         uint64_t         challenge_extra = 0;
          SYSLIB_SERIALIZE(envelope_row, (chain_code)(token_code)(epoch_index)(digest)(synd_total)(yield_total)
-                          (item_count)(state)(request_id)(released)(burned)(outcome)(forfeit)(bounty_returned))
+                          (item_count)(state)(request_id)(released)(burned)(outcome)(forfeit)(bounty_returned)
+                          (challenger)(challenge_extra))
       };
 
       /// Envelope rows by outpost, token and epoch.
@@ -792,7 +799,8 @@ namespace sysio {
          uint64_t         desynd_refill    = 0;   ///< desyndication bucket refill per second, in base units
          uint32_t         window_sec       = DEFAULT_WINDOW_SEC;   ///< challenge window of each request
          uint64_t         bounty           = 0;   ///< bounty posted on each request, paid from `feepot`
-         uint64_t         challenge_extra  = 0;   ///< charged to a challenger on top of the hold bond
+         /// Charged to a challenger on top of the hold bond, returned on an INVALID ruling.
+         uint64_t         challenge_extra  = 0;
          uint64_t min_desyndicate; ///< Positive gross return minimum.
          /// Flat fee on a desyndication, in shadow base units, added to the basis-point part. It covers the
          /// external-chain gas of the round trip, which the batch operators pay. Below `min_desyndicate`.

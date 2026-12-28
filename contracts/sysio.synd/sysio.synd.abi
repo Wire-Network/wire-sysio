@@ -316,6 +316,14 @@
                 {
                     "name": "bounty_returned",
                     "type": "uint64"
+                },
+                {
+                    "name": "challenger",
+                    "type": "name"
+                },
+                {
+                    "name": "challenge_extra",
+                    "type": "uint64"
                 }
             ]
         },
