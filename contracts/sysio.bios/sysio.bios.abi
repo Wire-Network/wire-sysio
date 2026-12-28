@@ -153,6 +153,10 @@
                 {
                     "name": "notify_cpu_stipend",
                     "type": "uint32"
+                },
+                {
+                    "name": "max_transaction_inline_bytes",
+                    "type": "uint32"
                 }
             ]
         },

@@ -6,6 +6,7 @@
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
 #include <fc/crypto/hex.hpp>
+#include <concepts>
 
 namespace fc {
 
@@ -66,6 +67,13 @@ namespace fc {
       template<typename Stream, typename T, typename... U>
       void unpack( Stream& s, flat_set<T, U...>& value ) {
          detail::unpack_flat_set( s, value );
+      }
+
+      /// Unpacks like `unpack( s, value )`, calling `yield` before each element is decoded and before each comparison
+      /// made to sort them. If `yield` throws, `value` is left empty.
+      template<typename Stream, typename T, typename... U, std::invocable Yield>
+      void unpack( Stream& s, flat_set<T, U...>& value, Yield&& yield ) {
+         detail::unpack_flat_set( s, value, yield );
       }
 
       template<typename Stream, typename T, typename... U>

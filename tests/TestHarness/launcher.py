@@ -387,7 +387,8 @@ class cluster_generator:
                             'max_kv_key_size': 256,
                             'max_kv_value_size': 262144,
                             'max_kv_secondary_key_size': 256,
-                            'notify_cpu_stipend': 100
+                            'notify_cpu_stipend': 100,
+                            'max_transaction_inline_bytes': 2097152
                         }
                     }
         else:

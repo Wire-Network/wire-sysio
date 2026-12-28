@@ -6,22 +6,26 @@
 #include <sysio/chain/permission_object.hpp>
 
 namespace sysio { namespace chain { namespace webassembly {
-   void unpack_provided_keys( flat_set<public_key_type>& keys, const char* pubkeys_data, uint32_t pubkeys_size ) {
-      keys.clear();
-      if( pubkeys_size == 0 ) return;
+   namespace {
+      /// Elements decoded and comparisons made between consecutive calls to checktime while a set is unpacked.
+      constexpr uint32_t set_steps_per_checktime = 256;
 
-      fc::datastream<const char*> ds( pubkeys_data, pubkeys_size );
-      fc::raw::unpack( ds, keys );
-      assert_all_unpacked( ds, "provided public keys" );
-   }
+      /// Unpacks a set a contract provides, empty if @p data is, calling checktime while it is decoded and sorted.
+      template<typename T>
+      flat_set<T> unpack_provided( span<const char> data, const char* what, const transaction_context& trx_context ) {
+         flat_set<T> provided;
+         if( data.empty() )
+            return provided;
 
-   void unpack_provided_permissions( flat_set<permission_level>& permissions, const char* perms_data, uint32_t perms_size ) {
-      permissions.clear();
-      if( perms_size == 0 ) return;
-
-      fc::datastream<const char*> ds( perms_data, perms_size );
-      fc::raw::unpack( ds, permissions );
-      assert_all_unpacked( ds, "provided permissions" );
+         fc::datastream<const char*> ds( data.data(), data.size() );
+         uint32_t steps = 0;
+         fc::raw::unpack( ds, provided, [&]() {
+            if( steps++ % set_steps_per_checktime == 0 )
+               trx_context.checktime();
+         } );
+         assert_all_unpacked( ds, what );
+         return provided;
+      }
    }
 
    bool interface::check_transaction_authorization( span<const char> trx_data,
@@ -36,11 +40,10 @@ namespace sysio { namespace chain { namespace webassembly {
       SYS_ASSERT( trx.context_free_actions.empty(), transaction_exception,
                   "context-free actions are not supported" );
 
-      flat_set<public_key_type> provided_keys;
-      unpack_provided_keys( provided_keys, pubkeys_data.data(), pubkeys_data.size() );
-
-      flat_set<permission_level> provided_permissions;
-      unpack_provided_permissions( provided_permissions, perms_data.data(), perms_data.size() );
+      const flat_set<public_key_type> provided_keys =
+         unpack_provided<public_key_type>( pubkeys_data, "provided public keys", context.trx_context );
+      const flat_set<permission_level> provided_permissions =
+         unpack_provided<permission_level>( perms_data, "provided permissions", context.trx_context );
 
       try {
          context.control
@@ -62,11 +65,10 @@ namespace sysio { namespace chain { namespace webassembly {
    bool interface::check_permission_authorization( account_name account, permission_name permission,
                                                    span<const char> pubkeys_data,
                                                    span<const char> perms_data ) const {
-      flat_set<public_key_type> provided_keys;
-      unpack_provided_keys( provided_keys, pubkeys_data.data(), pubkeys_data.size() );
-
-      flat_set<permission_level> provided_permissions;
-      unpack_provided_permissions( provided_permissions, perms_data.data(), perms_data.size() );
+      const flat_set<public_key_type> provided_keys =
+         unpack_provided<public_key_type>( pubkeys_data, "provided public keys", context.trx_context );
+      const flat_set<permission_level> provided_permissions =
+         unpack_provided<permission_level>( perms_data, "provided permissions", context.trx_context );
 
       try {
          context.control

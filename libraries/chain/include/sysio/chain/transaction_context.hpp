@@ -88,9 +88,6 @@ namespace sysio::chain {
 
    class transaction_context {
       private:
-         // construction/reset initialization
-         void initialize();
-         void reset();
          // common init called by init_for_* methods below
          void init();
 
@@ -106,7 +103,7 @@ namespace sysio::chain {
                               const fc::microseconds& max_transaction_time_subjective,
                               bool explicit_billed_cpu_time,
                               const accounts_billing_t& prev_accounts_billing,
-                              const cpu_usage_t& billed_cpu_us );
+                              const cpu_usage_t& billed_cpu );
          ~transaction_context();
 
          void init_for_implicit_trx();
@@ -208,17 +205,28 @@ namespace sysio::chain {
          action_trace& get_action_trace( uint32_t action_ordinal );
          const action_trace& get_action_trace( uint32_t action_ordinal )const;
 
-         /** invalidates any action_trace references returned by get_action_trace */
+         /** Schedules an input action. Invalidates any action_trace references returned by get_action_trace. */
          uint32_t schedule_action( const action& act, account_name receiver,
                                    uint32_t creator_action_ordinal, uint32_t closest_unnotified_ancestor_action_ordinal );
 
-         /** invalidates any action_trace references returned by get_action_trace */
+         /**
+          * Schedules an inline action, counted toward chain_config::max_transaction_inline_bytes. Invalidates any
+          * action_trace references returned by get_action_trace.
+          */
          uint32_t schedule_action( action&& act, account_name receiver,
                                    uint32_t creator_action_ordinal, uint32_t closest_unnotified_ancestor_action_ordinal );
 
-         /** invalidates any action_trace references returned by get_action_trace */
+         /**
+          * Schedules a notification of the action at `action_ordinal`, counted toward
+          * chain_config::max_transaction_inline_bytes. Invalidates any action_trace references returned by
+          * get_action_trace.
+          */
          uint32_t schedule_action( uint32_t action_ordinal, account_name receiver,
                                    uint32_t creator_action_ordinal, uint32_t closest_unnotified_ancestor_action_ordinal );
+
+         /// Adds the packed size of `act` to inline_bytes, and throws inline_action_too_big once that passes
+         /// chain_config::max_transaction_inline_bytes.
+         void add_inline_bytes( const action& act );
 
          void execute_action( uint32_t action_ordinal, uint32_t recurse_depth );
 
@@ -332,6 +340,7 @@ namespace sysio::chain {
          };
 
          std::vector<frame_billing>  frames;           ///< by action ordinal - 1
+         uint64_t                    inline_bytes = 0; ///< packed size of the inline actions and notifications so far
          std::vector<receiver_entry> receiver_entries; ///< in the order their frames started
          fc::microseconds            frame_begin;      ///< now - action_start as the measured frame began
 

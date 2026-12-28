@@ -199,7 +199,9 @@ added to the serving catalog and remains available through the explicit-block me
 
 ### Startup catalog
 
-On startup, the plugin scans the snapshots directory for existing `snapshot-*.bin` files and adds them to the catalog. No manual re-creation is needed after a restart.
+On startup, the plugin scans the snapshots directory for existing `snapshot-*.bin` files and adds them to the catalog. No
+manual re-creation is needed after a restart. The scan skips files whose section index does not match their root hash. It
+does not hash the section data; a node validates the snapshot it downloads before loading it.
 
 ## API Endpoints
 
@@ -296,7 +298,8 @@ nodeop \
 
 The bootstrap process:
 1. Fetches snapshot metadata from the endpoint
-2. Downloads the snapshot binary and verifies its advertised root hash
+2. Downloads the snapshot binary, compares its stored root hash with the advertised one, and verifies the file's hashes
+   before creating any state; a file that fails is deleted
 3. Loads the snapshot and rejects a head outside its own KV cadence before replay; afterward, caches the resulting startup configuration
 4. Begins syncing from the loaded snapshot
 5. After syncing, verifies the snapshot against the tuple its finalizing attestation vote returned; until then a

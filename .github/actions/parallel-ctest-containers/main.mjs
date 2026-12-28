@@ -1,5 +1,5 @@
 // Build command:
-// npx esbuild .github/actions/parallel-ctest-containers/main.mjs \
+// npx --min-release-age=3 esbuild .github/actions/parallel-ctest-containers/main.mjs \
 //   --bundle --platform=node --target=node24 --format=cjs \
 //   --outfile=.github/actions/parallel-ctest-containers/dist/index.js
 

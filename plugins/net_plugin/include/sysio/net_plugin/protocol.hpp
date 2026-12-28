@@ -26,6 +26,20 @@ namespace sysio {
       return enc.result();
    }
 
+   /// Identifies a transaction together with its signatures: copies of a transaction with different signatures have one
+   /// transaction id but different digests. A type of its own, so that a transaction id cannot be used in its place.
+   struct trx_digest_type {
+      digest_type value;
+
+      trx_digest_type() = default;
+      explicit trx_digest_type(const packed_transaction& trx) : value(trx.digest()) {}
+
+      bool operator==(const trx_digest_type&) const = default;
+      friend std::size_t hash_value(const trx_digest_type& d) { return fc::hash_value(d.value); }
+   };
+
+   constexpr auto format_as(const trx_digest_type& d) { return d.value.str(); }
+
    struct handshake_message {
       uint16_t              network_version = 0;    ///< network protocol version
       chain_id_type         chain_id;               ///< used to identify chain
@@ -126,12 +140,13 @@ namespace sysio {
    };
 
    struct transaction_message {
-      transaction_id_type   id;
+      trx_digest_type       digest; ///< of trx
       packed_transaction    trx;
    };
 
+   /// The sender has the transaction of this digest.
    struct transaction_notice_message {
-      transaction_id_type id;
+      trx_digest_type digest;
    };
 
    struct gossip_bp_peers_message {
@@ -236,8 +251,9 @@ FC_REFLECT( sysio::block_nack_request_message, (target_id)(my_head_id) )
 FC_REFLECT( sysio::sync_request_message, (start_block)(end_block) )
 FC_REFLECT( sysio::block_nack_message, (id) )
 FC_REFLECT( sysio::block_notice_message, (previous)(id) )
-FC_REFLECT( sysio::transaction_message, (id)(trx) )
-FC_REFLECT( sysio::transaction_notice_message, (id) )
+FC_REFLECT( sysio::trx_digest_type, (value) )
+FC_REFLECT( sysio::transaction_message, (digest)(trx) )
+FC_REFLECT( sysio::transaction_notice_message, (digest) )
 FC_REFLECT( sysio::gossip_bp_peers_message::bp_peer_info_v1, (server_endpoint)(outbound_ip_address)(expiration) )
 FC_REFLECT( sysio::gossip_bp_peers_message::bp_peer, (version)(producer_name)(bp_peer_info) )
 FC_REFLECT_DERIVED(sysio::gossip_bp_peers_message::signed_bp_peer, (sysio::gossip_bp_peers_message::bp_peer), (sig) )
