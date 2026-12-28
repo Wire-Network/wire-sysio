@@ -1860,6 +1860,8 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
    const auto source_pair = symbol::from_string("9,ETHPOOL");
    const auto destination_pair = symbol::from_string("9,SOLPOOL");
    const auto linked = ed_signer();
+   const uint64_t order_deadline = control->pending_block_time().time_since_epoch().to_seconds()
+                                   + fc::hours(1).to_seconds();
 
    abi_serializer holder_abi;
    deploy(holder, contracts::util::reenter_desyndicate_wasm(), contracts::util::reenter_desyndicate_abi(),
@@ -1885,7 +1887,7 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
          ("destination", mvo()
             ("linked_key", key)
             ("token_account", std::string(64, 'b'))("pool", std::string(64, 'c'))
-            ("terms_id", std::vector<char>{})("min_native", uint64_t{10})("deadline", uint64_t{4'000'000'000})));
+            ("terms_id", std::vector<char>{})("min_native", uint64_t{10})("deadline", order_deadline)));
    };
    const auto execute = [&](uint64_t id) {
       return push(holder, holder_abi, holder, "execswap"_n, mvo()("id", id));
@@ -2024,7 +2026,7 @@ BOOST_FIXTURE_TEST_CASE(order_execution_queues_a_return_and_conversion_ships_ind
    BOOST_CHECK_EQUAL(request.token_account(), std::string(32, '\xbb'));
    BOOST_CHECK_EQUAL(request.pool(), std::string(32, '\xcc'));
    BOOST_CHECK_EQUAL(request.min_native(), 7u);
-   BOOST_CHECK_EQUAL(request.deadline(), 4'000'000'000u);
+   BOOST_CHECK_EQUAL(request.deadline(), order_deadline);
    BOOST_CHECK(!request.cancelled());
    BOOST_CHECK_EQUAL(wasm_assert_msg("swap order: revision already queued"), call_order("bob"_n, "emitconv"_n));
 
@@ -2074,6 +2076,8 @@ BOOST_FIXTURE_TEST_CASE(ethereum_payout_preference_confers_no_swap_spending_auth
    BOOST_REQUIRE_EQUAL(success(), create_pool(SOLANA, LIQSOL, symbol::from_string("9,SOLPOOL"), seed, seed, 30, 0, 86'400, 30, 1000));
    BOOST_REQUIRE_EQUAL(success(), create_pool(ETH, LIQETH, symbol::from_string("9,ETHPOOL"), seed, seed, 30, 0, 86'400, 30, 1000));
    BOOST_REQUIRE_EQUAL(success(), setconfig(ETH, LIQETH, {}));
+   const uint64_t order_deadline = control->pending_block_time().time_since_epoch().to_seconds()
+                                   + fc::hours(1).to_seconds();
    for (const auto account : {holder, funding}) {
       BOOST_REQUIRE_EQUAL(success(), liq_mint(account, LIQSOL, input));
       BOOST_REQUIRE_EQUAL(success(), push(SWAP_ACCOUNT, swap_abi_ser, account, "authorder"_n, mvo()
@@ -2081,7 +2085,7 @@ BOOST_FIXTURE_TEST_CASE(ethereum_payout_preference_confers_no_swap_spending_auth
          ("input", asset(input, LIQSOL_SYM))("min_return", asset(UNIT, LIQETH_SYM))("max_fee", max_fee)
          ("destination", mvo()
             ("linked_key", pubkey)("token_account", std::vector<char>{})("pool", std::vector<char>{})
-            ("terms_id", std::vector<char>{})("min_native", uint64_t{1})("deadline", uint64_t{4'000'000'000}))));
+            ("terms_id", std::vector<char>{})("min_native", uint64_t{1})("deadline", order_deadline))));
    }
    const auto execute = [&](name account) {
       return push(SWAP_ACCOUNT, swap_abi_ser, account, "execorder"_n, mvo()("holder", account)("id", 1));
