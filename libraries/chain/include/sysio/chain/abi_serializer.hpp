@@ -157,6 +157,14 @@ struct abi_serializer {
    /// yield. A conversion overruns its deadline by at most this many elements before the yield throws.
    static constexpr size_t built_in_array_elements_per_yield = 32;
 
+   /// Messages the files in an ABI's `protobuf_types` may define in all, nested ones included.
+   static constexpr size_t max_protobuf_messages = 1024;
+   /// Fields one of those messages may have.
+   static constexpr int max_protobuf_message_fields = 256;
+   /// Bytes the names of those files and the full names of everything they define, such as `package.Message.field`, may
+   /// take in all.
+   static constexpr size_t max_protobuf_names_size = 256 * 1024;
+
    /// Throws abi_recursion_depth_exception once `recursion_depth` reaches max_recursion_depth.
    static void check_recursion_depth( size_t recursion_depth ) {
       SYS_ASSERT( recursion_depth < max_recursion_depth, abi_recursion_depth_exception,

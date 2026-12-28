@@ -79,6 +79,152 @@ namespace sysio::chain {
             return std::ranges::any_of(file.message_type(), is_protobuf);
          return package == "google.protobuf" || package.starts_with("google.protobuf.");
       }
+
+      /// Copies the files of an ABI's `protobuf_types` with only the parts that packing and decoding use: imports,
+      /// messages, fields, oneofs, enums, and the options `map_entry` and `packed`. The rest, such as other options,
+      /// services, extensions and reserved ranges, is left out. Refuses files that are not proto3, or that exceed the
+      /// limits `abi_serializer` sets on messages, fields and names.
+      class protobuf_file_copier {
+      public:
+         google::protobuf::FileDescriptorProto copy(const google::protobuf::FileDescriptorProto& from) {
+            SYS_ASSERT( from.syntax() == "proto3", invalid_type_inside_abi,
+                        "Protobuf file '{}' is not proto3", impl::limit_size(from.name()) );
+            google::protobuf::FileDescriptorProto to;
+            add_name(0, from.name());
+            to.set_name(from.name());
+            if( from.has_package() )
+               to.set_package(from.package());
+            to.set_syntax(from.syntax());
+            *to.mutable_dependency()        = from.dependency();
+            *to.mutable_public_dependency() = from.public_dependency();
+            copy_messages(from.package().size(), from.message_type(), *to.mutable_message_type());
+            copy_enums(from.package().size(), from.enum_type(), *to.mutable_enum_type());
+            return to;
+         }
+
+      private:
+         using messages_type = google::protobuf::RepeatedPtrField<google::protobuf::DescriptorProto>;
+         using enums_type    = google::protobuf::RepeatedPtrField<google::protobuf::EnumDescriptorProto>;
+
+         /// Counts the full name of `name`, defined in a scope whose own full name has `scope_size` bytes.
+         /// @return the size of that full name
+         size_t add_name(size_t scope_size, const std::string& name) {
+            const size_t size = scope_size == 0 ? name.size() : scope_size + 1 + name.size();
+            names_size += size;
+            SYS_ASSERT( names_size <= abi_serializer::max_protobuf_names_size, invalid_type_inside_abi,
+                        "Protobuf types define more than {} bytes of names",
+                        abi_serializer::max_protobuf_names_size );
+            return size;
+         }
+
+         /// Recurses into nested messages, whose depth protobuf's JSON parser has bounded.
+         void copy_messages(size_t scope_size, const messages_type& from, messages_type& to) {
+            for( const google::protobuf::DescriptorProto& m : from ) {
+               SYS_ASSERT( ++messages <= abi_serializer::max_protobuf_messages, invalid_type_inside_abi,
+                           "Protobuf types define more than {} messages", abi_serializer::max_protobuf_messages );
+               SYS_ASSERT( m.field_size() <= abi_serializer::max_protobuf_message_fields, invalid_type_inside_abi,
+                           "Protobuf message '{}' has more than {} fields", impl::limit_size(m.name()),
+                           abi_serializer::max_protobuf_message_fields );
+               const size_t message_size = add_name(scope_size, m.name());
+               google::protobuf::DescriptorProto& message = *to.Add();
+               message.set_name(m.name());
+               if( m.options().map_entry() )
+                  message.mutable_options()->set_map_entry(true);
+               for( const google::protobuf::FieldDescriptorProto& f : m.field() ) {
+                  add_name(message_size, f.name());
+                  copy_field(f, *message.add_field());
+               }
+               for( const google::protobuf::OneofDescriptorProto& o : m.oneof_decl() ) {
+                  add_name(message_size, o.name());
+                  message.add_oneof_decl()->set_name(o.name());
+               }
+               copy_messages(message_size, m.nested_type(), *message.mutable_nested_type());
+               copy_enums(message_size, m.enum_type(), *message.mutable_enum_type());
+            }
+         }
+
+         static void copy_field(const google::protobuf::FieldDescriptorProto& from,
+                                google::protobuf::FieldDescriptorProto& to) {
+            SYS_ASSERT( from.type() != google::protobuf::FieldDescriptorProto::TYPE_GROUP, invalid_type_inside_abi,
+                        "Protobuf field '{}' is a group, which proto3 does not have", impl::limit_size(from.name()) );
+            to.set_name(from.name());
+            to.set_number(from.number());
+            to.set_label(from.label());
+            if( from.has_type() )
+               to.set_type(from.type());
+            if( from.has_type_name() ) {
+               SYS_ASSERT( from.type_name().starts_with('.'), invalid_type_inside_abi,
+                           "Type '{}' of protobuf field '{}' does not start with a dot",
+                           impl::limit_size(from.type_name()), impl::limit_size(from.name()) );
+               to.set_type_name(from.type_name());
+            }
+            if( from.has_oneof_index() )
+               to.set_oneof_index(from.oneof_index());
+            if( from.has_json_name() )
+               to.set_json_name(from.json_name());
+            if( from.proto3_optional() )
+               to.set_proto3_optional(true);
+            if( from.options().has_packed() )
+               to.mutable_options()->set_packed(from.options().packed());
+         }
+
+         /// The values of an enum are defined in the scope that holds the enum. Several may have the same number,
+         /// whether the enum allows aliases or not.
+         void copy_enums(size_t scope_size, const enums_type& from, enums_type& to) {
+            for( const google::protobuf::EnumDescriptorProto& e : from ) {
+               add_name(scope_size, e.name());
+               google::protobuf::EnumDescriptorProto& definition = *to.Add();
+               definition.set_name(e.name());
+               definition.mutable_options()->set_allow_alias(true);
+               for( const google::protobuf::EnumValueDescriptorProto& v : e.value() ) {
+                  add_name(scope_size, v.name());
+                  google::protobuf::EnumValueDescriptorProto& value = *definition.add_value();
+                  value.set_name(v.name());
+                  value.set_number(v.number());
+               }
+            }
+         }
+
+         size_t messages   = 0; ///< messages counted so far, over all files
+         size_t names_size = 0; ///< bytes of the full names counted so far, over all files
+      };
+
+      /// Keeps the first error protobuf reports for a file. It reports none for a file that imports itself.
+      class first_error_collector : public google::protobuf::DescriptorPool::ErrorCollector {
+      public:
+         void RecordError(absl::string_view, absl::string_view element, const google::protobuf::Message*, ErrorLocation,
+                          absl::string_view message) override {
+            if( error.empty() )
+               error = impl::limit_size(element) + ": " + impl::limit_size(message);
+         }
+
+         std::string error;
+      };
+
+      /// Whether a type nested in `message`, at any depth, is a map entry that no field of the message around it uses.
+      /// Protobuf checks the form of a map entry only along with the map field that uses it.
+      bool has_unused_map_entry(const google::protobuf::Descriptor& message) {
+         flat_set<const google::protobuf::Descriptor*> used;
+         for( int i = 0; i < message.field_count(); ++i ) {
+            if( message.field(i)->is_map() )
+               used.insert(message.field(i)->message_type());
+         }
+         for( int i = 0; i < message.nested_type_count(); ++i ) {
+            const google::protobuf::Descriptor* nested = message.nested_type(i);
+            if( (nested->options().map_entry() && !used.contains(nested)) || has_unused_map_entry(*nested) )
+               return true;
+         }
+         return false;
+      }
+
+      /// Whether `file` defines a map entry that no map field uses.
+      bool has_unused_map_entry(const google::protobuf::FileDescriptor& file) {
+         for( int i = 0; i < file.message_type_count(); ++i ) {
+            if( file.message_type(i)->options().map_entry() || has_unused_map_entry(*file.message_type(i)) )
+               return true;
+         }
+         return false;
+      }
    } // namespace
 
    const enum_value_def* abi_serializer::find_enum_member_by_value( const enum_def& definition, int64_t value ) {
@@ -347,15 +493,21 @@ namespace sysio::chain {
          SYS_ASSERT( status.ok(), invalid_type_inside_abi,
                      "Failed to parse protobuf_types: {}", std::string(status.message()) );
          pb_pool = std::make_shared<gpb::DescriptorPool>();
+         protobuf_file_copier copier;
          for( int i = 0; i < fds.file_size(); ++i ) {
             ctx.check_deadline();
             // BuildFile itself looks up names under google.protobuf, so this check comes first.
             SYS_ASSERT( !defines_reserved_protobuf_types(fds.file(i)), invalid_type_inside_abi,
                         "Protobuf file '{}' defines types under google.protobuf, which is reserved",
                         impl::limit_size(fds.file(i).name()) );
-            auto* fd = pb_pool->BuildFile(fds.file(i));
-            SYS_ASSERT( fd != nullptr, invalid_type_inside_abi,
-                        "Failed to build protobuf file descriptor: {}", fds.file(i).name() );
+            first_error_collector errors;
+            const gpb::FileDescriptor* fd = pb_pool->BuildFileCollectingErrors(copier.copy(fds.file(i)), &errors);
+            SYS_ASSERT( fd != nullptr, invalid_type_inside_abi, "Failed to build protobuf file descriptor '{}': {}",
+                        impl::limit_size(fds.file(i).name()),
+                        errors.error.empty() ? "no details" : errors.error );
+            SYS_ASSERT( !has_unused_map_entry(*fd), invalid_type_inside_abi,
+                        "Protobuf file '{}' has a map entry that no map field uses",
+                        impl::limit_size(fds.file(i).name()) );
          }
          pb_factory = std::make_shared<gpb::DynamicMessageFactory>(pb_pool.get());
       }

@@ -2,6 +2,7 @@
 #include <vector>
 #include <iterator>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <filesystem>
 
@@ -4914,6 +4915,217 @@ BOOST_AUTO_TEST_CASE(protobuf_names_near_reserved_accepted)
          BOOST_CHECK_EQUAL(decoded["seconds"].as_int64(), 7);
       }
    }
+} FC_LOG_AND_RETHROW() }
+
+/// Parts of a protobuf file that packing and decoding do not use change nothing.
+BOOST_AUTO_TEST_CASE(protobuf_unused_parts_ignored)
+{ try {
+   const std::string plain = R"([{"name":"a.proto","package":"test","syntax":"proto3",
+      "messageType":[{"name":"M","field":[{"name":"id","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"}]}]}])";
+   const std::string with_unused_parts = R"([
+      {"name":"imported.proto","syntax":"proto3"},
+      {"name":"imported.proto","syntax":"proto3"},
+      {"name":"a.proto","package":"test","syntax":"proto3",
+       "options":{"javaPackage":"a.b","uninterpretedOption":[{"name":[{"namePart":"unknown","isExtension":false}]}]},
+       "dependency":["imported.proto"],"weakDependency":[0],"optionDependency":["not_included.proto"],
+       "messageType":[{"name":"M",
+          "options":{"deprecated":true,"uninterpretedOption":[{"name":[{"namePart":"unknown","isExtension":false}]}]},
+          "field":[{"name":"id","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_INT32",
+                    "options":{"weak":true,"deprecated":true,"lazy":true,
+                               "uninterpretedOption":[{"name":[{"namePart":"unknown","isExtension":false}]}]}}],
+          "reservedRange":[{"start":5,"end":7},{"start":6,"end":8}],"reservedName":["old","old"],
+          "extensionRange":[{"start":100,"end":200}],
+          "extension":[{"name":"x","number":100,"label":"LABEL_OPTIONAL","type":"TYPE_INT32","extendee":".none.N"}]}],
+       "enumType":[{"name":"E","value":[{"name":"V","number":0,"options":{"deprecated":true}}],
+                    "reservedRange":[{"start":5,"end":7},{"start":6,"end":8}]}],
+       "extension":[{"name":"y","number":101,"label":"LABEL_OPTIONAL","type":"TYPE_INT32","extendee":".none.N"}],
+       "service":[{"name":"S","method":[{"name":"call","inputType":".none.N","outputType":".none.N"}]}]}])";
+   const fc::variant value = fc::mutable_variant_object()("id", 7);
+   std::vector<bytes> packed;
+   for (const std::string& files : {plain, with_unused_parts}) {
+      const abi_serializer abis(fc::json::from_string(pb_abi_with_files(files, "test.M")).as<abi_def>(), yield_fn());
+      const fc::variant decoded = verify_byte_round_trip_conversion(abis, "protobuf::test.M", value);
+      BOOST_CHECK_EQUAL(decoded["id"].as_int64(), 7);
+      packed.push_back(abis.variant_to_binary("protobuf::test.M", value, yield_fn()));
+   }
+   BOOST_CHECK(packed.front() == packed.back());
+} FC_LOG_AND_RETHROW() }
+
+/// The parts that do matter are kept: maps, `packed`, `optional`, oneofs, json names, enum aliases and imported types.
+BOOST_AUTO_TEST_CASE(protobuf_used_parts_kept)
+{ try {
+   const std::string files = R"([
+      {"name":"base.proto","package":"base","syntax":"proto3",
+       "enumType":[{"name":"E",
+                    "value":[{"name":"ZERO","number":0},{"name":"ONE","number":1},{"name":"UNO","number":1}]}]},
+      {"name":"facade.proto","syntax":"proto3","dependency":["base.proto"],"publicDependency":[0]},
+      {"name":"a.proto","package":"test","syntax":"proto3","dependency":["facade.proto"],
+       "messageType":[{"name":"M",
+          "field":[
+             {"name":"counts","number":1,"label":"LABEL_REPEATED","type":"TYPE_MESSAGE",
+              "typeName":".test.M.CountsEntry"},
+             {"name":"loose","number":2,"label":"LABEL_REPEATED","type":"TYPE_INT32","options":{"packed":false}},
+             {"name":"tight","number":3,"label":"LABEL_REPEATED","type":"TYPE_INT32"},
+             {"name":"kind","number":4,"label":"LABEL_OPTIONAL","type":"TYPE_ENUM","typeName":".base.E"},
+             {"name":"maybe","number":5,"label":"LABEL_OPTIONAL","type":"TYPE_INT32","oneofIndex":1,
+              "proto3Optional":true},
+             {"name":"left","number":6,"label":"LABEL_OPTIONAL","type":"TYPE_INT32","oneofIndex":0},
+             {"name":"right","number":7,"label":"LABEL_OPTIONAL","type":"TYPE_INT32","oneofIndex":0},
+             {"name":"renamed","number":8,"label":"LABEL_OPTIONAL","type":"TYPE_INT32","jsonName":"other"}],
+          "oneofDecl":[{"name":"side"},{"name":"_maybe"}],
+          "nestedType":[{"name":"CountsEntry","options":{"mapEntry":true},"field":[
+             {"name":"key","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_STRING"},
+             {"name":"value","number":2,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"}]}]}]}])";
+   const abi_serializer abis(fc::json::from_string(pb_abi_with_files(files, "test.M")).as<abi_def>(), yield_fn());
+   const auto pack = [&](const std::string& json) {
+      return fc::to_hex(abis.variant_to_binary("protobuf::test.M", fc::json::from_string(json), yield_fn()));
+   };
+   BOOST_CHECK_EQUAL(pack(R"({"counts":{"a":3}})"), "08070a050a01611003");
+   BOOST_CHECK_EQUAL(pack(R"({"loose":[1,2]})"), "050410011002");
+   BOOST_CHECK_EQUAL(pack(R"({"tight":[1,2]})"), "05041a020102");
+   BOOST_CHECK_EQUAL(pack(R"({"kind":"UNO"})"), "03022001");
+   BOOST_CHECK_EQUAL(pack(R"({"maybe":0})"), "03022800");
+   BOOST_CHECK_EQUAL(pack(R"({"right":0})"), "03023800");
+   BOOST_CHECK_THROW(pack(R"({"left":1,"right":1})"), pack_exception);
+   BOOST_CHECK_EQUAL(pack(R"({"other":1})"), "03024001");
+   const fc::variant decoded = verify_byte_round_trip_conversion(
+      abis, "protobuf::test.M", fc::json::from_string(R"({"counts":{"a":3},"kind":"ONE","maybe":0,"renamed":9})"));
+   BOOST_CHECK_EQUAL(decoded["counts"]["a"].as_int64(), 3);
+   BOOST_CHECK_EQUAL(decoded["kind"].as_string(), "ONE");
+   BOOST_CHECK_EQUAL(decoded["renamed"].as_int64(), 9);
+} FC_LOG_AND_RETHROW() }
+
+/// Only proto3 files are accepted, without groups, stray map entries or imports the ABI does not include.
+BOOST_AUTO_TEST_CASE(protobuf_unsupported_files_refused)
+{ try {
+   const auto abi_of = [](const std::string& header, const std::string& message) {
+      const std::string files = R"([{"name":"a.proto","package":"test",)" + header + R"("messageType":[)" + message +
+                                "]}]";
+      return fc::json::from_string(pb_abi_with_files(files, "test.M")).as<abi_def>();
+   };
+   const std::string message = R"({"name":"M"})";
+   BOOST_CHECK_NO_THROW(abi_serializer(abi_of(R"("syntax":"proto3",)", message), yield_fn()));
+   const std::vector<std::string> other_syntaxes{"", R"("syntax":"proto2",)",
+                                                 R"("syntax":"editions","edition":"EDITION_2023",)"};
+   for (const std::string& header : other_syntaxes) {
+      BOOST_TEST_CONTEXT(header) {
+         BOOST_CHECK_EXCEPTION(abi_serializer(abi_of(header, message), yield_fn()), invalid_type_inside_abi,
+                               testing::fc_exception_message_contains("is not proto3"));
+      }
+   }
+
+   const std::string entry = R"("options":{"mapEntry":true},"field":[
+      {"name":"key","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"},
+      {"name":"value","number":2,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"}]})";
+   const std::string nested_entry = R"("nestedType":[{"name":"XEntry",)" + entry + "]}";
+   for (const std::string& unused : {R"({"name":"M",)" + entry, R"({"name":"M",)" + nested_entry,
+                                    R"({"name":"M","nestedType":[{"name":"N",)" + nested_entry + "]}"}) {
+      BOOST_TEST_CONTEXT(unused) {
+         BOOST_CHECK_EXCEPTION(abi_serializer(abi_of(R"("syntax":"proto3",)", unused), yield_fn()),
+                               invalid_type_inside_abi,
+                               testing::fc_exception_message_contains("has a map entry that no map field uses"));
+      }
+   }
+
+   const std::string group = R"({"name":"M","nestedType":[{"name":"G"}],"field":[
+      {"name":"g","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_GROUP","typeName":".test.M.G"}]})";
+   BOOST_CHECK_EXCEPTION(abi_serializer(abi_of(R"("syntax":"proto3",)", group), yield_fn()),
+                         invalid_type_inside_abi, testing::fc_exception_message_contains("is a group"));
+
+   const std::string relative_type = R"({"name":"M","field":[
+      {"name":"m","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_MESSAGE","typeName":"M"}]})";
+   BOOST_CHECK_EXCEPTION(abi_serializer(abi_of(R"("syntax":"proto3",)", relative_type), yield_fn()),
+                         invalid_type_inside_abi, testing::fc_exception_message_contains("does not start with a dot"));
+
+   const std::string imports_itself = R"("syntax":"proto3","dependency":["a.proto"],)";
+   BOOST_CHECK_EXCEPTION(abi_serializer(abi_of(imports_itself, message), yield_fn()), invalid_type_inside_abi,
+                         testing::fc_exception_message_contains("Failed to build"));
+
+   // A weak import is an import like any other.
+   const std::string missing_import = R"("syntax":"proto3","dependency":["missing.proto"],)";
+   for (const std::string& weak : {std::string{}, std::string{R"("weakDependency":[0],)"}}) {
+      BOOST_TEST_CONTEXT(weak) {
+         BOOST_CHECK_EXCEPTION(abi_serializer(abi_of(missing_import + weak, message), yield_fn()),
+                               invalid_type_inside_abi, testing::fc_exception_message_contains("missing.proto"));
+      }
+   }
+} FC_LOG_AND_RETHROW() }
+
+/// A message may have max_protobuf_message_fields fields, and all files together max_protobuf_messages messages.
+BOOST_AUTO_TEST_CASE(protobuf_counts_limited)
+{ try {
+   const auto list = [](size_t count, const std::function<std::string(const std::string&)>& item) {
+      std::string items;
+      for (size_t i = 1; i <= count; ++i)
+         items += (i == 1 ? "" : ",") + item(std::to_string(i));
+      return "[" + items + "]";
+   };
+   const auto check = [](const std::string& at_limit, const std::string& over_limit, const std::string& message) {
+      const auto abi_of = [](const std::string& files) {
+         return fc::json::from_string(pb_abi_with_files(files, "M")).as<abi_def>();
+      };
+      const abi_serializer abis(abi_of(at_limit), yield_fn());
+      verify_byte_round_trip_conversion(abis, "protobuf::M", fc::mutable_variant_object());
+      BOOST_CHECK_EXCEPTION(abi_serializer(abi_of(over_limit), yield_fn()), invalid_type_inside_abi,
+                            testing::fc_exception_message_contains(message));
+   };
+
+   const auto with_fields = [&](size_t count) {
+      const auto field = [](const std::string& i) {
+         return R"({"name":"f)" + i + R"(","number":)" + i + R"(,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"})";
+      };
+      return R"([{"name":"a.proto","syntax":"proto3","messageType":[{"name":"M","field":)" + list(count, field) +
+             "}]}]";
+   };
+   check(with_fields(abi_serializer::max_protobuf_message_fields),
+         with_fields(abi_serializer::max_protobuf_message_fields + 1), "fields");
+
+   // M, the messages nested in it, and those of another file.
+   const auto with_messages = [&](size_t count) {
+      const auto message = [](const std::string& i) { return R"({"name":"N)" + i + R"("})"; };
+      constexpr size_t nested = 10;
+      return R"([{"name":"a.proto","syntax":"proto3","messageType":[{"name":"M","nestedType":)" +
+             list(nested, message) + R"(}]},{"name":"b.proto","syntax":"proto3","messageType":)" +
+             list(count - 1 - nested, message) + "}]";
+   };
+   check(with_messages(abi_serializer::max_protobuf_messages), with_messages(abi_serializer::max_protobuf_messages + 1),
+         "messages");
+} FC_LOG_AND_RETHROW() }
+
+/// File names and the full names of every kind of definition, in every file, count towards max_protobuf_names_size.
+BOOST_AUTO_TEST_CASE(protobuf_names_size_limited)
+{ try {
+   const std::string definitions = R"({"name":"a.proto","package":"p","syntax":"proto3",
+      "messageType":[{"name":"M",
+         "field":[{"name":"f","number":1,"label":"LABEL_OPTIONAL","type":"TYPE_INT32"},
+                  {"name":"g","number":2,"label":"LABEL_OPTIONAL","type":"TYPE_INT32","oneofIndex":0}],
+         "oneofDecl":[{"name":"o"}],
+         "enumType":[{"name":"E","value":[{"name":"V","number":0}]}],
+         "nestedType":[{"name":"N"}]}],
+      "enumType":[{"name":"F","value":[{"name":"W","number":0}]}]})";
+   size_t defined = 0;
+   for (const std::string_view name : {"a.proto", "p.M", "p.M.f", "p.M.g", "p.M.o", "p.M.E", "p.M.V", "p.M.N", "p.F",
+                                       "p.W", "b.proto"})
+      defined += name.size();
+
+   // Fills the rest of `total` with messages in a second file without a package, whose names are their full names.
+   const auto abi_with_names_size = [&](size_t total) {
+      constexpr size_t longest_name = 50'000;
+      std::string messages;
+      for (size_t left = total - defined; left > 0;) {
+         const size_t size = std::min(left, longest_name);
+         messages += (messages.empty() ? "" : ",") + (R"({"name":")" + std::string(size - 1, 'a'));
+         messages += std::string(1, char('a' + left / longest_name)) + R"("})";
+         left -= size;
+      }
+      const std::string files = "[" + definitions + R"(,{"name":"b.proto","syntax":"proto3","messageType":[)" +
+                                messages + "]}]";
+      return fc::json::from_string(pb_abi_with_files(files, "p.M")).as<abi_def>();
+   };
+   const abi_serializer at_limit(abi_with_names_size(abi_serializer::max_protobuf_names_size), yield_fn());
+   verify_byte_round_trip_conversion(at_limit, "protobuf::p.M", fc::mutable_variant_object()("f", 7));
+   BOOST_CHECK_EXCEPTION(abi_serializer(abi_with_names_size(abi_serializer::max_protobuf_names_size + 1), yield_fn()),
+                         invalid_type_inside_abi, testing::fc_exception_message_contains("bytes of names"));
 } FC_LOG_AND_RETHROW() }
 
 /// An account may publish an ABI the serializer refuses. Building its serializer reports the error, and its action data
