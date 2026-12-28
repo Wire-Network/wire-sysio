@@ -8,7 +8,7 @@ does not require another customer WIRE signature.
 New order deadlines are Unix timestamps in **seconds**. Both `authorder` and
 `proposeord` require a future deadline no more than 30 days after declaration on
 WIRE; the exact 30-day boundary is allowed. This bounds destination account-rent
-retention and rejects millisecond timestamps before an origin swap is funded.
+retention and rejects declarations with millisecond timestamps.
 Approvals, threshold reductions and settlement retain that committed deadline;
 updates cannot extend it. The initial customer transaction, OPP messages and relay
 plugins are unchanged.
