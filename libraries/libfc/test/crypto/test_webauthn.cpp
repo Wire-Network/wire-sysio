@@ -608,22 +608,19 @@ BOOST_AUTO_TEST_CASE(rpid_size_limit_from_text) try {
    BOOST_CHECK_EXCEPTION(fc::variant(too_long_text).as<public_key>(), fc::assert_exception, is_rpid_too_long);
 } FC_LOG_AND_RETHROW();
 
-//text longer than any key's is refused, whatever its type
-BOOST_AUTO_TEST_CASE(key_text_size_limit) try {
-   constexpr size_t longest = 415;
-   for (const std::string prefix : {"PUB_WA_", "PUB_K1_", "PUB_R1_", "PUB_ED_", "PUB_EM_", "PUB_BLS_", "SYS"}) {
-      BOOST_TEST_CONTEXT(prefix) {
-         const auto refused_for_size = [](const fc::exception& e) {
-            return e.to_detail_string().find("Public key text has 416 characters, the maximum is 415") !=
-                   std::string::npos;
-         };
-         const std::string at_limit = prefix + std::string(longest - prefix.size(), '2');
-         BOOST_CHECK_EXCEPTION(public_key::from_string(at_limit), fc::exception, [&](const fc::exception& e) {
-            return e.to_detail_string().find("the maximum is") == std::string::npos;
-         });
-         BOOST_CHECK_EXCEPTION(public_key::from_string(at_limit + '2'), fc::assert_exception, refused_for_size);
-         BOOST_CHECK_EXCEPTION(fc::variant(at_limit + '2').as<public_key>(), fc::assert_exception, refused_for_size);
-      }
+//the largest signature reads back from its text, however its variable size is split
+BOOST_AUTO_TEST_CASE(largest_signature_text) try {
+   const auto make_signature = [](size_t auth_data_size, size_t json_size) {
+      std::vector<uint8_t> auth_data(auth_data_size, 0xff);
+      r1::compact_signature compact;
+      compact.fill(0xff);
+      return signature(signature::storage_type(webauthn::signature(compact, auth_data, std::string(json_size, 'a'))));
+   };
+   constexpr size_t limit = webauthn::signature::max_variable_size;
+   for (const size_t auth_data_size : {size_t{0}, limit / 2, limit}) {
+      const signature largest = make_signature(auth_data_size, limit - auth_data_size);
+      BOOST_CHECK(largest == signature::from_string(largest.to_string({}, true)));
+      BOOST_CHECK(largest == fc::variant(largest.to_string({}, true)).as<signature>());
    }
 } FC_LOG_AND_RETHROW();
 

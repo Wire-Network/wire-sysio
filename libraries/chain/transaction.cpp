@@ -81,6 +81,9 @@ fc::microseconds transaction::get_signature_keys( const vector<signature_type>& 
    return fc::time_point::now() - start;
 } FC_CAPTURE_AND_RETHROW("") }
 
+// Every signature the chain accepts can be read from text.
+static_assert( config::max_signature_variable_size <= fc::crypto::webauthn::signature::max_variable_size );
+
 void assert_signature_variable_size( const signature_type& sig ) {
    SYS_ASSERT( sig.variable_size() <= config::max_signature_variable_size, sig_variable_size_limit_exception,
                "signature variable length component size ({}) greater than maximum ({})",

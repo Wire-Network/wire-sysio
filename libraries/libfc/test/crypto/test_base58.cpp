@@ -2,11 +2,17 @@
 
 #include <fc/crypto/base58.hpp>
 #include <fc/crypto/hex.hpp>
+#include <fc/crypto/private_key.hpp>
+#include <fc/crypto/public_key.hpp>
+#include <fc/crypto/signature.hpp>
 #include <fc/exception/exception.hpp>
 #include <fc/utility.hpp>
+#include <fc/variant.hpp>
 
+#include <algorithm>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -36,6 +42,26 @@ const std::vector<std::pair<std::string, std::string>> k_bitcoin_vectors = {
    {"10c8511e",                                               "Rt5zm"},
    {"00000000000000000000",                                   "1111111111"},
 };
+
+/// Encodes by dividing the whole number by 58 once per digit.
+std::string reference_encode(std::vector<char> bytes) {
+   constexpr std::string_view alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+   const auto is_zero = [](char c) { return c == 0; };
+   const auto zeroes  = std::ranges::find_if_not(bytes, is_zero) - bytes.begin();
+   std::string text;
+   while (!std::ranges::all_of(bytes, is_zero)) {
+      uint32_t remainder = 0;
+      for (char& c : bytes) {
+         const uint32_t value = remainder * 256 + static_cast<unsigned char>(c);
+         c         = static_cast<char>(value / 58);
+         remainder = value % 58;
+      }
+      text += alphabet[remainder];
+   }
+   text.append(zeroes, alphabet[0]);
+   std::ranges::reverse(text);
+   return text;
+}
 
 } // namespace
 
@@ -212,6 +238,96 @@ BOOST_AUTO_TEST_CASE(to_base58_invokes_yield_even_for_small_inputs) {
    const int small_calls = count_yields(std::vector<char>(32, char{0x11}));
    const int large_calls = count_yields(std::vector<char>(256, char{0x33}));
    BOOST_CHECK_GT(large_calls, small_calls);
+}
+
+/// Every size up to 300 bytes, with and without leading zeros, against a conversion of one byte or digit at a time.
+BOOST_AUTO_TEST_CASE(matches_reference_conversion) {
+   std::mt19937_64 rng(0x58);
+   for (size_t size = 0; size <= 300; ++size) {
+      for (const size_t zeroes : {size_t{0}, size / 3, size}) {
+         std::vector<char> in(size);
+         for (size_t i = zeroes; i < size; ++i)
+            in[i] = static_cast<char>(rng());
+         const std::string text = reference_encode(in);
+         BOOST_REQUIRE_EQUAL(fc::to_base58(in, {}), text);
+         BOOST_REQUIRE(fc::from_base58(text) == in);
+      }
+   }
+}
+
+/// One wrong character is found wherever it is.
+BOOST_AUTO_TEST_CASE(invalid_character_at_any_position) {
+   const std::string valid(45, 'z');
+   for (size_t i = 0; i < valid.size(); ++i) {
+      for (const char wrong : {'0', 'l', '_', '\x80'}) {
+         std::string text = valid;
+         text[i] = wrong;
+         BOOST_CHECK_THROW(fc::from_base58(text), fc::parse_error_exception);
+      }
+   }
+}
+
+/// The text of each key, signature and private key type may be as long as the type needs and no longer.
+BOOST_AUTO_TEST_CASE(text_size_limits) {
+   const auto limit_of = [](size_t bytes) { return fc::max_base58_size(bytes + sizeof(uint32_t)); };
+   const auto refused_for_size = [](const fc::exception& e) {
+      return e.to_detail_string().find("Base58 text has") != std::string::npos;
+   };
+   const auto check = [&](const std::string& prefix, size_t limit, const auto& parse) {
+      BOOST_TEST_CONTEXT(prefix) {
+         BOOST_CHECK_EXCEPTION(parse(prefix + std::string(limit, '2')), fc::exception,
+                               [&](const fc::exception& e) { return !refused_for_size(e); });
+         BOOST_CHECK_EXCEPTION(parse(prefix + std::string(limit + 1, '2')), fc::assert_exception, refused_for_size);
+         // whitespace does not count
+         BOOST_CHECK_EXCEPTION(parse(prefix + std::string(limit, '2') + " \r\n\t"), fc::exception,
+                               [&](const fc::exception& e) { return !refused_for_size(e); });
+      }
+   };
+   using namespace fc::crypto;
+   const auto parse_public  = [](const std::string& text) { fc::variant(text).as<public_key>(); };
+   const auto parse_private = [](const std::string& text) { private_key::from_string(text); };
+   const auto parse_sig     = [](const std::string& text) { fc::variant(text).as<signature>(); };
+   check("SYS", limit_of(33), parse_public);
+   check("PUB_K1_", limit_of(33), parse_public);
+   check("PUB_R1_", limit_of(33), parse_public);
+   check("PUB_WA_", limit_of(webauthn::public_key::max_packed_size), parse_public);
+   check("PVT_K1_", limit_of(32), parse_private);
+   check("PVT_R1_", limit_of(32), parse_private);
+   check("", limit_of(1 + 32), parse_private); // WIF
+   check("SIG_K1_", limit_of(65), parse_sig);
+   check("SIG_R1_", limit_of(65), parse_sig);
+   check("SIG_WA_", limit_of(webauthn::signature::max_packed_size), parse_sig);
+
+   // Ed25519 text has no checksum, and limits of its own
+   const auto refused_length = [](const fc::exception& e) {
+      return e.to_detail_string().find("string length") != std::string::npos;
+   };
+   BOOST_CHECK_EXCEPTION(parse_public("PUB_ED_" + std::string(45, '2')), fc::assert_exception, refused_length);
+   BOOST_CHECK_EXCEPTION(parse_private("PVT_ED_" + std::string(89, '2')), fc::assert_exception, refused_length);
+   BOOST_CHECK_EXCEPTION(parse_sig("SIG_ED_" + std::string(133, '2')), fc::assert_exception, refused_length);
+}
+
+/// Key text reads the same with whitespace after it, whatever the length of the key's own text.
+BOOST_AUTO_TEST_CASE(whitespace_after_key_text) {
+   using namespace fc::crypto;
+   for (int i = 0; i < 64; ++i) {
+      for (const auto type : {private_key::key_type::k1, private_key::key_type::r1}) {
+         const private_key key = private_key::generate(type);
+         const std::string text = key.to_string({}, true);
+         const std::string public_text = key.get_public_key().to_string({}, true);
+         const signature sig = key.sign(fc::sha256::hash(text));
+         for (const std::string space : {"\r", " ", " \t\r\n"}) {
+            BOOST_CHECK(private_key::from_string(text + space).to_string({}, true) == text);
+            BOOST_CHECK(public_key::from_string(public_text + space) == key.get_public_key());
+            BOOST_CHECK(signature::from_string(sig.to_string({}, true) + space) == sig);
+         }
+      }
+      const private_key k1 = private_key::generate(private_key::key_type::k1);
+      const std::string wif = k1.to_string({});
+      BOOST_TEST(wif.find('_') == std::string::npos);
+      BOOST_CHECK(private_key::from_string(wif + "\r").to_string({}) == wif);
+      BOOST_CHECK(public_key::from_string(k1.get_public_key().to_string({}) + "\r") == k1.get_public_key());
+   }
 }
 
 BOOST_AUTO_TEST_SUITE_END()
