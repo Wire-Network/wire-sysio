@@ -148,6 +148,8 @@ class RawPeer:
         # Bodies of the node's peer_auth_messages: its public key, then its signature.
         self.node_peer_auths = []
         self.node_pings = 0
+        self.pings = 0
+        self.ping_replies = 0
         # (first, last) block numbers of each range the node asked this session for.
         self.sync_requests = []
         # (block number, slot, packed block) of each block the node sent, and the block number of each vote it sent.
@@ -196,6 +198,10 @@ class RawPeer:
         assert len(block_id) == BLOCK_ID_BYTES, f"Block id must be {BLOCK_ID_BYTES} bytes, got {len(block_id)}"
         self.send(frame(MessageTag.peer_status_notice, STATUS_NOTICE_FIELDS.pack(True, block_id, block_id, 1)))
 
+    def send_sync_request(self, first, last):
+        """Ask the node for blocks first to last."""
+        self.send(frame(MessageTag.sync_request, SYNC_REQUEST_FIELDS.pack(first, last)))
+
     def send_block(self, packed_block):
         """Send a packed signed_block."""
         self.send(frame(MessageTag.signed_block, packed_block))
@@ -240,6 +246,7 @@ class RawPeer:
     def ping(self):
         """Send a time message, keeping the node's heartbeat timeout away from the session."""
         self.last_ping = time.monotonic()
+        self.pings += 1
         self.send(frame(MessageTag.time, TIME_FIELDS.pack(0, 0, time.time_ns(), 0)))
 
     def receive(self):
@@ -274,6 +281,8 @@ class RawPeer:
                 # An origin of zero marks a ping the node started, not a reply to ours.
                 if TIME_FIELDS.unpack_from(payload, 1)[0] == 0:
                     self.node_pings += 1
+                else:
+                    self.ping_replies += 1
             elif tag == MessageTag.sync_request:
                 first, last = SYNC_REQUEST_FIELDS.unpack_from(payload, 1)
                 if last != 0:
