@@ -12,6 +12,10 @@ threshold, and otherwise refuses it, leaving every other connection alone.
 * ``handshake_limit``: with auto bp peering, the same at the handshake. A block producer recognized by its source
   address, the host of a p2p-auto-bp-peer entry, is neither counted against the limit nor evicted, however low its
   score.
+* ``handshake_address``: with auto bp peering, a client whose handshake names the p2p-auto-bp-peer endpoint as its
+  p2p_address is still a client, counted against the limit.
+* ``gossip_before_init``: with bp gossip configured but not yet set up, as no peer key of its producer is on chain, a
+  client that sends bp gossip is still a client, counted against the limit.
 * ``handshake_burst``: with auto bp peering, newcomers whose first handshakes are processed at the same time while one
   client is evictable: exactly one of them is admitted, in that client's place. Each round's newcomer stays and is the
   next round's misbehaving client, so the node never holds more than max-clients clients.
@@ -26,11 +30,9 @@ Every port the test binds or configures, the source ports of its raw sessions in
 bind-registry lease through Utils.getPort.
 """
 
-import errno
 import json
 import secrets
 import shutil
-import socket
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -39,8 +41,8 @@ from pathlib import Path
 import TestHarness
 from TestHarness import TestHelper, Utils
 from TestHarness.TestHelper import AppArgs
-from TestHarness.raw_p2p import (BLOCK_ID_BYTES, INITIAL_GENERATION, KEEPALIVE_SECONDS, LOOPBACK,
-                                 RESPONSE_TIMEOUT_SECONDS, GoAwayReason, connect, launch_nodeop, node_log,
+from TestHarness.raw_p2p import (BLOCK_ID_BYTES, INITIAL_GENERATION, KEEPALIVE_SECONDS, LOOPBACK, PRODUCER_NAME,
+                                 RESPONSE_TIMEOUT_SECONDS, GoAwayReason, can_bind, connect, launch_nodeop, node_log,
                                  producer_args, run_peers_until, stop_node, wait_for_block, wait_for_chain_id,
                                  wait_for_log, write_genesis)
 
@@ -102,6 +104,8 @@ P2P_PARENT_LOGGER = "net_plugin_impl"
 # Time for the node to accept every newcomer of a burst before any of them handshakes.
 ACCEPT_SECONDS = 0.5
 
+# What the node logs, at debug level, for bp gossip it receives before its own is set up.
+GOSSIP_BEFORE_INIT_LOG = "received gossip_bp_peers_message before bp gossip initialized"
 ACCEPT_EVICTION_LOG = "Evicting low-score peer"
 HANDSHAKE_EVICTION_LOG = "exceeded, evicting low-score peer"
 CONNECTED = "added connection"
@@ -129,14 +133,14 @@ def wait_for_irreversible(node, block_num):
     return chain_id
 
 
-def dial(p2p_port, chain_id, label, peers, source_address=None):
+def dial(p2p_port, chain_id, label, peers, source_address=None, p2p_address=None):
     """Dial the node and handshake, without waiting for the reply a refused client never gets; return the peer.
 
-    The peer joins peers, the sessions the test keeps serving.
+    The peer joins peers, the sessions the test keeps serving. Its handshake names p2p_address when given.
     """
     peer = connect(p2p_port, label, source_address)
     peers.append(peer)
-    peer.send_handshake(chain_id)
+    peer.send_handshake(chain_id, p2p_address=p2p_address)
     return peer
 
 
@@ -150,9 +154,9 @@ def connect_together(p2p_port, labels):
         return list(pool.map(lambda label: connect(p2p_port, label), labels))
 
 
-def admit(p2p_port, chain_id, label, peers, source_address=None):
+def admit(p2p_port, chain_id, label, peers, source_address=None, p2p_address=None):
     """Dial the node and handshake, serving every peer until the node answers; return the new peer."""
-    peer = dial(p2p_port, chain_id, label, peers, source_address)
+    peer = dial(p2p_port, chain_id, label, peers, source_address, p2p_address)
     assert run_peers_until(peers, lambda: peer.handshake_generations, time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
         f"{label}: node did not answer the handshake (closed: {peer.closed}, go_away {peer.describe_go_away()})"
     return peer
@@ -283,22 +287,6 @@ def assert_admitted_for(newcomer, victim, peers):
          f"{bool(newcomer.handshake_generations)}, closed: {newcomer.closed}; {victim.label} closed: {victim.closed})")
 
 
-def can_bind(source_address):
-    """Whether a socket can bind source_address; macOS configures only 127.0.0.1 on its loopback interface.
-
-    Any other bind failure is raised rather than taken as a reason to skip.
-    """
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            probe.bind(source_address)
-        return True
-    except OSError as error:
-        if error.errno == errno.EADDRNOTAVAIL:
-            return False
-        raise
-
-
 def stop_and_close(node, peers, args):
     """Stop the node, then close every session."""
     stop_node(node, args)
@@ -384,6 +372,62 @@ def run_handshake_limit(case_index, args):
         assert_open([second, third, bp])
         Utils.Print("PASS: handshake_limit, a client over max-clients takes only a low-score client's slot and a "
                     "configured bp is never counted or evicted")
+    finally:
+        stop_and_close(node, peers, args)
+
+
+def assert_clients(node, peers):
+    """Check that the node lists each of peers as an open connection that is not a bp peer's."""
+    for peer in peers:
+        record = connection_of(node, peer)
+        assert record is not None and not record["is_bp_peer"], \
+            f"{peer.label}: node took the client for a bp peer: {record}"
+
+
+def run_handshake_address(case_index, args):
+    """With auto bp peering, a handshake naming the p2p-auto-bp-peer endpoint does not make a client a bp peer."""
+    bp_endpoint = f"{BP_ADDRESS}:{Utils.getPort(Utils.PortAlternateP2P, case_index)}"
+    node = None
+    peers = []
+    try:
+        node, p2p_port = launch_producer("handshake_address", ["--p2p-auto-bp-peer", f"{BP_ACCOUNT},{bp_endpoint}"])
+        chain_id = wait_for_chain_id(node)
+        clients = [admit(p2p_port, chain_id, f"client naming the bp {index}", peers, p2p_address=bp_endpoint)
+                   for index in range(MAX_CLIENTS)]
+        assert_clients(node, clients)
+        assert_refused(dial(p2p_port, chain_id, "late client naming the bp", peers, p2p_address=bp_endpoint), peers)
+        assert_open(clients)
+        Utils.Print("PASS: handshake_address, clients naming the configured bp endpoint in their handshake are counted "
+                    "against max-clients")
+    finally:
+        stop_and_close(node, peers, args)
+
+
+def run_gossip_before_init(case_index, args):
+    """With bp gossip not yet set up, bp gossip a client sends does not make it a bp peer."""
+    gossip_endpoint = f"{LOOPBACK}:{Utils.getPort(Utils.PortAlternateP2P, case_index)}"
+    node = None
+    peers = []
+    try:
+        # The node has no system contract to publish its producer's peer key, so its bp gossip is never set up.
+        logging_config = write_debug_p2p_logging(Path(Utils.DataPath) / "gossip_before_init")
+        node, p2p_port = launch_producer("gossip_before_init",
+                                         ["--p2p-bp-gossip-endpoint", f"{PRODUCER_NAME},{gossip_endpoint},{LOOPBACK}",
+                                          "--logconf", str(logging_config)])
+        chain_id = wait_for_chain_id(node)
+        clients = []
+        for index in range(MAX_CLIENTS):
+            client = admit(p2p_port, chain_id, f"gossiping client {index}", peers)
+            client.send_unsigned_initial_gossip()
+            clients.append(client)
+        assert run_peers_until(peers, lambda: node_log(node).count(GOSSIP_BEFORE_INIT_LOG) >= MAX_CLIENTS,
+                               time.monotonic() + RESPONSE_TIMEOUT_SECONDS), \
+            f"Node did not log '{GOSSIP_BEFORE_INIT_LOG}' for each client; see {node.data_dir / 'stderr.txt'}"
+        assert_clients(node, clients)
+        assert_refused(dial(p2p_port, chain_id, "late client", peers), peers)
+        assert_open(clients)
+        Utils.Print("PASS: gossip_before_init, clients sending bp gossip before the node's own is set up are counted "
+                    "against max-clients")
     finally:
         stop_and_close(node, peers, args)
 
@@ -518,6 +562,8 @@ CASES = {
     "handshake_limit": run_handshake_limit,
     "handshake_burst": run_handshake_burst,
     "handshake_rejections": run_handshake_rejections,
+    "handshake_address": run_handshake_address,
+    "gossip_before_init": run_gossip_before_init,
 }
 
 

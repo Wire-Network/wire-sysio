@@ -4,7 +4,7 @@ import copy
 import signal
 import time
 
-from TestHarness import Cluster, TestHelper, Utils, WalletMgr, CORE_SYMBOL, createAccountKeys
+from TestHarness import Cluster, TestHelper, Utils, WalletMgr, CORE_SYMBOL, createAccountKeys, raw_p2p
 
 ###############################################################
 # auto_bp_gossip_peering_test
@@ -13,6 +13,9 @@ from TestHarness import Cluster, TestHelper, Utils, WalletMgr, CORE_SYMBOL, crea
 # connects to the bios node. Moreover, each producer nodeop is also configured with a p2p-bp-gossip-endpoint so that
 # each one can automatically establish p2p connections to other bps. Test verifies connections are established when
 # producer schedule is active.
+#
+# Test also verifies that a client from an address no gossiped bp signed is sent no gossip entries in answer to a bp's
+# initial gossip message, and is taken for no bp.
 #
 # Test then changes the producer schedule and verifies that connections change appropriately.
 # Also verifies manual connections are maintained and that non-producers disconnect from producers when they are no
@@ -215,6 +218,48 @@ try:
     # causing temporary connection closures due to block rejection violations
     assert Utils.waitForBool(lambda: verifyGossipConnections(scheduled_producers), timeout=60), \
         "Timed out waiting for all gossip connections to be established"
+
+    # A loopback address no producer signs as its outbound ip address, nor names in p2p-auto-bp-peer.
+    CLIENT_ADDRESS = "127.0.0.2"
+
+    def verifyInitialGossipFromClientNotAnswered():
+        """A client from CLIENT_ADDRESS sends node 2 the initial gossip message node 1 sent it. Return False when
+        CLIENT_ADDRESS cannot be bound."""
+        sources = [(CLIENT_ADDRESS, Utils.getPort(Utils.PortRawClient, index)) for index in range(2)]
+        if not raw_p2p.can_bind(sources[0]):
+            return False
+        chain_id = raw_p2p.wait_for_chain_id(cluster.getNode(0))
+
+        def answered(peer, frames):
+            return peer.run_until(lambda: len(peer.gossip_frames) >= frames,
+                                  time.monotonic() + raw_p2p.RESPONSE_TIMEOUT_SECONDS)
+
+        # every gossiping node sends its own initial gossip message to each peer once their handshakes are done
+        first = raw_p2p.connect(cluster.getNodeP2pPort(1), "client of node 1", sources[0])
+        try:
+            first.send_handshake(chain_id)
+            assert answered(first, 1), "node 1 sent no initial gossip message"
+            initial = first.gossip_frames[0]
+        finally:
+            first.close()
+        second = raw_p2p.connect(cluster.getNodeP2pPort(2), "client of node 2", sources[1])
+        try:
+            second.send_handshake(chain_id)
+            assert answered(second, 1), "node 2 sent no initial gossip message"
+            second.send(initial)
+            assert not answered(second, 2), "node 2 sent gossip entries to a client"
+            assert not second.closed, "node 2 closed the client"
+            records = [conn for conn in cluster.nodes[2].processUrllibRequest("net", "connections")["payload"]
+                       if conn["is_socket_open"] and conn["remote_ip"] == CLIENT_ADDRESS]
+            assert records and not any(conn["is_bp_peer"] for conn in records), \
+                f"node 2 took the client for a bp peer: {records}"
+        finally:
+            second.close()
+        return True
+
+    Print("Verify a client's initial gossip message gets no gossip entries")
+    if not verifyInitialGossipFromClientNotAnswered():
+        Print(f"SKIP: cannot bind {CLIENT_ADDRESS} on this host")
 
     Print("Manual connect node_19 defproducert to node_04 defproducere")
     cluster.nodes[19].processUrllibRequest("net", "connect", payload=cluster.getNodeP2pEndpoint(4), exitOnError=True)

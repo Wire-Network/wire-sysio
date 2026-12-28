@@ -10,6 +10,9 @@ from TestHarness import Cluster, TestHelper, Utils, WalletMgr
 # This test sets up  a cluster with 21 producers nodeop, each nodeop is configured with only one producer and only connects to the bios node.
 # Moreover, each producer nodeop is also configured with a list of p2p-auto-bp-peer so that each one can automatically establish p2p connections to
 # other bps. Test verifies connections are established when producer schedule is active.
+# The entries name IP addresses: a node recognizes a bp's inbound connections by their source address, never by the
+# address its handshake names. defproducerf advertises an address no peer can dial, so only its own connections reach
+# it.
 #
 ###############################################################
 
@@ -54,7 +57,9 @@ for nodeId in range(0, producerNodes):
     producer_name = "defproducer" + chr(ord('a') + nodeId)
     hostname = getHostName(nodeId)
     peer_names[hostname] = producer_name
-    auto_bp_peer_args += (" --p2p-auto-bp-peer " + producer_name + "," + hostname)
+    bp_endpoint = hostname if producer_name == 'defproducerf' else f"127.0.0.1:{cluster.getNodeP2pPort(nodeId)}"
+    peer_names[bp_endpoint] = producer_name
+    auto_bp_peer_args += (" --p2p-auto-bp-peer " + producer_name + "," + bp_endpoint)
 
 
 peer_names[cluster.getBiosP2pEndpoint()] = "bios"
