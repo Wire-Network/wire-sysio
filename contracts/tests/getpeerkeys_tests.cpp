@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <utility>
 
 #include "sysio.system_tester.hpp"
 
@@ -31,6 +32,18 @@ class getpeerkeys_tester : public sysio_system_tester {
 public:
    action_result regpeerkey( const name& proposer, const fc::crypto::public_key& key  ) {
       return push_action(proposer, "regpeerkey"_n, mvo()("proposer_finalizer_name", proposer)("key", key));
+   }
+
+   /// Push regpeerkey with an empty BLS key. fc cannot build one, so the action data is written by hand: the account,
+   /// the key's position in `public_key`, the presence flag.
+   action_result regpeerkey_empty_bls( const name& proposer ) {
+      action act;
+      act.account = config::system_account_name;
+      act.name    = "regpeerkey"_n;
+      act.data    = fc::raw::pack(proposer);
+      act.data.push_back( static_cast<char>(std::to_underlying(fc::crypto::public_key::key_type::bls)) );
+      act.data.push_back( 0 );
+      return base_tester::push_contract_paid_action( std::move(act), proposer.to_uint64_t() );
    }
 
    /// Register an active finalizer key for each name.
@@ -189,6 +202,39 @@ BOOST_FIXTURE_TEST_CASE( getpeerkeys_walks_past_the_active_schedule, getpeerkeys
          [&](const gpk_peerkeys_t& pk) { return pk.producer_name == p; });
       BOOST_REQUIRE_MESSAGE( hits == 1,
          p.to_string() << " appears " << hits << " times in peer discovery; expected exactly 1" );
+   }
+} FC_LOG_AND_RETHROW() }
+
+// regpeerkey accepts only a K1 key, the one type BP gossip signs with.
+BOOST_FIXTURE_TEST_CASE( regpeerkey_accepts_only_k1_keys, getpeerkeys_tester ) { try {
+   using private_key = fc::crypto::private_key;
+
+   const std::vector<name> prod_names = activate_producers_with_operators();
+   const name producer = prod_names[0];
+   const name keyless  = prod_names[1];
+   const auto k1_key   = get_public_key(producer);
+   BOOST_REQUIRE_EQUAL( success(), regpeerkey(producer, k1_key) );
+
+   std::vector<fc::crypto::public_key> other_keys{ get_public_key<mock::webauthn_private_key>(producer) };
+   for (const auto type : { private_key::key_type::r1, private_key::key_type::em,
+                            private_key::key_type::ed, private_key::key_type::bls })
+      other_keys.push_back( private_key::generate(type).get_public_key() );
+
+   // Refused both as a first key and as a replacement.
+   const auto refused = wasm_assert_msg("only K1 keys are allowed in regpeerkey action");
+   for (const name& account : { producer, keyless }) {
+      for (const auto& key : other_keys)
+         BOOST_REQUIRE_EQUAL( refused, regpeerkey(account, key) );
+      BOOST_REQUIRE_EQUAL( refused, regpeerkey_empty_bls(account) );
+   }
+
+   // The K1 key is still there and nothing was stored for the other account.
+   const auto peerkeys = get_peer_keys();
+   BOOST_REQUIRE_EQUAL( peerkeys.size(), prod_names.size() );
+   for (const auto& pk : peerkeys) {
+      BOOST_REQUIRE_EQUAL( !!pk.peer_key, pk.producer_name == producer );
+      if (pk.peer_key)
+         BOOST_REQUIRE_EQUAL( k1_key, *pk.peer_key );
    }
 } FC_LOG_AND_RETHROW() }
 
