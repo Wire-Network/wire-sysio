@@ -21,14 +21,11 @@
 #include <sysio/chain/protocol_feature_manager.hpp>
 #include <sysio/chain/authorization_manager.hpp>
 #include <sysio/chain/resource_limits.hpp>
-#include <sysio/chain/block_root_processor.hpp>
 #include <sysio/chain/subjective_billing.hpp>
 #include <sysio/chain/chain_snapshot.hpp>
 #include <sysio/chain/snapshot_detail.hpp>
 #include <sysio/chain/platform_timer.hpp>
 #include <sysio/chain/deep_mind.hpp>
-#include <sysio/chain/contract_action_match.hpp>
-#include <sysio/chain/root_txn_identification.hpp>
 #include <sysio/chain/finalizer.hpp>
 #include <sysio/chain/finalizer_policy.hpp>
 #include <sysio/chain/qc.hpp>
@@ -298,7 +295,6 @@ struct building_block {
       deque<transaction_receipt>          pending_trx_receipts;
       checksum_or_digests                 trx_mroot_or_receipt_digests {digests_t{}};
       action_digests_t                    action_receipt_digests;
-      deque<s_header>                     s_headers; // Added new functionality to pass many state headers to be included in block header extension
       trx_block_context                   trx_blk_context;
 
       explicit building_block_common(const vector<digest_type>& new_protocol_feature_activations) :
@@ -461,10 +457,6 @@ struct building_block {
        return bb.action_receipt_digests;
    }
 
-   deque<s_header>& s_headers() {
-      return bb.s_headers;
-   }
-
    const producer_authority_schedule& active_producers() const {
       return bb.active_proposer_policy->proposer_schedule;
    }
@@ -553,8 +545,7 @@ struct building_block {
          std::move(new_proposer_policy),
          std::move(new_finalizer_policy),
          qc_data.qc_claim,
-         finality_mroot_claim,
-         std::move(bb.s_headers)
+         finality_mroot_claim
       };
 
       auto bhs = bb.parent.next(bhs_input, bb.parent.make_block_ref());
@@ -667,7 +658,6 @@ struct pending_state {
 };
 
 struct controller_impl {
-   using block_root_processor_ptr = std::shared_ptr<block_root_processor>;
    enum class app_window_type {
       write, // Only main thread is running; read-only threads are not running.
              // All read-write and read-only tasks are sequentially executed.
@@ -778,7 +768,6 @@ struct controller_impl {
    async_t                         async_aggregation = async_t::yes; // by default we process incoming votes asynchronously
    my_finalizers_t                 my_finalizers;
    std::atomic<bool>               writing_snapshot = false;
-   block_root_processor_ptr        merkle_processor;
    std::atomic<bool>               applying_block = false;
    /// Set by an all_trx or apply_block_trx interrupt, cleared when the pending block is aborted and when
    /// apply_blocks() returns or throws. While it is set, every block trx that starts is interrupted.
@@ -802,10 +791,6 @@ struct controller_impl {
    typedef pair<scope_name,action_name>                   handler_key;
    map< account_name, map<handler_key, apply_handler> >   apply_handlers;
    unordered_map< builtin_protocol_feature_t, std::function<void(controller_impl&)>, enum_hash<builtin_protocol_feature_t> > protocol_feature_activation_handlers;
-
-   bool are_multiple_state_roots_supported() const;
-
-   void set_s_headers( uint32_t block_num );
 
    signal<void(uint32_t)>                    block_start;
    signal<void(const block_signal_params&)>  accepted_block_header;
@@ -1659,9 +1644,6 @@ struct controller_impl {
 
       authorization.add_indices();
       resource_limits.add_indices();
-      if (merkle_processor) {
-         merkle_processor->add_indices();
-      }
    }
 
    void clear_all_undo() {
@@ -1718,9 +1700,6 @@ struct controller_impl {
 
       ret += authorization.expected_snapshot_row_count();
       ret += resource_limits.expected_snapshot_row_count();
-      if (merkle_processor) {
-         ret += merkle_processor->expected_snapshot_row_count();
-      }
 
       return ret;
    }
@@ -1759,9 +1738,6 @@ struct controller_impl {
 
       authorization.add_to_snapshot(snapshot, row_counter);
       resource_limits.add_to_snapshot(snapshot, row_counter);
-      if (merkle_processor) {
-         merkle_processor->add_to_snapshot(snapshot, row_counter);
-      }
    }
 
    block_state_ptr read_from_snapshot( const snapshot_reader_ptr& snapshot, uint32_t blog_start, uint32_t blog_end ) {
@@ -1834,10 +1810,6 @@ struct controller_impl {
 
       authorization.read_from_snapshot(snapshot, rows_loaded, snapshot_load_ctx);
       resource_limits.read_from_snapshot(snapshot, rows_loaded, snapshot_load_ctx);
-
-      if (merkle_processor) {
-         merkle_processor->read_from_snapshot(snapshot);
-      }
 
       const unsigned snapshot_load_threads = snapshot->supports_threading() ? snapshot_writer::max_threads : 1;
 
@@ -1965,9 +1937,6 @@ struct controller_impl {
 
       authorization.initialize_database();
       resource_limits.initialize_database();
-      if (merkle_processor) {
-         merkle_processor->initialize_database();
-      }
 
       authority system_auth(genesis.initial_key);
       create_native_account( genesis.initial_timestamp, sysio::chain::config::system_account_name, system_auth, system_auth, true );
@@ -2426,8 +2395,6 @@ struct controller_impl {
       try {
          auto& bb = std::get<building_block>(pending->_block_stage);
 
-         set_s_headers( bb.block_num() );
-
          // Update resource limits:
          resource_limits.process_account_limit_updates();
          const auto& chain_config = db.get<global_property_object>().configuration;
@@ -2849,10 +2816,6 @@ struct controller_impl {
                // this implicitly asserts that all header fields (less the signature) are identical
                SYS_ASSERT(producer_block_id == ab.id(), block_validate_exception, "Block ID does not match, {} != {}",
                           producer_block_id, ab.id());
-            }
-
-            if( are_multiple_state_roots_supported() ) {
-               validate_s_root_extensions_match(b->header_extensions, ab.header().header_extensions);
             }
 
             if( !use_bsp_cached ) {
@@ -4466,25 +4429,6 @@ void controller::set_key_blacklist( const flat_set<public_key_type>& new_key_bla
    my->conf.key_blacklist = new_key_blacklist;
 }
 
-bool controller_impl::are_multiple_state_roots_supported() const {
-   if ( merkle_processor ) {
-      return true;
-   }
-
-   return false;
-}
-
-void controller_impl::set_s_headers( uint32_t block_num ) {
-   if( !are_multiple_state_roots_supported() ) {
-      return; // No need to set s_headers if multiple state roots are not supported
-   }
-   SYS_ASSERT( pending, block_validate_exception, "it is not valid to set_s_headers when there is no pending block");
-   SYS_ASSERT( std::holds_alternative<building_block>(pending->_block_stage), block_validate_exception, "already called finalize_block");
-   // Try to set it first in the pending block
-   auto& bb = std::get<building_block>(pending->_block_stage);
-   bb.s_headers() = merkle_processor->get_s_headers( block_num );
-}
-
 void controller::set_disable_replay_opts( bool v ) {
    my->conf.disable_replay_opts = v;
 }
@@ -5162,26 +5106,6 @@ void controller::register_update_produced_block_metrics(std::function<void(produ
 
 void controller::register_update_incoming_block_metrics(std::function<void(incoming_block_metrics)>&& fun) {
    my->_update_incoming_block_metrics = std::move(fun);
-}
-
-void controller::initialize_root_extensions(contract_action_matches&& matches) {
-      auto root_txn_ident = std::make_shared<root_txn_identification>(
-         std::move(matches)
-      );
-      applied_transaction().connect(
-         [root_txn_ident]( std::tuple<const transaction_trace_ptr&, const packed_transaction_ptr&> t ) {
-               root_txn_ident->signal_applied_transaction(std::get<0>(t), std::get<1>(t));
-         } );
-      accepted_block().connect(
-         [root_txn_ident]( const block_signal_params& t ) {
-               const auto& [ block, id ] = t;
-               root_txn_ident->signal_accepted_block(block, id);
-         } ) ;
-      block_start().connect(
-         [root_txn_ident]( uint32_t block_num ) {
-               root_txn_ident->signal_block_start(block_num);
-         } ) ;
-      my->merkle_processor = std::make_shared<block_root_processor>(my->db, std::move(root_txn_ident));
 }
 
 /// Protocol feature activation handlers:

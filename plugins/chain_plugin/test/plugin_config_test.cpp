@@ -13,7 +13,6 @@
 #include <sysio/chain/abi_serializer.hpp>
 #include <sysio/chain/app.hpp>
 #include <sysio/chain/config.hpp>
-#include <sysio/chain/contract_root_object.hpp>
 #include <sysio/chain/snapshot.hpp>
 #include <sysio/chain_plugin/chain_plugin.hpp>
 #include <sysio/chain_plugin/snapshot_attestation_tracker.hpp>
@@ -194,13 +193,11 @@ private:
    std::thread worker;
 };
 
-/** Write a production-shaped snapshot and return its deterministic root hash. */
+/** Write a snapshot of `control` and return its deterministic root hash. */
 fc::crypto::blake3 write_chain_plugin_snapshot(
    sysio::chain::controller& control, const std::filesystem::path& snapshot_path) {
    auto writer = std::make_shared<sysio::chain::threaded_snapshot_writer>(snapshot_path);
    control.write_snapshot(writer);
-   // chain_plugin enables root-extension tracking while the tester fixture does not.
-   writer->write_section<sysio::chain::contract_root_object>([](auto&) {});
    writer->finalize();
    return writer->get_root_hash();
 }
@@ -1372,9 +1369,6 @@ BOOST_AUTO_TEST_CASE(chain_plugin_accepts_trusted_manual_snapshot_without_attest
    const auto snapshot_path = snapshot_dir.path() / snapshot_without_attestation_table_filename;
    auto writer = std::make_shared<sysio::chain::threaded_snapshot_writer>(snapshot_path);
    source.control->write_snapshot(writer);
-   // chain_plugin enables root-extension tracking while this system-contract fixture does not.
-   // Supply the empty section that a snapshot from a production node always contains.
-   writer->write_section<sysio::chain::contract_root_object>([](auto&) {});
    writer->finalize();
 
    extend_block_log_past_snapshot(source);

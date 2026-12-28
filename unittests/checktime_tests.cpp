@@ -10,10 +10,10 @@
 #include <sysio/chain/apply_context.hpp>
 #include <sysio/chain/wasm_interface.hpp>
 #include <sysio/chain/resource_limits.hpp>
-#include <sysio/chain/s_root_extension.hpp>
 
 #include <test_contracts.hpp>
 #include <test_utils.hpp>
+#include "fork_test_utilities.hpp"
 #include "savanna_cluster.hpp"
 
 #include <magic_enum/magic_enum.hpp>
@@ -583,8 +583,7 @@ BOOST_AUTO_TEST_CASE( failed_fork_switch_restores_head_despite_interrupt_or_dead
 
          // C's last block, changed so that it still links to C's branch but fails validation after its trxs run
          mutable_block_ptr copy_b = split.c_branch.back()->clone();
-         emplace_extension(copy_b->header_extensions, s_root_extension::extension_id(),
-                           fc::raw::pack(s_root_extension()));
+         add_unproposed_policy_diff(*copy_b, C.control->active_producers().version + 1);
          copy_b->producer_signatures = {C.get_private_key(copy_b->producer, "active").sign(copy_b->calculate_id())};
          const signed_block_ptr bad = signed_block::create_signed_block(std::move(copy_b));
          split.c_branch.back() = bad;

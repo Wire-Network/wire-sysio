@@ -43,16 +43,12 @@ public:
    enum config_file_handling { dont_copy_config_files, copy_config_files };
    snapshotted_tester(const controller::config& config, const snapshot_reader_ptr& snapshot, int ordinal,
    config_file_handling copy_files_from_config = config_file_handling::dont_copy_config_files,
-   std::optional<contract_action_matches> matches = {}, std::optional<kv_engine> engine = {}) {
+   std::optional<kv_engine> engine = {}) {
       FC_ASSERT(config.blocks_dir.filename().generic_string() != "."
                 && config.state_dir.filename().generic_string() != ".", "invalid path names in controller::config");
 
       controller::config copied_config = (copy_files_from_config == copy_config_files)
                                          ? copy_config_and_files(config, ordinal) : copy_config(config, ordinal);
-
-      if (matches) {
-         root_matches.emplace(std::move(*matches));
-      }
 
       if (engine) {
          _kv_engine = *engine;

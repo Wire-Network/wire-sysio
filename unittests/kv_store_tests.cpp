@@ -975,9 +975,9 @@ BOOST_AUTO_TEST_CASE(chains_on_both_engines_match) {
 
    // Each engine loads what the other wrote and hashes it the same.
    snapshotted_tester chainbase_from_map(on_chainbase.get_config(), suite::get_reader(map_snapshot), 1,
-                                         snapshotted_tester::dont_copy_config_files, {}, kv_engine::chainbase);
+                                         snapshotted_tester::dont_copy_config_files, kv_engine::chainbase);
    snapshotted_tester map_from_chainbase(on_chainbase.get_config(), suite::get_reader(chainbase_snapshot), 2,
-                                         snapshotted_tester::dont_copy_config_files, {}, kv_engine::map);
+                                         snapshotted_tester::dont_copy_config_files, kv_engine::map);
    const auto expected = on_chainbase.control->calculate_integrity_hash().str();
    BOOST_REQUIRE_EQUAL(chainbase_from_map.control->calculate_integrity_hash().str(), expected);
    BOOST_REQUIRE_EQUAL(map_from_chainbase.control->calculate_integrity_hash().str(), expected);

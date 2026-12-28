@@ -440,6 +440,28 @@ signed_block_ptr resigned_copy(const signed_block_ptr& b, Tamper&& tamper) {
 
 } // anonymous namespace
 
+// A block carrying a header extension with an unknown id is rejected; the block as produced is accepted.
+BOOST_FIXTURE_TEST_CASE( unknown_header_extension_test, validating_tester ) try {
+   create_account("newacc"_n);
+   const signed_block_ptr b = produce_block_no_validation();
+   BOOST_TEST_REQUIRE( b->header_extensions.empty() );
+
+   constexpr uint16_t first_unknown_id = protocol_feature_activation::extension_id() + 1;
+   for (const uint16_t id : {first_unknown_id, std::numeric_limits<uint16_t>::max()}) {
+      BOOST_TEST_CONTEXT("id " << id) {
+         const signed_block_ptr bad = resigned_copy(b, [&](signed_block& sb) {
+            emplace_extension(sb.header_extensions, id, {});
+         });
+         BOOST_CHECK_EXCEPTION( validating_node->accept_block(bad->calculate_id(), bad), invalid_block_header_extension,
+                                fc_exception_message_is("Block header extension with id type " + std::to_string(id) +
+                                                        " is not supported") );
+      }
+   }
+
+   validate_push_block(b);
+   BOOST_TEST( validating_node->head().id() == b->calculate_id() );
+} FC_LOG_AND_RETHROW()
+
 // Header validation accepts a proposer policy diff only with its own block's timestamp and the version after that of
 // the last proposed schedule, whether that schedule is active, proposed or pending. The block as produced is accepted,
 // and its schedule becomes active on the validating node.

@@ -347,9 +347,6 @@ namespace {
          if (!kv_map_store || !state_exists) kv_map_store = make_map_kv_store();
          control->testing_set_kv_store(kv_map_store);
       }
-      if (root_matches) {
-         control->initialize_root_extensions(std::move(*root_matches));
-      }
       control->add_indices();
       control->testing_allow_voting(true);
       if (lambda) lambda();
