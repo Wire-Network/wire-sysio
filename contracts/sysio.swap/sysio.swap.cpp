@@ -202,6 +202,7 @@ namespace {
         destination.terms_id.assign(digest.begin(), digest.end());
     }
 
+    /// Validate initial terms for both holder authorization and keeper declaration.
     void validate_order(uint64_t id, asset input, asset min_return, const opp::swap_order::order_settlement& destination) {
         check(id != 0, "swap order: id must be nonzero");
         check(input.is_valid() && input.amount > 0, "swap order: invalid input");
@@ -214,7 +215,10 @@ namespace {
                               destination.token_account.empty() && destination.pool.empty();
         check(solana || ethereum, "swap order: invalid settlement keys");
         check(destination.min_native > 0, "swap order: invalid native minimum");
-        check(destination.deadline > current_time_point().sec_since_epoch(), "swap order: expired");
+        const uint64_t now = current_time_point().sec_since_epoch();
+        check(destination.deadline > now, "swap order: expired");
+        // Subtract only after the future check, avoiding overflow even for a u64 deadline.
+        check(destination.deadline - now <= max_order_lifetime_sec, "swap order: deadline exceeds 30 days");
         const liq::stats tokens(synd::LIQ_ACCOUNT);
         const auto source = tokens.try_get(liq::symbol_key{input.symbol.code().raw()});
         check(source && source->supply.symbol == input.symbol, "swap order: source token is not registered");
