@@ -649,4 +649,81 @@ BOOST_AUTO_TEST_CASE(rpid_size_limit_recovered) try {
    });
 } FC_LOG_AND_RETHROW();
 
+//Recovers the key from a good signature whose client data has the given members besides the required ones
+static webauthn::public_key recover_with_members(const std::string& members) {
+   const std::string json = "{\"origin\":\"https://fctesting.invalid\",\"type\":\"webauthn.get\"," + members +
+                            ",\"challenge\":\"" + fc::base64url_encode(d.data(), d.data_size()) + "\"}";
+   std::vector<uint8_t> auth_data(37);
+   memcpy(auth_data.data(), origin_hash.data(), sizeof(origin_hash));
+   return make_webauthn_sig(priv, auth_data, json).recover(d);
+}
+
+static bool is_parse_failure(const fc::exception& e) {
+   return e.to_detail_string().find("Failed to parse client data JSON") != std::string::npos;
+}
+
+//an unused number in the client data is not converted, only its exponent is limited
+BOOST_AUTO_TEST_CASE(client_data_numbers) try {
+   const webauthn::public_key wa_pub(pub.serialize(), webauthn::public_key::user_presence_t::USER_PRESENCE_NONE,
+                                     "fctesting.invalid");
+   for (const std::string& number : {"0"s, "-0"s, "-1"s, "2147483648"s, "18446744073709551616"s, "0.25"s, "1E+2"s,
+                                     "1e-400"s, "1e308"s, "10e308"s, "1.7976931348623157e308"s,
+                                     "1.7976931348623158e308"s, "1.7976931348623159e308"s, "-1.7976931348623159e308"s,
+                                     std::string(309, '1'),
+                                     std::string(309, '9'), "-" + std::string(400, '9') + ".5"}) {
+      BOOST_TEST_CONTEXT(number) {
+         BOOST_CHECK_EQUAL(wa_pub, recover_with_members("\"n\":" + number));
+         BOOST_CHECK_EQUAL(wa_pub, recover_with_members("\"n\":{\"a\":[" + number + "]}"));
+      }
+   }
+   for (const std::string& number : {"1e309"s, "-1e309"s, "01"s, "+1"s, ".5"s, "1."s, "1e"s, "NaN"s, "Infinity"s}) {
+      BOOST_TEST_CONTEXT(number) {
+         BOOST_CHECK_EXCEPTION(recover_with_members("\"n\":" + number), fc::assert_exception, is_parse_failure);
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
+//a number is not a value for a member that takes a string
+BOOST_AUTO_TEST_CASE(client_data_number_for_string) try {
+   for (const std::string name : {"challenge", "origin", "type"}) {
+      for (const std::string number : {"1", "-1", "0.5", "1e308"}) {
+         BOOST_TEST_CONTEXT(name << " " << number) {
+            BOOST_CHECK_EXCEPTION(recover_with_members("\"" + name + "\":" + number), fc::assert_exception,
+                                  is_parse_failure);
+         }
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
+//keys sort by the value of their bytes, then by user presence, then by rpid
+BOOST_AUTO_TEST_CASE(key_order) try {
+   using presence = webauthn::public_key::user_presence_t;
+   const auto make_key = [](uint8_t byte, presence p, const std::string& rpid) {
+      r1::public_key_data point{};
+      point[0] = 0x02;
+      point[1] = static_cast<char>(byte);
+      return public_key(public_key::storage_type(webauthn::public_key(point, p, rpid)));
+   };
+   const std::vector<public_key> ascending{
+      make_key(0x01, presence::USER_PRESENCE_VERIFIED, "z"), make_key(0x7f, presence::USER_PRESENCE_NONE, "a"),
+      make_key(0x80, presence::USER_PRESENCE_NONE, "a"),     make_key(0x80, presence::USER_PRESENCE_NONE, "ab"),
+      make_key(0x80, presence::USER_PRESENCE_NONE, "\x80"), make_key(0x80, presence::USER_PRESENCE_VERIFIED, "a"),
+      make_key(0xff, presence::USER_PRESENCE_NONE, "a")};
+   for (size_t i = 0; i < ascending.size(); ++i) {
+      for (size_t j = 0; j < ascending.size(); ++j)
+         BOOST_CHECK_EQUAL(ascending[i] < ascending[j], i < j);
+   }
+
+   //the packed form is the type, the point, the user presence and the rpid
+   const std::vector<char> packed = fc::raw::pack(ascending[5]);
+   std::vector<char> expected(37, 0);
+   expected[0]  = 2;
+   expected[1]  = 0x02;
+   expected[2]  = static_cast<char>(0x80);
+   expected[34] = 2;
+   expected[35] = 1;
+   expected[36] = 'a';
+   BOOST_CHECK_EQUAL_COLLECTIONS(packed.begin(), packed.end(), expected.begin(), expected.end());
+} FC_LOG_AND_RETHROW();
+
 BOOST_AUTO_TEST_SUITE_END()
