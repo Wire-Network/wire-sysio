@@ -80,8 +80,7 @@ std::string encode_base58(const char* pbegin, const char* pend,
       ++pbegin;
       ++zeroes;
    }
-   // log(256) / log(58) ~= 1.366, round up via *138/100 + 1.
-   const size_t size = static_cast<size_t>(pend - pbegin) * 138 / 100 + 1;
+   const size_t size = fc::max_base58_size(static_cast<size_t>(pend - pbegin));
    boost::container::small_vector<unsigned char, b58_inline_capacity> b58(size);
    size_t length = 0;
    size_t outer = 0;

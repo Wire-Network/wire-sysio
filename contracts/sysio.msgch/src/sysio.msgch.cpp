@@ -790,8 +790,8 @@ void dispatch_swap_order(name self, const std::vector<char>& data, uint64_t chai
    } else {
       action(authority, swap_account, source_update_action,
              std::make_tuple(holder, id, chain_code, message.terms_id, message.approver.address,
-                uint64_t{message.revision}, uint64_t{message.min_return},
-                uint64_t{message.min_native}, message.cancelled)).send();
+                uint64_t{message.revision}, uint64_t{message.min_return_delta},
+                uint64_t{message.min_native_delta}, message.cancelled)).send();
    }
 }
 
@@ -1822,6 +1822,14 @@ void msgch::queueout(uint64_t chain_code,
       outqueue_t queues(get_self());
       auto       queue = outbound_queue_of(queues, chain_code);
       check(queue.queued < MAX_QUEUED_ATTESTATIONS, "sysio.msgch::queueout: outbound queue is full for this outpost");
+      if (attest_type == AttestationType::ATTESTATION_TYPE_AUTO_CONVERT_LIQ) {
+         opp::attestations::AutoConvertLIQ conversion;
+         auto in = zpp::bits::in{data, zpp::bits::no_size{}};
+         check(in(conversion) == zpp::bits::errc{}, "sysio.msgch::queueout: invalid conversion snapshot");
+         if (conversion.revision != 0 && !conversion.cancelled)
+            check(queue.queued < MAX_QUEUED_CONVERSION_UPDATES,
+                  "sysio.msgch::queueout: conversion updates must leave outbound headroom");
+      }
       // The first general-lane row of an empty queue is the outpost's traffic: sysio.epoch records it at now
       // (`epoch::onqueueout`), so the chain is due one minimum later. A notification rather than an inline action,
       // so a queueout at the deepest inline level still succeeds. A queue that was already non-empty has its

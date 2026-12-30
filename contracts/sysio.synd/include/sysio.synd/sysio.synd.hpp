@@ -39,22 +39,24 @@
  *
  * Challenge. Any account may `challenge` an envelope that is REQUESTED, RELEASABLE or DONE while its
  * request is BONDED: it pays the request's hold bond plus the pair's `challenge_extra` in the
- * envelope's token (a charge of zero is refused), the extra stays in `feepot`, and this contract, the
- * issuer, holds the request through `sysio.bond::hold` naming the challenger as the beneficiary, with
+ * envelope's token (a charge of zero is refused), the extra is held on the envelope row, and this contract,
+ * the issuer, holds the request through `sysio.bond::hold` naming the challenger as the beneficiary, with
  * the challenger's authority, so the hold-bond escrow bills the challenger's RAM. The envelope is HELD
  * and releases nothing more until a judge rules; later envelopes of the pair keep releasing, and the pair's
  * queue is rewound to it when the ruling is recorded. One challenge
  * per request. An OPEN request cannot be challenged: nothing has released, and a held
  * request takes no more bonds, so it would stop the pair until a judge rules. A VALID ruling pays the
- * hold bond to the request's bonds; an INVALID one pays it and the bounty to the challenger.
+ * hold bond to the request's bonds and the extra to `feepot`; an INVALID one pays the hold bond, the bounty
+ * and the extra to the challenger.
  *
  * An envelope ruled INVALID. The step that first sees the ruling snapshots the forfeit (the bonded
  * amount) and the bounty returned for want of a hold on the envelope. It burns every unreleased
  * syndication item of the envelope with `sysio.liq::burn` (the WIRE those items earned stays in the
  * pool as slack) and drops its yield items, within its budget; once none is left it pulls what
  * `sysio.bond` still owes it with `sysio.bond::claim`, burns out of the forfeit what the envelope
- * already released, puts the rest and the returned bounty into `feepot`, marks the envelope INVALID and
- * moves the queue on. Holders already paid keep what they received; supply is whole again.
+ * already released, puts the rest and the returned bounty into `feepot`, pays the challenger's extra back
+ * with `sysio.liq::settle`, which runs no recipient code, marks the envelope INVALID and moves the queue on.
+ * Holders already paid keep what they received; supply is whole again.
  *
  * An envelope that can never be requested (a shadow too coarse to bond) is dropped by `sysio` with
  * `dropenv`: its held syndications are burned, its yield reports dropped, and it is INVALID.
@@ -104,7 +106,7 @@
  * prints why when it does not, and the message is then held, minted and added to its envelope exactly as
  * without it. Andon must already be deployed for the inline pull to succeed. The check reads live balances
  * only. Each pair retains its latest unresolved incident, cleared only by explicit governance reconciliation.
- * No lifetime reporting totals or completed-return archive are retained.
+ * No lifetime reporting totals or archive of paid returns are retained; only a refund leaves a receipt.
  *
  * Emergency stop. While the `sysio.andon` cord is pulled nothing leaves this contract, and nothing it
  * holds is burned: the queue step still refreshes requests, records outcomes and issues requests, but
@@ -383,11 +385,18 @@ namespace sysio {
       /// This is a trusted governance statement, not an on-chain measurement of external custody.
       [[sysio::action]] void reconcile(sysio::slug_name chain_code, sysio::slug_name token_code, uint64_t reported);
 
-      /// Governance attests irreversible external rejection/cancellation: nothing was paid and no
-      /// payable external obligation remains. Restore exactly the net burned amount to the original
-      /// holder, atomically erase the outstanding row, and reject a duplicate. Auth=sysio. No timeout
-      /// or mere queued/pending/duplicate-request observation is sufficient evidence for this action.
-      [[sysio::action]] void refundreturn(uint64_t request_id);
+      /// Governance attests irreversible external rejection/cancellation of return `request_id`: nothing was
+      /// paid and no payable external obligation remains. Mints the net burned `amount` of `token_code` back to
+      /// the original `holder` and writes the request's `refunds` receipt in the same transaction, so a request
+      /// is refunded at most once.
+      ///
+      /// While the `returns` row exists the arguments must match it, and the outpost must have consumed the
+      /// envelope that carried it: before that the DESYNDICATE_LIQ still ships or is still processed, so a refund
+      /// would pay twice. Once the row has expired the arguments are governance's attestation, from the request's
+      /// desyndication trace and the outpost's drop event. Refused for an id never issued. No timeout or mere
+      /// pending/duplicate-request observation is sufficient evidence for this action. Auth=sysio.
+      [[sysio::action]] void refundreturn(uint64_t request_id, name holder, sysio::slug_name token_code,
+                                          uint64_t amount);
 
       /// Drop the envelope of outpost `chain_code`, token `token_code` and depot epoch `epoch_index`, OPEN or
       /// WAITING with no request issued: burn its SYNDICATION items out of this contract's `sysio.liq` row
@@ -400,15 +409,14 @@ namespace sysio {
       /// Challenge the envelope of outpost `chain_code`, token `token_code` and depot epoch `epoch_index`,
       /// REQUESTED, RELEASABLE or DONE with its request BONDED: `challenger` pays the request's hold
       /// bond (`sysio.bond::hold_bond_of` at `sysio.bond`'s `hold_bps`) plus the pair's `challenge_extra` in
-      /// the envelope's token; the extra goes to `feepot`, and `sysio.bond::hold` holds the request,
-      /// pulling the hold bond back out of this contract and naming `challenger` as the beneficiary of an
-      /// INVALID ruling. The envelope becomes HELD and holds back only itself: the release walk moves on past
-      /// it, and recording the ruling rewinds the pair's `queue_epoch` to it. A charge of zero (a hold bond
-      /// that rounds to zero and no `challenge_extra`) is refused, and so is a request not yet fully
-      /// bonded. One challenge per request. `challenger` may not be this contract or `sysio.bond`.
-      /// `challenger@active`, which the `hold` carries too: the hold-bond escrow it creates on
-      /// `sysio.bond` bills the challenger's RAM. The token's fee pot row, shared by every pair of the
-      /// token, bills the `sysio` RAM pool.
+      /// the envelope's token. `sysio.bond::hold` holds the request, pulling the hold bond back out of this
+      /// contract and naming `challenger` as the beneficiary of an INVALID ruling. The extra is held on the
+      /// envelope row until the ruling: VALID moves it to `feepot`, INVALID returns it to `challenger`. The
+      /// envelope becomes HELD and holds back only itself: the release walk moves on past it, and recording the
+      /// ruling rewinds the pair's `queue_epoch` to it. A charge of zero (a hold bond that rounds to zero and no
+      /// `challenge_extra`) is refused, and so is a request not yet fully bonded. One challenge per request.
+      /// `challenger` may not be this contract or `sysio.bond`. `challenger@active`, which the `hold` carries
+      /// too: the hold-bond escrow it creates on `sysio.bond` bills the challenger's RAM.
       [[sysio::action]] void challenge(name challenger, sysio::slug_name chain_code, sysio::slug_name token_code,
                                        uint32_t epoch_index);
 
@@ -453,8 +461,8 @@ namespace sysio {
       /// this burn (`liq::outstanding_of`: supply plus parked yield, net of the burned amount). The burn is
       /// final. Before writing its row the call erases up to `MAX_RETURNS_EXPIRED_PER_DESYNDICATE` rows of
       /// the outpost whose envelope the outpost has consumed. Governance repairs a release the outpost
-      /// dropped with `refundreturn` while its row exists and with `sysio.liq::recredit` after. Refused while
-      /// the `sysio.andon` cord is pulled. Auth=`holder@active`.
+      /// dropped with `refundreturn`, whether or not its row has expired. Refused while the `sysio.andon` cord
+      /// is pulled. Auth=`holder@active`.
       /// `max_fee` caps the fee in shadow base units before any bucket tick or movement.
       [[sysio::action]] void desyndicate(name holder, asset quantity, uint64_t max_fee);
       /// Return the actual output of an executing order from the same linked holder.
@@ -486,8 +494,8 @@ namespace sysio {
 
       /// The outbound envelope of outpost `chain_code` built for depot epoch `epoch_index` carried the
       /// DESYNDICATE_LIQ attestations of `request_ids`. Each listed `returns` row of that outpost records
-      /// `epoch_index` as its `sent_epoch`, once: a row already stamped keeps its epoch. An id with no row (governance
-      /// has refunded it) or whose row belongs to another outpost is dropped with a diagnostic. Sent by
+      /// `epoch_index` as its `sent_epoch`, once: a row already stamped keeps its epoch. An id with no row, or whose
+      /// row belongs to another outpost, is dropped with a diagnostic. Sent by
       /// `sysio.msgch::buildenv` inside `sysio.epoch::advance`, only when the envelope carried a
       /// DESYNDICATE_LIQ; never throws. Auth=sysio.msgch.
       [[sysio::action]] void retsent(sysio::slug_name chain_code, uint32_t epoch_index,
@@ -554,8 +562,14 @@ namespace sysio {
          /// Base units of bounty `sysio.bond` returns to this contract on that INVALID ruling -- the whole
          /// bounty when the request was never held -- snapshotted with `forfeit`; 0 otherwise.
          uint64_t         bounty_returned = 0;
+         name             challenger;            ///< who challenged the envelope; empty without a challenge
+         /// Base units `challenger` paid on top of the hold bond, held in this contract's `sysio.liq` row until
+         /// the ruling; 0 once they went to `feepot` (VALID) or back to `challenger` (INVALID). No position: the
+         /// WIRE they earn meanwhile stays in the pool as slack.
+         uint64_t         challenge_extra = 0;
          SYSLIB_SERIALIZE(envelope_row, (chain_code)(token_code)(epoch_index)(digest)(synd_total)(yield_total)
-                          (item_count)(state)(request_id)(released)(burned)(outcome)(forfeit)(bounty_returned))
+                          (item_count)(state)(request_id)(released)(burned)(outcome)(forfeit)(bounty_returned)
+                          (challenger)(challenge_extra))
       };
 
       /// Envelope rows by outpost, token and epoch.
@@ -707,14 +721,14 @@ namespace sysio {
 
       using evm_payouts_t = kv::table<"evmpayouts"_n, payout_key, evm_payout>;
 
-      /// Stable identity of an outstanding external return. IDs are never reused.
+      /// Stable identity of an external return, outstanding or refunded. IDs are never reused.
       struct return_key {
          uint64_t request_id;
          SYSLIB_SERIALIZE(return_key, (request_id))
       };
 
-      /// A burned return the outpost is not yet known to have consumed. Holds what `refundreturn` needs to
-      /// restore the original holder.
+      /// A burned return, kept until a later `desyndicate` finds its envelope consumed. While it exists,
+      /// `refundreturn` accepts only a refund that matches it.
       struct [[sysio::table("returns")]] return_row {
          uint64_t request_id = 0; ///< DESYNDICATE_LIQ identity
          name holder; ///< original depot holder; later wallet linking cannot redirect a refund
@@ -738,6 +752,18 @@ namespace sysio {
       using returns_t = kv::table<
          "returns"_n, return_key, return_row,
          kv::index<"bysentepoch"_n, sysio::const_mem_fun<return_row, uint128_t, &return_row::by_outpost_sent>>>;
+
+      /// The receipt of a refunded return. Never erased, so no request id is refunded twice, whether its `returns`
+      /// row was refunded or had expired. Only governance refunds write one.
+      struct [[sysio::table("refunds")]] refund_row {
+         uint64_t         request_id = 0; ///< DESYNDICATE_LIQ identity
+         name             holder;         ///< who was refunded
+         sysio::slug_name token_code;     ///< refunded token
+         uint64_t         amount = 0;     ///< net amount minted back
+
+         SYSLIB_SERIALIZE(refund_row, (request_id)(holder)(token_code)(amount))
+      };
+      using refunds_t = kv::table<"refunds"_n, return_key, refund_row>;
 
       /// Contract-wide state.
       struct [[sysio::table("syndstate")]] synd_state {
@@ -773,7 +799,8 @@ namespace sysio {
          uint64_t         desynd_refill    = 0;   ///< desyndication bucket refill per second, in base units
          uint32_t         window_sec       = DEFAULT_WINDOW_SEC;   ///< challenge window of each request
          uint64_t         bounty           = 0;   ///< bounty posted on each request, paid from `feepot`
-         uint64_t         challenge_extra  = 0;   ///< charged to a challenger on top of the hold bond
+         /// Charged to a challenger on top of the hold bond, returned on an INVALID ruling.
+         uint64_t         challenge_extra  = 0;
          uint64_t min_desyndicate; ///< Positive gross return minimum.
          /// Flat fee on a desyndication, in shadow base units, added to the basis-point part. It covers the
          /// external-chain gas of the round trip, which the batch operators pay. Below `min_desyndicate`.

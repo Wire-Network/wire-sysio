@@ -16,6 +16,9 @@ inline constexpr name order_finish_action = "finishorder"_n;
 inline constexpr name order_return_action = "desyndorder"_n;
 inline constexpr name order_done_action = "doneorder"_n;
 
+/// Maximum initial authorization lifetime, in seconds, for either order declaration path.
+inline constexpr uint64_t max_order_lifetime_sec = 30 * 24 * 60 * 60;
+
 /// In-flight stages are visible only within the atomic execution transaction.
 enum class state : uint8_t { pending, exchanging, returning, cancelled, executed, proposed };
 
@@ -32,11 +35,12 @@ struct order_settlement {
    std::vector<char> pool;
    std::vector<char> terms_id;
    uint64_t min_native;
+   /// Unix timestamp in seconds, at most 30 days after the WIRE declaration.
    uint64_t deadline;
    SYSLIB_SERIALIZE(order_settlement, (linked_key)(token_account)(pool)(terms_id)(min_native)(deadline))
 };
 
-/// Immutable authorization and execution state for one exact-input order.
+/// Authorization, relaxable minima and execution state for one exact-input order.
 struct [[sysio::table("swaporders")]] order_record {
    asset input;
    asset min_return;
@@ -45,13 +49,16 @@ struct [[sysio::table("swaporders")]] order_record {
    state status;
    asset output;
    uint64_t grant_version;
+   /// Number of already queued conversion snapshots superseded by the current terms.
    uint64_t revision = 0;
+   /// Origin replay protection is independent of holder-signed WIRE changes.
+   uint64_t source_revision = 0;
    int64_t conversion_amount = 0;
    bool conversion_cancelled = false;
    bool conversion_queued = false;
    std::vector<char> source_key;
    SYSLIB_SERIALIZE(order_record, (input)(min_return)(max_fee)(destination)(status)(output)(grant_version)
-                                  (revision)(conversion_amount)(conversion_cancelled)(conversion_queued)(source_key))
+                                  (revision)(source_revision)(conversion_amount)(conversion_cancelled)(conversion_queued)(source_key))
 };
 
 using orders = kv::scoped_table<"swaporders"_n, order_key, order_record>;

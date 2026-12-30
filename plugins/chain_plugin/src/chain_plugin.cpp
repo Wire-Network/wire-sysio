@@ -539,6 +539,8 @@ public:
    std::optional<vm_type>            wasm_runtime;
    fc::microseconds                  abi_serializer_max_time_us;
    std::optional<std::filesystem::path>          snapshot_path;
+   /// Validated reader of snapshot_path, held from initialization until startup loads it.
+   std::shared_ptr<threaded_snapshot_reader>     snapshot_reader;
 
    /// Auto-fetched snapshot height awaiting post-sync attestation verification.
    std::optional<uint32_t>    snapshot_loaded_block_num;
@@ -608,8 +610,8 @@ public:
    void finish_snapshot_attestation();
    /// Remove the pending-attestation marker after the loaded snapshot verifies.
    void clear_snapshot_attestation_pending() const;
-   /// Download and hash-check a bounded snapshot from a remote provider, leaving snapshot_path
-   /// pointing at the downloaded file for the normal snapshot-load path to consume.
+   /// Download a bounded snapshot from a remote provider and validate it against the advertised root hash, leaving
+   /// snapshot_path and snapshot_reader set for the normal snapshot-load path. A file that fails is deleted.
    void fetch_snapshot_from_endpoint(
       const std::string& endpoint_url,
       const fc::http_file_download_options& download_options,
@@ -1258,11 +1260,16 @@ void chain_plugin_impl::plugin_initialize(const variables_map& options) {
          SYS_ASSERT( std::filesystem::exists(*snapshot_path), plugin_config_exception,
                      "Cannot load snapshot, {} does not exist", snapshot_path->generic_string() );
 
-         // recover genesis information from the snapshot
-         // used for validation code below; load_index() is cheap (no hash verification)
-         threaded_snapshot_reader reader(*snapshot_path);
-         reader.load_index();
-         chain_id = controller::extract_chain_id(reader);
+         // Validate before any state is created. Startup loads from the same reader, so the file is hashed once. An
+         // auto-fetched snapshot is already validated.
+         if (!snapshot_reader) {
+            ilog("Verifying the hashes of snapshot {}", snapshot_path->generic_string());
+            snapshot_reader = std::make_shared<threaded_snapshot_reader>(*snapshot_path);
+            snapshot_reader->validate();
+         }
+
+         // recover genesis information from the snapshot, used for validation code below
+         chain_id = controller::extract_chain_id(*snapshot_reader);
 
          SYS_ASSERT(
            !options.contains( "genesis-timestamp" ),
@@ -1725,9 +1732,8 @@ void chain_plugin_impl::plugin_startup()
          return app().quit();
       };
       auto check_shutdown = [](){ return app().is_quiting(); };
-      if (snapshot_path) {
-         auto snapshot_reader = std::make_shared<threaded_snapshot_reader>(*snapshot_path);
-         chain->startup(shutdown, check_shutdown, snapshot_reader, [this, snapshot_reader]() {
+      if (snapshot_reader) {
+         chain->startup(shutdown, check_shutdown, snapshot_reader, [this]() {
             if (snapshot_auto_fetched) {
                const uint32_t loaded_block_num = chain->head().block_num();
                SYS_ASSERT(snapshot_endpoint_block_num, plugin_config_exception,
@@ -1765,6 +1771,7 @@ void chain_plugin_impl::plugin_startup()
                ilog(snapshot_manual_loaded_log, chain->head().block_num());
             }
          });
+         snapshot_reader.reset();
       } else if( genesis )
          chain->startup(shutdown, check_shutdown, *genesis);
       else
@@ -2130,24 +2137,28 @@ void chain_plugin_impl::fetch_snapshot_from_endpoint(
          download_url, fc::variant(download_payload), download_dest, download_options);
    }
 
-   // Quick check: compare the root hash stored in the snapshot footer against
-   // the hash advertised by the endpoint. This catches download corruption but
-   // not sophisticated tampering (a tampered file could update the footer hash).
-   // Full integrity verification happens during snapshot loading (validate()),
-   // and on-chain attestation verification happens after syncing.
-   ilog("Verifying snapshot root hash...");
-   {
-      chain::threaded_snapshot_reader reader(download_dest);
-      reader.load_index(); // reads footer + section index (fast)
-      auto stored_hash = reader.get_root_hash();
-
+   // Compare the file's root hash with the advertised one, then verify the section data. On-chain attestation
+   // verification happens after syncing.
+   try {
+      snapshot_reader = std::make_shared<threaded_snapshot_reader>(download_dest);
+      const fc::crypto::blake3 stored_hash = snapshot_reader->get_root_hash();
       SYS_ASSERT(stored_hash == snap_root_hash, plugin_config_exception,
                  "Snapshot root hash mismatch! Endpoint advertised: {}, file contains: {}. "
                  "The downloaded snapshot may be corrupted.",
                  snap_root_hash.str(), stored_hash.str());
+      ilog("Snapshot root hash matches the endpoint. Verifying the hashes of snapshot {}", download_dest.string());
+      snapshot_reader->validate();
+   } catch (...) {
+      wlog("Deleting rejected snapshot {}", download_dest.string());
+      snapshot_reader.reset();
+      std::error_code ec;
+      std::filesystem::remove(download_dest, ec);
+      if (ec)
+         elog("Failed to delete rejected snapshot {}: {}", download_dest.string(), ec.message());
+      throw;
    }
 
-   ilog("Snapshot hash verified successfully. Proceeding with bootstrap from block #{}", snap_block_num);
+   ilog("Snapshot verified. Proceeding with bootstrap from block #{}", snap_block_num);
 
    snapshot_path = download_dest;
    snapshot_auto_fetched = true;

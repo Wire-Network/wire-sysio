@@ -4,8 +4,10 @@
 #include <fc/crypto/public_key.hpp>
 #include <fc/crypto/private_key.hpp>
 #include <fc/crypto/signature.hpp>
+#include <fc/crypto/base58.hpp>
 #include <fc/crypto/base64.hpp>
 #include <fc/utility.hpp>
+#include <fc/variant.hpp>
 
 #include <magic_enum/magic_enum.hpp>
 
@@ -562,6 +564,89 @@ BOOST_AUTO_TEST_CASE(unknown_user_presence) try {
                                return e.to_detail_string().find("unknown user presence") != std::string::npos;
                             });
    }
+} FC_LOG_AND_RETHROW();
+
+static bool is_rpid_too_long(const fc::exception& e) {
+   return e.to_detail_string().find("webauthn pubkey rpid has 256 bytes, the maximum is 255") != std::string::npos;
+}
+
+//A packed webauthn key with an rpid of the given size
+static std::vector<char> packed_key_with_rpid(size_t rpid_size) {
+   std::vector<char> packed = fc::raw::pack(pub.serialize());
+   packed.push_back(0); //user presence none
+   const std::vector<char> rpid = fc::raw::pack(std::string(rpid_size, 'a'));
+   packed.insert(packed.end(), rpid.begin(), rpid.end());
+   return packed;
+}
+
+//an rpid has at most 255 bytes, however the key is made
+BOOST_AUTO_TEST_CASE(rpid_size_limit_constructed_and_unpacked) try {
+   const auto construct = [](size_t rpid_size) {
+      return webauthn::public_key(pub.serialize(), webauthn::public_key::user_presence_t::USER_PRESENCE_NONE,
+                                  std::string(rpid_size, 'a'));
+   };
+   const webauthn::public_key largest = construct(255);
+   BOOST_CHECK_EXCEPTION(construct(256), fc::assert_exception, is_rpid_too_long);
+
+   BOOST_CHECK_EQUAL(largest, fc::raw::unpack<webauthn::public_key>(packed_key_with_rpid(255)));
+   BOOST_CHECK_EXCEPTION(fc::raw::unpack<webauthn::public_key>(packed_key_with_rpid(256)), fc::assert_exception,
+                         is_rpid_too_long);
+} FC_LOG_AND_RETHROW();
+
+BOOST_AUTO_TEST_CASE(rpid_size_limit_from_text) try {
+   const public_key largest(public_key::storage_type(webauthn::public_key(
+      pub.serialize(), webauthn::public_key::user_presence_t::USER_PRESENCE_NONE, std::string(255, 'a'))));
+   const std::string text = largest.to_string({});
+   BOOST_CHECK_EQUAL(largest, public_key::from_string(text));
+   BOOST_CHECK_EQUAL(largest, fc::variant(text).as<public_key>());
+
+   //the checksum is not reached
+   std::vector<char> too_long = packed_key_with_rpid(256);
+   too_long.resize(too_long.size() + sizeof(uint32_t));
+   const std::string too_long_text = "PUB_WA_" + fc::to_base58(too_long, {});
+   BOOST_CHECK_EXCEPTION(public_key::from_string(too_long_text), fc::assert_exception, is_rpid_too_long);
+   BOOST_CHECK_EXCEPTION(fc::variant(too_long_text).as<public_key>(), fc::assert_exception, is_rpid_too_long);
+} FC_LOG_AND_RETHROW();
+
+//text longer than any key's is refused, whatever its type
+BOOST_AUTO_TEST_CASE(key_text_size_limit) try {
+   constexpr size_t longest = 415;
+   for (const std::string prefix : {"PUB_WA_", "PUB_K1_", "PUB_R1_", "PUB_ED_", "PUB_EM_", "PUB_BLS_", "SYS"}) {
+      BOOST_TEST_CONTEXT(prefix) {
+         const auto refused_for_size = [](const fc::exception& e) {
+            return e.to_detail_string().find("Public key text has 416 characters, the maximum is 415") !=
+                   std::string::npos;
+         };
+         const std::string at_limit = prefix + std::string(longest - prefix.size(), '2');
+         BOOST_CHECK_EXCEPTION(public_key::from_string(at_limit), fc::exception, [&](const fc::exception& e) {
+            return e.to_detail_string().find("the maximum is") == std::string::npos;
+         });
+         BOOST_CHECK_EXCEPTION(public_key::from_string(at_limit + '2'), fc::assert_exception, refused_for_size);
+         BOOST_CHECK_EXCEPTION(fc::variant(at_limit + '2').as<public_key>(), fc::assert_exception, refused_for_size);
+      }
+   }
+} FC_LOG_AND_RETHROW();
+
+BOOST_AUTO_TEST_CASE(rpid_size_limit_recovered) try {
+   const auto recover = [](const std::string& rpid, const std::string& port) {
+      const std::string json = "{\"origin\":\"https://" + rpid + port +
+                               "\",\"type\":\"webauthn.get\",\"challenge\":\"" +
+                               fc::base64url_encode(d.data(), d.data_size()) + "\"}";
+      std::vector<uint8_t> auth_data(37);
+      const fc::sha256 rpid_hash = fc::sha256::hash(rpid);
+      memcpy(auth_data.data(), rpid_hash.data(), sizeof(rpid_hash));
+      return make_webauthn_sig(priv, auth_data, json).recover(d);
+   };
+   for (const std::string port : {"", ":443"}) {
+      const webauthn::public_key largest(pub.serialize(), webauthn::public_key::user_presence_t::USER_PRESENCE_NONE,
+                                         std::string(255, 'a'));
+      BOOST_CHECK_EQUAL(largest, recover(std::string(255, 'a'), port));
+      BOOST_CHECK_EXCEPTION(recover(std::string(256, 'a'), port), fc::assert_exception, is_rpid_too_long);
+   }
+   //a recovered key follows the lower limit too
+   BOOST_CHECK_EXCEPTION(recover("", ":443"), fc::assert_exception, [](const fc::assert_exception& e) {
+      return e.to_detail_string().find("webauthn pubkey must have non empty rpid") != std::string::npos;
+   });
 } FC_LOG_AND_RETHROW();
 
 BOOST_AUTO_TEST_SUITE_END()

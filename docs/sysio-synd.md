@@ -96,14 +96,15 @@ no budget; it waits only when the shadow's headroom cannot take it.
 envelope whose request is BONDED: an envelope released whole while its request is still only
 bonded can be challenged, since the bond exists for exactly that case. The challenger pays the
 request's hold bond plus the pair's `challenge_extra`; a charge of zero is refused (`challenge charge is
-zero; configure challenge_extra`). The extra stays in the fee pot, and `sysio.synd` holds the request
+zero; configure challenge_extra`). The envelope row holds the extra until the ruling, whatever
+`setconfig` sets meanwhile; the WIRE it earns there is credited to no one. `sysio.synd` holds the request
 through `sysio.bond::hold` naming the challenger as beneficiary. The envelope is HELD until a judge
 rules (the `sysio.bond` judge account or `sysio`). The release walk moves on past it, and recording the
 ruling rewinds the pair's `queue_epoch` to it so the ruling is processed. One challenge per request;
 contract accounts may challenge. The challenge must carry `challenger@active` itself; `owner` or a
 permission beneath `active` is refused. The hold carries the same authority, and its
 hold-bond escrow on `sysio.bond` bills the challenger's RAM, so a challenger without that RAM cannot
-challenge. The fee pot row bills `sysio`.
+challenge.
 
 A request that is not yet fully bonded cannot be challenged (`the envelope's request is not fully
 bonded; it cannot be challenged yet`). Nothing has been released while it is OPEN, and a held request
@@ -113,14 +114,17 @@ held by a challenge is therefore always fully bonded, and holds back only its ow
 later envelopes the pair has.
 
 - **VALID:** release resumes. The hold bond goes to the request's bonds, claimed with each underwriter's
-  bond from `sysio.bond`; the challenger gets none of it back, and `challenge_extra` stays in the fee pot.
+  bond from `sysio.bond`; the challenger gets none of it back. The extra moves into the fee pot when the
+  queue records the ruling.
 - **INVALID:** the step that first sees the ruling snapshots the forfeit (the bonded amount) and the
   bounty returned for want of a hold on the envelope (`forfeit`, `bounty_returned`). Every unreleased
   syndication of the envelope is burned and its yield items dropped, within the step's budget. The
   step that finishes pulls what `sysio.bond` still owes with `sysio.bond::claim` (anyone may have
   claimed it for `sysio.synd` already, and a request pruned since was fully paid), burns the amount
-  already released out of the forfeit, puts the rest and the returned bounty in the fee pot, and marks
-  the envelope INVALID. Holders already paid keep what they received; supply is whole again. The step
+  already released out of the forfeit, puts the rest and the returned bounty in the fee pot, returns the
+  whole extra to the challenger with `sysio.liq::settle`, which runs none of its code, and marks the
+  envelope INVALID. The challenger claims the hold bond and the bounty from `sysio.bond`. Holders already
+  paid keep what they received; supply is whole again. The step
   `closeenv` runs sends no claim: it runs two inline levels below the action that reached consensus,
   and the claim would nest past the inline depth limit. Once the items are burned, the pair waits for a
   crank only if `sysio.bond` still owes a settlement.
@@ -218,17 +222,25 @@ envelope for an epoch only after accepting the depot's, so the row is consumed o
 of its outpost, oldest first, before writing its own. Nothing else erases them: the rows left when
 desyndication to an outpost stops stay until the next one.
 
-**Repairing a release.** Paying and storing need nothing on the depot. A release the outpost dropped, or
-one an outpost never consumes, is repaired by governance (`sysio`):
+**Repairing a release.** Paying and storing need nothing on the depot. A release the outpost consumed and
+dropped is repaired by governance (`sysio`):
 
-- `refundreturn(request_id)`, while the row exists: restores the exact stored net amount to the original
-  holder and erases the row in the same action. The fee stays charged, a failed mint rolls back the
-  erase, and a repeat fails.
-- `sysio.liq::recredit(holder, quantity)`, once the row has expired: the holder and net amount come from
-  the request's `desyndicate` trace and the outpost's drop event. It has no request-level deduplication,
-  so never use it for a request that still has a row.
+`refundreturn(request_id, holder, token_code, amount)` mints the net amount back to the original holder and
+writes the request's `refunds` receipt in the same transaction. The fee stays charged, a failed mint leaves
+no receipt, and a request with a receipt is refused, so resubmitting a refund is safe.
 
-Either is a trusted governance determination from external evidence. A queued or pending payout, a
+- While the `returns` row exists, the arguments must match it and the refund erases it. A return still
+  queued (`sent_epoch` 0), or in an envelope the outpost has not accepted yet, is refused: until then the
+  release still ships and pays, so a refund would pay twice. A release whose envelope the outpost never
+  consumes stays in transit: `refundreturn` cannot reach it.
+- Once the row has expired, the holder and net amount come from the desyndication's trace (`desyndicate`,
+  `desyndevm` or, for a swap order, `desyndorder`) and the outpost's drop event. The contract checks only
+  that the request id was issued and has no receipt.
+
+A receipt is final. `sysio.liq::recredit` leaves none, so it never repairs a release; its one use here is to
+correct a refund submitted with the wrong holder or amount.
+
+A refund is a trusted governance determination from external evidence. A queued or pending payout, a
 timeout, or an `already paid` / `already pending` response is not a rejection: the release may still pay.
 
 ## The solvency check
@@ -326,8 +338,8 @@ Every writer of the depot outstanding is matched by custody, or is a launch or g
 | `mintyield` (pending) | `:138-150` | the yield the outpost claimed into custody before it reported it |
 | `queueyield` | `:205` | moves pending into supply; the outstanding is unchanged |
 | `burn` | `:118` | lowers the outstanding: a desyndication, an INVALID ruling, `dropenv` |
-| `mint` (from `refundreturn`) | governance | restores a return that still has its row, only after irreversible external cancellation; erases the row atomically |
-| `recredit` | privileged repair | exceptional repair only; never for a return that still has its row |
+| `mint` (from `refundreturn`) | governance | restores a return only after irreversible external cancellation, once per request id |
+| `recredit` | privileged repair | exceptional repair only; never for a return |
 | `regliqpool` | `:355` | launch: the LCO liquidity, "already in outpost custody" (`:353-354`) |
 
 ### What happens on each side
@@ -517,8 +529,8 @@ clear, is [`emergency-stop-playbook.md`](emergency-stop-playbook.md).
 | Intake (`onsynd`, `onyield`, `closeenv`) | Runs as usual; `sysio.msgch` accepts every envelope. |
 | Queue step: refresh, outcomes, requests | Runs: requests are issued and bonded, APPROVED and INVALID outcomes are recorded with their snapshots. A pair with an unsettled INVALID envelope issues no request until the clear lets the settlement run. |
 | Queue step: releases | None. The step prints `the andon cord is pulled; releases, deliveries and burns wait for the clear` once and leaves every item where it is; no bucket is ticked. |
-| An INVALID ruling | Recorded, with its forfeit snapshot; the burn and the claim of the forfeit wait (`... the burn waits for the clear, the pair waits`). |
-| A VALID ruling after a challenge | Recorded; the envelope is RELEASABLE and releases after the clear. |
+| An INVALID ruling | Recorded, with its forfeit snapshot; the burn, the claim of the forfeit and the refund of the challenger's extra wait (`... the burn waits for the clear, the pair waits`). |
+| A VALID ruling after a challenge | Recorded, and the extra moves into the fee pot; the envelope is RELEASABLE and releases after the clear. |
 | `challenge` | Runs: the charge moves into `sysio.synd` and the hold bond into `sysio.bond`. Challenge windows keep counting. |
 | `linkswept` | Delivers nothing and returns, so the user's `createlink` still succeeds; `sweep` delivers after the clear. |
 | `sweep`, `desyndicate`, `dropenv`, `sweepyield` | Refused: `the andon cord is pulled: funds cannot leave custody`. |
@@ -533,12 +545,13 @@ Repeated freezes cannot raise capacity beyond that cap.
 | Table | Key | What it holds |
 |---|---|---|
 | `syndconfig` | outpost, token | the pair's rules (below) |
-| `envelopes` | outpost, token, depot epoch | digest, syndicated and yield totals, item count, state, `sysio.bond` request id, released, burned, the request's recorded outcome, and the forfeit and returned bounty snapshotted on INVALID |
+| `envelopes` | outpost, token, depot epoch | digest, syndicated and yield totals, item count, state, `sysio.bond` request id, released, burned, the request's recorded outcome, the forfeit and returned bounty snapshotted on INVALID, and the challenger with the extra held for it until the ruling |
 | `items` | envelope, then id (arrival order) | kind, beneficiary key family and pubkey, amount, remaining, yield position |
 | `parked` | token, key family, pubkey | balance, yield position, active principal batch id and unattributed imported principal of an unlinked pubkey |
 | `buckets` | outpost, token, direction | level and the time last ticked, one per direction (SYNDICATION, DESYNDICATION) |
 | `ledger` | outpost, token | release and underwriting cursors; `retained_from_epoch` replay floor; `unsettled_invalid`, the INVALID envelopes not settled yet |
 | `returns` | request id | original holder, destination family/key, outpost, token, exact net burned amount and `sent_epoch`; erased by a later `desyndicate` once the outpost has consumed its envelope, or by `refundreturn` |
+| `refunds` | request id | the receipt of a refunded return: holder, token and net amount minted back; written by `refundreturn` and never erased |
 | `feepot` | token | collected fees, with a yield position; bounties are paid from it, and its yield goes to `sysio` |
 | `yieldpool` | token | the WIRE `sysio.synd`'s holder row earned, pulled from `sysio.liq` and credited out to held, parked and fee positions |
 | `syndcursors` | outpost | the highest sequence admitted (replay guard) |
@@ -566,7 +579,7 @@ pair's whole row.
 | `desynd_burst`, `desynd_refill` | unset: nothing desyndicates | desyndication bucket size, and refill per second, in base units |
 | `window_sec` | 10800 | challenge window of each request; above 0 |
 | `bounty` | 0 | bounty posted on each request, paid from the fee pot |
-| `challenge_extra` | 0 | charged to a challenger on top of the hold bond and kept in the fee pot whatever the ruling; at 0, an envelope whose hold bond rounds to zero cannot be challenged |
+| `challenge_extra` | 0 | charged to a challenger on top of the hold bond; a VALID ruling moves it into the fee pot, an INVALID one returns it; at 0, an envelope whose hold bond rounds to zero cannot be challenged |
 
 The bucket, bounty and challenge amounts must each fit an asset. A pair with no row still has its
 envelopes requested (with the default window and no bounty), but releases nothing and accepts no

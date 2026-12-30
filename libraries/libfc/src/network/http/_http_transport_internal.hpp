@@ -536,9 +536,12 @@ public:
       bool tls = false;
    };
 
+   /** One resolver answer, compared by pointer so that a request drops the answer it used and never a newer one. */
+   using dns_answer = std::shared_ptr<const std::vector<tcp::endpoint>>;
+
    /** Cached resolver result with a finite or client-lifetime expiry. */
    struct dns_entry {
-      std::vector<tcp::endpoint> endpoints;
+      dns_answer endpoints;
       std::chrono::steady_clock::time_point expires;
    };
 
@@ -571,14 +574,13 @@ public:
    target_info normalize_target(const url& target);
 
    /** Resolve one host under an optional connection deadline with a bounded cache. */
-   asio::awaitable<std::vector<tcp::endpoint>> resolve(const std::string& host, const std::string& service,
-                                                       std::optional<operation_deadline> deadline,
-                                                       const std::shared_ptr<request_control>& control);
+   asio::awaitable<dns_answer> resolve(const std::string& host, const std::string& service,
+                                       std::optional<operation_deadline> deadline,
+                                       const std::shared_ptr<request_control>& control);
 
    /** Connect a TCP stream to already-resolved endpoints. */
    asio::awaitable<void> connect_tcp(const std::shared_ptr<connection_state>& connection,
                                      connection_state::tcp_stream& stream, const std::vector<tcp::endpoint>& endpoints,
-                                     const std::string& host, const std::string& service,
                                      std::optional<operation_deadline> deadline,
                                      const std::shared_ptr<request_control>& control);
 
@@ -592,7 +594,23 @@ public:
                                                 std::optional<operation_deadline> connect_deadline,
                                                 const std::shared_ptr<request_control>& control);
 
-   /** Connect one new plain, TLS, or Unix-domain connection. */
+   /**
+    * Connect a plain or TLS connection to @p endpoints, which belong to the proxy when there is one.
+    *
+    * Covers every step that can fail to establish a connection once the address is known: TCP connect, proxy tunnel,
+    * TLS handshake, and certificate check.
+    */
+   asio::awaitable<std::shared_ptr<connection_state>>
+   connect_network(const target_info& target, const request_options& policy,
+                   const std::vector<tcp::endpoint>& endpoints, std::optional<operation_deadline> connect_deadline,
+                   const std::shared_ptr<request_control>& control);
+
+   /**
+    * Connect one new plain, TLS, or Unix-domain connection.
+    *
+    * A failure other than the caller's cancellation drops the resolved address it used from the cache, unless
+    * transport_options::refresh_dns_on_connection_failure is off.
+    */
    asio::awaitable<std::shared_ptr<connection_state>>
    create_connection(const target_info& target, const request_options& policy,
                      const std::optional<time_point>& total_deadline, const std::shared_ptr<request_control>& control);

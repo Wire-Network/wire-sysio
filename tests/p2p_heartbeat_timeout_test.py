@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the configured heartbeat timeout on real incoming and outgoing sockets.
 
-Peers exchange valid time messages under ``allowed-connection any``, then stay
-silent. No handshake or authentication failure can close these open-policy
-connections: time messages are allowed before session establishment, and the
-node confirms receiving each message with a matching time response.
+Peers handshake and exchange valid time messages under ``allowed-connection any``,
+then stay silent. No handshake or authentication timeout can close these
+sessions, and the node confirms receiving each time message with a matching time
+response.
 """
 
 import json
@@ -19,6 +19,7 @@ from pathlib import Path
 from TestHarness import Node, TestHelper, Utils
 from TestHarness.TestHelper import AppArgs
 from TestHarness.launcher import cluster_generator
+from TestHarness.raw_p2p import HANDSHAKE_FIELDS, RawPeer
 
 
 LOOPBACK = "127.0.0.1"
@@ -50,9 +51,15 @@ class SilentPeer:
         self.direction = direction
         self.buffer = bytearray()
         self.closed = False
-        self.handshakes = 0
+        self.chain_id = None
+        # Handshakes and pings the node has sent; each of its periodic heartbeat checks sends one or the other.
+        self.heartbeats = 0
         self.expected_reply = None
         self.last_reply = None
+
+    def handshake(self, chain_id):
+        """Send a first handshake, which establishes the session."""
+        self.connection.sendall(RawPeer(self.connection, self.direction).handshake_frame(chain_id))
 
     def ping(self):
         """Send a unique valid time message whose response proves node receipt."""
@@ -78,10 +85,13 @@ class SilentPeer:
             message_tag = payload[0]
             assert message_tag != GO_AWAY_MESSAGE_TAG, f"{self.direction} peer received a go-away message"
             if message_tag == HANDSHAKE_MESSAGE_TAG:
-                self.handshakes += 1
+                self.chain_id = HANDSHAKE_FIELDS.unpack_from(payload, 1)[1]
+                self.heartbeats += 1
             elif message_tag == TIME_MESSAGE_TAG:
                 origin = TIME_FIELDS.unpack(payload[1:])[0]
-                if origin == self.expected_reply:
+                if origin == 0:
+                    self.heartbeats += 1
+                elif origin == self.expected_reply:
                     self.last_reply = origin
 
 
@@ -102,6 +112,16 @@ def assert_open(peers):
     """Require both connection directions to survive the protected inactivity interval."""
     for peer in peers:
         assert not peer.closed, f"{peer.direction} connection closed before its configured heartbeat timeout"
+
+
+def establish(outgoing, incoming):
+    """Complete both peers' handshakes; the node opens the outgoing session with its own, which names the chain."""
+    deadline = time.monotonic() + RESPONSE_TIMEOUT_SECONDS
+    assert poll_until([outgoing], lambda: outgoing.chain_id, deadline), "Node sent its outgoing peer no handshake"
+    outgoing.handshake(outgoing.chain_id)
+    incoming.handshake(outgoing.chain_id)
+    assert poll_until([outgoing, incoming], lambda: incoming.chain_id, deadline), \
+        "Node did not answer its incoming peer's handshake"
 
 
 def ping_and_confirm(peers):
@@ -177,16 +197,17 @@ def run_case(case_index, keepalive_ms, args):
             peers.append(SilentPeer(outgoing, "outgoing"))
             incoming = socket.create_connection((LOOPBACK, p2p_port), timeout=STARTUP_TIMEOUT_SECONDS)
             peers.append(SilentPeer(incoming, "incoming"))
+            establish(*peers)
             ping_and_confirm(peers)
 
             if keepalive_ms == DEFAULT_KEEPALIVE_MS:
                 # Observe a real ticker invocation, then place the last message
                 # halfway between ticks. The following ticks see 5s and 15s of
                 # inactivity, exposing the old incoming 10s timeout reliably.
-                handshakes = [peer.handshakes for peer in peers]
+                heartbeats = [peer.heartbeats for peer in peers]
                 assert poll_until(
                     peers,
-                    lambda: all(peer.handshakes > previous for peer, previous in zip(peers, handshakes)),
+                    lambda: all(peer.heartbeats > previous for peer, previous in zip(peers, heartbeats)),
                     time.monotonic() + interval + SCHEDULING_ALLOWANCE_SECONDS,
                 ), "Did not observe the node's periodic heartbeat checks"
                 assert_open(peers)
@@ -213,7 +234,7 @@ def run_case(case_index, keepalive_ms, args):
             timeouts = [line for line in log.splitlines()
                         if "heartbeat timed out" in line and "half heartbeat" not in line]
             assert len(timeouts) >= len(peers), "Expected heartbeat timeout diagnostics"
-            assert "Peer did not authenticate in time" not in log, "Authentication confounded heartbeat test"
+            assert "Peer did not " not in log, "A handshake or authentication timeout confounded heartbeat test"
             Utils.Print(f"PASS: {case_name} incoming/outgoing heartbeat timeout ({keepalive_ms}ms keepalive)")
         finally:
             for peer in peers:

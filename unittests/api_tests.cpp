@@ -1021,8 +1021,13 @@ void transaction_tests(T& chain) {
    // test send_action_large (512k)
    CALL_TEST_FUNCTION( chain, "test_transaction", "send_action_512k", {});
 
-   // test send_many_actions_512k (512k)
-   CALL_TEST_FUNCTION( chain, "test_transaction", "send_many_actions_512k", {});
+   // send_many_actions_512k sends 65 inline actions that each send one of 512K: over max_transaction_inline_bytes
+   BOOST_CHECK_EXCEPTION(CALL_TEST_FUNCTION(chain, "test_transaction", "send_many_actions_512k", {}),
+         inline_action_too_big,
+         [](const fc::exception& e) {
+            return expect_assert_message(e, "inline actions and notifications of the transaction carry");
+         }
+      );
 
    // test send_action_large (512k + 1)
    BOOST_CHECK_EXCEPTION(CALL_TEST_FUNCTION(chain, "test_transaction", "send_action_large", {}), inline_action_too_big,

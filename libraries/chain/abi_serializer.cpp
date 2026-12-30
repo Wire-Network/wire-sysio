@@ -63,6 +63,22 @@ namespace sysio::chain {
          }
          return std::nullopt;
       }
+
+      /// Whether `file` defines types under `google.protobuf`, which is reserved for protobuf's own types: through its
+      /// package, or through messages that complete the name.
+      bool defines_reserved_protobuf_types(const google::protobuf::FileDescriptorProto& file) {
+         using google::protobuf::DescriptorProto;
+         const auto is_protobuf = [](const DescriptorProto& m) { return m.name() == "protobuf"; };
+         const std::string& package = file.package();
+         if( package.empty() ) {
+            return std::ranges::any_of(file.message_type(), [&](const DescriptorProto& m) {
+               return m.name() == "google" && std::ranges::any_of(m.nested_type(), is_protobuf);
+            });
+         }
+         if( package == "google" )
+            return std::ranges::any_of(file.message_type(), is_protobuf);
+         return package == "google.protobuf" || package.starts_with("google.protobuf.");
+      }
    } // namespace
 
    const enum_value_def* abi_serializer::find_enum_member_by_value( const enum_def& definition, int64_t value ) {
@@ -333,6 +349,10 @@ namespace sysio::chain {
          pb_pool = std::make_shared<gpb::DescriptorPool>();
          for( int i = 0; i < fds.file_size(); ++i ) {
             ctx.check_deadline();
+            // BuildFile itself looks up names under google.protobuf, so this check comes first.
+            SYS_ASSERT( !defines_reserved_protobuf_types(fds.file(i)), invalid_type_inside_abi,
+                        "Protobuf file '{}' defines types under google.protobuf, which is reserved",
+                        impl::limit_size(fds.file(i).name()) );
             auto* fd = pb_pool->BuildFile(fds.file(i));
             SYS_ASSERT( fd != nullptr, invalid_type_inside_abi,
                         "Failed to build protobuf file descriptor: {}", fds.file(i).name() );

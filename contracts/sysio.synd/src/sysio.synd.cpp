@@ -48,7 +48,6 @@ constexpr auto self_inline_receipt_msg = "syndication receipts require a self in
 constexpr auto outpost_token_not_found_msg = "outpost token not found";
 constexpr auto custody_incident_not_found_msg = "custody incident not found";
 constexpr auto custody_still_below_outstanding_msg = "custody still below outstanding";
-constexpr auto outstanding_return_not_found_msg = "outstanding return not found";
 constexpr auto return_request_id_space_exhausted_msg = "return request id space exhausted";
 
 
@@ -357,19 +356,25 @@ std::optional<std::vector<char>> linked_pubkey(name account, ChainKind chain_kin
 /// The first epoch an outbound envelope is built for; `sent_epoch` 0 marks a return not yet sent.
 constexpr uint32_t first_sent_epoch = 1;
 
-/// Erase up to `synd::MAX_RETURNS_EXPIRED_PER_DESYNDICATE` of `chain_code`'s oldest `returns` rows whose
-/// envelope the outpost has consumed: rows sent at or before the last epoch `sysio.msgch` accepted from that
-/// outpost, which emits an epoch's envelope only after accepting the depot's. Never throws.
-void expire_consumed_returns(name self, sysio::slug_name chain_code) {
-   msgch::outpost_consensus_t consensus(synd::MSGCH_ACCOUNT);
+/// The last depot epoch whose envelope outpost `chain_code` has consumed: the last epoch `sysio.msgch` accepted
+/// from that outpost, which emits an epoch's envelope only after accepting the depot's. A return sent at or before
+/// it has been paid, stored or skipped by the outpost. 0 before the outpost's first acceptance. Never throws.
+uint32_t consumed_epoch(sysio::slug_name chain_code) {
    const std::optional<msgch::outpost_consensus_entry> accepted =
-      consensus.try_get(msgch::outpost_consensus_key{chain_code.value});
-   if (!accepted) return;
+      msgch::outpost_consensus_t(synd::MSGCH_ACCOUNT).try_get(msgch::outpost_consensus_key{chain_code.value});
+   return accepted ? accepted->epoch_index : 0;
+}
+
+/// Erase up to `synd::MAX_RETURNS_EXPIRED_PER_DESYNDICATE` of `chain_code`'s oldest `returns` rows whose
+/// envelope the outpost has consumed (`consumed_epoch`). Never throws.
+void expire_consumed_returns(name self, sysio::slug_name chain_code) {
+   const uint32_t consumed = consumed_epoch(chain_code);
+   if (consumed < first_sent_epoch) return;
    synd::returns_t pending(self);
    auto            by_sent = pending.get_index<"bysentepoch"_n>();
    auto            it      = by_sent.lower_bound(opp::outpost_epoch_key(chain_code.value, first_sent_epoch));
    for (uint32_t erased = 0; erased < synd::MAX_RETURNS_EXPIRED_PER_DESYNDICATE && it != by_sent.end() &&
-                             it->chain_code == chain_code && it->sent_epoch <= accepted->epoch_index;
+                             it->chain_code == chain_code && it->sent_epoch <= consumed;
         ++erased) {
       it = by_sent.erase(std::move(it));
    }
@@ -546,9 +551,10 @@ std::optional<bond::request_row> find_request(name self, const synd::envelope_ro
    return bond::find_request(synd::BOND_ACCOUNT, self, opp::envelope_statement::schema, statement_of(row));
 }
 
-/// Snapshot a terminal outcome before acknowledging it. This function moves no funds and includes
+/// Snapshot a terminal outcome before acknowledging it. This function sends no funds and includes
 /// DONE envelopes whose release finished before challenge finality. A ruling on an envelope the release walk
 /// may be past -- finished before an INVALID ruling, or held -- rewinds the pair's `queue_epoch` to it.
+/// A ruling that does not uphold a challenge moves the extra held on the row into the fee pot.
 /// True when it changed `row`: a new request id, or a terminal outcome.
 bool synchronize(name self, synd::envelope_row& row) {
    if (row.state == synd::envelope_state::OPEN || row.state == synd::envelope_state::WAITING ||
@@ -566,6 +572,12 @@ bool synchronize(name self, synd::envelope_row& row) {
       row.forfeit = req->bonded;
       row.bounty_returned = req->hold_beneficiary == name{} ? req->bounty : 0;
    } else return identified;
+   if (row.outcome != outcome::INVALID && row.challenge_extra > 0) {
+      if (const auto st = liq::find_stat_by_token(synd::LIQ_ACCOUNT, row.token_code)) {
+         add_to_feepot(self, row.token_code, st->supply.symbol.code(), row.challenge_extra);
+         row.challenge_extra = 0;
+      }
+   }
    if (row.outcome == outcome::INVALID && row.state == synd::envelope_state::DONE) {
       row.state = synd::envelope_state::HELD;
    }
@@ -762,7 +774,8 @@ private:
                issue_request(*row, config);
             }
          }
-         // The outcome's snapshots (`forfeit`, `bounty_returned`) are only ever written with the outcome.
+         // The outcome's snapshots (`forfeit`, `bounty_returned`) are only ever written with the outcome, and
+         // `challenge_extra` is only ever cleared with the outcome or the state.
          if (row->state != before || row->outcome != outcome || row->request_id != request_id ||
              row->released != released || row->burned != burned) {
             envelopes.set(ram_payer, key, *row);
@@ -846,9 +859,10 @@ private:
    /// (a claim with nothing owed would throw; anyone may have claimed them for this contract already,
    /// and a request row pruned since the snapshot was fully paid, so its tokens sit in this contract's
    /// row). What the envelope released is burned out of the forfeit, and the rest, with the returned
-   /// bounty, goes to the fee pot. The envelope is INVALID and the pair moves on. The claimed tokens
-   /// arrive by the claim's inline transfer, which runs before the burn sent after it. A step `closeenv`
-   /// runs stops before a claim it would send, and the pair waits for a `crank` to send it.
+   /// bounty, goes to the fee pot. The challenger gets its extra back. The envelope is INVALID and the pair
+   /// moves on. The claimed tokens arrive by the claim's inline transfer, which runs before the burn sent
+   /// after it. A step `closeenv` runs stops before a claim it would send, and the pair waits for a `crank`
+   /// to send it.
    void invalidate(synd::envelope_row& row, const liq::currency_stats& st, bool& unbonded) {
       // Burns and the claim that pulls the forfeit wait for the cord to clear; the outcome and its snapshot
       // are already recorded, so nothing is lost if sysio.bond prunes the request meanwhile.
@@ -896,10 +910,21 @@ private:
       const uint64_t repaid = std::min(row.released, row.forfeit);
       burn(row, repaid);
       add_to_feepot(self_, row.token_code, code, opp::safe::add_sat_u64(row.forfeit - repaid, row.bounty_returned));
+      refund_extra(row, st.supply.symbol);
       row.state = synd::envelope_state::INVALID;
       mark_settled(row);
       log_burn(self_, row);
       note(row.chain_code, row.token_code, row.epoch_index, invalid_burned_reason);
+   }
+
+   /// Pay the extra held on `row` back to its challenger. `sysio.liq::settle` notifies no one, so the
+   /// challenger's code cannot fail the step. Nothing for zero.
+   void refund_extra(synd::envelope_row& row, symbol sym) {
+      if (row.challenge_extra == 0) return;
+      action(active_of(self_), synd::LIQ_ACCOUNT, settle_action,
+             std::make_tuple(self_, row.challenger, asset{static_cast<int64_t>(row.challenge_extra), sym}))
+         .send();
+      row.challenge_extra = 0;
    }
 
    /// Take INVALID envelope `row`, now settled, off its pair's `unsettled_invalid`.
@@ -1419,16 +1444,34 @@ void synd::reconcile(sysio::slug_name chain_code, sysio::slug_name token_code, u
    incidents.erase(key);
 }
 
-void synd::refundreturn(uint64_t request_id) {
+void synd::refundreturn(uint64_t request_id, name holder, sysio::slug_name token_code, uint64_t amount) {
    require_auth(SYSTEM_ACCOUNT);
-   returns_t pending(get_self());
    const return_key key{request_id};
-   const auto row = pending.try_get(key);
-   check(row.has_value(), outstanding_return_not_found_msg);
-   // The erase and mint share one transaction: any mint failure restores the outstanding obligation.
-   pending.erase(key);
-   action(active_of(get_self()), LIQ_ACCOUNT, mint_action,
-          std::make_tuple(row->holder, row->token_code, row->amount)).send();
+   refunds_t        refunds(get_self());
+   check(!refunds.contains(key), "return already refunded");
+
+   returns_t pending(get_self());
+   if (const auto row = pending.try_get(key)) {
+      check(row->holder == holder && row->token_code == token_code && row->amount == amount,
+            "refund does not match the outstanding return");
+      // Before the outpost consumes the envelope carrying the return, the depot cannot stop its payout: a queued
+      // DESYNDICATE_LIQ still ships, and a shipped one is paid or stored when the outpost processes it. A refund
+      // then would pay the holder twice.
+      check(row->sent_epoch >= first_sent_epoch, "return not yet sent to its outpost");
+      check(row->sent_epoch <= consumed_epoch(row->chain_code),
+            "outpost has not consumed the envelope carrying this return");
+      pending.erase(key);
+   } else {
+      // Only a refund or `expire_consumed_returns` erases a row, and a refund leaves a receipt, so the outpost has
+      // consumed the envelope of an issued id with neither.
+      const synd_counters counters = syndcounters_t(get_self()).get_or_default(synd_counters{});
+      check(request_id > 0 && request_id < counters.next_request_id, "return request id was never issued");
+   }
+
+   // The receipt, the erase and the mint share one transaction: a failed mint undoes all three.
+   refunds.set(ram_payer, key, refund_row{
+      .request_id = request_id, .holder = holder, .token_code = token_code, .amount = amount});
+   action(active_of(get_self()), LIQ_ACCOUNT, mint_action, std::make_tuple(holder, token_code, amount)).send();
 }
 
 // dropenv - the escape hatch for an envelope the queue can never request.
@@ -1507,8 +1550,6 @@ void synd::challenge(name challenger, sysio::slug_name chain_code, sysio::slug_n
    const uint64_t charge = hold_bond + extra;
    check(charge > 0, zero_charge_message.data());
 
-   // The extra stays in the fee pot; its position settles before the charge that backs it arrives.
-   add_to_feepot(get_self(), token_code, st->supply.symbol.code(), extra);
    action(challenger_authority, LIQ_ACCOUNT, transfer_action,
           std::make_tuple(challenger, get_self(), asset{static_cast<int64_t>(charge), st->supply.symbol},
                           std::string{challenge_memo}))
@@ -1519,7 +1560,10 @@ void synd::challenge(name challenger, sysio::slug_name chain_code, sysio::slug_n
           std::make_tuple(req->id, challenger))
       .send();
 
-   row->state = envelope_state::HELD;
+   // The row keeps the extra out of the fee pot until the ruling: a bounty could spend it there.
+   row->state           = envelope_state::HELD;
+   row->challenger      = challenger;
+   row->challenge_extra = extra;
    envelopes.set(same_payer, key, *row);
 
    // The queue may already have moved past a DONE envelope: rewind it, so the next step refreshes the
@@ -1752,7 +1796,7 @@ void synd::request_return(name holder, asset quantity, uint64_t max_fee, permiss
 
 void synd::emitdesynd(uint64_t request_id) {
    require_receipt_origin(get_self());
-   const auto row = returns_t(get_self()).get(return_key{request_id}, outstanding_return_not_found_msg);
+   const auto row = returns_t(get_self()).get(return_key{request_id}, "outstanding return not found");
    const auto st = liq::find_stat_by_token(LIQ_ACCOUNT, row.token_code);
    check(st.has_value(), no_shadow_reason.data());
    queue_desyndication(row, liq::outstanding_of(LIQ_ACCOUNT, *st));

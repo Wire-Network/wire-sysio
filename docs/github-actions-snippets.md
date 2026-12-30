@@ -23,8 +23,6 @@ To debug actions locally, run the following command:
 # Run `pull_request` workflow
 act --verbose pull_request \
   -e .github/act/event-pull-request.json \
-  -s GH_TOKEN_DEV=$GITHUB_TOKEN \
-  -s GH_TOKEN=$GITHUB_TOKEN \
   -s GITHUB_TOKEN=$GITHUB_TOKEN
 ```
 Replace `<job_name>` with the name of the job you want to debug.

@@ -211,11 +211,11 @@ namespace sysio::testing {
    }
 
    static send_buffer_type create_send_buffer( const chain::packed_transaction& m ) {
-      // Build wire bytes matching transaction_message: [size][which][trx_id][packed_transaction]
-      const auto& id = m.id();
+      // Build wire bytes matching transaction_message: [size][which][trx_digest][packed_transaction]
+      const sysio::trx_digest_type digest{m};
       const uint32_t which_size = fc::raw::pack_size(chain::unsigned_int(trx_msg_which));
-      const uint32_t id_size = fc::raw::pack_size( id );
-      const uint32_t payload_size = which_size + id_size + fc::raw::pack_size( m );
+      const uint32_t digest_size = fc::raw::pack_size( digest );
+      const uint32_t payload_size = which_size + digest_size + fc::raw::pack_size( m );
       const size_t buffer_size = message_header_size + payload_size;
 
       // Avoid variable-size encoding for the fixed-width P2P length prefix.
@@ -225,7 +225,7 @@ namespace sysio::testing {
       fc::datastream<char*> ds( send_buffer->data(), buffer_size);
       ds.write( header, message_header_size );
       fc::raw::pack( ds, fc::unsigned_int(trx_msg_which));
-      fc::raw::pack( ds, id );
+      fc::raw::pack( ds, digest );
       fc::raw::pack( ds, m );
 
       return send_buffer;
