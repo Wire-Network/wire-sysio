@@ -55,6 +55,7 @@ DEFAULT_TMPDIR = "/tmp"
 LOCK_KEY_HEX_CHARS = 16
 #: Largest value a pid_t (signed 32-bit) can hold; larger file-name pids are invalid.
 MAX_PID = 2**31 - 1
+PROCESS_QUERY_TIMEOUT_SECONDS = 2
 
 #: Agave validators bind this band whatever their flags say; never lease it (inclusive).
 RESERVED_PORT_BAND = (8000, 10000)
@@ -216,11 +217,28 @@ class RegistryLock:
         os.rmdir(self.path)
 
 
-def process_basename(pid):
-    """Return the basename of a process's argv[0] from procfs, or None when unreadable.
+def process_basename(pid, deadline=None):
+    """Match the Tools registry reader on Linux and macOS.
 
-    An empty string means procfs shows no argv (a zombie or kernel thread).
+    An empty name means a zombie or missing executable. An unreadable identity
+    returns None. Neither allows discarding a live registration.
     """
+    if sys.platform == "darwin":
+        # Keep comm last so ps prints the entire executable, including spaces.
+        try:
+            timeout = PROCESS_QUERY_TIMEOUT_SECONDS if deadline is None else deadline - time.monotonic()
+            if timeout <= 0:
+                return None
+            row = subprocess.check_output(
+                ["/bin/ps", "-ww", "-p", str(pid), "-o", "state=", "-o", "comm="],
+                timeout=timeout, text=True, stderr=subprocess.DEVNULL,
+            )
+            state, command = row.strip().split(maxsplit=1)
+            if command.startswith("(") and command.endswith(")"):
+                return None  # ps substituted a short name for an unreadable command.
+            return "" if state.startswith("Z") else os.path.basename(command)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as cmdline:
             argv0 = cmdline.read().split(b"\0", 1)[0]
@@ -230,8 +248,8 @@ def process_basename(pid):
 
 
 def own_executable():
-    """Return this process's executable name as other registry readers will see it ("" without procfs)."""
-    return process_basename("self") or ""
+    """Return this process's executable name as other registry readers see it, or "" if unreadable."""
+    return process_basename(os.getpid()) or ""
 
 
 def _pid_alive(pid):
@@ -326,7 +344,7 @@ def read_exclusions(registry, own_pid):
     """Return every port in a live registration, deleting the registrations of dead owners.
 
     A registration is deleted only when its name does not encode a positive pid,
-    when that pid is dead, or when procfs shows the pid now runs a different
+    when that pid is dead, or when the OS shows the pid now runs a different
     program (the recorded ``executable`` and the running one both non-empty and
     different; an empty recorded or unreadable running name keeps it). Leftover
     ``.tmp`` files of dead pids are deleted too.
@@ -343,6 +361,8 @@ def read_exclusions(registry, own_pid):
     back. Must be called with the registry lock held.
     """
     excluded = set()
+    # One budget for all Darwin queries. The registry lock has no heartbeat.
+    deadline = time.monotonic() + PROCESS_QUERY_TIMEOUT_SECONDS
     for name in os.listdir(registry):
         path = os.path.join(registry, name)
         if name.endswith(REGISTRATION_SUFFIX + TEMPORARY_SUFFIX):
@@ -375,10 +395,10 @@ def read_exclusions(registry, own_pid):
             raise RegistrationUnreadableError(
                 f"the registration {path} of live pid {pid} is not valid (executable must be a string, ports "
                 "distinct integers in 1..65535); it is left in place and its ports are not handed out")
-        if not own:
-            running = process_basename(pid)
-            recorded = document["executable"]
-            if recorded and running and running != recorded:  # Either name empty or unreadable: cannot tell.
+        recorded = document["executable"]
+        if not own and recorded:
+            running = process_basename(pid, deadline)
+            if running and running != recorded:
                 _reap(path, f"pid {pid} now runs {running!r}, not {recorded!r}")
                 continue
         excluded.update(document["ports"])
@@ -552,6 +572,7 @@ def lease(count=LEASE_PORT_COUNT, environ=None):
     registry = registry_dir(environ)
     path = registration_path(registry, pid)
     lock = lock_path(registry, environ)
+    executable = own_executable()
     ephemeral = ephemeral_port_range()
     rejected = set()  # Ports of blocks this lease probed and found taken.
     claimed = None  # The block this lease registered and has not kept yet: being probed, or rejected.
@@ -577,7 +598,7 @@ def lease(count=LEASE_PORT_COUNT, environ=None):
                             f"{RESERVED_PORT_BAND} and the ephemeral range {ephemeral} "
                             f"({tried} blocks probed and taken)")
                     claimed = list(range(start, start + count))  # Set first: an interrupt here still releases it.
-                    _add_ports(path, claimed)
+                    _add_ports(path, claimed, executable)
                 if block_binds(claimed, pool):
                     block, claimed = claimed, None
                     return block, path
@@ -628,15 +649,15 @@ def _snapshot_exclusions(registry):
     return ports
 
 
-def _add_ports(path, ports):
+def _add_ports(path, ports, executable):
     """Add ``ports`` to this process's registration. Call under the lock.
 
     The file is re-read here, so ports another thread of this process added
     meanwhile are kept. The first write of the file replaces whatever a dead
     process with a recycled pid left (see :data:`_written_registrations`).
     """
-    current = [] if path not in _written_registrations else _registered_port_list(path)
-    write_registration(path, current + [port for port in ports if port not in current], own_executable())
+    current = [] if path not in _written_registrations else _own_registration(path)["ports"]
+    write_registration(path, current + [port for port in ports if port not in current], executable)
     _written_registrations.add(path)
 
 
@@ -653,9 +674,10 @@ def _remove_ports_locked(path, ports):
     file is deleted (the next claim of this process writes it afresh).
     """
     released = set(ports)
-    remaining = [port for port in _registered_port_list(path) if port not in released]
+    document = _own_registration(path)
+    remaining = [port for port in document["ports"] if port not in released]
     if remaining:
-        write_registration(path, remaining, own_executable())
+        write_registration(path, remaining, document["executable"])
     else:
         _remove(path)
         _written_registrations.discard(path)
@@ -688,6 +710,12 @@ def register_ports(ports, environ=None, on_wait=None):
     probed. Used to re-claim a saved set of ports (``tools/cluster_manager.py
     run``) and by the ``--register`` command.
     """
+    path, held, _ = _register_ports(ports, environ, on_wait)
+    return path, held
+
+
+def _register_ports(ports, environ=None, on_wait=None):
+    """Return the registration, other owners' ports and the exact identity written for the CLI."""
     problem = invalid_requested_ports(list(ports))
     if problem is not None:
         raise BindRegistryError(f"cannot register {list(ports)}: {problem}")
@@ -695,14 +723,15 @@ def register_ports(ports, environ=None, on_wait=None):
     pid = os.getpid()
     registry = registry_dir(environ)
     path = registration_path(registry, pid)
+    executable = own_executable()
     with RegistryLock(lock_path(registry, environ), on_wait=on_wait):
         held = read_exclusions(registry, pid)
-        mine = set(_registered_port_list(path)) if path in _written_registrations else set()
+        mine = set(_own_registration(path)["ports"]) if path in _written_registrations else set()
         conflicts = sorted((held - mine).intersection(ports))
         if conflicts:
             raise PortsHeldError(conflicts)
-        _add_ports(path, list(ports))
-    return path, held - mine
+        _add_ports(path, ports, executable)
+    return path, held - mine, executable
 
 
 class PortsHeldError(BindRegistryError):
@@ -713,15 +742,14 @@ class PortsHeldError(BindRegistryError):
         self.ports = ports
 
 
-def _registered_port_list(path):
-    """Return the ports a valid registration file holds, in file order (none when missing or invalid)."""
+def _own_registration(path):
+    """Preserve the recorded identity on partial release without another lookup under the lock."""
     try:
         with open(path, encoding="utf-8") as registration:
             document = json.load(registration)
     except (OSError, ValueError):
-        return []
-    document = _parse_registration(document)
-    return [] if document is None else document["ports"]
+        document = None
+    return _parse_registration(document) or {"executable": "", "ports": []}
 
 
 def format_lease(ports):
@@ -1025,7 +1053,8 @@ def register(argv):
         _report(f"{problem}; usage: bind_registry_register.py <port>...  (or bind_registry.py --register <port>...)")
         return USAGE_STATUS
     try:
-        path, held = register_ports(requested, on_wait=lambda: print(WAITING_FOR_LOCK_LINE, flush=True))
+        path, held, executable = _register_ports(
+            requested, on_wait=lambda: print(WAITING_FOR_LOCK_LINE, flush=True))
     except PortsHeldError as error:
         _report(str(error))
         return REGISTER_PORT_HELD_STATUS
@@ -1035,7 +1064,7 @@ def register(argv):
     except RegistrationUnreadableError as error:
         _report(str(error))
         return REGISTER_REGISTRATION_UNREADABLE_STATUS
-    print(json.dumps({"pid": os.getpid(), "executable": own_executable(), "registrationFile": path,
+    print(json.dumps({"pid": os.getpid(), "executable": executable, "registrationFile": path,
                       "lockDirectory": lock_path(registry_dir()), "registeredPorts": sorted(held)}), flush=True)
     sys.stdin.read()
     _remove(path)
