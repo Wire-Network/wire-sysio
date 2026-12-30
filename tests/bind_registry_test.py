@@ -46,7 +46,8 @@ GHOST_LEASE_DEADLINE_SECONDS = 10
 OUTLIVES_EVERY_WINDOW_SECONDS = 3600
 SIGKILL_WINDOW_SECONDS = 60
 HAS_PROCFS = os.path.isdir("/proc/self")
-procfs_only = unittest.skipUnless(HAS_PROCFS, "needs /proc (argv of other processes)")
+HAS_PROCESS_IDENTITY = HAS_PROCFS or sys.platform == "darwin"
+needs_process_identity = unittest.skipUnless(HAS_PROCESS_IDENTITY, "needs procfs or macOS ps")
 
 # Children that lease from a private registry fake the bind check, as this process does (see the module docstring).
 NO_PROBE_PRELUDE = (f"import sys; sys.path.insert(0, {TESTS_DIR!r}); import bind_registry; "
@@ -122,16 +123,15 @@ def fake_binds(port):
 def spawn_sleeper():
     """Start a live process whose argv[0] basename is "sleep".
 
-    With procfs, returns once its cmdline reads "sleep": Popen can return before exec sets up the new argv, and
-    until then the cmdline reads empty.
+    Wait for exec to finish before comparing a registration with the running program.
     """
     sleeper = subprocess.Popen(["sleep", "600"])
     deadline = time.monotonic() + CHILD_TIMEOUT_SECONDS
-    while HAS_PROCFS and bind_registry.process_basename(sleeper.pid) != "sleep":
+    while HAS_PROCESS_IDENTITY and bind_registry.process_basename(sleeper.pid) != "sleep":
         if time.monotonic() > deadline:
             sleeper.kill()
             sleeper.wait()
-            raise AssertionError(f"pid {sleeper.pid} never showed argv[0] 'sleep' in procfs")
+            raise AssertionError(f"pid {sleeper.pid} never showed executable 'sleep'")
         time.sleep(bind_registry.GROUP_POLL_SECONDS)
     return sleeper
 
@@ -176,6 +176,9 @@ class RegistryCase(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=CHILD_TIMEOUT_SECONDS)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream is not None:
+                    stream.close()
         bind_registry._written_registrations.clear()
         bind_registry._written_registrations.update(self.written_before)
         self.scratch.cleanup()
@@ -285,7 +288,7 @@ class Reading(RegistryCase):
         self.assertEqual(excluded, set())
         self.assertFalse(path.exists())
 
-    @procfs_only
+    @needs_process_identity
     def test_recycled_pid_is_removed(self):
         sleeper = spawn_sleeper()
         self.children.append(sleeper)
@@ -378,9 +381,18 @@ class Reading(RegistryCase):
         self.assertFalse(dead.exists())
         self.assertTrue(live.exists())
 
-    @procfs_only
+    def test_unavailable_darwin_identity_preserves_a_live_registration(self):
+        sleeper = spawn_sleeper()
+        self.children.append(sleeper)
+        path = self.write(f"{sleeper.pid}{REGISTRATION_SUFFIX}", {"executable": "prior", "ports": [20007]})
+        with unittest.mock.patch.object(bind_registry.sys, "platform", "darwin"), \
+                unittest.mock.patch.object(bind_registry.subprocess, "check_output", side_effect=OSError("no ps")):
+            self.assertEqual(self.exclusions()[0], {20007})
+        self.assertTrue(path.exists())
+
+    @needs_process_identity
     def test_zombie_owner_is_kept(self):
-        # A zombie's /proc/<pid>/cmdline reads back empty: the owner cannot be checked, so keep it (as Node does).
+        # A zombie has no verifiable executable, so keep the registration as Node does.
         zombie = subprocess.Popen(["true"])
         self.children.append(zombie)
         deadline = time.monotonic() + CHILD_TIMEOUT_SECONDS
@@ -1206,7 +1218,7 @@ class Register(RegistryCase):
         self.assertEqual(child.wait(timeout=CHILD_TIMEOUT_SECONDS), 0)
         self.assertFalse(Path(report["registrationFile"]).exists())
 
-    @procfs_only
+    @needs_process_identity
     def test_executable_form_owns_its_registration_in_request_order(self):
         script = str(Path(__file__).with_name("bind_registry_register.py"))
         child = subprocess.Popen([script, "20072", "20071"], env=self.child_env(), stdin=subprocess.PIPE,

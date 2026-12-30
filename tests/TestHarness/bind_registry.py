@@ -55,6 +55,7 @@ DEFAULT_TMPDIR = "/tmp"
 LOCK_KEY_HEX_CHARS = 16
 #: Largest value a pid_t (signed 32-bit) can hold; larger file-name pids are invalid.
 MAX_PID = 2**31 - 1
+PROCESS_QUERY_TIMEOUT_SECONDS = 2
 
 #: Agave validators bind this band whatever their flags say; never lease it (inclusive).
 RESERVED_PORT_BAND = (8000, 10000)
@@ -217,10 +218,22 @@ class RegistryLock:
 
 
 def process_basename(pid):
-    """Return the basename of a process's argv[0] from procfs, or None when unreadable.
+    """Match the Tools registry reader on Linux and macOS.
 
-    An empty string means procfs shows no argv (a zombie or kernel thread).
+    An empty name means a zombie or missing executable. An unreadable identity
+    returns None. Neither allows discarding a live registration.
     """
+    if sys.platform == "darwin":
+        # Keep comm last so ps prints the entire executable, including spaces.
+        try:
+            row = subprocess.check_output(
+                ["/bin/ps", "-ww", "-p", str(pid), "-o", "state=", "-o", "comm="],
+                timeout=PROCESS_QUERY_TIMEOUT_SECONDS, text=True, stderr=subprocess.DEVNULL,
+            )
+            state, command = row.strip().split(maxsplit=1)
+            return "" if state.startswith("Z") else os.path.basename(command)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as cmdline:
             argv0 = cmdline.read().split(b"\0", 1)[0]
@@ -230,8 +243,8 @@ def process_basename(pid):
 
 
 def own_executable():
-    """Return this process's executable name as other registry readers will see it ("" without procfs)."""
-    return process_basename("self") or ""
+    """Return this process's executable name as other registry readers see it, or "" if unreadable."""
+    return process_basename(os.getpid()) or ""
 
 
 def _pid_alive(pid):
@@ -326,7 +339,7 @@ def read_exclusions(registry, own_pid):
     """Return every port in a live registration, deleting the registrations of dead owners.
 
     A registration is deleted only when its name does not encode a positive pid,
-    when that pid is dead, or when procfs shows the pid now runs a different
+    when that pid is dead, or when the OS shows the pid now runs a different
     program (the recorded ``executable`` and the running one both non-empty and
     different; an empty recorded or unreadable running name keeps it). Leftover
     ``.tmp`` files of dead pids are deleted too.
