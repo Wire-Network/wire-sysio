@@ -29,7 +29,8 @@ namespace {
    packed_transaction make_signed_copy() {
       signed_transaction trx;
       trx.actions.emplace_back(action{{}, name{"test"_n}, name{"act"_n}, bytes{}});
-      trx.signatures.push_back(fc::crypto::private_key::generate().sign(trx.id()));
+      trx.signatures.push_back(
+         fc::crypto::private_key::generate().sign(trx.id(), fc::crypto::signing_purpose::transaction));
       return packed_transaction{trx};
    }
 

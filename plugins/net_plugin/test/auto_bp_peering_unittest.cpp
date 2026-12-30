@@ -902,7 +902,7 @@ struct gossip_fixture {
    void provide_signature(sysio::name producer, mock_net_plugin::sign_fn sign = {}) {
       const fc::crypto::private_key& key = peer_key(producer);
       if (!sign)
-         sign = [key](const fc::sha256& digest) { return key.sign(digest); };
+         sign = [key](const fc::sha256& digest) { return key.sign(digest, signing_purpose::message); };
       plugin.signature_providers[key.get_public_key()] = std::move(sign);
    }
 
@@ -1121,7 +1121,7 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_signing_failure) {
       { "no provider holds the key", {} },
       { "the provider throws", [](const fc::sha256&) -> fc::crypto::signature { throw std::runtime_error("failed"); } },
       { "no signature", [](const fc::sha256&) { return fc::crypto::signature{}; } },
-      { "not canonical", [&](const fc::sha256& digest) { return high_s_form(other_key.sign(digest)); } },
+      { "not canonical", [&](const fc::sha256& digest) { return high_s_form(other_key.sign(digest, signing_purpose::message)); } },
    };
    for (const auto& [failure, sign] : failures) {
       for (const sysio::name failing : accounts) { // each in turn, as the order they are signed for is unspecified
@@ -1182,7 +1182,7 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_signing_failure_of_one_endpoint) {
    f.provide_signature("prodt"_n, [&](const fc::sha256& digest) {
       FC_ASSERT(num_allowed > 0, "no more signatures");
       --num_allowed;
-      return key.sign(digest);
+      return key.sign(digest, signing_purpose::message);
    });
 
    // the initial message and two entries take three signatures
