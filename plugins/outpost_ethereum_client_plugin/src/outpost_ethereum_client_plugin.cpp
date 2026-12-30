@@ -267,6 +267,12 @@ fc::crypto::signature_provider_ptr resolve_signature_provider(
               chain::plugin_config_exception,
               "Outpost Ethereum client '{}' signature provider must use chain=ethereum and key-type=ethereum",
               client_id);
+   const bool can_sign = provider->private_key
+      ? provider->private_key->contains<fc::em::private_key_shim>()
+      : static_cast<bool>(provider->sign_keccak);
+   SYS_ASSERT(can_sign, chain::plugin_config_exception,
+              "Outpost Ethereum client '{}' signature provider requires a local EM key or a keccak signing function",
+              client_id);
    return provider;
 }
 

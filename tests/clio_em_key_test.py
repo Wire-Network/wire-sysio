@@ -250,13 +250,15 @@ def test_known_answer_vector():
 
 
 def test_purposes_are_separate():
-    """A signature recovers the key only for the purpose it was made for, and --purpose is required."""
+    """A signature recovers its key only for its own purpose, and --purpose requires a name."""
     assert recover_em_digest(KAT_SIG_EM["message"], KAT_DIGEST, "transaction") != KAT_PUB_EM
     assert recover_em_digest(KAT_SIG_EM["transaction"], KAT_DIGEST, "message") != KAT_PUB_EM
 
     clio("sign", "em_digest", KAT_DIGEST, "--private-key", KAT_PVT_EM, expect_fail=True)
     clio("sign", "em_digest_recover", KAT_SIG_EM["message"], KAT_DIGEST, expect_fail=True)
-    clio("sign", "em_digest", KAT_DIGEST, "--purpose", "block", "--private-key", KAT_PVT_EM, expect_fail=True)
+    for purpose in ("block", "0", "1"):
+        clio("sign", "em_digest", KAT_DIGEST, "--purpose", purpose, "--private-key", KAT_PVT_EM, expect_fail=True)
+        clio("sign", "em_digest_recover", KAT_SIG_EM["message"], KAT_DIGEST, "--purpose", purpose, expect_fail=True)
 
 
 def test_recover_is_digest_bound():

@@ -1925,15 +1925,14 @@ fc::sha256 parse_sha256_hex(std::string text) {
 /// Add the required `--purpose` option of the `sign` commands that work on a digest: `transaction` or `message`.
 void add_signing_purpose_option(CLI::App* cmd, fc::crypto::signing_purpose& purpose) {
    using fc::crypto::signing_purpose;
-   const std::map<std::string, signing_purpose> purposes{
-      {std::string{magic_enum::enum_name(signing_purpose::transaction)}, signing_purpose::transaction},
-      {std::string{magic_enum::enum_name(signing_purpose::message)}, signing_purpose::message}};
-   cmd->add_option(
-         "--purpose", purpose,
+   constexpr auto names = magic_enum::enum_names<signing_purpose>();
+   cmd->add_option_function<std::string>(
+         "--purpose",
+         [&purpose](const std::string& name) { purpose = magic_enum::enum_cast<signing_purpose>(name).value(); },
          localized("What the signature is for: 'transaction' for a transaction's signing digest, 'message' for "
                    "any other digest, such as one a contract checks"))
       ->required()
-      ->transform(CLI::CheckedTransformer(purposes));
+      ->check(CLI::IsMember(std::vector<std::string>(names.begin(), names.end())));
 }
 
 /// `sign em_digest`: sign a 32-byte sha256 digest with an EM key as nodeop checks it for the given purpose.

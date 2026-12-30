@@ -1650,6 +1650,22 @@ BOOST_AUTO_TEST_CASE(startup_rejects_named_signer_with_wrong_key_type) {
    }), sysio::chain::plugin_config_exception);
 }
 
+/// A KIOD provider can sign WIRE digests with an EM key, but cannot sign Ethereum transactions.
+BOOST_AUTO_TEST_CASE(startup_rejects_named_signer_without_ethereum_transaction_signing) {
+   auto rpc_server = chain_id_rpc_server();
+   const auto provider = "signer-a,ethereum,ethereum," + std::string(latest_slot_test_public_key) +
+                         ",KIOD:" + rpc_server.url() + "/v1/wallet/sign_digest";
+   BOOST_CHECK_EXCEPTION(initialize_outpost_plugin({
+      "--signature-provider", provider,
+      "--outpost-ethereum-client", "client-a,signer-a," + rpc_server.url() + ",31337",
+   }), sysio::chain::plugin_config_exception, [](const auto& e) {
+      const auto message = e.top_message();
+      return message.find("client-a") != std::string::npos &&
+             message.find("local EM key or a keccak signing function") != std::string::npos;
+   });
+   BOOST_CHECK_EQUAL(rpc_server.requests.load(), 0u);
+}
+
 /// An RPC URL the transport cannot use is refused at startup, naming the client but not echoing the URL, with or
 /// without a configured chain id.
 BOOST_AUTO_TEST_CASE(startup_rejects_unsupported_rpc_url_without_echoing_it) {
