@@ -413,8 +413,8 @@ class Reading(RegistryCase):
             raise subprocess.TimeoutExpired(command, timeout)
 
         ports = list(range(20100, 20116))
-        paths = [self.write(f"{port}{REGISTRATION_SUFFIX}", {"executable": "sleep", "ports": [port]})
-                 for port in ports]
+        paths = [self.write(f"{pid}{REGISTRATION_SUFFIX}", {"executable": "sleep", "ports": [port]})
+                 for pid, port in enumerate(ports, start=os.getpid() + 1)]
         with unittest.mock.patch.object(bind_registry.sys, "platform", "darwin"), \
                 unittest.mock.patch.object(bind_registry, "_pid_alive", return_value=True), \
                 unittest.mock.patch.object(bind_registry, "own_executable", return_value="Python"), \
