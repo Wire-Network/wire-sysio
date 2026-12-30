@@ -16,29 +16,19 @@ namespace fc {
       void pack( Stream& s, const boost::container::vector<T, A>& value ) {
          FC_ASSERT( value.size() <= MAX_NUM_ARRAY_ELEMENTS );
          pack( s, unsigned_int((uint32_t)value.size()) );
-         if( !std::is_fundamental<T>::value ) {
-            for( const auto& item : value ) {
-               pack( s, item );
-            }
-         } else if( value.size() ) {
-            s.write( (const char*)value.data(), value.size() );
+         for( const auto& item : value ) {
+            pack( s, item );
          }
       }
 
-      /// Bound eager allocation for nonfundamental vectors while retaining the existing fundamental decoder.
+      /// Decode vector elements with bounded eager allocation.
       template<typename Stream, typename T, typename A>
       void unpack( Stream& s, boost::container::vector<T, A>& value ) {
          unsigned_int size;
          unpack( s, size );
          FC_ASSERT( size.value <= MAX_NUM_ARRAY_ELEMENTS );
          value.clear();
-         if constexpr (!std::is_fundamental_v<T>)
-            detail::unpack_sequence(s, value, size.value, [&](auto& item) { unpack(s, item); });
-         else {
-            value.resize( size.value );
-            if( value.size() )
-               s.read( (char*)value.data(), value.size() );
-         }
+         detail::unpack_sequence(s, value, size.value, [&](auto& item) { unpack(s, item); });
       }
 
       template<typename Stream, typename A>

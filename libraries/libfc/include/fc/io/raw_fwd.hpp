@@ -113,6 +113,8 @@ namespace fc {
 
     template<typename Stream, typename T> inline void pack( Stream& s, const std::vector<T>& v );
     template<typename Stream, typename T> inline void unpack( Stream& s, std::vector<T>& v );
+    template<typename Stream, typename Sequence>
+    inline void unpack_bounded( Stream& s, Sequence& v, uint32_t max_size );
 
     template<typename Stream> inline void pack( Stream& s, const signed_int& v );
     template<typename Stream> inline void unpack( Stream& s, signed_int& vi );

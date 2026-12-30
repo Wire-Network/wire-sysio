@@ -24,8 +24,11 @@ namespace fc {
  * @param T type stored in Container, must provide ==
  * @param SizeType numeric type used for index into diff_result, for non-unique Containers a larger type may be required
  * @param Container container type for ordered diff and for diff_result
+ * @param MaxSize most elements a diffed Container holds, so also the most indexes a diff_result removes or inserts;
+ *        unpacking a diff_result with more is rejected
  */
-template <typename T, typename SizeType = size_t, template<typename Y, typename...> typename Container = std::vector>
+template <typename T, typename SizeType = size_t, template<typename Y, typename...> typename Container = std::vector,
+          uint32_t MaxSize = MAX_NUM_ARRAY_ELEMENTS>
 requires std::equality_comparable<T>
          && std::random_access_iterator<typename Container<T>::iterator>
          && std::is_unsigned_v<SizeType>
@@ -37,6 +40,8 @@ public:
    using container_size_type = typename Container<T>::size_type;
 
    struct diff_result {
+      static constexpr uint32_t          max_sequence_size = MaxSize; ///< enforced by fc::raw::unpack
+
       Container<SizeType>                remove_indexes;
       Container<std::pair<SizeType, T>>  insert_indexes;
 

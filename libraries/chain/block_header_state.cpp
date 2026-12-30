@@ -317,6 +317,19 @@ void evaluate_proposer_policies_for_promotion(const block_header_state& prev,
    }
 }
 
+/// Applies a header's policy diff to the last proposed policy. Rejects a diff that inserts an invalid finalizer key, does
+/// not apply, or does not produce a valid policy: assembly only makes diffs to policies that validate() accepted.
+template <typename Policy, typename PolicyDiff>
+Policy apply_policy_diff(const Policy& last_proposed, const PolicyDiff& diff, std::string_view kind) {
+   try {
+      Policy result = last_proposed.apply_diff(diff);
+      result.validate();
+      return result;
+   } catch (const fc::exception& e) {
+      SYS_THROW(invalid_block_header_extension, "new {} policy is invalid: {}", kind, e.top_message());
+   }
+}
+
 // -------------------------------------------------------------------------------------------------
 // `finish_next` updates the next `block_header_state` according to the header's direct finality
 // fields and any remaining header extensions (protocol_features).
@@ -328,6 +341,7 @@ void finish_next(const block_header_state& prev,
                  block_header_state& next_header_state,
                  vector<digest_type> new_protocol_feature_activations,
                  const block_ref& parent_block_ref,
+                 std::optional<finalizer_policy> assembled_finalizer_policy, // the policy assembly made its diff to
                  bool log) { // only log on assembled blocks, to avoid double logging
    // activated protocol features
    // ---------------------------
@@ -360,7 +374,7 @@ void finish_next(const block_header_state& prev,
       SYS_ASSERT(diff.version == next_version, invalid_block_header_extension,
                  "new proposer policy version {} is not the next version {}", diff.version, next_version);
       next_header_state.latest_proposed_proposer_policy =
-         std::make_shared<proposer_policy>(last_proposed.apply_diff(diff));
+         std::make_shared<proposer_policy>(apply_policy_diff(last_proposed, diff, "proposer"));
    }
 
    // finality_core
@@ -394,7 +408,13 @@ void finish_next(const block_header_state& prev,
       SYS_ASSERT(diff.generation == prev.finalizer_policy_generation + 1, invalid_block_header_extension,
                  "new finalizer policy generation {} is not the next generation after {}",
                  diff.generation, prev.finalizer_policy_generation);
-      new_finalizer_policy = prev.get_last_proposed_finalizer_policy().apply_diff(diff);
+      const finalizer_policy& last_proposed = prev.get_last_proposed_finalizer_policy();
+      if (assembled_finalizer_policy) { // its keys are already checked; applying the diff would check them again
+         assert(last_proposed.apply_diff(diff) == *assembled_finalizer_policy);
+         new_finalizer_policy = std::move(*assembled_finalizer_policy);
+      } else {
+         new_finalizer_policy = apply_policy_diff(last_proposed, diff, "finalizer");
+      }
 
       // a new `finalizer_policy` was proposed in this block, and is present in the header for this new block.
       // Add this new proposal to the `proposed_finalizer_policies` which tracks the in-flight proposals.
@@ -498,7 +518,8 @@ block_header_state block_header_state::next(block_header_state_input& input, con
       );
    }
 
-   finish_next(*this, next_header_state, std::move(input.new_protocol_feature_activations), parent_block_ref, true);
+   finish_next(*this, next_header_state, std::move(input.new_protocol_feature_activations), parent_block_ref,
+               std::move(input.new_finalizer_policy), true);
 
    return next_header_state;
 }
@@ -543,7 +564,7 @@ block_header_state block_header_state::next(const signed_block_header& h, valida
               no_finality_tree_associated, h.finality_mroot.empty(),
               next_core_metadata.latest_qc_claim_block_num);
 
-   finish_next(*this, next_header_state, std::move(new_protocol_feature_activations), parent_block_ref, false);
+   finish_next(*this, next_header_state, std::move(new_protocol_feature_activations), parent_block_ref, {}, false);
 
    return next_header_state;
 }

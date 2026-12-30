@@ -9,11 +9,15 @@
 
 namespace sysio::chain {
 
-   using finalizers_differ = fc::ordered_diff<finalizer_authority, uint16_t>;
+   using finalizers_differ = fc::ordered_diff<finalizer_authority, uint16_t, std::vector, config::max_finalizers>;
    // Verify finalizers_differ::size_type can represent all index values in the
    // diff between two policies that could each hold up to max_finalizers entries.
    static_assert(std::numeric_limits<finalizers_differ::size_type>::max() >= config::max_finalizers - 1);
-   using finalizers_diff_t = finalizers_differ::diff_result;
+
+   /// The diff of a block header. Its keys are unchecked until finalizer_policy::apply_diff(), so that unpacking a header
+   /// does not check them.
+   using finalizers_diff_t = fc::ordered_diff<finalizer_authority_with_unchecked_key, uint16_t, std::vector,
+                                              config::max_finalizers>::diff_result;
 
    struct finalizer_policy_diff {
       uint32_t                         generation = 0; ///< sequentially incrementing version number
@@ -27,19 +31,28 @@ namespace sysio::chain {
       std::vector<finalizer_authority> finalizers;     ///< Instant Finality voter set
 
       finalizer_policy_diff create_diff(const finalizer_policy& target) const {
-         return {.generation = target.generation,
-                 .threshold = target.threshold,
-                 .finalizers_diff = finalizers_differ::diff(finalizers, target.finalizers)};
+         finalizers_differ::diff_result diff = finalizers_differ::diff(finalizers, target.finalizers);
+         finalizer_policy_diff result{.generation = target.generation,
+                                      .threshold = target.threshold,
+                                      .finalizers_diff = {.remove_indexes = std::move(diff.remove_indexes)}};
+         result.finalizers_diff.insert_indexes.reserve(diff.insert_indexes.size());
+         for (const auto& [index, finalizer] : diff.insert_indexes)
+            result.finalizers_diff.insert_indexes.emplace_back(index, finalizer);
+         return result;
       }
 
-      template <typename X>
-      requires std::same_as<std::decay_t<X>, finalizer_policy_diff>
-      [[nodiscard]] finalizer_policy apply_diff(X&& diff) const {
+      /// @throws fc::exception if an inserted key is not a valid BLS public key, or an index is out of order or range
+      [[nodiscard]] finalizer_policy apply_diff(const finalizer_policy_diff& diff) const {
+         finalizers_differ::diff_result checked{.remove_indexes = diff.finalizers_diff.remove_indexes};
+         checked.insert_indexes.reserve(diff.finalizers_diff.insert_indexes.size());
+         for (const auto& [index, finalizer] : diff.finalizers_diff.insert_indexes)
+            checked.insert_indexes.emplace_back(index, finalizer.check_key());
+
          finalizer_policy result;
          result.generation = diff.generation;
          result.threshold = diff.threshold;
-         auto copy = finalizers;
-         result.finalizers = finalizers_differ::apply_diff(std::move(copy), std::forward<X>(diff).finalizers_diff);
+         std::vector<finalizer_authority> copy = finalizers;
+         result.finalizers = finalizers_differ::apply_diff(std::move(copy), std::move(checked));
          return result;
       }
 

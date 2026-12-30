@@ -337,7 +337,12 @@ namespace fc {
           // are typically set only in the constructor, but because of the `reflect` and `raw`
           // interfaces, we have to create the object first and then populate the members.
           // -------------------------------------------------------------------------------------
-          fc::raw::unpack( s, const_cast<std::remove_const_t<T>&>(this->obj.*p) );
+          auto& member = const_cast<std::remove_const_t<T>&>(this->obj.*p);
+          // A class that declares max_sequence_size has only vector or deque members, each of at most that many elements.
+          if constexpr( requires { Class::max_sequence_size; } )
+            fc::raw::unpack_bounded( s, member, Class::max_sequence_size );
+          else
+            fc::raw::unpack( s, member );
         } FC_RETHROW_EXCEPTIONS( warn, "Error unpacking field {}", name ) }
 
         private:
@@ -531,9 +536,7 @@ namespace fc {
     /// Decode deque elements in place with bounded eager allocation.
     template<typename Stream, typename T>
     inline void unpack( Stream& s, std::deque<T>& value ) {
-      unsigned_int size; fc::raw::unpack( s, size );
-      FC_ASSERT( size.value <= MAX_NUM_ARRAY_ELEMENTS );
-      detail::unpack_sequence(s, value, size.value, [&](auto& item) { fc::raw::unpack(s, item); });
+      fc::raw::unpack_bounded( s, value, MAX_NUM_ARRAY_ELEMENTS );
     }
 
     template<typename Stream, typename T, typename... U>
@@ -548,10 +551,7 @@ namespace fc {
     /// Decode deque elements in place with bounded eager allocation.
     template<typename Stream, typename T, typename... U>
     inline void unpack( Stream& s, boost::container::deque<T, U...>& value ) {
-       unsigned_int size;
-       fc::raw::unpack( s, size );
-       FC_ASSERT( size.value <= MAX_NUM_ARRAY_ELEMENTS );
-       detail::unpack_sequence(s, value, size.value, [&](auto& item) { fc::raw::unpack(s, item); });
+       fc::raw::unpack_bounded( s, value, MAX_NUM_ARRAY_ELEMENTS );
     }
 
     template<typename Stream>
@@ -610,8 +610,14 @@ namespace fc {
     /// Decode vector elements in place with bounded eager allocation.
     template<typename Stream, typename T>
     inline void unpack( Stream& s, std::vector<T>& value ) {
+      fc::raw::unpack_bounded( s, value, MAX_NUM_ARRAY_ELEMENTS );
+    }
+
+    /// Decode a vector or deque of at most max_size elements; a longer one is rejected before any element is decoded.
+    template<typename Stream, typename Sequence>
+    inline void unpack_bounded( Stream& s, Sequence& value, uint32_t max_size ) {
       unsigned_int size; fc::raw::unpack( s, size );
-      FC_ASSERT( size.value <= MAX_NUM_ARRAY_ELEMENTS );
+      FC_ASSERT( size.value <= max_size, "sequence size {} exceeds the maximum {}", size.value, max_size );
       detail::unpack_sequence(s, value, size.value, [&](auto& item) { fc::raw::unpack(s, item); });
     }
 

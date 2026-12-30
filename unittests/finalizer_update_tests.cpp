@@ -76,7 +76,7 @@ BOOST_AUTO_TEST_CASE(savanna_set_finalizer_multiple_test) { try {
       // each set_finalizer_policy in this test removes one and adds one
       BOOST_TEST(fin_policy_diff->finalizers_diff.remove_indexes.size() == 1);
       BOOST_TEST_REQUIRE(fin_policy_diff->finalizers_diff.insert_indexes.size() == 1);
-      BOOST_TEST(fin_policy_diff->finalizers_diff.insert_indexes[0].second.public_key == key);
+      BOOST_TEST(fin_policy_diff->finalizers_diff.insert_indexes[0].second.check_key().public_key == key);
    };
 
    // Create finalizer keys

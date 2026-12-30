@@ -32,6 +32,14 @@ struct raw_counted_element {
 };
 FC_REFLECT(raw_counted_element, (value))
 
+/// Vector members limited to max_sequence_size elements when unpacked.
+struct raw_bounded_vectors {
+   static constexpr uint32_t max_sequence_size = 3;
+   std::vector<uint16_t>            first;
+   std::vector<raw_counted_element> second;
+};
+FC_REFLECT(raw_bounded_vectors, (first)(second))
+
 /// Only value is serialized; decoding into existing sequence elements must retain the other member.
 struct raw_reused_element {
    uint32_t value = 0;
@@ -61,6 +69,29 @@ struct raw_read_count_stream {
    bool remaining() const { return input.remaining(); }
 };
 
+namespace raw_adl_test {
+   template<bool Reflected>
+   struct entry {
+      uint32_t number = 0;
+      bool operator==(const entry&) const = default;
+   };
+
+   template<typename Stream, bool Reflected>
+   void pack(Stream& stream, const entry<Reflected>& value) {
+      fc::raw::pack(stream, fc::unsigned_int(value.number));
+   }
+
+   template<typename Stream, bool Reflected>
+   void unpack(Stream& stream, entry<Reflected>& value) {
+      fc::unsigned_int number;
+      fc::raw::unpack(stream, number);
+      value.number = number.value;
+   }
+
+   using reflected_entry = entry<true>;
+}
+FC_REFLECT(raw_adl_test::reflected_entry, (number))
+
 BOOST_AUTO_TEST_SUITE(raw_test_suite)
 
 /// Truncated element counts must not construct an entire sequence before reading its first element.
@@ -78,6 +109,67 @@ BOOST_AUTO_TEST_CASE(sequence_allocation_follows_decoding) {
    check.template operator()<std::deque<raw_counted_element>>();
    check.template operator()<boost::container::vector<raw_counted_element>>();
    check.template operator()<boost::container::deque<raw_counted_element>>();
+}
+
+/// A class that declares max_sequence_size unpacks vectors of up to that size; a longer one is rejected before any of
+/// its elements is constructed.
+BOOST_AUTO_TEST_CASE(max_sequence_size_bounds_members) {
+   constexpr uint32_t limit = raw_bounded_vectors::max_sequence_size;
+   const auto too_long = [](const fc::exception& e) {
+      return e.to_detail_string().find("sequence size 4 exceeds the maximum 3") != std::string::npos;
+   };
+
+   raw_bounded_vectors value{std::vector<uint16_t>(limit), std::vector<raw_counted_element>(limit)};
+   const auto at_limit = raw::unpack<raw_bounded_vectors>(raw::pack(value));
+   BOOST_CHECK_EQUAL(at_limit.first.size(), limit);
+   BOOST_CHECK_EQUAL(at_limit.second.size(), limit);
+
+   value.second.emplace_back();
+   const auto packed_second = raw::pack(value);
+   raw_counted_element::constructions = 0;
+   BOOST_CHECK_EXCEPTION(raw::unpack<raw_bounded_vectors>(packed_second), fc::exception, too_long);
+   BOOST_CHECK_EQUAL(raw_counted_element::constructions, 0u);
+
+   value.first.emplace_back();
+   BOOST_CHECK_EXCEPTION(raw::unpack<raw_bounded_vectors>(raw::pack(value)), fc::exception, too_long);
+}
+
+/// A Boost vector packs as a std::vector does, whatever the size of its elements.
+BOOST_AUTO_TEST_CASE(boost_vector_packs_as_std_vector) {
+   const auto check = []<typename T>(std::initializer_list<T> elements) {
+      const boost::container::vector<T> value(elements);
+      const std::vector<char> packed = raw::pack(value);
+      BOOST_CHECK(packed == raw::pack(std::vector<T>(elements)));
+      BOOST_CHECK(raw::unpack<boost::container::vector<T>>(packed) == value);
+   };
+   check.template operator()<uint8_t>({1, 2, 255});
+   check.template operator()<uint16_t>({1, 2, 300});
+   check.template operator()<uint64_t>({1, uint64_t{1} << 40});
+   check.template operator()<std::string>({"one", "two"});
+}
+
+// A Boost vector must use the custom element reader paired with its custom writer,
+// even when reflection provides a different fixed-width encoding for the same element.
+BOOST_AUTO_TEST_CASE(boost_vector_preserves_element_adl) {
+   const auto check = []<bool Reflected>() {
+      using items = boost::container::vector<raw_adl_test::entry<Reflected>>;
+      const items input{{1}, {300}};
+      auto packed = raw::pack(input);
+      const uint32_t following = 0x12345678;
+      const auto tail = raw::pack(following);
+      packed.insert(packed.end(), tail.begin(), tail.end());
+
+      datastream<const char*> stream(packed.data(), packed.size());
+      items output;
+      raw::unpack(stream, output);
+      BOOST_CHECK(output == input);
+      uint32_t decoded_following = 0;
+      raw::unpack(stream, decoded_following);
+      BOOST_CHECK_EQUAL(decoded_following, following);
+      BOOST_CHECK_EQUAL(stream.remaining(), 0u);
+   };
+   check.template operator()<true>();
+   check.template operator()<false>();
 }
 
 /// A forged byte count on both bounded and unknown-length streams allocates at most one chunk before failing.

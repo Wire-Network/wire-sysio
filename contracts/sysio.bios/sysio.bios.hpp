@@ -123,9 +123,6 @@ namespace sysiobios {
       SYSLIB_SERIALIZE(finalizer_authority, (description)(weight)(public_key)(pop))
    };
 
-   constexpr size_t max_finalizers = 64*1024;
-   constexpr size_t max_finalizer_description_size = 256;
-
    /**
     * finalizer_policy
     *
