@@ -82,7 +82,7 @@ signature_provider_ptr local_signer() {
    provider->key_name     = "request-shape-signer";
    provider->public_key   = key.get_public_key();
    provider->private_key  = key;
-   provider->sign         = [key](const fc::sha256& digest) { return key.sign(digest); };
+   provider->sign         = make_local_sign_fn(key);
    return provider;
 }
 

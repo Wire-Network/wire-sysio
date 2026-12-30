@@ -1,12 +1,10 @@
 /// Unit tests for `sysio::opp::depot::authex_link`, the host-side builder of the `sysio.authex::createlink`
 /// ownership proof that clio's `system createlink` and the contract tests share.
 ///
-/// The expected values are known answers from an implementation independent of libfc: Python's `cryptography`
-/// package for Ed25519 (deterministic, so the whole Solana signature is pinned) and a reference keccak-256 for the
-/// Ethereum digest. The Ethereum signature itself is not pinned here: libfc's EIP-191 signer has its own
-/// known-answer test against eth_account (tests/clio_em_key_test.py), so this test checks that the signature
-/// recovers to the key over the pinned digest. Whether the contract accepts these proofs is covered by
-/// contracts/tests/sysio.authex_tests.cpp, which signs through the same helper.
+/// The expected values are known answers from implementations independent of libfc: Python's `cryptography` package for
+/// Ed25519 and ethers 6.15 for Ethereum. Both sign deterministically, so the whole signatures are pinned. Whether the
+/// contract accepts these proofs is covered by contracts/tests/sysio.authex_tests.cpp, which signs through the same
+/// helper.
 ///
 /// Vectors (regenerate only deliberately, from the reference implementation):
 ///   account "alice", nonce 1767225600000 (2026-01-01T00:00:00Z)
@@ -28,6 +26,7 @@
 
 namespace authex_link = sysio::opp::depot::authex_link;
 namespace types = sysio::opp::types;
+using fc::crypto::signing_purpose;
 
 BOOST_AUTO_TEST_SUITE(authex_link_tests)
 
@@ -44,13 +43,16 @@ constexpr std::string_view ed_message =
    "PUB_ED_9C6hybhQ6Aycep9jaUnP6uL9ZYvDjUp1aSkFWPUFJtpj|alice|3|1767225600000|0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|createlink auth v2";
 constexpr std::string_view ed_digest = "44314e78742c314a605752256f742f26622f746b362a4a275a3b4e2f552d5266";
 constexpr std::string_view ed_signature =
-   "SIG_ED_ivgGc8ismkQ6a83ZZQbDcigJvHZd8vpuDcjDsQUAGXeBtpAozKtetUCZA74SFE13DhzMD5F8dT7Pj4UvLDU8v1BKo69i7CZocmPU4Qh"
-   "aQaLUvdssuEcZ4GX8ARM5KGVaATR";
+   "SIG_ED_ivgGc8ismkQ6a83ZZQbDcigJvHZd8vpuDcjDsQUAGXe8qg1LKVZwVyrYZtLH1fjSgsj4FY7RuhUNVSoph1yXhedo1ASHfa99w4YQhuC2"
+   "hpBjTxrbUqQMpA2z6rQqE9G21pF";
 
 constexpr std::string_view em_private = "PVT_EM_0x4646464646464646464646464646464646464646464646464646464646464646";
 constexpr std::string_view em_message =
    "PUB_EM_024bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb493382|alice|2|1767225600000|0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|createlink auth v2";
 constexpr std::string_view em_digest = "9200d3bf28ddf5917976be86e1d8e84cae0bf87e88ac0fa75f0e10002350aa78";
+constexpr std::string_view em_signature =
+   "SIG_EM_0x18326dc43f563767c1acc0b7028a09c8ebbeb18df73e9d3b8b63f0788c8a1c87"
+   "5ec732ac2ac29c55cd9056270fb563f564b7fd6be44fe7c7de6e2c34ea3d5b4f1c";
 /// The EM key written with the WIRE chain kind: a pairing the contract refuses, which tests still need to build.
 constexpr std::string_view em_wire_message =
    "PUB_EM_024bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb493382|alice|1|1767225600000|0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef|createlink auth v2";
@@ -127,11 +129,16 @@ BOOST_AUTO_TEST_CASE(ed_signature_matches_the_reference_wallet) {
    BOOST_CHECK_EQUAL(std::string{ed_signature}, signature.to_string({}, true));
 }
 
+BOOST_AUTO_TEST_CASE(em_signature_matches_the_reference_wallet) {
+   const auto signature = authex_link::sign(parse_private(em_private), account, nonce, wire_chain_id);
+   BOOST_CHECK_EQUAL(std::string{em_signature}, signature.to_string({}, true));
+}
+
 BOOST_AUTO_TEST_CASE(ed_signature_verifies_over_the_digest) {
    const auto priv      = parse_private(ed_private);
    const auto signature = authex_link::sign(priv, account, nonce, wire_chain_id);
    const auto digest    = authex_link::signing_digest(ed_message, priv.get_public_key());
-   const auto recovered = fc::crypto::public_key::recover(signature, digest);
+   const auto recovered = fc::crypto::public_key::recover(signature, digest, signing_purpose::message);
    BOOST_CHECK(recovered == priv.get_public_key());
 }
 
@@ -139,7 +146,7 @@ BOOST_AUTO_TEST_CASE(em_signature_recovers_the_key_over_the_digest) {
    const auto priv      = parse_private(em_private);
    const auto signature = authex_link::sign(priv, account, nonce, wire_chain_id);
    const auto digest    = authex_link::signing_digest(em_message, priv.get_public_key());
-   const auto recovered = fc::crypto::public_key::recover(signature, digest);
+   const auto recovered = fc::crypto::public_key::recover(signature, digest, signing_purpose::message);
    BOOST_CHECK(recovered == priv.get_public_key());
 }
 

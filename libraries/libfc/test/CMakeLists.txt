@@ -10,6 +10,7 @@ add_executable( test_fc
         crypto/test_k1_recover.cpp
         crypto/test_modular_arithmetic.cpp
         crypto/test_signature_provider.cpp
+        crypto/test_signing_text.cpp
         crypto/test_webauthn.cpp
         io/test_cfile.cpp
         io/test_atomic_file.cpp

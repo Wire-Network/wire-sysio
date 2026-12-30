@@ -24,9 +24,10 @@ Inputs may be unaligned. There are no type
 tags, embedded public keys, packed records, or encoded message lengths.
 
 The message is neither hex-encoded nor prehashed. This is plain Ed25519, not
-Ed25519ph or Ed25519ctx. The existing `recover_key` API retains its signature
-format and ASCII-hex digest behavior. Both verification paths use the same raw
-helper and libsodium initialization.
+Ed25519ph or Ed25519ctx. `recover_key` instead takes a signature with an embedded
+public key and checks it over the digest's `WIRE message` text (see
+[What a key signs](key-formats.md#what-a-key-signs)). Both verification paths use
+the same raw helper and libsodium initialization.
 
 The import is available to every action through the genesis whitelist.
 

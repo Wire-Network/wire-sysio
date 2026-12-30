@@ -19,6 +19,7 @@ using namespace sysio::chain;
 using namespace sysio::testing;
 using fc::crypto::private_key;
 using fc::crypto::public_key;
+using fc::crypto::signing_purpose;
 
 namespace {
 
@@ -205,7 +206,7 @@ BOOST_FIXTURE_TEST_CASE(ed_sig_recovery_works, sig_fixture) {
    trx.expiration = fc::time_point_sec(fc::time_point::now() + fc::seconds(3600));
 
    auto digest = trx.sig_digest(chain_id);
-   trx.signatures.emplace_back(ed_priv.sign(digest));
+   trx.signatures.emplace_back(ed_priv.sign(digest, signing_purpose::transaction));
 
    boost::container::flat_set<public_key> keys;
    trx.get_signature_keys(chain_id,
@@ -229,8 +230,8 @@ BOOST_FIXTURE_TEST_CASE(mixed_k1_and_ed_sigs, sig_fixture) {
    trx.expiration = fc::time_point_sec(fc::time_point::now() + fc::seconds(3600));
 
    auto digest = trx.sig_digest(chain_id);
-   trx.signatures.emplace_back(k1_priv.sign(digest));
-   trx.signatures.emplace_back(ed_priv.sign(digest));
+   trx.signatures.emplace_back(k1_priv.sign(digest, signing_purpose::transaction));
+   trx.signatures.emplace_back(ed_priv.sign(digest, signing_purpose::transaction));
 
    boost::container::flat_set<public_key> keys;
    trx.get_signature_keys(chain_id,
@@ -243,6 +244,34 @@ BOOST_FIXTURE_TEST_CASE(mixed_k1_and_ed_sigs, sig_fixture) {
    BOOST_CHECK(keys.count(ed_pub) == 1);
 }
 
+/// 8b. EM and ED keys authorize a transaction only with a signature made for signing_purpose::transaction
+BOOST_AUTO_TEST_CASE(wallet_keys_authorize_only_as_transactions) try {
+   const std::map<account_name, private_key> signers{
+      {"emsigner"_n, private_key::generate(private_key::key_type::em)},
+      {"edsigner"_n, private_key::generate(private_key::key_type::ed)},
+   };
+   validating_tester chain;
+   for (const auto& [account, key] : signers) {
+      chain.create_account(account);
+      chain.set_authority(account, config::active_name, authority(key.get_public_key()));
+   }
+   chain.produce_block();
+
+   for (const auto& [account, key] : signers) {
+      signed_transaction trx;
+      trx.actions.emplace_back(vector<permission_level>{{account, config::active_name}}, config::system_account_name,
+                               reqauth_action, fc::raw::pack(account));
+      chain.set_transaction_headers(trx);
+      const digest_type digest = trx.sig_digest(chain.get_chain_id());
+
+      trx.signatures = {key.sign(digest, signing_purpose::message)};
+      BOOST_CHECK_THROW(chain.push_transaction(trx), fc::exception);
+
+      trx.signatures = {key.sign(digest, signing_purpose::transaction)};
+      BOOST_CHECK(chain.push_transaction(trx)->receipt);
+   }
+} FC_LOG_AND_RETHROW()
+
 /// 9. ED sig with corrupted embedded pubkey is rejected
 BOOST_FIXTURE_TEST_CASE(ed_sig_corrupted_pubkey_rejected, sig_fixture) {
    auto ed_priv = private_key::generate(private_key::key_type::ed);
@@ -252,7 +281,7 @@ BOOST_FIXTURE_TEST_CASE(ed_sig_corrupted_pubkey_rejected, sig_fixture) {
    trx.expiration = fc::time_point_sec(fc::time_point::now() + fc::seconds(3600));
 
    auto digest = trx.sig_digest(chain_id);
-   auto sig = ed_priv.sign(digest);
+   auto sig = ed_priv.sign(digest, signing_purpose::transaction);
 
    // Corrupt the embedded pubkey bytes (first 32 bytes of ED sig data)
    auto packed = fc::raw::pack(sig);
@@ -340,11 +369,11 @@ BOOST_AUTO_TEST_CASE(trx_extension_rejected_on_push) {
 BOOST_AUTO_TEST_CASE(recovered_keys_dedup_in_set) try {
    auto priv = fc::crypto::private_key::generate();
    auto digest = fc::sha256::hash("hello world");
-   auto sig = priv.sign(digest);
+   auto sig = priv.sign(digest, signing_purpose::message);
 
    // Two fresh recover calls with the same inputs should yield the same public_key_type.
-   auto pk1 = fc::crypto::public_key::recover(sig, digest);
-   auto pk2 = fc::crypto::public_key::recover(sig, digest);
+   auto pk1 = fc::crypto::public_key::recover(sig, digest, signing_purpose::message);
+   auto pk2 = fc::crypto::public_key::recover(sig, digest, signing_purpose::message);
    BOOST_CHECK(pk1 == pk2);
 
    // Insertion into std::set should collapse them.
@@ -360,7 +389,7 @@ BOOST_AUTO_TEST_CASE(recovered_keys_dedup_in_set) try {
    std::vector<fc::crypto::signature> sigs{sig, sig};
    std::set<fc::crypto::public_key> keys2;
    for (const auto& s : sigs) {
-      auto [iter, inserted] = keys2.emplace(fc::crypto::public_key::recover(s, digest));
+      auto [iter, inserted] = keys2.emplace(fc::crypto::public_key::recover(s, digest, signing_purpose::message));
       (void)iter; (void)inserted;
    }
    BOOST_REQUIRE_EQUAL(keys2.size(), 1u);
@@ -411,7 +440,8 @@ BOOST_FIXTURE_TEST_CASE(block_with_webauthn_signature_over_variable_size_limit_r
    for (const transaction_receipt& receipt : oversized->transactions)
       receipt_digests.emplace_back(receipt.digest());
    oversized->transaction_mroot   = calculate_merkle(receipt_digests);
-   oversized->producer_signatures = {get_private_key(oversized->producer, "active").sign(oversized->calculate_id())};
+   oversized->producer_signatures = {
+      get_private_key(oversized->producer, "active").sign(oversized->calculate_id(), signing_purpose::message)};
 
    BOOST_CHECK_THROW(validate_push_block(signed_block::create_signed_block(std::move(oversized))),
                      sig_variable_size_limit_exception);

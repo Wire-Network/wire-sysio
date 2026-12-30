@@ -89,6 +89,7 @@ BOOST_AUTO_TEST_CASE(create_provider_ethereum_kms_spec_routes_through_parser) {
    BOOST_TEST((provider->target_chain == chain_kind_ethereum));
    BOOST_TEST((provider->key_type == chain_key_type_ethereum));
    BOOST_CHECK(static_cast<bool>(provider->sign));
+   BOOST_CHECK(static_cast<bool>(provider->sign_keccak));
    // KMS-backed providers carry no local private key.
    BOOST_CHECK(!provider->private_key.has_value());
 }

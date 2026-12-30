@@ -175,10 +175,9 @@ signature_provider_ptr make_recording_signer(std::atomic<size_t>& sign_count) {
    provider->key_name = "recording-signer";
    provider->public_key = private_key.get_public_key();
    provider->private_key.reset();
-   provider->sign = [ethereum_key, &sign_count](const fc::sha256& digest) {
+   provider->sign_keccak = [ethereum_key, &sign_count](const fc::crypto::keccak256& digest) {
       ++sign_count;
-      const fc::crypto::keccak256 ethereum_digest{digest.str()};
-      return signature(signature::storage_type(ethereum_key.sign_keccak256(ethereum_digest)));
+      return signature(signature::storage_type(ethereum_key.sign_keccak256(digest)));
    };
    return provider;
 }

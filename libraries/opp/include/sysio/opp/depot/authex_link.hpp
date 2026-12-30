@@ -27,11 +27,12 @@
  * - `<nonce>` is milliseconds since the Unix epoch. The contract accepts it only when it is at or before the
  *   head block time and at most `nonce_max_age_ms` older.
  *
- * What the key signs depends on its curve, and matches what the external wallet produces:
- * - EM: the 32-byte keccak256 of the message. fc's EM signer wraps those bytes in the EIP-191 personal_sign
- *   envelope, as MetaMask's `personal_sign` does.
- * - ED: sha256 of the message with every byte mapped into printable ASCII (`byte % 94 + 33`). fc's ED signer
- *   signs the lowercase hex of those 32 bytes, as a Solana wallet's `signMessage` does over that hex text.
+ * The digest depends on the key's curve:
+ * - EM: keccak256 of the message.
+ * - ED: sha256 of the message with every byte mapped into printable ASCII (`byte % 94 + 33`).
+ *
+ * The key signs the digest's `fc::crypto::signing_text` for `signing_purpose::message`, as the external wallet does:
+ * MetaMask's `personal_sign` for EM, a Solana wallet's `signMessage` for ED.
  *
  * Keep in lockstep with `authex::createlink` in `contracts/sysio.authex/src/sysio.authex.cpp`, and with
  * `prepareCreateLink` / `createLinkSigningPayload` in wire-libraries-ts `packages/sdk-core`.
@@ -92,8 +93,7 @@ std::string build_message(const fc::crypto::public_key& key, std::string_view ac
                           uint64_t nonce, const fc::sha256& wire_chain_id);
 
 /**
- * The 32 bytes an external key of this type signs for `message`: keccak256 for EM, the printable-mapped sha256
- * for ED. fc's EM and ED signers add the wallet envelope (EIP-191, or the hex text) on top.
+ * The digest an external key of this type signs for `message`: keccak256 for EM, the printable-mapped sha256 for ED.
  *
  * @throws fc::invalid_arg_exception for a key that is neither EM nor ED.
  */

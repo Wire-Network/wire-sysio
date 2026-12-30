@@ -536,7 +536,7 @@ namespace {
          std::vector<signature_type> result;
          result.reserve(signing_keys.size());
          for (const auto& k: signing_keys)
-             result.emplace_back(k.sign(d));
+             result.emplace_back(k.sign(d, fc::crypto::signing_purpose::message));
 
          return result;
       } );

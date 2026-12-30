@@ -53,6 +53,7 @@
 #include <sysio/signature_provider_aws/test/env_fixtures.hpp>
 #include <sysio/signature_provider_kms_plugin/kms_signature_provider.hpp>
 
+using fc::crypto::signing_purpose;
 using sysio::sigprov::kms::kms_key_ref;
 using sysio::sigprov::kms::parse_kms_spec;
 namespace sigaws = sysio::sigprov::aws;
@@ -1084,10 +1085,10 @@ BOOST_AUTO_TEST_CASE(kms_signer_signs_wire_k1) {
          BOOST_CHECK_NO_THROW(kms.warm_up());
 
          const fc::sha256            digest = fc::sha256::hash(std::string{"wire-k1-trx-digest"});
-         const fc::crypto::signature sig    = kms.sign(digest);
+         const fc::crypto::signature sig    = kms.sign(digest, signing_purpose::transaction);
 
          BOOST_REQUIRE(sig.contains<fc::ecc::signature_shim>());
-         BOOST_CHECK(fc::crypto::public_key::recover(sig, digest) == expected);
+         BOOST_CHECK(fc::crypto::public_key::recover(sig, digest, signing_purpose::transaction) == expected);
          // libsecp256k1 signs deterministically, so the KMS path must reproduce the local K1 signature exactly.
          BOOST_CHECK(sig.get<fc::ecc::signature_shim>().serialize() == priv.sign_compact(digest));
 
@@ -1104,7 +1105,7 @@ BOOST_AUTO_TEST_CASE(kms_signer_signs_wire_k1) {
 }
 
 BOOST_AUTO_TEST_CASE(kms_signer_signs_ethereum_through_eth_client_signer) {
-   // The Ethereum caller hands the closure a keccak digest and self-verifies the first signature.
+   // The Ethereum caller hands `sign_keccak` a keccak digest and self-verifies the first signature.
    const fc::ecc::private_key                  priv     = fc::ecc::private_key::generate();
    const std::shared_ptr<local_key_kms_client> client   = std::make_shared<local_key_kms_client>(priv);
    const fc::crypto::public_key                expected = ethereum_public_key(priv);
@@ -1112,7 +1113,8 @@ BOOST_AUTO_TEST_CASE(kms_signer_signs_ethereum_through_eth_client_signer) {
    const sysio::sigprov::kms::kms_signer kms = sysio::sigprov::kms::make_kms_signature_provider(
       client, "alias/eth", fc::crypto::chain_key_type_ethereum, expected);
    const fc::crypto::signature_provider_t provider{fc::crypto::chain_kind_ethereum, fc::crypto::chain_key_type_ethereum,
-                                                   "kms-eth", expected, std::nullopt, kms.sign};
+                                                   "kms-eth", expected, std::nullopt, kms.sign, kms.sign_raw,
+                                                   kms.sign_keccak};
 
    const std::string                  payload = "rlp-encoded-ethereum-transaction";
    const std::span<const uint8_t>     bytes{reinterpret_cast<const uint8_t*>(payload.data()), payload.size()};
@@ -1127,6 +1129,25 @@ BOOST_AUTO_TEST_CASE(kms_signer_signs_ethereum_through_eth_client_signer) {
    BOOST_CHECK_EQUAL(client->sign_calls, 1);
 }
 
+BOOST_AUTO_TEST_CASE(kms_signer_ethereum_digest_sign_matches_local_key) {
+   // `sign` signs a digest's signing_text for the purpose, as a local Ethereum key does.
+   const fc::ecc::private_key                  priv     = fc::ecc::private_key::generate();
+   const std::shared_ptr<local_key_kms_client> client   = std::make_shared<local_key_kms_client>(priv);
+   const fc::crypto::public_key                expected = ethereum_public_key(priv);
+   const sysio::sigprov::kms::kms_signer kms = sysio::sigprov::kms::make_kms_signature_provider(
+      client, "alias/eth", fc::crypto::chain_key_type_ethereum, expected);
+
+   const fc::sha256 digest = fc::sha256::hash(std::string{"wire-em-digest"});
+   for (const signing_purpose purpose : {signing_purpose::transaction, signing_purpose::message}) {
+      const fc::crypto::signature sig = kms.sign(digest, purpose);
+      BOOST_CHECK(fc::crypto::public_key::recover(sig, digest, purpose) == expected);
+      const fc::crypto::keccak256 signed_hash = fc::crypto::ethereum::hash_signing_text(purpose, digest);
+      BOOST_CHECK(std::ranges::equal(client->last_message, signed_hash.to_uint8_span()));
+   }
+   BOOST_CHECK(fc::crypto::public_key::recover(kms.sign(digest, signing_purpose::message), digest,
+                                               signing_purpose::transaction) != expected);
+}
+
 BOOST_AUTO_TEST_CASE(kms_signer_rejects_mismatched_pin_before_sign) {
    const fc::ecc::private_key                  held   = fc::ecc::private_key::generate();
    const fc::ecc::private_key                  pinned = fc::ecc::private_key::generate();
@@ -1136,7 +1157,8 @@ BOOST_AUTO_TEST_CASE(kms_signer_rejects_mismatched_pin_before_sign) {
       client, "alias/wire-k1", fc::crypto::chain_key_type_wire, wire_k1_public_key(pinned));
 
    BOOST_CHECK_THROW(kms.warm_up(), sysio::chain::plugin_config_exception);
-   BOOST_CHECK_THROW(kms.sign(fc::sha256::hash(std::string{"never-signed"})), sysio::chain::plugin_config_exception);
+   BOOST_CHECK_THROW(kms.sign(fc::sha256::hash(std::string{"never-signed"}), signing_purpose::transaction),
+                     sysio::chain::plugin_config_exception);
    // A failed pin is not cached: each attempt fetches the key again, and no Sign is ever sent.
    BOOST_CHECK_EQUAL(client->get_public_key_calls, 2);
    BOOST_CHECK_EQUAL(client->sign_calls, 0);
@@ -1153,7 +1175,8 @@ BOOST_AUTO_TEST_CASE(kms_signer_retries_pin_after_transient_failure) {
 
    BOOST_CHECK_THROW(kms.warm_up(), sysio::chain::signing_transient_exception);
    const fc::sha256 digest = fc::sha256::hash(std::string{"after-throttle"});
-   BOOST_CHECK(fc::crypto::public_key::recover(kms.sign(digest), digest) == expected);
+   BOOST_CHECK(fc::crypto::public_key::recover(kms.sign(digest, signing_purpose::transaction), digest,
+                                               signing_purpose::transaction) == expected);
    BOOST_CHECK_EQUAL(client->get_public_key_calls, 2);
    BOOST_CHECK_EQUAL(client->sign_calls, 1);
 }
@@ -1167,11 +1190,11 @@ BOOST_AUTO_TEST_CASE(kms_signer_classifies_sign_errors) {
 
    client->sign_error = Aws::Client::AWSError<Aws::KMS::KMSErrors>(
       Aws::KMS::KMSErrors::THROTTLING, "ThrottlingException", "Rate exceeded", /* isRetryable */ true);
-   BOOST_CHECK_THROW(kms.sign(digest), sysio::chain::signing_transient_exception);
+   BOOST_CHECK_THROW(kms.sign(digest, signing_purpose::transaction), sysio::chain::signing_transient_exception);
 
    client->sign_error = Aws::Client::AWSError<Aws::KMS::KMSErrors>(
       Aws::KMS::KMSErrors::DISABLED, "DisabledException", "Key is disabled", /* isRetryable */ false);
-   BOOST_CHECK_THROW(kms.sign(digest), sysio::chain::plugin_config_exception);
+   BOOST_CHECK_THROW(kms.sign(digest, signing_purpose::transaction), sysio::chain::plugin_config_exception);
    BOOST_CHECK_EQUAL(client->sign_calls, 2);
 }
 
@@ -1182,7 +1205,8 @@ BOOST_AUTO_TEST_CASE(kms_signer_rejects_malformed_der) {
    const sysio::sigprov::kms::kms_signer kms          = sysio::sigprov::kms::make_kms_signature_provider(
       client, "alias/wire-k1", fc::crypto::chain_key_type_wire, wire_k1_public_key(priv));
 
-   BOOST_CHECK_THROW(kms.sign(fc::sha256::hash(std::string{"bad-der"})), sysio::chain::plugin_config_exception);
+   BOOST_CHECK_THROW(kms.sign(fc::sha256::hash(std::string{"bad-der"}), signing_purpose::transaction),
+                     sysio::chain::plugin_config_exception);
 }
 
 BOOST_AUTO_TEST_CASE(kms_signer_signs_solana_through_sol_client_signer) {
@@ -1216,16 +1240,19 @@ BOOST_AUTO_TEST_CASE(kms_signer_signs_solana_through_sol_client_signer) {
 }
 
 BOOST_AUTO_TEST_CASE(kms_signer_ed25519_digest_sign_matches_local_key) {
-   // `sign` signs a digest's hex, as a local Ed25519 key's `sign_sha256` does.
+   // `sign` signs a digest's signing_text for the purpose, as a local Ed25519 key does.
    const fc::crypto::ed::private_key_shim         key    = generate_ed25519_key();
    const std::shared_ptr<local_ed25519_kms_client> client = std::make_shared<local_ed25519_kms_client>(key);
    const sysio::sigprov::kms::kms_signer kms = sysio::sigprov::kms::make_kms_signature_provider(
       client, "alias/sol", fc::crypto::chain_key_type_solana, solana_public_key(key));
 
-   const fc::sha256            digest = fc::sha256::hash(std::string{"ed25519-digest"});
-   const fc::crypto::signature sig    = kms.sign(digest);
-   BOOST_REQUIRE(sig.contains<fc::crypto::ed::signature_shim>());
-   BOOST_CHECK(sig.get<fc::crypto::ed::signature_shim>()._data == key.sign_sha256(digest)._data);
+   const fc::sha256 digest = fc::sha256::hash(std::string{"ed25519-digest"});
+   for (const signing_purpose purpose : {signing_purpose::transaction, signing_purpose::message}) {
+      const fc::crypto::signature sig = kms.sign(digest, purpose);
+      BOOST_REQUIRE(sig.contains<fc::crypto::ed::signature_shim>());
+      BOOST_CHECK(sig.get<fc::crypto::ed::signature_shim>()._data == key.sign_sha256(digest, purpose)._data);
+      BOOST_CHECK(fc::crypto::public_key::recover(sig, digest, purpose) == solana_public_key(key));
+   }
 }
 
 BOOST_AUTO_TEST_CASE(kms_signer_ed25519_rejects_mismatched_pin_before_sign) {
@@ -1318,7 +1345,8 @@ BOOST_AUTO_TEST_CASE(kms_signer_rejects_signature_from_another_key_after_pinning
    BOOST_CHECK_NO_THROW(kms.warm_up());
 
    client->sign_with = fc::ecc::private_key::generate();
-   BOOST_CHECK_THROW(kms.sign(fc::sha256::hash(std::string{"re-pointed"})), sysio::chain::plugin_config_exception);
+   BOOST_CHECK_THROW(kms.sign(fc::sha256::hash(std::string{"re-pointed"}), signing_purpose::transaction),
+                     sysio::chain::plugin_config_exception);
    BOOST_CHECK_EQUAL(client->sign_calls, 1);
 }
 
@@ -1368,13 +1396,7 @@ BOOST_AUTO_TEST_CASE(kms_live_sign_round_trip) {
    // log entries are recognisable across runs.
    const auto keccak = fc::crypto::keccak256::hash(std::string{"wire-sysio kms live test 2026"});
 
-   // chain::digest_type is fc::sha256 -- a 32-byte holder. We copy the
-   // keccak256 bytes verbatim because KMS treats the message as opaque
-   // when MessageType=DIGEST.
-   sysio::chain::digest_type chain_digest;
-   std::memcpy(chain_digest.data(), keccak.data(), 32);
-
-   const auto sig = kms.sign(chain_digest);
+   const auto sig = kms.sign_keccak(keccak);
 
    const auto& em_sig    = sig.get<fc::em::signature_shim>();
    const auto  recovered = em_sig.recover_eth(keccak).unwrapped();
@@ -1387,7 +1409,8 @@ BOOST_AUTO_TEST_CASE(kms_live_sign_round_trip) {
       sysio::sigprov::kms::make_kms_signature_provider(ref, fc::crypto::chain_key_type_wire, k1_pub);
    BOOST_CHECK_NO_THROW(k1.warm_up());
    const fc::sha256 wire_digest = fc::sha256::hash(std::string{"wire-sysio kms live k1 test 2026"});
-   BOOST_CHECK(fc::crypto::public_key::recover(k1.sign(wire_digest), wire_digest) == k1_pub);
+   BOOST_CHECK(fc::crypto::public_key::recover(k1.sign(wire_digest, signing_purpose::transaction), wire_digest,
+                                               signing_purpose::transaction) == k1_pub);
 }
 
 // ---------------------------------------------------------------------------

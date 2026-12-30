@@ -25,7 +25,8 @@ namespace detail {
       std::set<public_key_type> keys;
 
       for (const auto& s : producer_signatures) {
-         auto [iter, inserted] = keys.emplace(fc::crypto::public_key::recover(s, block_id));
+         auto [iter, inserted] =
+            keys.emplace(fc::crypto::public_key::recover(s, block_id, fc::crypto::signing_purpose::message));
          SYS_ASSERT(inserted, wrong_signing_key, "block signed by same key twice: {}", fc::json::to_log_string(*iter));
          SYS_ASSERT(iter->contains_type(key_type::k1, key_type::r1), unactivated_key_type, "Block signed with invalid key type, only R1 & K1 allowed");
       }

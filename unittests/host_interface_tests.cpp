@@ -862,10 +862,40 @@ BOOST_FIXTURE_TEST_CASE(short_buffers_receive_the_prefix, host_tester) { try {
    });
 } FC_LOG_AND_RETHROW() }
 
+// recover_key and assert_recover_key accept an EM or ED signature made for signing_purpose::message only.
+BOOST_FIXTURE_TEST_CASE(recover_key_checks_wallet_signatures_as_messages, host_tester) { try {
+   using fc::crypto::private_key;
+   using fc::crypto::signing_purpose;
+   const digest_type digest = digest_type::hash(std::string("wallet signature"));
+
+   test_utils::with_interface(*this, make_transaction(contract), [&](webassembly::interface& host, auto&) {
+      const span<const char> digest_bytes{digest.data(), digest.data_size()};
+      for (const private_key::key_type type : {private_key::key_type::em, private_key::key_type::ed}) {
+         const private_key key         = private_key::generate(type);
+         const bytes       expected    = fc::raw::pack(key.get_public_key());
+         const bytes       message     = fc::raw::pack(key.sign(digest, signing_purpose::message));
+         const bytes       transaction = fc::raw::pack(key.sign(digest, signing_purpose::transaction));
+
+         bytes recovered(expected.size());
+         BOOST_REQUIRE_EQUAL(host.recover_key(digest_bytes, message, recovered), static_cast<int32_t>(expected.size()));
+         BOOST_CHECK(recovered == expected);
+         BOOST_CHECK_NO_THROW(host.assert_recover_key(digest_bytes, message, expected));
+
+         // Over another text an EM signature recovers another key, and an ED signature does not verify.
+         recovered.assign(expected.size(), 0);
+         const int32_t result = host.recover_key(digest_bytes, transaction, recovered);
+         BOOST_CHECK(recovered != expected);
+         if (type == private_key::key_type::ed) BOOST_CHECK_EQUAL(result, -1);
+         BOOST_CHECK_THROW(host.assert_recover_key(digest_bytes, transaction, expected), fc::exception);
+      }
+   });
+} FC_LOG_AND_RETHROW() }
+
 // recover_key and get_action write nothing when they return -1.
 BOOST_FIXTURE_TEST_CASE(failed_readers_write_nothing, host_tester) { try {
    const digest_type digest    = digest_type::hash(std::string("failed readers"));
-   const bytes       signature = fc::raw::pack(get_private_key(alice, "active").sign(digest));
+   const bytes       signature =
+      fc::raw::pack(get_private_key(alice, "active").sign(digest, fc::crypto::signing_purpose::message));
    const auto        edited    = [&](size_t at, char value) {
       bytes result = signature;
       result[at]   = value;

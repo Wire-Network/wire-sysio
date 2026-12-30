@@ -2284,7 +2284,7 @@ struct batch_operator_plugin::impl {
          trx = built_future.get();
       }
       if (!trx) return push_outcome::unconfirmed;
-      trx->trx.signatures.push_back(by.provider->sign(trx->digest));
+      trx->trx.signatures.push_back(by.provider->sign(trx->digest, fc::crypto::signing_purpose::transaction));
       const fc::time_point_sec expiration = trx->trx.expiration;
 
       fc::variant packed_var;

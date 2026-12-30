@@ -21,6 +21,8 @@ using namespace appbase;
  *   - `signer`: the signing closure (required).
  *   - `raw_signer`: raw-message signing for a remote Ed25519 key, which signs whole Solana messages rather
  *     than digests; empty otherwise. Becomes the provider's `sign_raw`.
+ *   - `keccak_signer`: keccak-digest signing for a remote Ethereum key; empty otherwise. Becomes the provider's
+ *     `sign_keccak`.
  *   - `private_key`: a local private key, if the scheme exposes one
  *     (e.g. `KEY:`); empty for remote signers (`KIOD:`, `KMS:`, ...).
  *   - `startup_probe`: an optional one-shot callback the plugin runs from
@@ -32,6 +34,7 @@ using namespace appbase;
 struct provider_spec_result {
    fc::crypto::sign_fn                    signer;
    fc::crypto::sign_raw_fn                raw_signer;     ///< empty unless the key is a remote Ed25519 key
+   fc::crypto::sign_keccak_fn             keccak_signer;  ///< empty unless the key is a remote Ethereum key
    std::optional<fc::crypto::private_key> private_key;
    std::function<void()>                  startup_probe;  ///< empty if not applicable
 };

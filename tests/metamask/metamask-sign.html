@@ -25,9 +25,9 @@
 <h1>Wire transaction signing harness for Metamask</h1>
 <p class="note">
 Connect Metamask, paste a 32-byte transaction sig-digest (sha256 of the trx),
-and click Sign. The signature is produced via <code>personal_sign</code> which
-applies the EIP-191 prefix exactly the way Wire's
-<code>signature_shim::recover()</code> expects.
+and click Sign. Metamask shows and signs (<code>personal_sign</code>) the text
+"WIRE transaction", a line feed and the digest as 64 lowercase hex characters,
+which is what nodeop checks a transaction signature over.
 The page also outputs the Wire-formatted <code>SIG_EM_...</code> /
 <code>PUB_EM_...</code> values you'll paste into <code>push_metamask_trx.py</code>.
 </p>
@@ -156,14 +156,14 @@ document.getElementById('sign').addEventListener('click', async () => {
     if (!signer) throw new Error('connect Metamask first');
     let digestHex = digestInput.startsWith('0x') ? digestInput : '0x' + digestInput;
     if (digestHex.length !== 66) throw new Error('digest must be 32 bytes (64 hex chars + 0x)');
-    const digestBytes = hexToBytes(digestHex);
-    // ethers.signMessage(Uint8Array) -> applies EIP-191 personal_sign prefix.
-    const sigHex = await signer.signMessage(digestBytes);
+    // Mirrors fc::crypto::signing_text for a transaction; signMessage(string) signs its UTF-8 bytes with personal_sign.
+    const signingText = 'WIRE transaction\n' + ethers.hexlify(hexToBytes(digestHex)).slice(2);
+    const sigHex = await signer.signMessage(signingText);
     const sigBytes = hexToBytes(sigHex);
     if (sigBytes.length !== 65) throw new Error('unexpected signature length ' + sigBytes.length);
 
     // Local ecRecover to surface the pubkey (Metamask only returns the address).
-    const hashedMsg = ethers.hashMessage(digestBytes);
+    const hashedMsg = ethers.hashMessage(signingText);
     const recoveredPubUncompressed = ethers.SigningKey.recoverPublicKey(hashedMsg, sigHex);
     const pubBytes = hexToBytes(recoveredPubUncompressed);
     // ethers.computeAddress accepts the uncompressed pubkey hex directly.

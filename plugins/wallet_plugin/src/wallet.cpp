@@ -175,11 +175,12 @@ public:
       return try_get_private_key(pubkey);
    }
 
-   std::optional<signature_type> try_sign_digest(const digest_type digest, const public_key_type public_key) {
+   std::optional<signature_type> try_sign_digest(const digest_type digest, const public_key_type public_key,
+                                                 fc::crypto::signing_purpose purpose) {
       auto it = _keys.find(public_key);
       if (it == _keys.end())
          return std::optional<signature_type>();
-      return it->second.sign(digest);
+      return it->second.sign(digest, purpose);
    }
 
    private_key_type get_private_key(const string& key_name) const {
@@ -536,8 +537,9 @@ private_key_type soft_wallet::get_private_key(string key_name) const {
    return my->get_private_key(key_name);
 }
 
-std::optional<signature_type> soft_wallet::try_sign_digest(const digest_type digest, const public_key_type public_key) {
-   return my->try_sign_digest(digest, public_key);
+std::optional<signature_type> soft_wallet::try_sign_digest(const digest_type digest, const public_key_type public_key,
+                                                           fc::crypto::signing_purpose purpose) {
+   return my->try_sign_digest(digest, public_key, purpose);
 }
 
 void soft_wallet::set_wallet_filename(string wallet_filename) {

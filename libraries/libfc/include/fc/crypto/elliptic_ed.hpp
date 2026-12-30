@@ -7,6 +7,7 @@
 #include <ostream>               // for std::ostream
 #include <sodium.h>              // for ED25519 methods
 #include <fc/crypto/sha256.hpp>
+#include <fc/crypto/signing_text.hpp>
 #include <fc/crypto/base58.hpp>
 #include <fc/io/raw.hpp>         // for fc::raw::pack/unpack
 #include <fc/io/datastream.hpp>  // for fc::datastream
@@ -98,10 +99,11 @@ struct signature_shim {
    }
 
    using public_key_type = public_key_shim;
-   public_key_shim recover(const sha256& digest) const;
+   /// The embedded public key, once the signature verifies over the digest's `signing_text`; throws when it does not.
+   public_key_shim recover(const sha256& digest, signing_purpose purpose) const;
 
-   /// Verify the ASCII-hex digest through the shared raw verifier, preserving transaction signature semantics.
-   bool verify(const sha256& digest, const public_key_shim& pub) const;
+   /// Verify the detached portion of this signature over the digest's `signing_text`.
+   bool verify(const sha256& digest, const public_key_shim& pub, signing_purpose purpose) const;
    /// Verify unchanged Solana message bytes using the detached portion of this signature.
    bool verify_solana(const uint8_t* data, size_t len, const public_key_shim& pub) const;
 
@@ -138,7 +140,8 @@ struct private_key_shim {
    static private_key_shim generate();
    public_key_shim get_public_key() const;
 
-   signature_shim  sign_sha256(const sha256& digest) const;
+   /// Sign the digest's `signing_text`, as a Solana wallet's signMessage does.
+   signature_shim  sign_sha256(const sha256& digest, signing_purpose purpose) const;
 
    /**
     * Sign raw bytes directly without any transformation (no hex encoding).
@@ -182,12 +185,6 @@ bool is_zero(const public_key_shim& pk);
  * small-order (torsion) points still count as on-curve.
  */
 bool is_on_curve(const public_key_shim& pk);
-
-/**
- * The message an Ed25519 key signs for a 256-bit digest: the digest's lowercase hex, the payload Phantom wallets
- * sign. `private_key_shim::sign_sha256` and `signature_shim::verify` use it, and so must a remote Ed25519 signer.
- */
-std::string digest_signing_message(const sha256& digest);
 
 }}} // namespace fc::crypto::ed
 

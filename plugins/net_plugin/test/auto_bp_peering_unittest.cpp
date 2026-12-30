@@ -46,6 +46,7 @@ struct mock_connection {
 
 using namespace sysio::chain::literals;
 using namespace std::literals::string_literals;
+using fc::crypto::signing_purpose;
 
 struct mock_connections_manager {
    uint32_t                     max_client_count = 0;
@@ -460,7 +461,8 @@ sysio::gossip_bp_peers_message::signed_bp_peer gossip_peer(sysio::name producer,
    peer.cached_bp_peer_info.emplace(std::move(server_endpoint), std::move(outbound_ip_address),
                                     sysio::block_timestamp_type{});
    peer.bp_peer_info = fc::raw::pack(*peer.cached_bp_peer_info);
-   peer.sig = fc::crypto::private_key::generate().sign(peer.digest(sysio::chain_id_type::empty_chain_id()));
+   peer.sig = fc::crypto::private_key::generate().sign(peer.digest(sysio::chain_id_type::empty_chain_id()),
+                                                       signing_purpose::message);
    return peer;
 }
 
@@ -885,14 +887,14 @@ struct gossip_fixture {
       signed_bp_peer peer{{ .producer_name = producer }};
       peer.cached_bp_peer_info.emplace(host + ":" + port, outbound_ip_address, expiration);
       peer.bp_peer_info = fc::raw::pack(*peer.cached_bp_peer_info);
-      peer.sig = peer_key(producer).sign(peer.digest(plugin.chain_id));
+      peer.sig = peer_key(producer).sign(peer.digest(plugin.chain_id), signing_purpose::message);
       return peer;
    }
 
    /// @return the signed initial entry of producer, which has no peer info
    signed_bp_peer initial_entry(sysio::name producer) {
       signed_bp_peer peer{{ .producer_name = producer }};
-      peer.sig = peer_key(producer).sign(peer.digest(plugin.chain_id));
+      peer.sig = peer_key(producer).sign(peer.digest(plugin.chain_id), signing_purpose::message);
       return peer;
    }
 
@@ -900,7 +902,7 @@ struct gossip_fixture {
    void provide_signature(sysio::name producer, mock_net_plugin::sign_fn sign = {}) {
       const fc::crypto::private_key& key = peer_key(producer);
       if (!sign)
-         sign = [key](const fc::sha256& digest) { return key.sign(digest); };
+         sign = [key](const fc::sha256& digest) { return key.sign(digest, signing_purpose::message); };
       plugin.signature_providers[key.get_public_key()] = std::move(sign);
    }
 
@@ -989,7 +991,8 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_non_canonical_signature_rejected) {
 
    // each other form of the signature recovers the producer's key, and is refused
    for (const fc::crypto::signature& form : { high_s_form(peer.sig), uncompressed_header_form(peer.sig) }) {
-      BOOST_REQUIRE(fc::crypto::public_key::recover(form, peer.digest(f.plugin.chain_id)) == key);
+      BOOST_REQUIRE(fc::crypto::public_key::recover(form, peer.digest(f.plugin.chain_id), signing_purpose::message) ==
+                    key);
       signed_bp_peer forged = peer;
       forged.sig = form;
       BOOST_CHECK(!f.valid({ forged }));
@@ -1118,7 +1121,7 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_signing_failure) {
       { "no provider holds the key", {} },
       { "the provider throws", [](const fc::sha256&) -> fc::crypto::signature { throw std::runtime_error("failed"); } },
       { "no signature", [](const fc::sha256&) { return fc::crypto::signature{}; } },
-      { "not canonical", [&](const fc::sha256& digest) { return high_s_form(other_key.sign(digest)); } },
+      { "not canonical", [&](const fc::sha256& digest) { return high_s_form(other_key.sign(digest, signing_purpose::message)); } },
    };
    for (const auto& [failure, sign] : failures) {
       for (const sysio::name failing : accounts) { // each in turn, as the order they are signed for is unspecified
@@ -1179,7 +1182,7 @@ BOOST_AUTO_TEST_CASE(test_gossip_bp_signing_failure_of_one_endpoint) {
    f.provide_signature("prodt"_n, [&](const fc::sha256& digest) {
       FC_ASSERT(num_allowed > 0, "no more signatures");
       --num_allowed;
-      return key.sign(digest);
+      return key.sign(digest, signing_purpose::message);
    });
 
    // the initial message and two entries take three signatures
@@ -1438,7 +1441,7 @@ BOOST_AUTO_TEST_CASE(test_bp_peer_info_v2) {
       sysio::gossip_bp_peers_message msg;
       sysio::gossip_bp_peers_message::signed_bp_peer peer{{.version = 2, .producer_name = sysio::name("producer")}};
       peer.bp_peer_info = fc::raw::pack(v2);
-      peer.sig = pk.sign(peer.digest(chain_id));
+      peer.sig = pk.sign(peer.digest(chain_id), signing_purpose::message);
       msg.peers.emplace_back(peer);
       packed_msg = fc::raw::pack(msg);
    }
@@ -1448,7 +1451,8 @@ BOOST_AUTO_TEST_CASE(test_bp_peer_info_v2) {
    auto& peer = msg.peers[0];
 
    // verify v1 can process data
-   fc::crypto::public_key v1k = fc::crypto::public_key::recover(peer.sig, peer.digest(chain_id));
+   fc::crypto::public_key v1k =
+      fc::crypto::public_key::recover(peer.sig, peer.digest(chain_id), signing_purpose::message);
    BOOST_TEST(v1k == public_key);
    BOOST_TEST(peer.version.value == 2u);
    BOOST_TEST(peer.producer_name == sysio::name("producer"));
@@ -1460,7 +1464,8 @@ BOOST_AUTO_TEST_CASE(test_bp_peer_info_v2) {
    BOOST_TEST(v1.expiration == sysio::block_timestamp_type{7});
 
    // verify v2 can process data
-   fc::crypto::public_key v2k = fc::crypto::public_key::recover(peer.sig, peer.digest(chain_id));
+   fc::crypto::public_key v2k =
+      fc::crypto::public_key::recover(peer.sig, peer.digest(chain_id), signing_purpose::message);
    BOOST_TEST(v2k == public_key);
 
    bp_peer_info_v2 v2b = fc::raw::unpack<bp_peer_info_v2>(peer.bp_peer_info);

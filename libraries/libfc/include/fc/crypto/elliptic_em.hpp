@@ -2,6 +2,7 @@
 #include <fc/crypto/common.hpp>
 #include <fc/crypto/sha256.hpp>
 #include <fc/crypto/keccak256.hpp>
+#include <fc/crypto/signing_text.hpp>
 #include <fc/crypto/hex.hpp>
 #include <fc/fwd.hpp>
 #include <fc/io/raw_fwd.hpp>
@@ -143,8 +144,8 @@ namespace fc {
          using public_key_type = public_key_shim;
          using crypto::shim<compact_signature>::shim;
 
-         /// Recover public key from Wire transaction digest (applies EIP-191 prefix)
-         public_key_type recover(const sha256& digest) const;
+         /// Recover the public key from the digest's `signing_text`, signed as an EIP-191 personal_sign message
+         public_key_type recover(const sha256& digest, crypto::signing_purpose purpose) const;
 
          /// Recover public key from raw Ethereum keccak256 digest (no prefix)
          public_key_type recover_eth(const fc::crypto::keccak256& digest) const;
@@ -159,8 +160,8 @@ namespace fc {
          using signature_type = signature_shim;
          using public_key_type = public_key_shim;
 
-         /// Sign Wire transaction digest (applies EIP-191 prefix, for MetaMask personal_sign)
-         signature_type sign_sha256( const sha256& digest ) const;
+         /// Sign the digest's `signing_text` as an EIP-191 message, as MetaMask's personal_sign does
+         signature_type sign_sha256( const sha256& digest, crypto::signing_purpose purpose ) const;
 
          /// Sign raw Ethereum keccak256 digest (no prefix, for Ethereum transaction signing)
          signature_type sign_keccak256( const fc::crypto::keccak256& digest ) const

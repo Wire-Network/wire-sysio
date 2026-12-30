@@ -86,6 +86,27 @@ the first release that includes
 [wire-libraries-ts#172](https://github.com/Wire-Network/wire-libraries-ts/pull/172);
 earlier releases write `EM` and `ED` keys as salted base58check, which libfc rejects.
 
+## What a key signs
+
+Transactions, link proofs and contract-checked messages are signed as a 32-byte digest. `K1` and `R1` keys sign the
+digest itself. An `EM` or `ED` key belongs to a wallet that shows the user what it signs, so it signs this ASCII text,
+with no line feed at the end:
+
+```text
+WIRE transaction
+7358248b67726c147e6b100d188dec3b5be0bdc08735378b6146ec0207cf58c4
+```
+
+- The first line is `WIRE transaction` for a transaction's signature and `WIRE message` for every other digest: one a
+  contract checks with `recover_key` or `assert_recover_key`, a `sysio.authex::createlink` proof, or an Ethereum wallet
+  role proof. A signature made for one never verifies for the other.
+- The second line is the digest as 64 lowercase hex characters, without `0x`.
+- An `EM` key signs the text as an EIP-191 `personal_sign` message (MetaMask). An `ED` key signs its bytes (a Solana
+  wallet's `signMessage`).
+
+`fc::crypto::signing_text` builds the text. `clio sign em_digest <digest> --purpose transaction|message` signs it with
+an `EM` key.
+
 ## Signing performance: K1 vs R1
 
 K1 (secp256k1) is faster than R1 (secp256r1 / NIST P-256), both for signing and

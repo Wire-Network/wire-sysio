@@ -1645,11 +1645,13 @@ BOOST_FIXTURE_TEST_CASE(evm_operator_signer_is_unique_and_pinned_while_serving, 
    ++other_genesis.initial_configuration.max_inline_action_size;
    const auto other_chain_id = other_genesis.compute_chain_id();
    BOOST_REQUIRE(other_chain_id != get_chain_id());
-   const auto assignment = [&](name owner, const chain_id_type& wire_chain_id, uint64_t age_ms = 0) {
+   using fc::crypto::signing_purpose;
+   const auto assignment = [&](name owner, const chain_id_type& wire_chain_id, uint64_t age_ms = 0,
+                               signing_purpose purpose = signing_purpose::message) {
       const uint64_t now = control->head().block_time().time_since_epoch().count() / 1000;
       const uint64_t nonce = now - age_ms;
       const auto proof = sysio_system::test_support::sign_evm_role(
-         shared, wire_chain_id, OPREG_ACCOUNT, "setevmopkey"_n, owner, EPOCH_CHAIN, address, nonce);
+         shared, wire_chain_id, OPREG_ACCOUNT, "setevmopkey"_n, owner, EPOCH_CHAIN, address, nonce, purpose);
       return mvo()("account", owner)("chain_code", codename_mvo(EPOCH_CHAIN))
                   ("address", address)("proof", proof)("nonce", nonce);
    };
@@ -1667,6 +1669,9 @@ BOOST_FIXTURE_TEST_CASE(evm_operator_signer_is_unique_and_pinned_while_serving, 
                        push_opreg_action(first, "setevmopkey"_n, assignment(first, get_chain_id(), 600001)));
    BOOST_REQUIRE_EQUAL(error("assertion failure with message: Ethereum wallet proof does not match the address"),
                        push_opreg_action(first, "setevmopkey"_n, assignment(first, other_chain_id)));
+   BOOST_REQUIRE_EQUAL(error("assertion failure with message: Ethereum wallet proof does not match the address"),
+                       push_opreg_action(first, "setevmopkey"_n,
+                                         assignment(first, get_chain_id(), 0, signing_purpose::transaction)));
    const auto original = assignment(first, get_chain_id());
    BOOST_REQUIRE_EQUAL(success(), push_opreg_action(first, "setevmopkey"_n, original));
    BOOST_REQUIRE_EQUAL(error("assertion failure with message: Ethereum signer is already reserved on this outpost"),

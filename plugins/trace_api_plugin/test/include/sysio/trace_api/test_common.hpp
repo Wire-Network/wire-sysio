@@ -72,7 +72,7 @@ namespace sysio::trace_api {
 
          auto header_bmroot = chain::digest_type::hash( std::make_pair( block->digest(), chain::digest_type{}));
          auto sig_digest = chain::digest_type::hash( std::make_pair( header_bmroot, chain::digest_type{} ));
-         block->producer_signatures = {priv_key.sign( sig_digest )};
+         block->producer_signatures = {priv_key.sign( sig_digest, fc::crypto::signing_purpose::message )};
 
          return block;
       }

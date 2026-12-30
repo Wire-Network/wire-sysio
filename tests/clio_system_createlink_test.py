@@ -7,7 +7,7 @@ On a one-node chain bootstrapped with an initialized sysio.chains proof domain:
 
   * The proof clio puts in the action (built with ``-s -d -u`` and a fixed ``--nonce``, so nothing is sent) matches
     the signatures for a reference message constructed with the live WIRE chain ID. For Solana, Python computes
-    the printable-mapped SHA-256 payload and the wallet message command signs its lowercase hex. For Ethereum,
+    the printable-mapped SHA-256 payload and the wallet message command signs its "WIRE message" text. For Ethereum,
     the signature recovers the key over the Keccak-256 digest of that message. The offline signing tests and
     OPP host tests cover the fixed external reference vectors.
   * The proof binds the account and the nonce, and the nonce defaults to the head block time.
@@ -176,7 +176,7 @@ def reference_message(node, public_key, chain_kind):
 def test_ed_proof_matches_reference(node):
     """The CLI signs the Solana proof for the ID reported by its target node."""
     digest = hashlib.sha256(reference_message(node, ED_PUBLIC, 3).encode()).digest()
-    payload = bytes(byte % 94 + 33 for byte in digest).hex()
+    payload = "WIRE message\n" + bytes(byte % 94 + 33 for byte in digest).hex()
     signed = run_clio(node, "sign", "ed_message", "--message", payload, stdin=ED_PRIVATE + "\n")
     assert signed.returncode == 0, signed.stderr
     data = proof(node, ED_PRIVATE)
@@ -194,7 +194,7 @@ def test_em_proof_matches_reference(node):
 
     hashed = run_clio(node, "convert", "keccak256", reference_message(node, EM_COMPRESSED_PUBLIC, 2))
     assert hashed.returncode == 0, hashed.stderr
-    res = run_clio(node, "sign", "em_digest_recover", data["sig"], hashed.stdout.strip())
+    res = run_clio(node, "sign", "em_digest_recover", data["sig"], hashed.stdout.strip(), "--purpose", "message")
     assert res.returncode == 0, res.stderr
     assert re.search(r"Public key: (\S+)", res.stdout).group(1) == data["pub_key"], res.stdout
 

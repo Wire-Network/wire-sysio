@@ -154,12 +154,14 @@ signer_choice<Provider> choose_signer(const std::vector<Provider>& providers, Qu
 }
 
 /// Whether `provider`'s signature over `probe` recovers to its own key, which is how the chain checks a transaction
-/// signature. Logs why not. A transient signing failure, such as AWS KMS briefly unavailable, says nothing about the
-/// key, so the signer passes unchecked with a warning.
+/// signature. The probe is signed as a message, since it is no transaction. Logs why not. A transient signing failure,
+/// such as AWS KMS briefly unavailable, says nothing about the key, so the signer passes unchecked with a warning.
 inline bool signs_for_its_key(std::string_view role, const fc::crypto::signature_provider_t& provider,
                               const fc::sha256& probe) {
    try {
-      if (fc::crypto::public_key::recover(provider.sign(probe), probe) == provider.public_key) return true;
+      constexpr fc::crypto::signing_purpose purpose = fc::crypto::signing_purpose::message;
+      if (fc::crypto::public_key::recover(provider.sign(probe, purpose), probe, purpose) == provider.public_key)
+         return true;
       elog("batch_operator: {}'s signature provider {} makes signatures that do not recover to its key", role,
            provider.key_name);
    } catch (const chain::signing_transient_exception& e) {

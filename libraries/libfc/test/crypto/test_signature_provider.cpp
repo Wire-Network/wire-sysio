@@ -100,9 +100,11 @@ BOOST_AUTO_TEST_CASE(make_local_sign_fn_signs_with_the_captured_key) {
       BOOST_REQUIRE(static_cast<bool>(signer));
       // fc signing is deterministic for every key type here, so the closure's
       // output must equal signing with the key directly.
-      BOOST_CHECK_MESSAGE(signer(digest) == key.sign(digest),
-                          "closure signature diverged for chain key type "
-                             << chain_key_type_reflector::to_string(chain_key_type));
+      for (const signing_purpose purpose : {signing_purpose::transaction, signing_purpose::message}) {
+         BOOST_CHECK_MESSAGE(signer(digest, purpose) == key.sign(digest, purpose),
+                             "closure signature diverged for chain key type "
+                                << chain_key_type_reflector::to_string(chain_key_type));
+      }
    }
 }
 

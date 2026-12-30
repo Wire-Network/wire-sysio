@@ -32,6 +32,7 @@ using namespace sysio::sigprov::ssm;
 using namespace fc::crypto;
 namespace chain  = sysio::chain;
 namespace sigaws = sysio::sigprov::aws;
+using fc::crypto::signing_purpose;
 
 namespace {
 
@@ -224,7 +225,7 @@ BOOST_AUTO_TEST_CASE(wire_key_round_trip) {
    // The signer closure captured the fetched key: its output matches signing
    // with the key directly (fc signing is deterministic for every key type).
    const auto digest = fc::sha256::hash(std::string{"ssm sigprov wire round trip"});
-   BOOST_CHECK(result.signer(digest) == priv.sign(digest));
+   BOOST_CHECK(result.signer(digest, signing_purpose::message) == priv.sign(digest, signing_purpose::message));
 }
 
 BOOST_AUTO_TEST_CASE(wire_bls_key_round_trip) {
@@ -239,7 +240,7 @@ BOOST_AUTO_TEST_CASE(wire_bls_key_round_trip) {
    BOOST_CHECK(result.private_key->get_public_key() == pub);
 
    const auto digest = fc::sha256::hash(std::string{"ssm sigprov bls round trip"});
-   BOOST_CHECK(result.signer(digest) == priv.sign(digest));
+   BOOST_CHECK(result.signer(digest, signing_purpose::message) == priv.sign(digest, signing_purpose::message));
 }
 
 BOOST_AUTO_TEST_CASE(ethereum_key_round_trip) {
@@ -253,7 +254,8 @@ BOOST_AUTO_TEST_CASE(ethereum_key_round_trip) {
    BOOST_CHECK(result.private_key->get_public_key() == pub);
 
    const auto digest = fc::sha256::hash(std::string{"ssm sigprov ethereum round trip"});
-   BOOST_CHECK(result.signer(digest) == result.private_key->sign(digest));
+   BOOST_CHECK(result.signer(digest, signing_purpose::message) ==
+               result.private_key->sign(digest, signing_purpose::message));
 }
 
 BOOST_AUTO_TEST_CASE(solana_key_round_trip) {
@@ -269,7 +271,8 @@ BOOST_AUTO_TEST_CASE(solana_key_round_trip) {
    BOOST_CHECK(result.private_key->get_public_key() == pub);
 
    const auto digest = fc::sha256::hash(std::string{"ssm sigprov solana round trip"});
-   BOOST_CHECK(result.signer(digest) == result.private_key->sign(digest));
+   BOOST_CHECK(result.signer(digest, signing_purpose::message) ==
+               result.private_key->sign(digest, signing_purpose::message));
 }
 
 BOOST_AUTO_TEST_CASE(regionless_spec_reaches_fetcher_with_empty_region) {
@@ -547,7 +550,8 @@ BOOST_AUTO_TEST_CASE(ssm_live_fetch_round_trip) {
    BOOST_CHECK(result.private_key->get_public_key() == pub);
 
    const auto digest = fc::sha256::hash(std::string{"wire-sysio ssm live test 2026"});
-   BOOST_CHECK(result.signer(digest) == result.private_key->sign(digest));
+   BOOST_CHECK(result.signer(digest, signing_purpose::message) ==
+               result.private_key->sign(digest, signing_purpose::message));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

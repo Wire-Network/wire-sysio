@@ -132,7 +132,8 @@ namespace sysio::testing {
          /// Authenticator data without extensions: the RP ID hash, the flags byte and the signature counter.
          static constexpr size_t min_auth_data_size = 37;
 
-         signature sign( const sha256& digest, bool = true) const {
+         /// Sign `digest`. A WebAuthn key ignores the purpose, which is here so generic code can sign with any key.
+         signature sign( const sha256& digest, signing_purpose = signing_purpose::message ) const {
             return sign(digest, client_json(digest), min_auth_data_size);
          }
 

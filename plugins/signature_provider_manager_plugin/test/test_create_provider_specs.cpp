@@ -7,6 +7,7 @@
 #include <fc/filesystem.hpp>
 #include <fc/io/fstream.hpp>
 #include <fc/io/json.hpp>
+#include <array>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -24,6 +25,7 @@
 #include <sysio/signature_provider_manager_plugin/signature_provider_manager_plugin.hpp>
 
 #include <fc-test/build_info.hpp>
+#include <fc-test/capture_http_server.hpp>
 #include <fc-test/crypto_utils.hpp>
 
 #include "sig_provider_tester.hpp"
@@ -54,8 +56,8 @@ std::unique_ptr<sig_provider_tester> make_probe_tester(std::function<void()> pro
       "PROBE",
       [body = std::move(probe_body)](fc::crypto::chain_key_type_t, const fc::crypto::public_key&,
                                      std::string_view) -> sysio::provider_spec_result {
-         return {.signer        = [](const fc::sha256&) { return fc::crypto::signature{}; },
-                 .private_key   = std::nullopt,
+         return {.signer = [](const fc::sha256&, fc::crypto::signing_purpose) { return fc::crypto::signature{}; },
+                 .private_key = std::nullopt,
                  .startup_probe = body};
       });
 
@@ -101,6 +103,37 @@ BOOST_AUTO_TEST_CASE(create_provider_wire_key_from_example_spec) {
 
    // Sign function should be set
    BOOST_CHECK(static_cast<bool>(provider->sign));
+}
+
+BOOST_AUTO_TEST_CASE(kiod_provider_posts_the_digest_the_key_and_the_purpose) {
+   using fc::crypto::signing_purpose;
+   const private_key_type key    = private_key_type::generate(private_key_type::key_type::em);
+   const fc::sha256       digest = fc::sha256::hash(std::string{"kiod digest"});
+
+   auto clean_app = gsl_lite::finally([] { appbase::application::reset_app_singleton(); });
+   // The default kiod timeout is a few milliseconds, too short for a loaded test host.
+   auto tester = create_app(std::string{"--signature-provider-kiod-timeout=30000"});
+
+   constexpr std::array purposes{signing_purpose::transaction, signing_purpose::message};
+   std::vector<capture_http_server::scripted_response> replies;
+   for (const signing_purpose purpose : purposes) {
+      replies.push_back(
+         {.status = 201, .body = fc::json::to_string(key.sign(digest, purpose), fc::time_point::maximum())});
+   }
+   capture_http_server kiod(std::move(replies));
+
+   const auto provider = tester->plugin().create_provider(fc::crypto::to_signature_provider_spec(
+      "kiod-em", fc::crypto::chain_kind_ethereum, fc::crypto::chain_key_type_ethereum,
+      key.get_public_key().to_string({}), "KIOD:" + kiod.url() + "/v1/wallet/sign_digest"));
+   for (size_t i = 0; i < purposes.size(); ++i) {
+      BOOST_CHECK(provider->sign(digest, purposes[i]) == key.sign(digest, purposes[i]));
+
+      const fc::variants params = fc::json::from_string(kiod.request(i).body).get_array();
+      BOOST_REQUIRE_EQUAL(params.size(), 3u);
+      BOOST_CHECK(params[0].as<fc::sha256>() == digest);
+      BOOST_CHECK(params[1].as<public_key_type>() == key.get_public_key());
+      BOOST_CHECK(params[2].as<signing_purpose>() == purposes[i]);
+   }
 }
 
 BOOST_AUTO_TEST_CASE(create_provider_ethereum_fixture_pub_priv_sig_interoperable) {
@@ -423,7 +456,7 @@ BOOST_AUTO_TEST_CASE(register_spec_handler_dispatches_custom_scheme) {
          // Trivial signer: returns a default-constructed signature. The
          // plugin never invokes it in this test -- we only verify routing.
          return {
-            .signer        = [](const fc::sha256&) { return fc::crypto::signature{}; },
+            .signer        = [](const fc::sha256&, fc::crypto::signing_purpose) { return fc::crypto::signature{}; },
             .private_key   = std::nullopt,
             .startup_probe = {}
          };

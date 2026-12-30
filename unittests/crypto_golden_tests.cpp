@@ -28,6 +28,7 @@
 #include <vector>
 
 using namespace fc;
+using fc::crypto::signing_purpose;
 
 BOOST_AUTO_TEST_SUITE(crypto_golden_tests)
 
@@ -237,20 +238,20 @@ BOOST_AUTO_TEST_CASE(k1_sign_determinism) {
    auto pubkey = privkey.get_public_key();
 
    auto digest = sha256::hash("k1 determinism test", 19);
-   auto sig1 = privkey.sign(digest);
-   auto sig2 = privkey.sign(digest);
+   auto sig1 = privkey.sign(digest, signing_purpose::message);
+   auto sig2 = privkey.sign(digest, signing_purpose::message);
 
    // Same key + same digest = same signature (deterministic nonce)
    BOOST_CHECK(sig1 == sig2);
 
    // Different digest = different signature
    auto digest2 = sha256::hash("different message", 17);
-   auto sig3 = privkey.sign(digest2);
+   auto sig3 = privkey.sign(digest2, signing_purpose::message);
    BOOST_CHECK(sig1 != sig3);
 
    // Different key = different signature
    auto privkey2 = crypto::private_key::generate(crypto::private_key::key_type::k1);
-   auto sig4 = privkey2.sign(digest);
+   auto sig4 = privkey2.sign(digest, signing_purpose::message);
    BOOST_CHECK(sig1 != sig4);
 
    // Public key derivation is deterministic

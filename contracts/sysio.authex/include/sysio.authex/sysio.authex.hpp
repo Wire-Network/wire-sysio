@@ -254,10 +254,11 @@ namespace sysio {
      * `sysio.dclaim::linkswept` to move matching pre-link rewards. The user link is atomic with that
      * sweep: if sysio.dclaim is missing, non-privileged, or rejects the inline action, the link is
      * rolled back so the user can submit a fresh retry after bootstrap.
-     * EVM links require an EM key and EM signature so recovery applies EIP-191 domain separation;
-     * SVM links require an ED key. The signature is the proof that the key can sign, so a key with no
-     * private key (an all-zero or other small-order ED key, or EM bytes off the curve) fails proof
-     * verification and is never inserted. Duplicate-key detection uses the verified recovered key.
+     * EVM links require an EM key and EM signature; SVM links require an ED key. The key signs the
+     * link message's digest as the WIRE message text of docs/key-formats.md. The signature is the
+     * proof that the key can sign, so a key with no private key (an all-zero or other small-order
+     * ED key, or EM bytes off the curve) fails proof verification and is never inserted.
+     * Duplicate-key detection uses the verified recovered key.
      *
      * @param chain_kind The chain kind from `opp::types::ChainKind`
      *                   (CHAIN_KIND_EVM / CHAIN_KIND_SVM).

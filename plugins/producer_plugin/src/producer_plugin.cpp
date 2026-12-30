@@ -1397,7 +1397,7 @@ public:
 
          auto sig_provider = _signature_providers.at(key);
 
-         return sig_provider->sign(digest);
+         return sig_provider->sign(digest, fc::crypto::signing_purpose::message);
       } else {
          return chain::signature_type();
       }
@@ -3373,7 +3373,7 @@ void producer_plugin_impl::produce_block() {
 
       // sign with all relevant public keys
       for (const auto& p : relevant_providers) {
-         sigs.emplace_back(p.get()->sign(d));
+         sigs.emplace_back(p.get()->sign(d, fc::crypto::signing_purpose::message));
       }
       return sigs;
    });

@@ -319,20 +319,17 @@ fc::em::compact_signature private_key::sign_compact(const fc::crypto::keccak256&
    return result;
 }
 
-signature_shim::public_key_type signature_shim::recover(const sha256& digest) const {
-   // Wire transaction signed by MetaMask: apply EIP-191 prefix before recovery
-   auto eth_digest = crypto::ethereum::hash_user_message(digest.to_uint8_span());
-   return recover_eth(eth_digest);
+signature_shim::public_key_type signature_shim::recover(const sha256& digest, crypto::signing_purpose purpose) const {
+   return recover_eth(crypto::ethereum::hash_signing_text(purpose, digest));
 }
 
 signature_shim::public_key_type signature_shim::recover_eth(const crypto::keccak256& digest) const {
    return public_key_type(public_key::recover(_data, digest.data(), false).serialize());
 }
 
-private_key_shim::signature_type private_key_shim::sign_sha256(const sha256& digest) const {
-   // Wire transaction signing via MetaMask: apply EIP-191 prefix before signing
-   auto eth_digest = crypto::ethereum::hash_user_message(digest.to_uint8_span());
-   return sign_keccak256(eth_digest);
+private_key_shim::signature_type private_key_shim::sign_sha256(const sha256&           digest,
+                                                               crypto::signing_purpose purpose) const {
+   return sign_keccak256(crypto::ethereum::hash_signing_text(purpose, digest));
 }
 
 } // namespace fc::em

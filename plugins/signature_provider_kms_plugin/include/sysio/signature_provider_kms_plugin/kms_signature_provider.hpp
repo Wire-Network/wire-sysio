@@ -308,9 +308,13 @@ struct kms_signer {
    /// `sysio::chain::signing_transient_exception` (safe to retry
    /// with backoff); a permanent one throws
    /// `sysio::chain::plugin_config_exception` (fatal -- fix the configuration).
-   /// For an Ed25519 key it signs the digest's lowercase hex through `sign_raw`,
-   /// as `ed::private_key_shim::sign_sha256` does.
+   /// It signs what a local key of the same type signs (`fc::crypto::private_key::sign`): the digest for a
+   /// WIRE K1 key, its `fc::crypto::signing_text` for an Ethereum or Ed25519 key.
    fc::crypto::sign_fn sign;
+
+   /// Keccak-digest signing closure, set only for an Ethereum key: signs the 32 bytes as given, for Ethereum
+   /// transactions. Same pinning and error classification as `sign`.
+   fc::crypto::sign_keccak_fn sign_keccak;
 
    /// Raw-message signing closure, set only for an Ed25519 (Solana) key: one
    /// `ED25519_SHA_512` / `MessageType=RAW` Sign per message, verified against
@@ -374,7 +378,7 @@ struct kms_signer {
  * permanent one throws `chain::plugin_config_exception`. See `throw_kms_error`.
  *
  * For an Ed25519 key, `kms_signer::sign_raw` signs whole messages with `ED25519_SHA_512` and verifies each
- * signature against `expected_pubkey`, and `sign` signs a digest's `fc::crypto::ed::digest_signing_message`
+ * signature against `expected_pubkey`, and `sign` signs a digest's `fc::crypto::signing_text`
  * through it; see those members. A message that is empty or over 4096 bytes throws `fc::invalid_arg_exception`
  * before any KMS request.
  *

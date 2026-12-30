@@ -66,10 +66,10 @@ written.
 
 Signing walks the unlocked wallets. `sign_transaction` takes a transaction, the set of public keys that must
 sign it, and a chain id, and appends one signature per key — failing if any key is not in an unlocked
-wallet. `sign_digest` signs a bare digest with one named public key, which is the shape a `KIOD:` signature
-provider in `nodeop` calls. Operations that reveal or remove key material (`list_keys`, `list_keys_by_name`,
-`remove_key`, `remove_name`, the `set_key_name` variants) require the wallet to be both unlocked *and* the
-correct password supplied again on the call.
+wallet. `sign_digest` signs a bare digest with one named public key for a given purpose, which is the shape
+a `KIOD:` signature provider in `nodeop` calls. Operations that reveal or remove key material (`list_keys`,
+`list_keys_by_name`, `remove_key`, `remove_name`, the `set_key_name` variants) require the wallet to be both
+unlocked *and* the correct password supplied again on the call.
 
 ## Enabling / configuration
 

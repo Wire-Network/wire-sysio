@@ -30,6 +30,7 @@ namespace {
 
 using namespace sysio;
 using namespace sysio::chain;
+using fc::crypto::signing_purpose;
 
 block_id_type make_block_id(uint32_t block_num) {
    block_id_type block_id;
@@ -84,7 +85,7 @@ auto create_test_block_state(const block_state_ptr& prev) {
    auto pub_key  = sysio::testing::base_tester::get_public_key( block->producer, "active" );
 
    auto sig_digest = digest_type::hash("something");
-   block->producer_signatures = {priv_key.sign( sig_digest )};
+   block->producer_signatures = {priv_key.sign( sig_digest, signing_purpose::message )};
 
    vector<private_key_type> signing_keys;
    signing_keys.emplace_back( std::move( priv_key ) );
@@ -93,7 +94,7 @@ auto create_test_block_state(const block_state_ptr& prev) {
       std::vector<signature_type> result;
       result.reserve(signing_keys.size());
       for (const auto& k: signing_keys)
-         result.emplace_back(k.sign(d));
+         result.emplace_back(k.sign(d, signing_purpose::message));
       return result;
    };
    block_header_state bhs = *prev;

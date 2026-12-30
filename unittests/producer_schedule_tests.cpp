@@ -15,6 +15,7 @@
 using namespace sysio::testing;
 using namespace sysio::chain;
 using mvo = fc::mutable_variant_object;
+using fc::crypto::signing_purpose;
 
 namespace {
 
@@ -410,8 +411,10 @@ BOOST_AUTO_TEST_CASE( extra_signatures_test ) try {
       b = valid_block->clone();
 
       // Add extra bogus signatures to producer_signatures.
-      b->producer_signatures.emplace_back( remote.get_private_key("alice"_n, "bs3").sign(b->calculate_id()) );
-      b->producer_signatures.emplace_back( remote.get_private_key("alice"_n, "bs4").sign(b->calculate_id()) );
+      b->producer_signatures.emplace_back(
+         remote.get_private_key("alice"_n, "bs3").sign(b->calculate_id(), signing_purpose::message));
+      b->producer_signatures.emplace_back(
+         remote.get_private_key("alice"_n, "bs4").sign(b->calculate_id(), signing_purpose::message));
    }
 
    // Push block with extra signature to the main chain.
@@ -544,8 +547,8 @@ BOOST_AUTO_TEST_CASE( block_signed_with_non_k1_r1_key_test ) try {
 
       // The block id excludes producer_signatures, so replacing them does not move it.
       b->producer_signatures.clear();
-      b->producer_signatures.emplace_back(
-         fc::crypto::private_key::generate( fc::crypto::private_key::key_type::em ).sign( b->calculate_id() ) );
+      b->producer_signatures.emplace_back(fc::crypto::private_key::generate(fc::crypto::private_key::key_type::em)
+                                             .sign(b->calculate_id(), signing_purpose::message));
    }
 
    // This is where the K1/R1 rule decides something, and the reason a proposed schedule does not

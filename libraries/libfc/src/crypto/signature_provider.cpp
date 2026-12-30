@@ -52,7 +52,7 @@ public_key from_native_string_to_public_key(chain_key_type_t key_type, const std
 }
 
 sign_fn make_local_sign_fn(const private_key& key) {
-   return [key](const sha256& digest) { return key.sign(digest); };
+   return [key](const sha256& digest, signing_purpose purpose) { return key.sign(digest, purpose); };
 }
 
 std::string to_signature_provider_spec(const std::string& key_name, fc::crypto::chain_kind_t target_chain,

@@ -32,7 +32,7 @@ The last field is `<provider-type>:<spec data>`, split on the first colon:
 | Scheme | Provided by | What it does |
 |---|---|---|
 | `KEY:<private-key>` | built in | Parses the private key in the native form of `<key-type>`, asserts the derived public key equals `<public-key>`, and signs locally. |
-| `KIOD:<url>` | built in | Signs remotely through a running `kiod`: each signature POSTs `[digest, public-key]` to the URL and reads back a signature. A `unix://` prefix is handed to the HTTP client as a socket path plus request path. |
+| `KIOD:<url>` | built in | Signs remotely through a running `kiod`: each signature POSTs `[digest, public-key, purpose]` to the URL and reads back a signature. The purpose is `transaction` or `message`. A `unix://` prefix is handed to the HTTP client as a socket path plus request path. |
 | `SSM:<param-ref>` | `signature_provider_ssm_plugin` | Fetches the private key once from AWS SSM Parameter Store at startup, then signs locally. |
 | `KMS:<key-ref>` | `signature_provider_kms_plugin` | Signs remotely through AWS KMS; the key never leaves AWS. |
 

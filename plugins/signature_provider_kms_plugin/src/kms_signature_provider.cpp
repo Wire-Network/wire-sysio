@@ -638,9 +638,12 @@ fc::crypto::ed::public_key_shim spki_der_to_ed25519_public_key(std::span<const u
 
 namespace {
 
-/// The digest-signing closure of a secp256k1 key (Ethereum or WIRE K1).
-fc::crypto::sign_fn make_secp256k1_sign_fn(const std::shared_ptr<kms_signer_state>& state) {
-   return [state](const chain::digest_type& digest) -> chain::signature_type {
+/// Signs 32 bytes as given with a secp256k1 key, returning the key's signature format (Ethereum or WIRE K1).
+using secp256k1_sign_fn = std::function<chain::signature_type(std::span<const std::uint8_t, 32>)>;
+
+/// The digest-signing closure of a secp256k1 key.
+secp256k1_sign_fn make_secp256k1_sign_fn(const std::shared_ptr<kms_signer_state>& state) {
+   return [state](std::span<const std::uint8_t, 32> digest) -> chain::signature_type {
       // Public-key pinning. Before any billable Sign, fetch the KMS key's own
       // public key with the free GetPublicKey API and assert it matches the
       // key pinned in the spec; the first success is cached, so later signs
@@ -656,9 +659,7 @@ fc::crypto::sign_fn make_secp256k1_sign_fn(const std::shared_ptr<kms_signer_stat
       // any chain that hashes with anything other than SHA-256.
       Aws::KMS::Model::SignRequest req;
       req.SetKeyId(Aws::String{state->key_id});
-      req.SetMessage(Aws::Utils::ByteBuffer{
-         digest.to_uint8_span().data(),
-         digest.to_uint8_span().size()});
+      req.SetMessage(Aws::Utils::ByteBuffer{digest.data(), digest.size()});
       req.SetMessageType(Aws::KMS::Model::MessageType::DIGEST);
 
       // SigningAlgorithm: KMS's `ECC_SECG_P256K1` key spec (the curve Ethereum
@@ -677,8 +678,7 @@ fc::crypto::sign_fn make_secp256k1_sign_fn(const std::shared_ptr<kms_signer_stat
       // what a local secp256k1 signer would produce over the same 32 bytes.
       // `recover_v` below recovers the signer from each signature and rejects any
       // that does not match the pinned key, so a deviation is caught on every
-      // sign; the once-per-provider self-verify in `em_sign_keccak` is a separate,
-      // structural check that the keccak digest reached the closure intact.
+      // sign.
       req.SetSigningAlgorithm(Aws::KMS::Model::SigningAlgorithmSpec::ECDSA_SHA_256);
 
       auto outcome = state->client->Sign(req);
@@ -693,18 +693,15 @@ fc::crypto::sign_fn make_secp256k1_sign_fn(const std::shared_ptr<kms_signer_stat
       // Both packers run `recover_v`, which recovers the signer to pick the
       // recovery id AND throws if it does not match the pinned key. That runs on
       // every sign and is the per-signature guarantee that KMS signed with the
-      // expected key -- keep it. For an Ethereum key, `em_sign_keccak` (the caller)
-      // recovers once more, but only on the first sign per provider (gated by
-      // `signature_provider_t::self_verified`): a one-time structural check that
-      // the keccak digest survived the `sha256`-typed closure boundary.
+      // expected key -- keep it.
       const secp256k1_kms_key& key = std::get<secp256k1_kms_key>(state->key);
       switch (key.format) {
       case secp256k1_signature_format::ethereum: {
-         const fc::em::compact_signature eth_sig = der_to_eth_signature(der, digest.to_uint8_span(), key.pubkey);
+         const fc::em::compact_signature eth_sig = der_to_eth_signature(der, digest, key.pubkey);
          return fc::crypto::signature(fc::crypto::signature::storage_type{fc::em::signature_shim{eth_sig}});
       }
       case secp256k1_signature_format::wire_k1: {
-         const fc::ecc::compact_signature k1_sig = der_to_wire_k1_signature(der, digest.to_uint8_span(), key.pubkey);
+         const fc::ecc::compact_signature k1_sig = der_to_wire_k1_signature(der, digest, key.pubkey);
          return fc::crypto::signature(fc::crypto::signature::storage_type{fc::ecc::signature_shim{k1_sig}});
       }
       }
@@ -766,15 +763,29 @@ kms_signer make_kms_signer(std::shared_ptr<Aws::KMS::KMSClient> client, std::str
    // failure leaves it pending, and the first Sign runs it.
    std::function<void()> warm_up = [state] { ensure_kms_pubkey_pinned(*state); };
 
-   if (std::holds_alternative<secp256k1_kms_key>(state->key)) {
-      return kms_signer{.sign = make_secp256k1_sign_fn(state), .warm_up = std::move(warm_up)};
+   if (const secp256k1_kms_key* secp256k1_key = std::get_if<secp256k1_kms_key>(&state->key)) {
+      const secp256k1_sign_fn sign_bytes = make_secp256k1_sign_fn(state);
+      if (secp256k1_key->format == secp256k1_signature_format::wire_k1) {
+         // A K1 key signs the digest alone, whatever the purpose.
+         return kms_signer{.sign    = [sign_bytes](const chain::digest_type& digest, fc::crypto::signing_purpose) {
+                              return sign_bytes(digest.to_uint8_span());
+                           },
+                           .warm_up = std::move(warm_up)};
+      }
+      return kms_signer{.sign        = [sign_bytes](const chain::digest_type&   digest,
+                                                    fc::crypto::signing_purpose purpose) {
+                           return sign_bytes(fc::crypto::ethereum::hash_signing_text(purpose, digest).to_uint8_span());
+                        },
+                        .sign_keccak = [sign_bytes](const fc::crypto::keccak256& digest) {
+                           return sign_bytes(digest.to_uint8_span());
+                        },
+                        .warm_up     = std::move(warm_up)};
    }
 
    fc::crypto::sign_raw_fn sign_raw = make_ed25519_sign_raw_fn(state);
-   // Digest signing for an Ed25519 key signs the message `ed::private_key_shim::sign_sha256` signs.
-   fc::crypto::sign_fn sign = [sign_raw](const chain::digest_type& digest) -> chain::signature_type {
-      const std::string message = fc::crypto::ed::digest_signing_message(digest);
-      return sign_raw(std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(message.data()), message.size()});
+   fc::crypto::sign_fn sign = [sign_raw](const chain::digest_type& digest, fc::crypto::signing_purpose purpose) {
+      const std::string text = fc::crypto::signing_text(purpose, digest);
+      return sign_raw(std::span<const uint8_t>{reinterpret_cast<const uint8_t*>(text.data()), text.size()});
    };
    return kms_signer{.sign = std::move(sign), .sign_raw = std::move(sign_raw), .warm_up = std::move(warm_up)};
 }
@@ -823,6 +834,7 @@ sysio::provider_spec_result create_kms_provider(
    auto kms = make_kms_signature_provider(ref, key_type, expected_pub);
    return {.signer        = std::move(kms.sign),
            .raw_signer    = std::move(kms.sign_raw),
+           .keccak_signer = std::move(kms.sign_keccak),
            .private_key   = std::nullopt,
            .startup_probe = std::move(kms.warm_up)};
 }
