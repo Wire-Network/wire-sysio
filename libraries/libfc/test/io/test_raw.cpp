@@ -69,6 +69,29 @@ struct raw_read_count_stream {
    bool remaining() const { return input.remaining(); }
 };
 
+namespace raw_adl_test {
+   template<bool Reflected>
+   struct entry {
+      uint32_t number = 0;
+      bool operator==(const entry&) const = default;
+   };
+
+   template<typename Stream, bool Reflected>
+   void pack(Stream& stream, const entry<Reflected>& value) {
+      fc::raw::pack(stream, fc::unsigned_int(value.number));
+   }
+
+   template<typename Stream, bool Reflected>
+   void unpack(Stream& stream, entry<Reflected>& value) {
+      fc::unsigned_int number;
+      fc::raw::unpack(stream, number);
+      value.number = number.value;
+   }
+
+   using reflected_entry = entry<true>;
+}
+FC_REFLECT(raw_adl_test::reflected_entry, (number))
+
 BOOST_AUTO_TEST_SUITE(raw_test_suite)
 
 /// Truncated element counts must not construct an entire sequence before reading its first element.
@@ -123,6 +146,30 @@ BOOST_AUTO_TEST_CASE(boost_vector_packs_as_std_vector) {
    check.template operator()<uint16_t>({1, 2, 300});
    check.template operator()<uint64_t>({1, uint64_t{1} << 40});
    check.template operator()<std::string>({"one", "two"});
+}
+
+// A Boost vector must use the custom element reader paired with its custom writer,
+// even when reflection provides a different fixed-width encoding for the same element.
+BOOST_AUTO_TEST_CASE(boost_vector_preserves_element_adl) {
+   const auto check = []<bool Reflected>() {
+      using items = boost::container::vector<raw_adl_test::entry<Reflected>>;
+      const items input{{1}, {300}};
+      auto packed = raw::pack(input);
+      const uint32_t following = 0x12345678;
+      const auto tail = raw::pack(following);
+      packed.insert(packed.end(), tail.begin(), tail.end());
+
+      datastream<const char*> stream(packed.data(), packed.size());
+      items output;
+      raw::unpack(stream, output);
+      BOOST_CHECK(output == input);
+      uint32_t decoded_following = 0;
+      raw::unpack(stream, decoded_following);
+      BOOST_CHECK_EQUAL(decoded_following, following);
+      BOOST_CHECK_EQUAL(stream.remaining(), 0u);
+   };
+   check.template operator()<true>();
+   check.template operator()<false>();
 }
 
 /// A forged byte count on both bounded and unknown-length streams allocates at most one chunk before failing.

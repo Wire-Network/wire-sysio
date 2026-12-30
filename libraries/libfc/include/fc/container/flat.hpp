@@ -24,8 +24,11 @@ namespace fc {
       /// Decode vector elements with bounded eager allocation.
       template<typename Stream, typename T, typename A>
       void unpack( Stream& s, boost::container::vector<T, A>& value ) {
+         unsigned_int size;
+         unpack( s, size );
+         FC_ASSERT( size.value <= MAX_NUM_ARRAY_ELEMENTS );
          value.clear();
-         unpack_bounded( s, value, MAX_NUM_ARRAY_ELEMENTS );
+         detail::unpack_sequence(s, value, size.value, [&](auto& item) { unpack(s, item); });
       }
 
       template<typename Stream, typename A>
