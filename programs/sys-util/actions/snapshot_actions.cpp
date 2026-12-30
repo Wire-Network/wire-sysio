@@ -49,6 +49,7 @@ void snapshot_actions::setup(CLI::App& app) {
 
 int snapshot_actions::run_info() {
    threaded_snapshot_reader snapshot(opt->input_file);
+   snapshot.validate();
 
    std::cout << json::to_pretty_string(snapshot_info(snapshot)) << std::endl;
 
@@ -73,9 +74,8 @@ int snapshot_actions::run_tojson() {
    if(!opt->chain_id.empty()) { // override it
       chain_id = chain_id_type(opt->chain_id);
    }
-   else { // try to retrieve it; load_index() is cheap (no hash verification)
+   else { // try to retrieve it; the snapshot is validated when it is loaded below
       threaded_snapshot_reader reader(snapshot_path);
-      reader.load_index();
       chain_id = controller::extract_chain_id(reader);
    }
 

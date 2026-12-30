@@ -20,26 +20,35 @@ namespace fc {
          { c.insert( std::move( v ) ) } -> std::same_as<std::pair<typename Container::iterator, bool>>;
       };
 
+      /// A yield that does nothing.
+      struct no_yield {
+         void operator()() const {}
+      };
+
       /**
        * Replaces the contents of the flat container `c` with the elements `append` adds to the sequence it is given.
        *
        * The result equals inserting the elements one at a time in the order `append` adds them: equivalent elements
        * keep that order, and a unique-key container keeps the first of them. The sequence is sorted once rather than
-       * shifted for each element that arrives out of order. If `append` throws, `c` is left empty, keeping its storage.
+       * shifted for each element that arrives out of order. `yield` is called before each comparison the sort makes. If
+       * `append` or `yield` throws, `c` is left empty, keeping its storage.
        */
-      template<typename Container, typename Append>
-      void assign_flat_unsorted( Container& c, Append&& append ) {
+      template<typename Container, typename Append, typename Yield = no_yield>
+      void assign_flat_unsorted( Container& c, Append&& append, Yield&& yield = {} ) {
          typename Container::sequence_type seq = c.extract_sequence();
          seq.clear();
+         const typename Container::value_compare comp = c.value_comp();
          try {
             append( seq );
+            std::stable_sort( seq.begin(), seq.end(), [&]( const auto& lhs, const auto& rhs ) {
+               yield();
+               return comp( lhs, rhs );
+            } );
          } catch( ... ) {
             seq.clear();
             c.adopt_sequence( boost::container::ordered_unique_range, std::move( seq ) );
             throw;
          }
-         const typename Container::value_compare comp = c.value_comp();
-         std::stable_sort( seq.begin(), seq.end(), comp );
          if constexpr( has_unique_keys_v<Container> ) {
             // Sorted, an element is equivalent to the last one kept exactly when it does not order after it.
             const auto equivalent = [&comp]( const auto& kept, const auto& next ) { return !comp( kept, next ); };
@@ -78,19 +87,22 @@ namespace fc {
          }
 
          /// Reserve small sets; otherwise grow storage as elements are decoded. Elements are sorted once decoded.
-         template<template<typename...> class Set, typename Stream, typename T, typename... U>
-         inline void unpack_flat_set( Stream& s, Set<T, U...>& value ) {
+         /// `yield` is called before each element is decoded and before each comparison the sort makes.
+         template<template<typename...> class Set, typename Stream, typename T, typename... U,
+                  typename Yield = ::fc::detail::no_yield>
+         inline void unpack_flat_set( Stream& s, Set<T, U...>& value, Yield&& yield = {} ) {
             unsigned_int size; unpack( s, size );
             FC_ASSERT( size.value <= MAX_NUM_ARRAY_ELEMENTS );
             ::fc::detail::assign_flat_unsorted( value, [&]( auto& seq ) {
                if( is_small_allocation<Set<T, U...>>( size.value ) )
                   seq.reserve( size.value );
                for( uint32_t i = 0; i < size.value; ++i ) {
+                  yield();
                   T tmp = ::fc::detail::construct_maybe_with_allocator<T>( value.get_allocator() );
                   unpack( s, tmp );
                   seq.emplace_back( std::move(tmp) );
                }
-            } );
+            }, yield );
          }
 
          template<template<typename...> class Map, typename Stream, typename K, typename V, typename... U>

@@ -46,10 +46,15 @@ enforce single-attempt behavior even if a caller supplies permissive base retry 
 explicit idempotent API to receive the stale-connection retry.
 
 JSON-RPC construction performs no DNS or network I/O. Resolution happens on the first request and the result is
-retained until a connection failure invalidates it. The process-wide resolver runs at most four platform lookups at
-once on four independent resolver services; up to 256 additional callers wait through an event-driven admission gate
-under their connection/task deadlines rather than queueing platform work or polling. Further callers fail admission
-immediately. The unbounded snapshot exception remains cancellable.
+retained until a request that uses it fails to establish a connection: refused, unreachable, timed out, proxy tunnel
+not opened, TLS handshake failed, or certificate rejected. The next request then resolves again. With a proxy, the
+retained address is the proxy's. A cancelled request keeps the address, and `endpoint_refresh_policy::never` keeps it
+in every case.
+
+The process-wide resolver runs at most four platform lookups at once on four independent resolver services; up to 256
+additional callers wait through an event-driven admission gate under their connection/task deadlines rather than
+queueing platform work or polling. Further callers fail admission immediately. The unbounded snapshot exception remains
+cancellable.
 
 The idle connection pool is capped at 32 connections per client. Connections idle for more than 15 seconds are
 closed before reuse, which keeps the reuse window below common provider keep-alive limits and bounds stale or

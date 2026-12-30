@@ -1,3 +1,5 @@
+#include <fstream>
+#include <functional>
 #include <sstream>
 
 #include <sysio/chain/authorization_manager.hpp>
@@ -19,6 +21,7 @@
 #include "test_wasts.hpp"
 
 #include <fc/filesystem.hpp>
+#include <fc/io/fstream.hpp>
 
 // Performance benchmarks at the end of this file. Uncomment to enable.
 //#define RUN_PERF_BENCHMARKS
@@ -32,8 +35,7 @@ using namespace sysio;
 using namespace testing;
 using namespace chain;
 
-// Minimal reflected row type for the binary-snapshot section-consumption regression test
-// (threaded_snapshot_requires_full_section_consumption) in snapshot_part1_tests below.
+// Minimal reflected row type for the binary snapshot format tests in snapshot_part1_tests below.
 namespace snapshot_consume_test { struct row { uint64_t v = 0; }; }
 FC_REFLECT(snapshot_consume_test::row, (v))
 
@@ -149,13 +151,8 @@ namespace {
 // so that they can finish within CICD time limits
 BOOST_AUTO_TEST_SUITE(snapshot_part1_tests)
 
-// A binary (v1) snapshot section's row_count is stored in the section index, which is NOT covered
-// by the integrity/root hash; only the row data (data_size) is. clear_section must therefore reject
-// any selected section that is not consumed exactly. The case a per-read check in read_row cannot
-// catch is the singleton-reader shape — one read_row with the returned "more" ignored — against a
-// row_count tampered upward: the single read succeeds and the callback returns with cur_row <
-// num_rows. Writing a genuine 2-row section and then reading only one row reproduces exactly that
-// shape, so teardown must throw.
+// clear_section must reject any selected section that is not consumed exactly. A per-read check in read_row
+// cannot catch the singleton-reader shape, which reads one row and ignores the returned "more".
 BOOST_AUTO_TEST_CASE(threaded_snapshot_requires_full_section_consumption)
 {
    fc::temp_directory tmp_dir;
@@ -181,8 +178,7 @@ BOOST_AUTO_TEST_CASE(threaded_snapshot_requires_full_section_consumption)
       });
    }
 
-   // Under-consumption (read 1 of 2, ignoring the "more" signal, exactly as a singleton reader does
-   // against an upward-tampered row_count) must be rejected at section teardown.
+   // Under-consumption (read 1 of 2, ignoring the "more" signal) must be rejected at section teardown.
    {
       threaded_snapshot_reader reader(snap_path);
       reader.validate();
@@ -193,6 +189,215 @@ BOOST_AUTO_TEST_CASE(threaded_snapshot_requires_full_section_consumption)
          }),
          snapshot_exception);
    }
+}
+
+namespace {
+   using section_index = std::vector<snapshot_section_entry>;
+
+   /// Writes three sections of the same row type, one of them empty, in an order that is not name order.
+   void write_test_sections(snapshot_writer& writer) {
+      writer.write_section("section_c", [](auto& s) { s.add_row(snapshot_consume_test::row{3}); });
+      writer.write_section("section_e", [](auto&) {});
+      writer.write_section("section_a", [](auto& s) {
+         s.add_row(snapshot_consume_test::row{1});
+         s.add_row(snapshot_consume_test::row{2});
+      });
+   }
+
+   /// Writes the test sections to `path` and returns the root hash.
+   fc::crypto::blake3 write_test_snapshot(const std::filesystem::path& path) {
+      threaded_snapshot_writer writer(path);
+      write_test_sections(writer);
+      writer.finalize();
+      return writer.get_root_hash();
+   }
+
+   /// Replaces the section index of the snapshot at `path` with the result of `edit` and updates the section count,
+   /// keeping the section data and the root hash.
+   void edit_section_index(const std::filesystem::path& path, const std::function<void(section_index&)>& edit) {
+      constexpr size_t footer_size = sizeof(uint32_t) + fc::crypto::blake3::byte_size + sizeof(uint64_t);
+      std::string file;
+      fc::read_file_contents(path, file);
+      std::string footer = file.substr(file.size() - footer_size);
+      uint64_t index_offset = 0;
+      std::memcpy(&index_offset, footer.data() + footer_size - sizeof(index_offset), sizeof(index_offset));
+
+      section_index index;
+      fc::datastream<const char*> in(file.data() + index_offset, file.size() - footer_size - index_offset);
+      while (in.remaining()) {
+         snapshot_section_entry& entry = index.emplace_back();
+         entry.name = in.pos(); // null-terminated
+         in.skip(entry.name.size() + 1);
+         fc::raw::unpack(in, entry.data_offset);
+         fc::raw::unpack(in, entry.data_size);
+         fc::raw::unpack(in, entry.row_count);
+         fc::raw::unpack(in, entry.hash);
+      }
+
+      edit(index);
+      const uint32_t num_sections = static_cast<uint32_t>(index.size());
+      std::memcpy(footer.data(), &num_sections, sizeof(num_sections));
+
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out.write(file.data(), index_offset);
+      for (const snapshot_section_entry& entry : index) {
+         out.write(entry.name.c_str(), entry.name.size() + 1);
+         fc::raw::pack(out, entry.data_offset);
+         fc::raw::pack(out, entry.data_size);
+         fc::raw::pack(out, entry.row_count);
+         out.write(entry.hash.char_data(), entry.hash.data_size());
+      }
+      out.write(footer.data(), footer.size());
+   }
+
+   /// Opens the snapshot at `path` and verifies its section data, as a snapshot load does.
+   void open_and_validate(const std::filesystem::path& path) {
+      threaded_snapshot_reader reader(path);
+      reader.validate();
+   }
+
+   /// Requires that opening a snapshot whose section index was changed by `edit` fails with `expected_message`.
+   void check_index_edit_rejected(const std::function<void(section_index&)>& edit,
+                                  const std::string& expected_message) {
+      fc::temp_directory tmp_dir;
+      const std::filesystem::path path = tmp_dir.path() / "edited_index.bin";
+      write_test_snapshot(path);
+
+      // Rewriting the index unchanged keeps the file valid.
+      edit_section_index(path, [](section_index&) {});
+      BOOST_CHECK_NO_THROW(open_and_validate(path));
+
+      edit_section_index(path, edit);
+      BOOST_CHECK_EXCEPTION(threaded_snapshot_reader{path}, snapshot_exception,
+                            fc_exception_message_contains(expected_message));
+   }
+
+   constexpr auto root_hash_mismatch    = "root hash mismatch";
+   constexpr auto section_hash_mismatch = "' hash mismatch";
+   constexpr auto not_in_name_order     = "not in ascending name order";
+}
+
+// The root hash is BLAKE3 over each section's packed name, row count and data hash, in name order. The file writer and
+// the integrity hash writer produce the same root on every run, whatever order the sections are written in.
+BOOST_AUTO_TEST_CASE(snapshot_root_hash_covers_name_row_count_and_data)
+{
+   std::string root_input;
+   const auto add_section = [&root_input](const std::string& name, const std::vector<uint64_t>& rows) {
+      const std::string_view data(reinterpret_cast<const char*>(rows.data()), rows.size() * sizeof(uint64_t));
+      const uint64_t row_count = rows.size();
+      root_input.push_back(static_cast<char>(name.size())); // varuint32 length
+      root_input.append(name);
+      root_input.append(reinterpret_cast<const char*>(&row_count), sizeof(row_count));
+      root_input.append(blake3_encoder::hash(data.data(), data.size()).to_char_span().data(),
+                        fc::crypto::blake3::byte_size);
+   };
+   add_section("section_a", {1, 2});
+   add_section("section_c", {3});
+   add_section("section_e", {});
+   const std::string expected_root = blake3_encoder::hash(root_input.data(), root_input.size()).str();
+
+   fc::temp_directory tmp_dir;
+   for (const auto& file_name : {"first.bin", "second.bin"}) {
+      const std::filesystem::path path = tmp_dir.path() / file_name;
+      BOOST_CHECK_EQUAL(write_test_snapshot(path).str(), expected_root);
+      BOOST_CHECK_EQUAL(threaded_snapshot_reader(path).get_root_hash().str(), expected_root);
+
+      integrity_hash_snapshot_writer integrity_writer;
+      write_test_sections(integrity_writer);
+      integrity_writer.finalize();
+      BOOST_CHECK_EQUAL(integrity_writer.get_integrity_hash().str(), expected_root);
+   }
+}
+
+// Opening a snapshot does not check the section data; validate() does.
+BOOST_AUTO_TEST_CASE(snapshot_section_data_checked_by_validate)
+{
+   fc::temp_directory tmp_dir;
+   const std::filesystem::path path = tmp_dir.path() / "damaged_data.bin";
+   const fc::crypto::blake3 root_hash = write_test_snapshot(path);
+   BOOST_CHECK_NO_THROW(open_and_validate(path));
+
+   // Overwrite the first byte of section data, which follows the magic and version.
+   {
+      std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+      file.seekp(2 * sizeof(uint32_t));
+      file.put('\xff');
+   }
+
+   threaded_snapshot_reader reader(path);
+   BOOST_CHECK_EQUAL(reader.get_root_hash().str(), root_hash.str());
+   BOOST_CHECK_EXCEPTION(reader.validate(), snapshot_exception,
+                         fc_exception_message_contains(section_hash_mismatch));
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_section_name_change_rejected)
+{
+   // Renamed without changing the order of the index.
+   check_index_edit_rejected([](section_index& index) { index[0].name = "section_b"; }, root_hash_mismatch);
+   check_index_edit_rejected([](section_index& index) { index[1].name = "section_d"; }, root_hash_mismatch);
+   check_index_edit_rejected([](section_index& index) { index[2].name = "section_f"; }, root_hash_mismatch);
+
+   // Names exchanged between two sections.
+   check_index_edit_rejected([](section_index& index) { std::swap(index[0].name, index[1].name); }, not_in_name_order);
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_section_row_count_change_rejected)
+{
+   check_index_edit_rejected([](section_index& index) { ++index[0].row_count; }, root_hash_mismatch);
+   check_index_edit_rejected([](section_index& index) { --index[0].row_count; }, root_hash_mismatch);
+   check_index_edit_rejected([](section_index& index) { ++index[2].row_count; }, root_hash_mismatch);
+
+   // Row counts exchanged between two sections.
+   check_index_edit_rejected([](section_index& index) { std::swap(index[0].row_count, index[1].row_count); },
+                             root_hash_mismatch);
+}
+
+// The root hash does not cover a section's offset and size, so validate() rejects a change to them.
+BOOST_AUTO_TEST_CASE(snapshot_section_location_change_rejected)
+{
+   const auto check_rejected = [](const std::function<void(section_index&)>& edit) {
+      fc::temp_directory tmp_dir;
+      const std::filesystem::path path = tmp_dir.path() / "edited_location.bin";
+      write_test_snapshot(path);
+      edit_section_index(path, edit);
+
+      threaded_snapshot_reader reader(path);
+      BOOST_CHECK_EXCEPTION(reader.validate(), snapshot_exception,
+                            fc_exception_message_contains(section_hash_mismatch));
+   };
+   check_rejected([](section_index& index) { --index[1].data_offset; });
+   check_rejected([](section_index& index) { --index[0].data_size; });
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_footer_root_change_rejected)
+{
+   fc::temp_directory tmp_dir;
+   const std::filesystem::path path = tmp_dir.path() / "edited_root.bin";
+   write_test_snapshot(path);
+
+   // Overwrite the last byte of the root hash, which the index offset follows.
+   {
+      std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+      const std::streamoff position = -static_cast<std::streamoff>(sizeof(uint64_t) + 1);
+      file.seekg(position, std::ios::end);
+      const char original = static_cast<char>(file.get());
+      file.seekp(position, std::ios::end);
+      file.put(static_cast<char>(~original));
+   }
+   BOOST_CHECK_EXCEPTION(threaded_snapshot_reader{path}, snapshot_exception,
+                         fc_exception_message_contains(root_hash_mismatch));
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_section_removal_rejected)
+{
+   check_index_edit_rejected([](section_index& index) { index.erase(index.begin()); }, root_hash_mismatch);
+   check_index_edit_rejected([](section_index& index) { index.pop_back(); }, root_hash_mismatch);
+}
+
+BOOST_AUTO_TEST_CASE(snapshot_index_out_of_name_order_rejected)
+{
+   check_index_edit_rejected([](section_index& index) { std::swap(index[0], index[1]); }, not_in_name_order);
+   check_index_edit_rejected([](section_index& index) { index[1].name = index[0].name; }, not_in_name_order);
 }
 
 template<typename TESTER, typename SNAPSHOT_SUITE>

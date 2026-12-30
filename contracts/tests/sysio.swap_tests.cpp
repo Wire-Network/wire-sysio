@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <random>
 #include <set>
 
@@ -995,12 +996,18 @@ BOOST_FIXTURE_TEST_CASE( order_authority_and_cancellation, sysio_swap_tester ) t
     const auto holder = "alice"_n;
     const auto keeper = "bob"_n;
     const auto other = "carol"_n;
-    constexpr uint64_t deadline = 4'000'000'000;
+    constexpr uint64_t default_lifetime = fc::hours(1).to_seconds();
+    constexpr uint64_t lifetime_limit = fc::days(30).to_seconds();
+    const auto now_seconds = [&]() -> uint64_t {
+        return control->pending_block_time().time_since_epoch().to_seconds();
+    };
     const asset quantity = asset::from_string("2.0000 SHD");
     const auto invoke = [&](name act, name signer, const variant_object& data) {
         return push_swap_action(act, {{signer, config::active_name}}, data);
     };
-    const auto propose = [&](name signer, uint64_t id, bool solana, const std::string& min_return = "0.500000000 LIQETH") {
+    const auto propose = [&](name signer, uint64_t id, bool solana,
+                             const std::string& min_return = "0.500000000 LIQETH",
+                             std::optional<uint64_t> expires = std::nullopt) {
         return invoke("proposeord"_n, signer, mvo()
             ("holder", holder)("keeper", signer)("id", id)
             ("input", quantity)("min_return", min_return)("max_fee", uint64_t{1000})
@@ -1009,9 +1016,10 @@ BOOST_FIXTURE_TEST_CASE( order_authority_and_cancellation, sysio_swap_tester ) t
                 ("token_account", std::string(solana ? 64 : 0, 'b'))
                 ("pool", std::string(solana ? 64 : 0, 'c'))
                 ("terms_id", std::string(64, '0'))
-                ("min_native", uint64_t{1})("deadline", deadline)));
+                ("min_native", uint64_t{1})("deadline", expires.value_or(now_seconds() + default_lifetime))));
     };
-    const auto authorize = [&](uint64_t id, const std::string& min_return, uint64_t expires = 4'000'000'000) {
+    const auto authorize = [&](uint64_t id, const std::string& min_return,
+                               std::optional<uint64_t> expires = std::nullopt) {
         return invoke("authorder"_n, holder, mvo()
             ("holder", holder)("id", id)
             ("input", quantity)("min_return", min_return)("max_fee", uint64_t{1000})
@@ -1019,7 +1027,7 @@ BOOST_FIXTURE_TEST_CASE( order_authority_and_cancellation, sysio_swap_tester ) t
                 ("linked_key", std::string(66, 'a'))
                 ("token_account", std::string{})("pool", std::string{})
                 ("terms_id", std::string(64, '0'))
-                ("min_native", uint64_t{1})("deadline", expires)));
+                ("min_native", uint64_t{1})("deadline", expires.value_or(now_seconds() + default_lifetime))));
     };
     const auto grant = mvo()("holder", holder)("keeper", keeper);
     const auto ref = mvo()("holder", holder)("id", uint64_t{1});
@@ -1082,6 +1090,31 @@ BOOST_FIXTURE_TEST_CASE( order_authority_and_cancellation, sysio_swap_tester ) t
         mvo()("chain_kind", ChainKind::CHAIN_KIND_SVM)("account", holder.to_string())
              ("sig", signature.to_string({}, true))("pub_key", key.get_public_key().to_string({}, true))
              ("nonce", nonce)));
+    // The same lifetime policy applies to both declaration paths and destination families.
+    for (const bool solana : {false, true}) {
+        BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: deadline exceeds 30 days"),
+                            propose(keeper, 100, solana, "0.500000000 LIQETH", now_seconds() + lifetime_limit + 1));
+        BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: deadline exceeds 30 days"),
+                            propose(keeper, 100, solana, "0.500000000 LIQETH",
+                                    (now_seconds() + default_lifetime) * 1000));
+        BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: deadline exceeds 30 days"),
+                            propose(keeper, 100, solana, "0.500000000 LIQETH",
+                                    std::numeric_limits<uint64_t>::max()));
+        BOOST_REQUIRE(get_row_by_id("sysio.swap"_n, holder, "swaporders"_n, 100).empty());
+    }
+    for (const auto expires : {now_seconds() + lifetime_limit + 1,
+                               (now_seconds() + default_lifetime) * 1000,
+                               std::numeric_limits<uint64_t>::max()}) {
+        BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: deadline exceeds 30 days"),
+                            authorize(100, "0.500000000 LIQETH", expires));
+        BOOST_REQUIRE(get_row_by_id("sysio.swap"_n, holder, "swaporders"_n, 100).empty());
+    }
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: expired"), authorize(100, "0.500000000 LIQETH", 0));
+    BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: expired"),
+                        propose(keeper, 100, false, "0.500000000 LIQETH", now_seconds()));
+    // The upper boundary is inclusive and rejected declarations have consumed no order ID.
+    BOOST_REQUIRE_EQUAL(success(), authorize(100, "0.500000000 LIQETH", now_seconds() + lifetime_limit));
+    BOOST_REQUIRE_EQUAL(success(), propose(keeper, 101, false, "0.500000000 LIQETH", now_seconds() + lifetime_limit));
     BOOST_REQUIRE_EQUAL(success(), propose(keeper, 1, false));
     BOOST_REQUIRE_EQUAL(wasm_assert_msg("swap order: order is not pending"), invoke("execorder"_n, keeper, ref));
     const auto forged = mvo()("holder", holder)("id", uint64_t{1})("chain_code", uint64_t{0})
@@ -3347,7 +3380,7 @@ BOOST_FIXTURE_TEST_CASE( abi_surface_is_pinned, sysio_swap_tester ) try {
         "accrueyield", "addliquidity", "allowswap", "authorder", "cancelorder", "cancelyield", "changefee", "close",
         "closeext", "doneorder", "emitconv", "exchange", "execorder", "finishorder", "fundyield", "inittoken",
         "onsrcorder", "onsrcupdate", "proposeord", "remliquidity", "setconfig", "setyield", "sync", "tickyield", "transfer",
-        "withdraw" };
+        "updateorder", "withdraw" };
     BOOST_REQUIRE( actions == expected_actions );
 
     using field_list = std::vector<std::pair<std::string, std::string>>;
@@ -3406,6 +3439,10 @@ BOOST_FIXTURE_TEST_CASE( abi_surface_is_pinned, sysio_swap_tester ) try {
     BOOST_REQUIRE( fields("proposeord") == proposeord_fields );
     BOOST_REQUIRE( fields("authorder") == authorder_fields );
     BOOST_REQUIRE( fields("cancelorder") == order_id_fields );
+    auto updateorder_fields = order_id_fields;
+    updateorder_fields.emplace_back("min_return_delta", "uint64");
+    updateorder_fields.emplace_back("min_native_delta", "uint64");
+    BOOST_REQUIRE( fields("updateorder") == updateorder_fields );
     BOOST_REQUIRE( fields("execorder") == order_id_fields );
     BOOST_REQUIRE( fields("finishorder") == finishorder_fields );
     auto doneorder_fields = order_id_fields;

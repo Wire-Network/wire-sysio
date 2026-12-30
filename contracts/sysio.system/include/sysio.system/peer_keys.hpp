@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sysio.system/peer_keys_constants.hpp>
+
 #include <sysio/contract.hpp>
 #include <sysio/crypto.hpp>
 #include <sysio/kv_table.hpp>
@@ -76,7 +78,7 @@ struct [[sysio::contract("sysio.system")]] peer_keys : public sysio::contract {
    void delpeerkey(const name& proposer_finalizer_name, const public_key& key);
 
    /**
-    * Returns a list of up to 50 top producers (active *and* non-active, in votes rank order), 
+    * Returns a list of up to peer_key_list::max_producers top producers (active *and* non-active, in votes rank order),
     * along with their peer public key if it was registered via the regpeerkey action.
     */
    [[sysio::action]]

@@ -8,6 +8,7 @@ add_executable( test_net_plugin
         block_notice_unittest.cpp
         connection_type_unittest.cpp
         handshake_repeat_unittest.cpp
+        highest_reachable_block_unittest.cpp
         local_txn_cache_unittest.cpp
         message_rate_limiter_unittest.cpp
         rate_limit_parse_unittest.cpp
@@ -20,6 +21,6 @@ add_executable( test_net_plugin
         sync_ahead_unittest.cpp
         main.cpp
 )
-target_link_libraries( test_net_plugin net_plugin sysio_testing sysio_chain_wrap )
+target_link_libraries( test_net_plugin net_plugin sysio_testing sysio_chain_wrap ${CMAKE_DL_LIBS} )
 target_include_directories( test_net_plugin PRIVATE ${CMAKE_SOURCE_DIR}/tests )
 add_p_test(NAME test_net_plugin PORT_LEASE COMMAND plugins/net_plugin/test/test_net_plugin)

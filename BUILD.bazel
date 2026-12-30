@@ -107,10 +107,11 @@ cmake_workspace_build(
     # cmake's OPP-bundle generation invokes these during the build, so they must
     # exist first. Mirrors wire-devcontainer/scripts/wire-local-setup.bash Stage 2
     # ("Building OPP Bundles"). The `cd` is in a subshell so cmake still runs from
-    # the wire-sysio root.
+    # the wire-sysio root. Global installs do not read pnpm-workspace.yaml, so the
+    # three-day minimum release age is passed as a flag (npm counts days, pnpm minutes).
     pre_build_steps = [
-        "npm i -g @protobuf-ts/plugin",
-        "pnpm i -g @protobuf-ts/plugin",
+        "npm i -g --min-release-age=3 @protobuf-ts/plugin",
+        "pnpm i -g --config.minimumReleaseAge=4320 @protobuf-ts/plugin",
         "( cd libraries/opp/tools && pnpm install --force --no-frozen-lockfile && pnpm --filter './proto*' dist )",
     ],
     tags = [

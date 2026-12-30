@@ -2045,6 +2045,9 @@ struct controller_impl {
     *  This is the entry point for new transactions to the block state. It will check authorization and
     *  determine whether to execute it now or to delay it. Lastly it inserts a transaction receipt into
     *  the pending block.
+    *
+    *  A run that a completed sys-vm-oc compile interrupts leaves nothing behind: its transaction_context undoes it. The
+    *  transaction then runs once more, from the start.
     */
    transaction_trace_ptr push_transaction( const transaction_metadata_ptr& trx,
                                            fc::time_point block_deadline,
@@ -2052,11 +2055,37 @@ struct controller_impl {
                                            const cpu_usage_t& billed_cpu_us,
                                            bool explicit_billed_cpu_time )
    {
+      const fc::time_point start = fc::time_point::now();
+      auto run = [&]( bool restarted ) {
+         return run_transaction( trx, start, block_deadline, max_transaction_time, billed_cpu_us,
+                                 explicit_billed_cpu_time, restarted );
+      };
+      try {
+         return run( false );
+      } catch( const interrupt_oc_exception& ) {
+         // run again below, once the interrupted run's exception is gone
+      }
+      return run( true );
+   }
+
+   /**
+    *  Runs a transaction for push_transaction, in a transaction_context of its own.
+    *  @param start when push_transaction was called: the transaction's elapsed time includes an interrupted run
+    *  @param restarted whether this run follows an interrupted one. interrupt_oc_exception is thrown to push_transaction
+    *                   from the first run, and fails the transaction like any other exception in the second.
+    */
+   transaction_trace_ptr run_transaction( const transaction_metadata_ptr& trx,
+                                          fc::time_point start,
+                                          fc::time_point block_deadline,
+                                          fc::microseconds max_transaction_time,
+                                          const cpu_usage_t& billed_cpu_us,
+                                          bool explicit_billed_cpu_time,
+                                          bool restarted )
+   {
       SYS_ASSERT(block_deadline != fc::time_point(), transaction_exception, "deadline cannot be uninitialized");
 
       transaction_trace_ptr trace;
       try {
-         auto start = fc::time_point::now();
          const bool check_auth = !skip_auth_check() && !trx->implicit() && !trx->is_read_only();
          if( check_auth ) {
             // Cleared per attempt: a trx retried from the unapplied queue may name a permission
@@ -2189,6 +2218,10 @@ struct controller_impl {
          } catch ( const controller_emit_signal_exception& e ) {
             wlog( "on block transaction failed due to controller_emit_signal_exception: {}", e.to_detail_string() );
             throw;
+         } catch ( const interrupt_oc_exception& e ) {
+            if( !restarted )
+               throw;
+            handle_exception(e);
          } catch (const fc::exception& e) {
             handle_exception(e);
          } catch (const std::exception& e) {
@@ -2208,7 +2241,7 @@ struct controller_impl {
 
          return trace;
       } FC_CAPTURE_AND_RETHROW("trace: {}", trace ? trace->id.str() : "null")
-   } /// push_transaction
+   } /// run_transaction
 
    transaction_trace_ptr start_block( block_timestamp_type when,
                                       const vector<digest_type>& new_protocol_feature_activations,
