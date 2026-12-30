@@ -390,6 +390,44 @@ class Reading(RegistryCase):
             self.assertEqual(self.exclusions()[0], {20007})
         self.assertTrue(path.exists())
 
+    def test_darwin_fallback_keeps_ports_until_a_real_mismatch(self):
+        sleeper = spawn_sleeper()
+        self.children.append(sleeper)
+        path = self.write(f"{sleeper.pid}{REGISTRATION_SUFFIX}", {"executable": "sleep", "ports": [20008]})
+        with unittest.mock.patch.object(bind_registry.sys, "platform", "darwin"), \
+                unittest.mock.patch.object(bind_registry.subprocess, "check_output",
+                                           side_effect=["S    (sleep)\n", "S    /bin/other\n"]):
+            self.assertEqual(self.exclusions()[0], {20008})
+            self.assertTrue(path.exists())
+            self.assertEqual(self.exclusions()[0], set())
+            self.assertFalse(path.exists())
+
+    def test_darwin_slow_owners_share_one_lock_budget(self):
+        now = 0
+        timeouts = []
+
+        def slow_ps(command, timeout, **kwargs):
+            nonlocal now
+            timeouts.append(timeout)
+            now += min(1.5, timeout)
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        ports = list(range(20100, 20116))
+        paths = [self.write(f"{port}{REGISTRATION_SUFFIX}", {"executable": "sleep", "ports": [port]})
+                 for port in ports]
+        with unittest.mock.patch.object(bind_registry.sys, "platform", "darwin"), \
+                unittest.mock.patch.object(bind_registry, "_pid_alive", return_value=True), \
+                unittest.mock.patch.object(bind_registry, "own_executable", return_value="Python"), \
+                unittest.mock.patch.object(bind_registry.time, "monotonic", side_effect=lambda: now), \
+                unittest.mock.patch.object(bind_registry.subprocess, "check_output", side_effect=slow_ps):
+            with self.assertRaises(bind_registry.PortsHeldError) as conflict:
+                bind_registry.register_ports(ports, environ=self.environ)
+        self.assertEqual(conflict.exception.ports, ports)
+        self.assertEqual(timeouts, [2, 0.5])
+        self.assertLess(now, bind_registry.LOCK_STALE_SECONDS / 2)
+        self.assertTrue(all(path.exists() for path in paths))
+        self.assertFalse((self.registry / f"{os.getpid()}{REGISTRATION_SUFFIX}").exists())
+
     @needs_process_identity
     def test_zombie_owner_is_kept(self):
         # A zombie has no verifiable executable, so keep the registration as Node does.
@@ -1202,6 +1240,21 @@ class Register(RegistryCase):
                                  stderr=subprocess.PIPE, text=True)
         self.children.append(child)
         return child
+
+    def test_transient_darwin_timeout_reports_the_identity_written(self):
+        output = io.StringIO()
+        path = self.registry / f"{os.getpid()}{REGISTRATION_SUFFIX}"
+        stdin = unittest.mock.Mock()
+        written = []
+        stdin.read.side_effect = lambda: written.append(json.loads(path.read_text()))
+        with unittest.mock.patch.dict(os.environ, self.environ), contextlib.redirect_stdout(output), \
+                unittest.mock.patch.object(sys, "stdin", stdin), unittest.mock.patch.object(sys, "platform", "darwin"), \
+                unittest.mock.patch.object(subprocess, "check_output", side_effect=[
+                    subprocess.TimeoutExpired("ps", 2), "S /path/to/Python\n"]) as query:
+            self.assertEqual(bind_registry.register(["20031"]), 0)
+        query.assert_called_once()
+        self.assertEqual(written, [{"executable": "", "ports": [20031]}])
+        self.assertEqual(json.loads(output.getvalue())["executable"], written[0]["executable"])
 
     def test_registers_reports_and_releases(self):
         sleeper = spawn_sleeper()

@@ -27,7 +27,9 @@ and every port in it binds on TCP and UDP when it is taken (IPv4 and IPv6; a hos
 IPv4). Blocks above 10000 are preferred; 1024–7999, where development services often listen, is a fallback.
 
 A reader deletes a registration only when its name is not a positive pid, the pid is dead, or the pid now runs a
-different program (the recorded and running executable names both non-empty and different). A live owner's file that
+different program (the recorded and running executable names both non-empty and different). On macOS each scan
+shares a two-second budget across all owner queries. A parenthesized `ps` fallback, failed query or exhausted
+budget leaves the identity unknown and the live owner's ports reserved. A live owner's file that
 cannot be read or is not a valid registration is left in place, and the lease fails naming it rather than hand out its
 ports. (A port is an integer in 1..65535; an integer-valued JSON number such as `20500.0` counts as `20500`, as it does
 for the TypeScript client.)
