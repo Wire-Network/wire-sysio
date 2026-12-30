@@ -216,6 +216,18 @@ block_state::block_state(snapshot_detail::snapshot_block_state_v1&& sbs)
                  block_id, computed_id);
    }
 
+   // A snapshot restores the header directly, so its finalizer diff never goes through apply_diff().
+   if (const auto& diff = header.new_finalizer_policy_diff) {
+      for (const auto& [index, finalizer] : diff->finalizers_diff.insert_indexes) {
+         try {
+            FC_ASSERT(finalizer.check_key().public_key.valid(), "public_key must not be the identity point");
+         } catch (const fc::exception& e) {
+            SYS_THROW(snapshot_exception, "snapshot: invalid finalizer key at header diff index {}: {}",
+                      index, e.top_message());
+         }
+      }
+   }
+
    // Snapshots are never taken of the genesis block: the genesis state is reconstructable
    // from genesis_state via controller::initialize_blockchain_state, so the snapshot-load
    // path is reserved for resuming from a running chain head. Rejecting block_num() == 1

@@ -885,6 +885,56 @@ BOOST_AUTO_TEST_CASE(snapshot_core_header_qc_claim_mismatch_rejected) try {
       fc_exception_message_contains("core.latest_qc_claim"));
 } FC_LOG_AND_RETHROW()
 
+BOOST_AUTO_TEST_CASE(binary_snapshot_rejects_invalid_header_finalizer_key) try {
+   savanna_tester chain;
+   chain.create_account("alice"_n);
+   chain.produce_block();
+   chain.set_finalizers({.finalizers = {{"alice"_n, 1}}, .threshold = 1, .local_finalizers = {}});
+   chain.produce_block();
+
+   const auto head = chain.control->head();
+   snapshot_detail::snapshot_block_state_data_v1 row{*block_handle_accessor::get_bsp(head)};
+   BOOST_REQUIRE(row.bs.header.new_finalizer_policy_diff);
+   auto& insertions = row.bs.header.new_finalizer_policy_diff->finalizers_diff.insert_indexes;
+   BOOST_REQUIRE_EQUAL(insertions.size(), 1u);
+
+   fc::temp_directory tmp_dir;
+   const auto round_trip = [&](const char* filename) {
+      const auto path = tmp_dir.path() / filename;
+      {
+         threaded_snapshot_writer writer(path);
+         writer.write_section("sysio::chain::block_state", [&](auto& section) { section.add_row(row); });
+         writer.finalize();
+      }
+      threaded_snapshot_reader reader(path);
+      reader.validate();
+      snapshot_detail::snapshot_block_state_data_v1 restored;
+      reader.read_section("sysio::chain::block_state", [&](auto& section) { section.read_row(restored); });
+      return restored;
+   };
+
+   auto restored = round_trip("valid.bin");
+   BOOST_CHECK_NO_THROW(block_state{std::move(restored.bs)});
+
+   // Keep the stored policies intact and the block ID consistent with the modified header.
+   const auto reject_key = [&](const fc::crypto::bls::public_key_data& key, const char* error) {
+      insertions.front().second.public_key.data = key;
+      row.bs.block_id = row.bs.header.calculate_id();
+      auto invalid = round_trip("invalid.bin");
+      BOOST_CHECK_EXCEPTION(block_state{std::move(invalid.bs)}, snapshot_exception,
+                            fc_exception_message_contains(error));
+   };
+   fc::crypto::bls::public_key_data not_on_curve;
+   not_on_curve.fill(0x42);
+   reject_key(not_on_curve, "not a canonical point on the curve");
+
+   // (0, 2) is on the curve but outside the required subgroup.
+   fc::crypto::bls::public_key_data small_order{};
+   small_order[small_order.size() / 2] = 2;
+   reject_key(small_order, "not in the r-order subgroup");
+   reject_key({}, "public_key must not be the identity point");
+} FC_LOG_AND_RETHROW()
+
 // Genesis state is reconstructed from genesis_state via initialize_blockchain_state;
 // the snapshot-load path is reserved for resuming from a running chain head and must
 // reject block_num() == 1. This also closes a class of bypass attacks against the
